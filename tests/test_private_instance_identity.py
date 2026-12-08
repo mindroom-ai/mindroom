@@ -19,6 +19,7 @@ from mindroom.private_storage.private_instance_identity_store import (
     ensure_private_instance_identity,
     load_private_instance_identity,
     private_instances_for_agent,
+    scan_private_instances_for_agent,
 )
 from mindroom.tool_system.worker_routing import private_instance_scope_root_path
 
@@ -420,7 +421,7 @@ def test_load_rejects_duplicate_json_record_fields(tmp_path: Path) -> None:
         load_private_instance_identity(tmp_path, scope_root)
 
 
-def test_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(tmp_path: Path) -> None:
+def test_scan_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(tmp_path: Path) -> None:
     """Every on-disk root is reported; only a valid same-scope record yields an owner."""
     owned_key = "v1:tenant-a:user:~requester-a"
     ensure_private_instance_identity(tmp_path, worker_key=owned_key, requester_id="requester-a")
@@ -442,9 +443,10 @@ def test_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(tmp_pa
     external.mkdir()
     (tmp_path / "private_instances" / "linked").symlink_to(external, target_is_directory=True)
 
-    instances = private_instances_for_agent(tmp_path, "secret", "user")
+    listing = scan_private_instances_for_agent(tmp_path, "secret", "user")
 
-    assert instances == tuple(
+    assert listing.complete
+    assert listing.instances == tuple(
         sorted(
             (
                 PrivateInstance(owned_root, "requester-a"),
@@ -485,6 +487,43 @@ def test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote(tm
     )
 
 
-def test_private_instances_for_agent_without_instances_root(tmp_path: Path) -> None:
-    """A storage root that never materialized a private instance has nothing to report."""
+@pytest.mark.parametrize("namespace_kind", ["missing", "file", "symlink"])
+def test_scan_private_instances_without_real_namespace(tmp_path: Path, namespace_kind: str) -> None:
+    """A namespace that is missing or not a real directory is empty, not incomplete."""
+    namespace = tmp_path / "private_instances"
+    if namespace_kind == "file":
+        namespace.touch()
+    elif namespace_kind == "symlink":
+        other = tmp_path / "other"
+        (other / "untrusted-scope" / "secret").mkdir(parents=True)
+        namespace.symlink_to(other, target_is_directory=True)
+
+    listing = scan_private_instances_for_agent(tmp_path, "secret", "user")
+    assert listing.instances == ()
+    assert listing.complete
+
+
+@pytest.mark.parametrize("operation", ["lstat", "iterdir"])
+def test_private_instances_for_agent_with_unreadable_namespace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """A failed scan is incomplete; best-effort callers can still use the empty listing."""
+    namespace = tmp_path / "private_instances"
+    namespace.mkdir()
+    original = getattr(Path, operation)
+
+    def denied(path: Path, **kwargs: object) -> object:
+        if path == namespace:
+            msg = "private instances cannot be listed"
+            raise PermissionError(msg)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(Path, operation, denied)
     assert private_instances_for_agent(tmp_path, "secret", "user") == ()
+    listing = scan_private_instances_for_agent(tmp_path, "secret", "user")
+    assert listing.instances == ()
+    assert not listing.complete
+    assert len(listing.errors) == 1
+    assert isinstance(listing.errors[0], PermissionError)

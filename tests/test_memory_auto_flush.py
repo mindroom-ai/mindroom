@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -37,7 +36,6 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.memory import auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -66,7 +64,6 @@ from tests.providers.gemini_ollama_support import gemini_sse
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from os import stat_result
     from pathlib import Path
 
@@ -342,7 +339,7 @@ async def test_idle_cycles_open_nothing_and_a_write_opens_only_its_private_scope
     session = _thread("active")
 
     with (
-        patch.object(auto_flush, "agent_instances", wraps=requester_identity.agent_instances) as scan,
+        patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
         patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
         patch.object(worker, "_load_state", wraps=worker._load_state) as load_state,
     ):
@@ -415,7 +412,7 @@ async def test_private_scope_retries_owner_read_error(tmp_path: Path, extractor:
 
     with (
         patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
-        patch.object(auto_flush, "agent_instances", wraps=requester_identity.agent_instances) as scan,
+        patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
     ):
         with patch.object(type(owner_record), "lstat", unreadable_owner):
             await worker._run_cycle(config)
@@ -832,6 +829,43 @@ def _save_released_entry(
     released = {"updated_at": 0, "marker": marker, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
     state["scopes"].setdefault(scope.key, {})[session] = released
     path.write_text(json.dumps(state), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_startup_migrates_healthy_private_cursor_despite_unreadable_sibling_owner(tmp_path: Path) -> None:
+    """One unreadable owner must not prevent a verified private cursor from migrating or stamping the volume."""
+    config = _private_config(tmp_path, enabled=False)
+    paths = runtime_paths_for(config)
+    alice, bob = _requester(config, ALICE), _requester(config, BOB)
+    create_session_storage("mind", config, paths, execution_identity=alice)
+    session = _thread("private-migrate")
+    _seed(config, session, [_run("old", session, T0), _run("new", session, T0 + 1)], agent="mind", identity=bob)
+    alice_key = resolve_worker_key("user", alice, agent_name="mind")
+    bob_key = resolve_worker_key("user", bob, agent_name="mind")
+    assert alice_key is not None
+    assert bob_key is not None
+    alice_scope = private_instance_scope_root_path(tmp_path, alice_key).relative_to(tmp_path)
+    bob_state = (private_instance_scope_root_path(tmp_path, bob_key) / "mind").relative_to(tmp_path).as_posix()
+    progress = tmp_path / "tracking" / "memory_auto_flush.json"
+    progress.write_text(json.dumps({"scopes": {bob_state: {session: {"marker": [T0, "old"]}}}}), encoding="utf-8")
+    owner_record = progress.parent / alice_scope / ".mindroom-private-instance.json"
+    original_lstat = type(owner_record).lstat
+
+    def unreadable_owner(path: Path) -> stat_result:
+        if path == owner_record:
+            msg = "owner record could not be read"
+            raise PermissionError(msg)
+        return original_lstat(path)
+
+    blockers: list[str] = []
+    with patch.object(type(owner_record), "lstat", unreadable_owner):
+        assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
+
+    assert _entry(tmp_path, session) == {"updated_at": 0, "seq": 1, "failures": 0, "failing_since": 0, "retry_at": 0}
+    assert not blockers
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert volume.status == "current"
+    assert volume.stamp_path.is_file()
 
 
 @pytest.mark.asyncio
@@ -1431,43 +1465,40 @@ async def test_cancelling_the_worker_mid_extraction_loses_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_pass_does_not_end_the_worker(
-    tmp_path: Path,
-    extractor: _Extractor,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A pass that fails, for example on an unreadable private-instance listing, is logged and the next one runs."""
+async def test_private_discovery_retries_if_scanner_raises(tmp_path: Path, extractor: _Extractor) -> None:
+    """An unexpected scanner I/O exception is logged and discovery retries without a write."""
     config, clock = _private_config(tmp_path), _Clock()
-    config.memory.auto_flush.flush_interval_seconds = 0
+    (await _started(config, clock))._unsubscribe()
+    session = _thread("private")
+    _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=_requester(config, ALICE))
     worker = _worker(config, clock)
-    passes = 0
-    second_pass = asyncio.Event()
-
-    def scopes(*args: object, **kwargs: object) -> object:
-        nonlocal passes
-        passes += 1
-        if passes == 1:
-            msg = "private instances could not be listed"
-            raise OSError(msg)
-        second_pass.set()
-        return private_instances_for_agent(*args, **kwargs)
-
-    monkeypatch.setattr(requester_identity, "private_instances_for_agent", scopes)
-    task = asyncio.create_task(worker.run())
-    await asyncio.wait_for(second_pass.wait(), timeout=10)
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-
-    assert passes >= 2
+    with (
+        patch.object(requester_identity, "scan_private_instances_for_agent", side_effect=PermissionError("denied")),
+        capture_logs() as logs,
+    ):
+        await worker._run_cycle(config)
     assert extractor.calls == []
+    assert any(
+        log["event"] == "Private instance listing is incomplete"
+        and log["agent"] == "mind"
+        and log["log_level"] == "warning"
+        for log in logs
+    )
+
+    await worker._run_cycle(config)
+    assert extractor.lines() == [_lines("r1")]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stat_level", ["namespace", "instance", "agent"])
-async def test_private_discovery_retries_directory_stat_errors(
+@pytest.mark.parametrize(
+    ("level", "operation"),
+    [("namespace", "lstat"), ("instance", "lstat"), ("instance", "iterdir"), ("agent", "lstat")],
+)
+async def test_private_discovery_retries_directory_errors(
     tmp_path: Path,
     extractor: _Extractor,
-    stat_level: str,
+    level: str,
+    operation: str,
 ) -> None:
     """A restart catches up shared scopes and retries private directories that could not be checked."""
     config, clock = _private_config(tmp_path), _Clock()
@@ -1483,25 +1514,23 @@ async def test_private_discovery_retries_directory_stat_errors(
     worker_key = resolve_worker_key("user", alice, agent_name="mind")
     assert worker_key is not None
     scope_root = private_instance_scope_root_path(tmp_path, worker_key)
-    unreadable = {"namespace": scope_root.parent, "instance": scope_root, "agent": scope_root / "mind"}[stat_level]
+    unreadable = {"namespace": scope_root.parent, "instance": scope_root, "agent": scope_root / "mind"}[level]
+    original = getattr(type(unreadable), operation)
 
-    def fail_stat(stat_path: Callable[..., stat_result]) -> Callable[..., stat_result]:
-        def checked(path: object, **kwargs: object) -> stat_result:
-            if path == unreadable:
-                msg = "private directory could not be checked"
-                raise PermissionError(msg)
-            return stat_path(path, **kwargs)
+    def denied(path: Path, **kwargs: object) -> object:
+        if path == unreadable:
+            msg = "private directory could not be checked"
+            raise PermissionError(msg)
+        return original(path, **kwargs)
 
-        return checked
-
-    healthy_instances = [] if stat_level == "namespace" else [("mind", BOB)]
+    healthy_instances = [] if level == "namespace" else [("mind", BOB)]
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        with patch.object(os, "stat", fail_stat(os.stat)), patch.object(os, "lstat", fail_stat(os.lstat)):
-            # Non-strict callers such as automations must also keep the healthy requester.
+        with patch.object(type(unreadable), operation, denied):
+            # Best-effort callers such as automations must also keep the healthy requester.
             assert requester_identity.agent_instances(config, runtime_paths_for(config), ["mind"]) == healthy_instances
             await worker._run_cycle(config)
             await worker._run_cycle(config)
-        before = [_lines("r1")] if stat_level == "namespace" else [_lines("r3"), _lines("r1")]
+        before = [_lines("r1")] if level == "namespace" else [_lines("r3"), _lines("r1")]
         assert extractor.lines() == before
         assert open_store.call_count == len(before)
         open_store.reset_mock()
@@ -1509,7 +1538,7 @@ async def test_private_discovery_retries_directory_stat_errors(
         await worker._run_cycle(config)
         await worker._run_cycle(config)
 
-    after = [_lines("r2"), _lines("r3")] if stat_level == "namespace" else [_lines("r2")]
+    after = [_lines("r2"), _lines("r3")] if level == "namespace" else [_lines("r2")]
     assert extractor.lines() == before + after
     assert open_store.call_count == len(after)
 

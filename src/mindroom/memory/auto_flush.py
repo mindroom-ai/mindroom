@@ -53,7 +53,7 @@ from mindroom.memory.prompting import redact_memory_text
 from mindroom.memory.shared import daily_memory_refresh_loop
 from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.providers import registry as provider_registry
-from mindroom.requester_identity import agent_instances, is_private_instance_requester_id
+from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -192,7 +192,7 @@ def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     return [
         scope
-        for target in agent_instances(config, runtime_paths, agent_names, strict=True)
+        for target in agent_instances(config, runtime_paths, agent_names)
         if (scope := _flush_scope(config, runtime_paths, storage_root, target)) is not None
     ]
 
@@ -557,30 +557,18 @@ class _MemoryAutoFlushWorker:
             await self._persist(state)
         return state
 
-    def _discover_targets(self, config: Config) -> tuple[list[_Target], set[str]]:
-        """Find verified keys and mark any agent whose discovery should be retried."""
-        discovered: list[_Target] = []
-        incomplete: set[str] = set()
-        for name in self._undiscovered_agents:
-            try:
-                discovered.extend(
-                    agent_instances(config, self.runtime_paths, (name,), strict=True, incomplete_agents=incomplete),
-                )
-            except OSError as exc:
-                logger.warning("Memory auto-flush could not list agent instances", agent=name, error=str(exc))
-                incomplete.add(name)
-        return discovered, incomplete
-
     async def _reconcile(self, config: Config) -> None:
         """Enqueue verified keys once, retrying incomplete listings without reopening healthy scopes."""
-        discovered, incomplete = await asyncio.to_thread(self._discover_targets, config)
         remaining = self._undiscovered_agents
-        for agent_name, requester_id in discovered:
+        listing = await asyncio.to_thread(discover_agent_instances, config, self.runtime_paths, remaining)
+        for agent_name, requester_id in listing.instances:
             seen = remaining[agent_name]
             if requester_id not in seen:
                 self._enqueue((agent_name, requester_id), 0.0)
                 seen.add(requester_id)
-        self._undiscovered_agents = {name: seen for name, seen in remaining.items() if name in incomplete}
+        self._undiscovered_agents = {
+            name: seen for name, seen in remaining.items() if name in listing.incomplete_agents
+        }
 
     async def _prune_pending(self, config: Config) -> None:
         with self._pending_lock:

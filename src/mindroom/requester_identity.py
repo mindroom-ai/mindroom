@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.constants import ROUTER_AGENT_NAME, runtime_matrix_homeserver, runtime_mindroom_namespace
@@ -15,7 +16,11 @@ from mindroom.matrix.identity import (
 )
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstanceListing,
+    private_instances_for_agent,
+    scan_private_instances_for_agent,
+)
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -24,14 +29,17 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
+    from mindroom.private_storage.private_instance_identity_store import PrivateInstance
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "INTERNAL_USER_ENTITY_NAME",
+    "AgentInstanceListing",
     "IdentityMemo",
     "agent_execution_instances",
     "agent_instances",
     "canonical_human_requester_id",
+    "discover_agent_instances",
     "equivalent_requester_ids",
     "is_access_checked_requester_id",
     "is_historical_managed_entity_id",
@@ -289,17 +297,12 @@ def agent_instances(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
-    *,
-    strict: bool = False,
-    incomplete_agents: set[str] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
-    ``strict`` raises on a failed namespace scan, or a partial listing without an ``incomplete_agents`` collector.
-    The collector lets callers keep verified results and retry agents with unreadable directories or owner records.
     """
     instances: list[tuple[str, str | None]] = []
     for agent_name in agent_names:
@@ -307,35 +310,64 @@ def agent_instances(
         if private is None:
             instances.append((agent_name, None))
             continue
-        entry_errors: list[Exception] = []
         try:
-            records = private_instances_for_agent(
-                runtime_paths.storage_root,
-                agent_name,
-                private.per,
-                entry_errors=entry_errors,
-            )
+            records = private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
         except OSError as exc:
-            if strict:
-                raise
-            # Instances can be created or removed while they are listed; the next pass lists them again.
             logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))
             continue
-        if entry_errors:
-            if incomplete_agents is not None:
-                incomplete_agents.add(agent_name)
-            elif strict:
-                msg = "Private instance listing is incomplete"
-                raise OSError(msg) from entry_errors[0]
-            logger.warning("Private instance listing is incomplete", agent=agent_name, failures=len(entry_errors))
-        requesters = {
+        requesters = _verified_requesters(records, config, runtime_paths)
+        instances.extend((agent_name, requester) for requester in requesters)
+    return instances
+
+
+@dataclass(frozen=True)
+class AgentInstanceListing:
+    """Verified agent instances and the agents whose discovery should be retried."""
+
+    instances: list[tuple[str, str | None]]
+    incomplete_agents: frozenset[str]
+
+
+def discover_agent_instances(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_names: Iterable[str],
+) -> AgentInstanceListing:
+    """Find verified instances without treating a partial private scan as finished."""
+    instances: list[tuple[str, str | None]] = []
+    incomplete_agents: set[str] = set()
+    for agent_name in agent_names:
+        private = config.get_agent(agent_name).private
+        if private is None:
+            instances.append((agent_name, None))
+            continue
+        try:
+            listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+        except OSError as exc:
+            listing = PrivateInstanceListing((), (exc,))
+        if not listing.complete:
+            incomplete_agents.add(agent_name)
+            logger.warning(
+                "Private instance listing is incomplete",
+                agent=agent_name,
+                failures=len(listing.errors),
+                error=str(listing.errors[0]),
+            )
+        requesters = _verified_requesters(listing.instances, config, runtime_paths)
+        instances.extend((agent_name, requester) for requester in requesters)
+    return AgentInstanceListing(instances, frozenset(incomplete_agents))
+
+
+def _verified_requesters(records: Iterable[PrivateInstance], config: Config, runtime_paths: RuntimePaths) -> list[str]:
+    """Deduplicate recorded owners that still route to their own private scope."""
+    return sorted(
+        {
             record.requester_id
             for record in records
             if record.requester_id is not None
             and is_private_instance_requester_id(record.requester_id, config, runtime_paths)
-        }
-        instances.extend((agent_name, requester_id) for requester_id in sorted(requesters))
-    return instances
+        },
+    )
 
 
 def agent_execution_instances(
