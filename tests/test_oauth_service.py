@@ -49,6 +49,8 @@ from mindroom.oauth.credential_lifecycle import (
 from mindroom.oauth.credential_store import OAuthCredentialTransaction, _oauth_credential_database_path
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
     OAuthClientConfig,
     OAuthConsentGroup,
     OAuthProvider,
@@ -1167,6 +1169,43 @@ async def test_group_exchange_skips_a_member_that_rejects_the_account(tmp_path: 
     assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "account_not_allowed"),))
     assert _load(group.member_a.context) is not None
     assert _load(group.member_b.context) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["destination_mismatch", "reauth_required", "temporarily_unavailable"])
+async def test_group_exchange_verifies_each_member_before_publishing(
+    tmp_path: Path,
+    status: providers.OAuthConnectionIssue,
+) -> None:
+    """Deterministic refusals skip just that member without changing its grant; transient failures keep the new grant."""
+    group = _consent_group(tmp_path)
+    context = group.member_b.context
+    _save(context, _credentials(ACCESS_0, CHAIN_0, expires_at=1.0))
+    prior = _load(context)
+    generation = _connection_generation(context)
+    checks: list[OAuthAccessVerificationContext] = []
+
+    async def verify(verification: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:
+        checks.append(verification)
+        return OAuthAccessVerificationResult(status)
+
+    group.member_b = OAuthGroupMember(
+        replace(context, provider=replace(context.provider, access_verifier=verify)),
+        expected_connection_generation=generation,
+    )
+
+    result = await _connect_group(group)
+
+    assert checks == [OAuthAccessVerificationContext("group-access", is_callback=True)]
+    assert group.exchanges == ["test-code"]
+    assert _load(group.member_a.context) is not None
+    if status == "temporarily_unavailable":
+        assert result == OAuthGroupConnectResult(connected=("a", "b"), skipped=())
+        assert _connection_generation(context) != generation
+    else:
+        assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "access_not_verified"),))
+        assert _load(context) == prior
+        assert _connection_generation(context) == generation
 
 
 @pytest.mark.asyncio

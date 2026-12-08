@@ -223,7 +223,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.60 adds the optional `access_verifier` argument to `OAuthProvider` for checking destination access on connect and live status checks.
+Plugin API 1.60 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.
 Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](hooks.md#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](hooks.md#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
@@ -944,6 +944,11 @@ provider = OAuthProvider(
 ```
 
 A provider whose authorization server offers no registration endpoint but accepts client ID metadata documents also gets a client under the conditions in [OAuth Client Registration](mcp.md#oauth-client-registration), which include a public client, dynamic registration left enabled, and an HTTPS `MINDROOM_PUBLIC_URL` on a public DNS hostname; a plugin that relies on this states `"mindroom_plugin_api": "1.29"` in its manifest.
+
+An `access_verifier` is an async function that takes an `OAuthAccessVerificationContext` and returns an `OAuthAccessVerificationResult`, both available from `mindroom.plugin_api`.
+Use `context.access_token` to check the configured destination, and return `ok`, `reauth_required`, `destination_mismatch`, or `temporarily_unavailable`.
+Set a timeout on the check and use fixed, user-facing text in `detail`; never include provider responses or account or destination identifiers.
+MindRoom rejects a new grant on a deterministic failure, including for the affected member of Connect all, and stores it when verification is temporarily unavailable. A live status check reports the issue without undoing a token refresh.
 
 OAuth-backed tools set `setup_type=SetupType.OAUTH` and `auth_provider="<provider_id>"`.
 When credentials are missing, return an instruction with a browser-openable connect link so the user can connect and retry the request.

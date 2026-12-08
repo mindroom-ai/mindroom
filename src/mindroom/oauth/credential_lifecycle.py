@@ -790,7 +790,7 @@ async def _publish_connection_locked(
     return published.credentials or {}
 
 
-OAuthGroupSkipReason = Literal["changed", "account_not_allowed", "scopes_not_granted"]
+OAuthGroupSkipReason = Literal["changed", "account_not_allowed", "scopes_not_granted", "access_not_verified"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -819,7 +819,7 @@ async def exchange_and_store_oauth_group_credentials(
 ) -> OAuthGroupConnectResult:
     """Exchange one code at the lead's token endpoint and store the grant for each member that can take it.
 
-    The exchange runs outside every member transaction, so no credential lock is held across provider I/O.
+    The exchange and each member's access check run outside the credential transactions.
     Each member is stored in its own transaction and skipped, never failed, when it cannot take the grant.
     """
     result = await _exchange_oauth_code(
@@ -849,13 +849,17 @@ async def _store_oauth_group_member(
     """Store one shared grant for a member, or return why it was skipped."""
     context = member.context
     provider = context.provider
+    try:
+        safe_result = await _safe_token_result(provider, result, context.runtime_paths)
+    except OAuthClaimValidationError:
+        return "account_not_allowed"
+    try:
+        await _verify_callback_access(provider, safe_result.token_data, tool_settings=None)
+    except OAuthUserFacingError:
+        return "access_not_verified"
     async with oauth_credential_transaction(context) as transaction:
         if (await transaction.generations()).connection_generation != member.expected_connection_generation:
             return "changed"
-        try:
-            safe_result = await _safe_token_result(provider, result, context.runtime_paths)
-        except OAuthClaimValidationError:
-            return "account_not_allowed"
         if await _publish_connection_locked(transaction, provider, safe_result.token_data) is None:
             return "scopes_not_granted"
     return None

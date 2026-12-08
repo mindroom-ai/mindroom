@@ -354,6 +354,38 @@ def test_wrong_site_callback_preserves_prior_grant(
     assert _status(atlassian_portal, provider_id)["connected"] is True
 
 
+def test_atlassian_forbidden_callback_preserves_prior_grant(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit gateway denial blocks a new grant rather than replacing a working connection."""
+    portal = atlassian_portal
+    provider = portal["providers"]["partner_atlassian"]
+    paths = portal["paths"]
+    gateway = portal["gateway"]
+    gateway.sites_by_token["prior-access"] = [site(OTHER_CLOUD_ID, OTHER_SITE_URL)]
+    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    prior = _stored_oauth_credentials(provider, paths, agent_name="personal")
+    assert prior is not None
+
+    def accessible_resources(request: httpx.Request) -> httpx.Response:
+        if request.headers["authorization"] == "Bearer prior-access":
+            return httpx.Response(200, json=gateway.sites_by_token["prior-access"])
+        return httpx.Response(403, json={"message": f"provider denial for {OTHER_SITE_URL}"})
+
+    gateway.route("GET", f"{GATEWAY}/oauth/token/accessible-resources", accessible_resources)
+    _mock_token_endpoint(monkeypatch, provider, issued="forbidden-access")
+
+    callback = _connect(portal, provider.id)
+
+    assert callback.status_code == 400, callback.text
+    assert "cannot access the configured destination" in callback.text
+    assert "provider denial" not in callback.text
+    assert OTHER_SITE_URL not in callback.text
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") == prior
+    assert _status(portal, provider.id)["connected"] is True
+
+
 @pytest.mark.parametrize(
     ("resources", "callback_code", "issue"),
     [
@@ -412,6 +444,7 @@ def test_atlassian_checks_only_enabled_products(atlassian_portal: dict[str, Any]
     [
         (401, "authorization denied", "reauth_required"),
         (401, "scope does not match", "destination_mismatch"),
+        (403, "provider denial", "destination_mismatch"),
         (500, "upstream unavailable", "temporarily_unavailable"),
         (None, "read timeout", "temporarily_unavailable"),
     ],

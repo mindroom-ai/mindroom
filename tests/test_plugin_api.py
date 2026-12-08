@@ -126,6 +126,8 @@ _EXPORTS = [
     "ModelProvider",
     "ModelScope",
     "ModelSelectionSource",
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthDiscoveryConfig",
@@ -332,6 +334,8 @@ _SIGNATURES = {
     "MessageReceivedContext": f"({_HOOK}, envelope, skip_plugin_names, suppress, *, {_HOOK_HELPERS})",
     "MessageTarget": "(room_id, source_thread_id, resolved_thread_id, reply_to_event_id, session_id)",
     "ModelScope": "(entity, room_id, thread_id, explicit, explicit_context_window, planned)",
+    "OAuthAccessVerificationContext": "(access_token, tool_settings, is_callback)",
+    "OAuthAccessVerificationResult": "(status, detail)",
     "OAuthConsentGroup": "(key, display_name)",
     "OAuthDiscoveryConfig": (
         "(resource, discovery, authorization_server, authorization_url, token_url, registration_url, "
@@ -837,7 +841,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 60), "1a4d920c2448ddc85c7272403c956a7682fccc1581917adfbfde03ea4c41fbd5")
+_PINNED_VERSION = ((1, 60), "f903ff7aa3f8cda6f7f8772f23f444fb62796b6bc3a7556c08ba84da1cf92767")
 
 
 def _is_enum(obj: object) -> bool:

@@ -1261,6 +1261,7 @@ _GROUP_SKIP_REASONS: dict[OAuthGroupSkipReason, str] = {
     "changed": "changed while you were signing in",
     "account_not_allowed": "this account is not allowed",
     "scopes_not_granted": "access was not granted",
+    "access_not_verified": "could not verify access for this connection",
 }
 
 

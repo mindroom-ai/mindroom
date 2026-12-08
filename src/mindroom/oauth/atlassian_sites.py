@@ -399,7 +399,7 @@ async def _verify_atlassian_site_access(
 
 
 def _site_lookup_issue(error: AtlassianError) -> OAuthAccessVerificationResult:
-    if error.code == "scope_mismatch":
+    if error.code in ("permission_denied", "scope_mismatch"):
         return OAuthAccessVerificationResult(
             "destination_mismatch",
             "The Atlassian grant is missing permissions for the configured destination.",

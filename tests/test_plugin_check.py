@@ -463,6 +463,35 @@ def test_plugins_check_cli_prints_compatibility_as_json(tmp_path: Path) -> None:
     }
 
 
+def test_plugins_check_strict_accepts_a_public_oauth_verifier(tmp_path: Path) -> None:
+    """Plugins can register a typed access verifier using just the documented API."""
+    plugin_root = _write_plugin(
+        tmp_path / "plugin",
+        manifest={"name": "destination-demo", "oauth_module": "oauth.py", "mindroom_plugin_api": "1.60"},
+        modules={
+            "oauth.py": (
+                "from mindroom.plugin_api import OAuthAccessVerificationContext, OAuthAccessVerificationResult, OAuthProvider\n"
+                "\n"
+                "async def verify(context: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:\n"
+                "    return OAuthAccessVerificationResult('ok' if context.access_token else 'reauth_required')\n"
+                "\n"
+                "def register_oauth_providers(settings, runtime_paths):\n"
+                "    return [OAuthProvider(\n"
+                "        id='destination_demo', display_name='Destination demo',\n"
+                "        authorization_url='https://example.com/authorize', token_url='https://example.com/token',\n"
+                "        scopes=('read',), credential_service='destination_demo_oauth', access_verifier=verify,\n"
+                "        client_config_services=('destination_demo_oauth_client',),\n"
+                "    )]\n"
+            ),
+        },
+    )
+
+    result = runner.invoke(app, ["plugins", "check", "--strict", "--json", str(plugin_root)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["internal_imports"] == []
+
+
 def test_plugins_check_cli_prints_failure_as_json(tmp_path: Path) -> None:
     """A failed `--json` check prints the error verbatim as JSON and exits 1, as the text mode does."""
     plugin_root = _write_plugin(
