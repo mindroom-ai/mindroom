@@ -14,6 +14,7 @@ from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.session_storage.agent_storage import agent_session_database_path
 from mindroom.session_storage.schema import TableNames
 from mindroom.session_storage.store import AmbiguousConversationDatabaseError, open_prepared_conversation_store
+from mindroom.tool_system.worker_routing import private_instances_root_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -37,12 +38,14 @@ _QUEUE_FILENAMES = ("memory_flush_state.json", "memory_flush_state.json.tmp")
 _RELEASED_TAG_PREFIX = "[auto_flush:"
 logger = get_logger(__name__)
 
+type _ScopeDiscovery = Callable[[Config, RuntimePaths, list[str], Callable[[Path, OSError], None]], list[FlushScope]]
+
 
 def migrate_auto_flush_progress(
     path: Path,
     runtime_paths: RuntimePaths,
     config: Config,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    scopes_for_agents: _ScopeDiscovery,
     new_conversation: Callable[[], FlushConversationState],
     *,
     blockers: list[str] | None = None,
@@ -135,13 +138,25 @@ def _flush_migration_storage(
 def _migration_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    scopes_for_agents: _ScopeDiscovery,
+    history_keys: set[str],
     blockers: list[str] | None,
-) -> dict[str, FlushScope | None]:
-    configured: dict[str, FlushScope | None] = {}
-    for name in config.agents:
+) -> dict[str, FlushScope | OSError | None]:
+    configured: dict[str, FlushScope | OSError | None] = {}
+    private_root = private_instances_root_path(runtime_paths.storage_root)
+    # Scope keys name the state root, not the authored private workspace or the configured session volume.
+    has_private_history = any(key.startswith(f"{private_root.name}/") for key in history_keys)
+
+    def on_owner_error(state_root: Path, error: OSError) -> None:
+        key = state_root.relative_to(private_root.parent).as_posix()
+        if key in history_keys:
+            configured[key] = error
+
+    for name, agent in config.agents.items():
+        if agent.private is not None and not has_private_history:
+            continue
         try:
-            scopes = scopes_for_agents(config, runtime_paths, [name])
+            scopes = scopes_for_agents(config, runtime_paths, [name], on_owner_error)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
                 blockers.append(f"auto_flush: could not inspect the session scope for {name}")
@@ -150,7 +165,7 @@ def _migration_scopes(
         for scope in scopes:
             if scope.key not in configured:
                 configured[scope.key] = scope
-            elif (previous := configured[scope.key]) is not None and previous != scope:
+            elif (previous := configured[scope.key]) != scope and not isinstance(previous, OSError):
                 configured[scope.key] = None
     return configured
 
@@ -159,7 +174,7 @@ def _migrate_flush_scopes(
     state: dict[str, Any],
     config: Config,
     runtime_paths: RuntimePaths,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    scopes_for_agents: _ScopeDiscovery,
     new_conversation: Callable[[], FlushConversationState],
     blockers: list[str] | None,
 ) -> int:
@@ -172,17 +187,21 @@ def _migrate_flush_scopes(
         for key, conversations in state["scopes"].items()
         if isinstance(conversations, dict)
     }
+    history_keys = {key for key, entries in legacy.items() if any(map(_needs_session_log, entries.values()))}
     configured = (
-        _migration_scopes(config, runtime_paths, scopes_for_agents, blockers)
-        if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values())
-        else {}
+        _migration_scopes(config, runtime_paths, scopes_for_agents, history_keys, blockers) if history_keys else {}
     )
 
     migrated = 0
     for key, entries in legacy.items():
         scope = configured.get(key)
         storage = None
-        if history_count := sum(map(_needs_session_log, entries.values())):
+        if isinstance(scope, OSError):
+            if blockers is not None:
+                blockers.append(f"auto_flush: could not read the private owner for {key}")
+            logger.warning("Memory auto-flush migration could not read the private owner", scope=key, error=str(scope))
+            scope = None
+        elif history_count := sum(map(_needs_session_log, entries.values())):
             # A known but ambiguous scope must not fall back to the removed-agent path.
             if scope is None and key in configured:
                 if blockers is not None:

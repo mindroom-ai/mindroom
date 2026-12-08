@@ -17,12 +17,13 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["GraphScope", "graph_scope", "graph_scope_for_instance", "graph_scopes"]
+__all__ = ["GraphScope", "graph_name_for_state_root", "graph_scope", "graph_scope_for_instance", "graph_scopes"]
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,12 @@ def _graph_signature(config: Config) -> tuple[str, ...]:
     return (*signature, f"generation {generation}") if generation else signature
 
 
+def graph_name_for_state_root(state_root: Path, config: Config, runtime_paths: RuntimePaths) -> str:
+    """Name a graph from its state root, without resolving or trusting its owner."""
+    scope_key = state_root.relative_to(runtime_paths.storage_root).as_posix()
+    return _graph_name(scope_key, _graph_signature(config))
+
+
 def graph_scope(
     agent_name: str,
     config: Config,
@@ -69,13 +76,11 @@ def graph_scope(
 ) -> GraphScope:
     """Return the graph of one agent, or of the private instance the identity resolves to."""
     state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
-    # The state root is unique per agent and per private instance, and stable across restarts.
-    scope_key = state_root.relative_to(runtime_paths.storage_root).as_posix()
     is_private = config.get_agent(agent_name).private is not None
     return GraphScope(
         agent_name=agent_name,
         execution_identity=execution_identity if is_private else None,
-        graph_name=_graph_name(scope_key, _graph_signature(config)),
+        graph_name=graph_name_for_state_root(state_root, config, runtime_paths),
     )
 
 

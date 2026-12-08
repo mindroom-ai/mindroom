@@ -20,6 +20,7 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -281,14 +282,14 @@ def agent_instances(
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
     *,
-    raise_io_errors: bool = False,
+    on_owner_error: Callable[[Path, OSError], None] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
-    Startup migrations can request I/O failures instead of treating an incomplete scan as authoritative.
+    Startup migrations can observe owner read failures by state root; incomplete listings then raise.
     """
     instances: list[tuple[str, str | None]] = []
     for agent_name in agent_names:
@@ -301,10 +302,10 @@ def agent_instances(
                 runtime_paths.storage_root,
                 agent_name,
                 private.per,
-                raise_io_errors=raise_io_errors,
+                on_owner_error=on_owner_error,
             )
         except OSError as exc:
-            if raise_io_errors:
+            if on_owner_error is not None:
                 raise
             # Instances can be created or removed while they are listed; the next pass lists them again.
             logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))

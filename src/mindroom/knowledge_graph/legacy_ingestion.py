@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history.session_runs import matrix_turns, start_seq
-from mindroom.knowledge_graph.scope import graph_scope_for_instance
+from mindroom.knowledge_graph.scope import graph_name_for_state_root, graph_scope_for_instance
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import agent_instances
 from mindroom.session_storage.agent_storage import agent_session_database_path
-from mindroom.session_storage.store import open_prepared_conversation_store
+from mindroom.session_storage.store import AmbiguousConversationDatabaseError, open_prepared_conversation_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -45,7 +45,7 @@ def migrate_ingestion_progress(
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     pending = [] if blockers is None else blockers
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    scopes: dict[str, GraphScope | None] | None = None
+    scopes: dict[str, GraphScope | OSError | None] | None = None
 
     def is_active(graph: str) -> bool:
         nonlocal scopes
@@ -61,15 +61,23 @@ def migrate_ingestion_progress(
             if active:
                 pending.append(f"knowledge_graph: could not read {path}")
             continue
-        scope = scopes.get(path.stem) if scopes is not None else None
-        storage = _migration_storage(scope, config, runtime_paths, pending) if history and scope is not None else None
-        if history and active and scope is None:
+        scope = scopes.get(path.stem) if history and scopes is not None else None
+        if isinstance(scope, OSError):
+            pending.append(f"knowledge_graph: could not read the private owner for {path.stem}")
+            logger.warning(
+                "Knowledge graph migration could not read the private owner",
+                graph=path.stem,
+                error=str(scope),
+            )
+            scope = None
+        elif history and active and scope is None:
             pending.append(f"knowledge_graph: unresolved shared-workspace legacy cursors in {path.stem}")
             logger.warning(
                 "Knowledge graph legacy cursors unresolved in a shared workspace",
                 graph=path.stem,
                 unresolved_count=history,
             )
+        storage = _migration_storage(scope, config, runtime_paths, pending) if scope is not None else None
         changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers, pending)
         if _save_graph_progress(path, state, changed):
             migrated += len(changed)
@@ -147,11 +155,20 @@ def _read_legacy_graph(path: Path) -> tuple[dict[str, Any], dict[str, _LegacySes
     return (state, legacy) if (legacy := dict(_legacy_sessions(sessions))) else None
 
 
-def _migration_scopes(config: Config, runtime_paths: RuntimePaths, pending: list[str]) -> dict[str, GraphScope | None]:
-    scopes: dict[str, GraphScope | None] = {}
+def _migration_scopes(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    pending: list[str],
+) -> dict[str, GraphScope | OSError | None]:
+    scopes: dict[str, GraphScope | OSError | None] = {}
+
+    def on_owner_error(state_root: Path, error: OSError) -> None:
+        # The hash identifies a candidate cursor without treating the failed record as proof of ownership.
+        scopes[graph_name_for_state_root(state_root, config, runtime_paths)] = error
+
     for agent in config.agents:
         try:
-            instances = agent_instances(config, runtime_paths, [agent], raise_io_errors=True)
+            instances = agent_instances(config, runtime_paths, [agent], on_owner_error=on_owner_error)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             if isinstance(exc, OSError | sqlite3.Error):
                 pending.append(f"knowledge_graph: could not list instances of {agent}")
@@ -168,7 +185,7 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths, pending: list
             graph = scope.graph_name
             if graph not in scopes:
                 scopes[graph] = scope
-            elif (previous := scopes[graph]) is not None and previous != scope:
+            elif (previous := scopes[graph]) != scope and not isinstance(previous, OSError):
                 scopes[graph] = None
     return scopes
 
@@ -185,7 +202,7 @@ def _migration_storage(
             return storage
         logger.warning("Knowledge graph migration could not find the session database", graph=scope.graph_name)
     except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        if isinstance(exc, OSError | sqlite3.Error):
+        if isinstance(exc, OSError | sqlite3.Error | AmbiguousConversationDatabaseError):
             pending.append(f"knowledge_graph: could not read the session database for {scope.graph_name}")
         logger.warning(
             "Knowledge graph migration could not read the session database",

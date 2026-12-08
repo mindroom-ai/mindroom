@@ -6871,6 +6871,7 @@ depends_on = [
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = ["mindroom.memory.auto_flush"]
 

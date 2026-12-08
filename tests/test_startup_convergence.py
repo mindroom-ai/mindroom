@@ -544,6 +544,44 @@ def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **co
     return flush, graph
 
 
+@pytest.mark.parametrize("migration", ["auto_flush", "knowledge_graph"])
+async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    migration: str,
+) -> None:
+    """An owner read error cannot affect a cursor from a different state root."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={
+            "pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user", root="notes")),
+            "removed": AgentConfig(display_name="Removed"),
+        },
+    )
+    identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@li:example.org")
+    private = create_session_storage("pal", config, paths, identity)
+    owner = primary_records_dir(private.path.parent.parent.parent, paths) / ".mindroom-private-instance.json"
+    assert owner.is_file()
+    flush, graph = _legacy_progress_files(paths, config, "removed", history="covered")
+    del config.agents["removed"]
+    progress, other = (flush, graph) if migration == "auto_flush" else (graph, flush)
+    other.unlink()
+    before = progress.read_bytes()
+    lstat = Path.lstat
+
+    def stat_owner(path: Path) -> os.stat_result:
+        if path == owner:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", stat_owner)
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not blockers
+    assert volume.stamp_path.exists()
+    assert progress.read_bytes() == before
+
+
 async def test_progress_conversion_isolates_bad_message_rows_and_converts_empty_sessions(tmp_path: Path) -> None:
     """An unreadable session keeps its markers while healthy and non-Matrix sessions converge."""
     paths = _paths(tmp_path)
@@ -855,6 +893,25 @@ async def test_only_live_auto_flush_cursor_needing_history_blocks_on_ambiguous_d
         assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["history"]["seq"] is None
     else:
         assert flush.read_bytes() == before
+
+
+async def test_live_graph_cursor_blocks_on_ambiguous_db_without_auto_flush_progress(tmp_path: Path) -> None:
+    """Even with no flush cursor to migrate, the live graph cursor must withhold the stamp."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("demo", "demo_")})
+    create_session_storage("demo", config, paths, None)
+    create_session_storage("demo_", config, paths, None)
+    flush, graph = _legacy_progress_files(paths, config, "demo_", history="covered")
+    flush.unlink()
+    del config.agents["demo_"]
+    before = graph.read_bytes()
+
+    assert not await prepare_runtime_storage(paths)
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert blockers == (f"knowledge_graph: could not read the session database for {graph.stem}",)
+    assert not volume.stamp_path.exists()
+    assert graph.read_bytes() == before
 
 
 @pytest.mark.parametrize("bad_timestamp", [math.nan, 10**400], ids=["nan", "overflowing-int"])

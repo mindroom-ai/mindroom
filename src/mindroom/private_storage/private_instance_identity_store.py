@@ -23,6 +23,7 @@ from mindroom.tool_system.worker_routing import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 __all__ = [
@@ -74,24 +75,24 @@ def private_instances_for_agent(
     agent_name: str,
     worker_scope: WorkerScope,
     *,
-    raise_io_errors: bool = False,
+    on_owner_error: Callable[[Path, OSError], None] | None = None,
 ) -> tuple[PrivateInstance, ...]:
-    """Return private-instance roots sorted by path, optionally failing on owner-read and directory probe I/O errors."""
+    """Return roots sorted by path; startup can observe owner I/O errors at current state paths and fail on scans."""
     trusted_base_path = shared_storage_root(base_storage_path)
     instances_root = private_instances_root_path(trusted_base_path)
-    if not _is_instance_directory(instances_root, raise_io_errors=raise_io_errors):
+    strict = on_owner_error is not None
+    if not _is_instance_directory(instances_root, raise_io_errors=strict):
         return ()
     instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
     instances = [
         PrivateInstance(
             state_root,
-            _instance_requester(trusted_base_path, scope_root, worker_scope, raise_io_errors=raise_io_errors),
+            _instance_requester(trusted_base_path, scope_root, agent_name, worker_scope, on_owner_error),
         )
         for scope_root in instances_root.iterdir()
-        if scope_root.name not in OS_NOISE_ENTRY_NAMES
-        and _is_instance_directory(scope_root, raise_io_errors=raise_io_errors)
+        if scope_root.name not in OS_NOISE_ENTRY_NAMES and _is_instance_directory(scope_root, raise_io_errors=strict)
         for state_root in scope_root.iterdir()
-        if state_root.name in instance_dir_names and _is_instance_directory(state_root, raise_io_errors=raise_io_errors)
+        if state_root.name in instance_dir_names and _is_instance_directory(state_root, raise_io_errors=strict)
     ]
     return tuple(sorted(instances, key=lambda instance: instance.state_root))
 
@@ -109,9 +110,9 @@ def _is_instance_directory(path: Path, *, raise_io_errors: bool) -> bool:
 def _instance_requester(
     trusted_base_path: Path,
     scope_root: Path,
+    agent_name: str,
     worker_scope: WorkerScope,
-    *,
-    raise_io_errors: bool,
+    on_owner_error: Callable[[Path, OSError], None] | None,
 ) -> str | None:
     """Return the requester the primary's copy of one scope record names, when it is valid for ``worker_scope``."""
     try:
@@ -119,11 +120,11 @@ def _instance_requester(
     except (PrivateInstanceIdentityError, OSError) as exc:
         error = exc.__cause__ if isinstance(exc, PrivateInstanceIdentityError) else exc
         if (
-            raise_io_errors
+            on_owner_error is not None
             and isinstance(error, OSError)
             and not isinstance(error, FileNotFoundError | NotADirectoryError)
         ):
-            raise error from None
+            on_owner_error(scope_root / agent_name, error)
         return None
     if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
         return None

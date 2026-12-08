@@ -137,13 +137,12 @@ def _flush_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: list[str],
-    *,
-    raise_io_errors: bool = False,
+    on_owner_error: Callable[[Path, OSError], None] | None = None,
 ) -> list[FlushScope]:
     """Return each shared agent and each private instance of a private one."""
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     scopes: list[FlushScope] = []
-    instances = agent_instances(config, runtime_paths, agent_names, raise_io_errors=raise_io_errors)
+    instances = agent_instances(config, runtime_paths, agent_names, on_owner_error=on_owner_error)
     for agent_name, requester_id in instances:
         identity = (
             None
@@ -176,7 +175,7 @@ async def migrate_legacy_auto_flush_state(
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,
-        partial(_flush_scopes, raise_io_errors=True),
+        _flush_scopes,
         _new_conversation,
     )
 
