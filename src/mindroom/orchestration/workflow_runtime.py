@@ -52,7 +52,7 @@ class WorkflowRuntimeLifecycle:
         self.engine.served_by = self._served_by
         self.script_runtime.after_reconcile = self._maintain
         if self.views is not None:
-            self.views.start()
+            await self.views.start()
 
     async def _maintain(self) -> None:
         """Settle the runs whose attempts ended, then delete the runs that ended before the script runtime's retention.

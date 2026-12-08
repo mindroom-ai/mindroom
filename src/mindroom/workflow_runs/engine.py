@@ -1449,9 +1449,9 @@ class WorkflowEngine:
             f'workflow_read(action="get", run_id=..., nodes="failed") shows them.\n\n{text}'
         )
 
-    def node_prompt(self, run_id: str, key: str | None, generation: int | None) -> str | None:
+    async def node_prompt(self, run_id: str, key: str | None, generation: int | None) -> str | None:
         """Return the initial prompt for a live agent node generation, or None once ended/stopped."""
-        return node_prompt(self, run_id, key, generation)
+        return await node_prompt(self, run_id, key, generation)
 
     def poster(self, run: WorkflowRun) -> nio.AsyncClient | None:
         """Return the Matrix client that posts for *run*, or None while the run may not act."""

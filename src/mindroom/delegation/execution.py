@@ -490,7 +490,7 @@ async def _execute_child(
     if response.status == RunStatus.completed:
         decision = continuation_decision_from_tools(
             stopped_calls(response.tools or ()),
-            original_prompt=original_prompt(child),
+            original_prompt=await original_prompt(child),
             continuation_count=0,
         )
         if decision.continuation is not None and (switched_model := decision.continuation.model_name) is not None:

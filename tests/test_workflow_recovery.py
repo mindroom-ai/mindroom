@@ -67,7 +67,15 @@ from tests.access_schema_support import with_responder_access
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.postgres import postgres_schema_target
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, owner_context, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import (
+    NodeFailed,
+    WorkflowStack,
+    assert_workflow_store_off_loop,
+    owner_context,
+    set_run,
+    tool_args,
+    workflow_stack,
+)
 from tests.workflow_live import kill_after_write
 
 if TYPE_CHECKING:
@@ -1406,6 +1414,42 @@ def _script_runtime(
         retention_seconds=3600.0,
         after_reconcile=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_maintenance_reads_live_runs_and_nested_owners_off_loop(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live nested workflow follows its reply owner without reading the store on the event loop."""
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        views = stack.show()
+        try:
+            owner = stack.reserve(owner="turn:reply:delivery")
+            nested = stack.reserve(owner=f"nested:{owner.run_id}", parent_run_id=owner.run_id)
+            loop_thread = threading.get_ident()
+            checked: list[tuple[str, str, str]] = []
+
+            async def reply_open(agent: str, reply: str, delivery: str) -> bool:
+                assert threading.get_ident() == loop_thread
+                checked.append((agent, reply, delivery))
+                return True
+
+            lifecycle = WorkflowRuntimeLifecycle(
+                engine=stack.engine,
+                script_runtime=_script_runtime(stack),  # type: ignore[arg-type]
+                reply_open=reply_open,
+            )
+            with assert_workflow_store_off_loop(stack.store, monkeypatch):
+                await views.start()
+                await lifecycle._maintain()
+
+            assert checked == [(owner.agent_name, "reply", "delivery")] * 2
+            assert stack.store.get_run(nested.run_id).state is WorkflowRunState.STARTING
+        finally:
+            await views.close()
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

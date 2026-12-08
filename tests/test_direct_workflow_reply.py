@@ -154,7 +154,7 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
         homeserver_url="http://localhost",
         live_frames=lambda: False,
     )
-    views.start()
+    await views.start()
     try:
         await turn.runner.generate_response(request)
         (run,) = local_stack.store.list_runs()

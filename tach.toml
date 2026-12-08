@@ -4145,6 +4145,7 @@ expose = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
 [[modules]]
 path = "mindroom.workflow_runs.agent_nodes"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.budgets.limits",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai_policy",

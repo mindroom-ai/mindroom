@@ -195,6 +195,7 @@ async def node_result(node_id: str, authenticated: _Attempt) -> Response:
         node = await nodes.node_record(engine, attempt, node_id)
     if node.result_file is not None:
         if engine.store.is_postgres:
+            # Starlette iterates the synchronous generator in its thread pool; the size is already in the row.
             return StreamingResponse(
                 engine.store.iter_result_bytes(node),
                 media_type="application/json",

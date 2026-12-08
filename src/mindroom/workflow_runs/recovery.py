@@ -46,14 +46,14 @@ NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
 
-def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
+async def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     """Follow nested ownership, not ancestry left by a run resumed as its own job."""
     seen = {run.run_id}
     while (run.owner or "").startswith("nested:") and (parent := run.parent_run_id) is not None:
         if parent in seen:
             return None
         seen.add(parent)
-        run = engine.store.get_run(parent)
+        run = await asyncio.to_thread(engine.store.get_run, parent)
     if engine.store.is_postgres and (run.owner or "").startswith("inline:") and run.room_id.startswith("headless:"):
         # Only the headless supervisor with a local owner lock can reclaim detached work.
         return None
@@ -75,8 +75,8 @@ async def recover_runs(  # noqa: C901
     resumed, ending = [], []
     for listed in await asyncio.to_thread(engine.store.list_runs, include_finished=False):
         try:
-            run = engine.store.get_run(listed.run_id)
-            if (owner_run := _owning_run(engine, run)) is None:
+            run = await asyncio.to_thread(engine.store.get_run, listed.run_id)
+            if (owner_run := await _owning_run(engine, run)) is None:
                 continue
             reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
             nested = owner_run.run_id != run.run_id

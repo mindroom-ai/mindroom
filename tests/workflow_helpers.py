@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import traceback
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -714,6 +715,27 @@ class StackRoom(FrameRoom):
 def set_run(store: WorkflowRunStore, run_id: str, **changes: object) -> WorkflowRun:
     """Write fields of a run as a test arranges it, in whatever state it is; a new state raises its epoch."""
     return store.update_run(run_id, store.get_run(run_id).epoch, when=frozenset(WorkflowRunState), **changes)
+
+
+@contextmanager
+def assert_workflow_store_off_loop(store: WorkflowRunStore, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Watch actual store I/O, including calls from helpers or background engine tasks."""
+    loop_thread = threading.get_ident()
+    on_loop: list[str] = []
+
+    def guard[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
+        def checked(*args: P.args, **kwargs: P.kwargs) -> T:
+            if threading.get_ident() == loop_thread:
+                on_loop.append(traceback.extract_stack(limit=2)[0].name)
+            return operation(*args, **kwargs)
+
+        return checked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "read_connection", guard(store.read_connection))
+        patch.setattr(store, "write_transaction", guard(store.write_transaction))
+        yield
+    assert not on_loop, f"Workflow store I/O on the event loop: {on_loop}"
 
 
 class WorkflowStack:

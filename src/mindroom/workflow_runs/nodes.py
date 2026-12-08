@@ -677,7 +677,14 @@ async def _dispatch_new(
             if isinstance(prepared_turn, NodeReceipt):
                 return prepared_turn
             follow_up, node = prepared_turn
-        start = partial(dispatch_agent, engine, run, timeout=_timeout(meta), follow_up=follow_up)
+        start = partial(
+            dispatch_agent,
+            engine,
+            run,
+            timeout=_timeout(meta),
+            follow_up=follow_up,
+            session=None if turn_ctx is None else turn_ctx.session,
+        )
         return await engine.enter(run, node, start)
     if grant is not None:
         cached = meta.get("cached") is not False
