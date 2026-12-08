@@ -579,6 +579,19 @@ def _prepare_shell_worker(
     )
 
 
+async def _validate_shell_call(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    node: WorkflowNode,
+    context: ToolExecutionContext,
+    arguments: dict[str, object],
+) -> None:
+    """Refuse unsupported service requests and invalid worker options before taking a run slot."""
+    read_shell_service(arguments, allow=False)
+    if _has_shell_worker_options(arguments):
+        await asyncio.to_thread(_prepare_shell_worker, engine, run, node, context, arguments, commit=False)
+
+
 async def _new_call_error(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -609,9 +622,9 @@ async def _new_call_error(
         schema_src = {**turn_ctx.session.request, **node.request} if turn_ctx is not None else node.request
         if (bad_schema := schema_failure(schema_src)) is not None:
             return {"kind": "schema", "message": bad_schema}
-    if grant == _SHELL_COMMAND and authorized is not None and _has_shell_worker_options(arguments):
+    if grant == _SHELL_COMMAND and authorized is not None:
         try:
-            await asyncio.to_thread(_prepare_shell_worker, engine, run, node, authorized, arguments, commit=False)
+            await _validate_shell_call(engine, run, node, authorized, arguments)
         except (NamedWorkerError, ValueError) as exc:
             return {"kind": "failed", "message": str(exc)}
     return None

@@ -568,26 +568,49 @@ async def test_reply_goes_on_while_its_call_waits_for_approval(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-async def test_service_job_keeps_its_approval_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Accepting a service immediately does not run it or hide the card it must ask for."""
-    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+@pytest.mark.parametrize("approval_timeout", [0.1, None], ids=["times-out", "approved"])
+async def test_service_job_waits_for_approval_but_not_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approval_timeout: float | None,
+) -> None:
+    """Without background_after, a service returns on approval or its deadline, not when the shell exits."""
+    finish = asyncio.Event()
+
+    async def serve(args: str) -> str:
+        await finish.wait()
+        return args
+
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=approval_timeout) as run:
         toolkit = shell_tools()(runtime_paths=run.paths)
         [tool] = toolkit_job_tools(toolkit, authored_name="shell").values()
-        body = AsyncMock(return_value="finished")
+        body = AsyncMock(side_effect=serve)
         function = replace(tool.function, gate=ToolGate.JOB, entrypoint=body)
         actor = job_actor(replace(tool, function=function))
         model = ScriptedModel([calls(tool_call(function.name, "serve", args="true", service=True)), answer("done")])
-        async with execution_resources():
+        loop = asyncio.get_running_loop()
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
             with tool_runtime_context(run.context):
-                response = await asyncio.wait_for(run_job_turn(actor, model), JOB_TEST_TIMEOUT)
-                handle = json.loads(_tool_result(response))
-                assert handle["service"] is True
+                started = loop.time()
+                reply = tasks.create_task(run_job_turn(actor, model))
                 await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
-                await wait_for_status(run.runtime, handle["job_id"], "awaiting_approval")
                 [(_, tool_name, arguments)] = run.cards.requested
                 assert (tool_name, arguments) == (function.name, {"args": "true"})
                 body.assert_not_awaited()
-                run.decide("approved")
+                if approval_timeout is None:
+                    done, _ = await asyncio.wait({reply}, timeout=0.05)
+                    assert not done, "Service detached before the approval decision"
+                    run.decide("approved")
+                handle = json.loads(_tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)))
+                assert handle["service"] is True
+                if approval_timeout is None:
+                    assert handle["status"] == "running"
+                else:
+                    assert handle["status"] == "awaiting_approval"
+                    assert loop.time() - started >= approval_timeout
+                    body.assert_not_awaited()
+                    run.decide("approved")
+                finish.set()
                 await wait_for_status(run.runtime, handle["job_id"], "completed")
         body.assert_awaited_once_with(args="true")
 

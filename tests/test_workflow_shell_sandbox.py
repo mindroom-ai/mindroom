@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -201,6 +202,19 @@ async def test_workflow_shell_refuses_service_without_reserving_a_worker(
         assert not requests
         message = "requires a managed top-level" if service is True else "service must be a boolean"
         assert message in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_workflow_shell_without_worker_options_refuses_service_before_quota(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow shell request for a service must not enter the quota queue or dispatch."""
+    enter = AsyncMock(side_effect=AssertionError("Invalid service call entered quota"))
+    monkeypatch.setattr(stack.engine, "enter", enter)
+    with pytest.raises(NodeFailed, match="requires a managed top-level"):
+        await stack.result("@0", "tool", _shell_call("true", service=True))
+    enter.assert_not_awaited()
 
 
 @pytest.mark.asyncio

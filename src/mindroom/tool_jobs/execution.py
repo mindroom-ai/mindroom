@@ -316,8 +316,10 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
     return partial(_project_definitions, managed=managed, managed_descriptions=descriptions, service_tools=services)
 
 
-def _default_wait(function: ToolFunction, *, job_kind: str | None = None) -> float | None:
-    """Return how long a managed call of ``function`` that sets no budget waits, None until completion."""
+def _default_wait(function: ToolFunction, *, job_kind: str | None = None, service: bool = False) -> float | None:
+    """Return the default wait budget for work, approvals aside, or None to wait until completion."""
+    if service:
+        return 0.0
     if function.registered_toolkit == "workflow" and function.name == "workflow_write":
         # Workflow runs take as long as their agents do, so start/resume jobs return their handle at once,
         # while synchronous control actions (get/cancel/list/save) run as regular tool jobs and wait to finish.
@@ -415,7 +417,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         scope,
         owner,
         depth=actor.depth,
-        background_after=0.0 if service and background_after is None else background_after,
+        background_after=background_after,
         service=service,
     )
 
@@ -618,7 +620,9 @@ async def _run_managed_call(
             # while the job waits for it.
             approval_timeout=current_approval_wait_timeout(),
             # Without a budget of its own, a call waits its function's default for its work, approvals aside.
-            work_timeout=_default_wait(function, job_kind=job.kind) if background_after is None else None,
+            work_timeout=_default_wait(function, job_kind=job.kind, service=service)
+            if background_after is None
+            else None,
             pause_on_human_wait=pause_current_active_run,
         )
         if waited.claim is None:

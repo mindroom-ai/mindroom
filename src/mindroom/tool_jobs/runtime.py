@@ -569,6 +569,10 @@ def _stopped_outcome(*, cancelled: bool, cause: Literal["restart", "shutdown"]) 
 
 _ACCESS_PENDING_NOTE = (
     "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
+    'uncollected results are reported here or you can retrieve a saved result with job(action="wait").'
+)
+_SERVICE_ACCESS_PENDING_NOTE = (
+    "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
     'you can retrieve a saved result with job(action="wait").'
 )
 
@@ -577,7 +581,7 @@ def format_job_handle(job: BackgroundJob, *, access_pending: bool = False) -> st
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
     summary = job_summary(job)
     if access_pending:
-        summary.update(access="pending", note=_ACCESS_PENDING_NOTE)
+        summary.update(access="pending", note=_SERVICE_ACCESS_PENDING_NOTE if job.is_service else _ACCESS_PENDING_NOTE)
     elif job.is_service and job.status == "running":
         summary["note"] = (
             "Running service: the job was accepted, but readiness is not yet verified. "

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -81,38 +80,48 @@ def _jobs_state_content(
     listed_before: Collection[str] = frozenset(),
     waiting_on: Mapping[str, JobWaitingOn] = MappingProxyType({}),
 ) -> dict[str, object]:
-    """Return the state content listing the newest live jobs among ``jobs`` that fit, oldest first, and their total.
+    """List live jobs that fit, favoring approvals over other work over passive services, newest in each group first.
 
-    A running job in ``awaited``, which a call still waits for, is left out until it has run ``_LISTED_AFTER``, unless
-    it is in ``listed_before``.
+    Display the selected jobs oldest first and include the totals before truncation. A running job in ``awaited``,
+    which a call still waits for, is left out until it has run ``_LISTED_AFTER``, unless it is in ``listed_before``.
     """
     started_before = datetime.now(UTC) - _LISTED_AFTER
-    live = sorted(
-        (
-            job
-            for job in jobs
-            if job.status not in TERMINAL_STATUSES
-            and not is_workflow_node_job(job)
-            and (
-                job.status != "running"
-                or job.job_id not in awaited
-                or job.job_id in listed_before
-                or datetime.fromisoformat(job.created_at) <= started_before
-            )
-        ),
-        key=lambda job: (job.created_at, job.job_id),
-    )
-    listed: list[dict[str, object]] = []
-    size = 0
-    for job in reversed(live):
-        state = _job_state(job, waiting_on=waiting_on.get(job.job_id))
-        size += len(json.dumps(state, separators=(",", ":"))) + 1
-        if size > _MAX_LISTED_BYTES:
-            break
-        listed.append(state)
-    content: dict[str, object] = {"jobs": listed[::-1], "total": len(live)}
+    live = [
+        job
+        for job in jobs
+        if job.status not in TERMINAL_STATUSES
+        and not is_workflow_node_job(job)
+        and (
+            job.status != "running"
+            or job.job_id not in awaited
+            or job.job_id in listed_before
+            or datetime.fromisoformat(job.created_at) <= started_before
+        )
+    ]
+    content: dict[str, object] = {"jobs": [], "total": len(live)}
     if passive_total := sum(job.is_service and job.status != "awaiting_approval" for job in live):
         content["passive_total"] = passive_total
+
+    # Use the wire encoding and count the wrapper (including the empty list) before adding rows and commas.
+    size = len(nio.Api.to_json(content).encode())
+    live.sort(
+        key=lambda job: (
+            2 if job.status == "awaiting_approval" else 0 if job.is_service else 1,
+            job.created_at,
+            job.job_id,
+        ),
+        reverse=True,
+    )
+    listed: list[tuple[BackgroundJob, dict[str, object]]] = []
+    for job in live:
+        state = _job_state(job, waiting_on=waiting_on.get(job.job_id))
+        row_bytes = len(nio.Api.to_json(state).encode()) + (1 if listed else 0)
+        if size + row_bytes > _MAX_LISTED_BYTES:
+            break
+        size += row_bytes
+        listed.append((job, state))
+    listed.sort(key=lambda item: (item[0].created_at, item[0].job_id))
+    content["jobs"] = [state for _, state in listed]
     return content
 
 
