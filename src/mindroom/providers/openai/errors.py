@@ -197,13 +197,14 @@ def rejected_download_media(
     messages: Sequence[Message],
     *,
     openrouter_error: Exception | None = None,
+    error_type: str | None = None,
 ) -> frozenset[str]:
     """Use structured download names when no trustworthy request path is available."""
     import openai  # noqa: PLC0415 - keep the SDK out of module import time
 
     if not isinstance(failure, InvalidRequest):
         return frozenset()
-    code, error_type = failure.provider_code, None
+    code = failure.provider_code
     if isinstance(openrouter_error, openai.APIError):
         _, code, error_type, _ = _error_fields(
             openrouter_error.body,

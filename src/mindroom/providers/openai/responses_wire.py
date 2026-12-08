@@ -37,7 +37,7 @@ from mindroom.native_compaction import checkpoint_items, native_checkpoint_state
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
-from mindroom.providers.openai.errors import body_retry_after
+from mindroom.providers.openai.errors import body_retry_after, rejected_download_media
 from mindroom.providers.openai.media import responses_file_part, responses_image_part, responses_video_part
 from mindroom.providers.openai.response_replay import (
     RESPONSE_OUTPUT_KEY,
@@ -624,7 +624,8 @@ class ResponsesStream:
 
     An output item other than the model's own message, reasoning, or function call is a hosted tool at work, and
     its start is reported as such. The turn's reasoning is the reasoning summary text the response returns.
-    ``provider`` is the provider name a failed response's error carries.
+    ``provider`` is the provider name a failed response's error carries. ``sent_messages`` identifies the attachments
+    this request sent in case the provider rejects them.
     """
 
     provider: str
@@ -632,6 +633,7 @@ class ResponsesStream:
     portable_replay: bool
     native_compaction: NativeCompactionReplay | None
     conversation_digest: str
+    sent_messages: Sequence[Message] = field(default=(), kw_only=True)
     encrypted_replay_reset: str | None = None
     encrypted_owner: str | None = None
     compact_on_demand: bool = False
@@ -646,13 +648,23 @@ class ResponsesStream:
     _summary_part: tuple[str, int] | None = None
 
     def _failure(self, event: Any) -> ProviderError:  # noqa: ANN401 - SDK error event
-        failure = event if event.type == "error" else event.response.error
-        return classify_provider_error(
+        flat = event.type == "error"
+        failure = event if flat else event.response.error
+        extra = getattr(failure, "model_extra", None)
+        type_field = "error_type" if flat else "type"  # A flat event's `type` is its discriminant.
+        raw_type = getattr(failure, type_field, None)
+        if not isinstance(raw_type, str):
+            raw_type = (extra or {}).get(type_field)
+        error_type = raw_type if isinstance(raw_type, str) and raw_type != "error" else None
+        normalized = classify_provider_error(
             getattr(failure, "message", None) or "OpenAI Responses stream failed",
             provider=self.provider,
             code=getattr(failure, "code", None),
-            retry_after_seconds=body_retry_after(getattr(failure, "model_extra", None)),
+            error_type=error_type,
+            retry_after_seconds=body_retry_after(extra),
         )
+        normalized.rejected_media = rejected_download_media(normalized, self.sent_messages, error_type=error_type)
+        return normalized
 
     def add(self, event: ResponseStreamEvent) -> list[StreamEvent]:
         """Fold one event and return the deltas it carried; failure events raise."""

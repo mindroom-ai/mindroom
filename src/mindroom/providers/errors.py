@@ -129,7 +129,12 @@ _QUOTA_EXHAUSTED_WORDING = (
     "key limit exceeded",
     "the usage limit has been reached",
 )
-_GENERATION_BUDGET_SUFFIXES = ("token_budget_exceeded", "thinking_budget_exceeded")
+_GENERATION_BUDGET_SUFFIXES = (
+    "token_budget_exceeded",
+    "thinking_budget_exceeded",
+    "output_budget_exceeded",
+    "reasoning_budget_exceeded",
+)
 # Proxy budget denials, not per-request generation budgets.
 _BUDGET_SCOPE = "(?:monthly|daily|agent|trial|account|org(?:anization)?|project|spending|proxy)(?:['\u2019]s)?"
 _BUDGET_DENIAL = re.compile(

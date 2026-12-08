@@ -249,7 +249,11 @@ def test_a_proxy_budget_denial_is_quota_exhaustion(
 
 @pytest.mark.parametrize(
     ("code", "error_type"),
-    [("TOKEN_BUDGET_EXCEEDED", None), (None, "proxy_thinking_budget_exceeded")],
+    [
+        ("TOKEN_BUDGET_EXCEEDED", None),
+        (None, "proxy_thinking_budget_exceeded"),
+        ("output_budget_exceeded", "proxy_reasoning_budget_exceeded"),
+    ],
 )
 def test_a_generation_budget_name_outranks_generic_budget_wording(code: str | None, error_type: str | None) -> None:
     """A per-request generation budget does not mean the account is out of credit."""

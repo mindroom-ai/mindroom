@@ -36,7 +36,7 @@ from mindroom.providers.openai.codex_auth import (
     login_required_error,
     without_codex_auth_headers,
 )
-from mindroom.providers.openai.errors import provider_error, rejected_download_media, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
@@ -508,6 +508,7 @@ class ResponsesAdapter:
                 native_compaction=request.native_compaction,
                 compact_on_demand=request.compact_on_demand,
                 conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
+                sent_messages=replay.history[replay.sent_from :],
                 encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
                 encrypted_owner=encrypted_owner,
             )
@@ -540,10 +541,8 @@ class ResponsesAdapter:
                 )
             raise failure from (None if self.settings.auth_scope == "user" else error)
         except ProviderError as failure:
-            # A streamed failure is already normalized by ResponsesStream and carries its original code.
+            # ResponsesStream has already normalized the failure and identified any rejected media.
             self._marked(failure)
-            sent = replay.history[replay.sent_from :] if replay is not None else ()
-            failure.rejected_media = failure.rejected_media or rejected_download_media(failure, sent)
             raise
         if not accumulator.ended:
             # The stream stopped before the response ended, so the turn did not finish.

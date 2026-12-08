@@ -785,19 +785,35 @@ async def test_openrouter_webp_url_rejection_beside_local_webp_does_not_transcod
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "detail",
-    ["Failed to download image: 401 Unauthorized", "Unauthorized"],
-    ids=["wording", "code"],
+    ("error", "openrouter"),
+    [
+        ({"code": "failed_to_download_image", "message": "Failed to download image: 401 Unauthorized"}, False),
+        ({"code": "failed_to_download_image", "message": "Unauthorized"}, False),
+        ({"code": "invalid_image", "type": "failed_to_download_image", "message": "Unauthorized"}, True),
+    ],
+    ids=["wording", "code", "openrouter-type"],
 )
-async def test_responses_unauthorized_image_download_retries_with_pdf(tmp_path: Path, detail: str) -> None:
+async def test_responses_unauthorized_image_download_retries_with_pdf(
+    tmp_path: Path,
+    error: dict[str, str],
+    openrouter: bool,
+) -> None:
     """A failed response can reject the image without an HTTP error or an attachment URL in its message."""
+    spec = FAMILIES["openai_responses"]
+    if openrouter:
+        spec = replace(
+            spec,
+            config={"provider": "openrouter", "id": "openai/gpt-6-astra", "api": "responses", "api_key": "test-key"},
+        )
     url = "https://media.test/map.png"
     image = Image(id="att_map", url=url)
     message = Message(role="user", content=_PROMPT, images=[image], files=[_REPORT])
-    rejection = _failed_response({"code": "failed_to_download_image", "message": detail})
+    wire = Wire(_failed_response(error), spec.reply())
 
-    first, retry = await _sent_after("openai_responses", tmp_path, rejection, message)
+    turn = await complete(pipeline_provider(spec.adapter(tmp_path, wire)), ModelRequest(messages=[message]))
 
+    assert (turn.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
     assert user_parts(first)[1]["image_url"] == url
     assert sends(first, b"%PDF-1.4 report")
     assert [part["type"] for part in user_parts(retry)] == ["input_text", "input_file"]
@@ -823,6 +839,12 @@ async def test_responses_unauthorized_image_download_retries_with_pdf(tmp_path: 
             None,
         ),
         (None, {"code": "invalid_api_key", "message": "Invalid API key"}, AuthenticationFailed, None),
+        (
+            None,
+            {"code": "invalid_api_key", "type": "authentication_error", "message": "Access denied"},
+            AuthenticationFailed,
+            None,
+        ),
     ],
 )
 async def test_billing_and_auth_rejections_neither_strip_media_nor_teach_the_route(
