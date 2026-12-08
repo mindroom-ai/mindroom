@@ -408,6 +408,7 @@ _._auth_configs  # Docker APIClient auth config pinned empty so pull/build never
 _.rest_client  # Daytona ApiClient REST pool rebuilt for per-instance verify_ssl=False (src/mindroom/tools/daytona.py)
 _._toolbox_api_client  # Daytona SDK toolbox client rebuilt for per-instance verify_ssl=False (src/mindroom/tools/daytona.py)
 _.register_event_source  # PluginLifecycle method called by plugins (src/mindroom/plugin_lifecycle.py)
+_.firing_status  # Delivery receipt field read by EventSource plugins (src/mindroom/event_sources.py)
 _.revised_prompt  # Media dataclass field serialized via fields(self) (src/mindroom/llm/media.py)
 _.alt_text  # Image dataclass field serialized via fields(self) (src/mindroom/llm/media.py)
 _._poll_script_checks_once  # Single-batch poll method exercised by tests (src/mindroom/reactive_triggers/service.py)

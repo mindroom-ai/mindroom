@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
@@ -26,9 +26,14 @@ __all__ = [
     "EventSource",
     "EventSourceAccessDenial",
     "EventSourceContext",
+    "EventSourceDeliveryReceipt",
+    "EventSourceDeliveryReceipts",
+    "EventSourceDeliveryState",
     "EventSourceDescriptor",
     "EventSourceEmitter",
+    "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceReceiptReadError",
     "EventSourceRegistry",
     "ExternalBindingValue",
     "ExternalMatchValue",
@@ -48,6 +53,8 @@ _GITHUB_PR_WATCH_HOOK_PREFIX = "github_pr:"
 
 type ExternalMatchValue = str | bool | int | list[str]
 type ExternalBindingValue = str | bool | int
+EventSourceDeliveryState = Literal["pending", "delivered", "not_delivered"]
+EventSourceFiringStatus = Literal["pending", "claimed", "delivered", "triaged_no", "failed", "skipped"]
 
 
 def event_source_hook_source(source_id: str) -> str:
@@ -61,7 +68,36 @@ def github_pr_hook_source(webhook_source_id: str | None) -> str:
 
 
 class EventSourceInactiveError(RuntimeError):
-    """Raised when an EventSourceEmitter emits after its registration was replaced or removed."""
+    """Raised when an EventSourceEmitter's registration was replaced or removed."""
+
+
+class EventSourceReceiptReadError(RuntimeError):
+    """Raised when the delivery receipt ledger cannot be read."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSourceDeliveryReceipt:
+    """Delivery state of a retained firing, without its payload or trigger configuration."""
+
+    trigger_id: str
+    room_id: str
+    event_id: str
+    dedupe_key: str
+    state: EventSourceDeliveryState
+    firing_status: EventSourceFiringStatus
+    matrix_event_id: str | None
+    created_at: float
+    updated_at: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSourceDeliveryReceipts:
+    """All retained receipts matching an owner-scoped lookup for one source."""
+
+    source_id: str
+    outcome: Literal["found", "unknown"]
+    receipts: tuple[EventSourceDeliveryReceipt, ...]
+    retention_seconds: int
 
 
 class _EventSourceEmitHandler(Protocol):
@@ -78,6 +114,26 @@ class _EventSourceEmitHandler(Protocol):
     ) -> int:
         """Fan out one normalized event for source_id and return newly enqueued firing count."""
         ...
+
+
+class _EventSourceReceiptHandler(Protocol):
+    async def __call__(
+        self,
+        source_id: str,
+        *,
+        owner_user_id: str,
+        event_id: str | None,
+        dedupe_key: str | None,
+        trigger_id: str | None,
+        room_id: str | None,
+    ) -> EventSourceDeliveryReceipts: ...
+
+
+def _receipt_arg(value: str, name: str) -> str:
+    if not isinstance(value, str) or not (stripped := value.strip()):
+        msg = f"{name} must be a non-empty string"
+        raise ValueError(msg)
+    return stripped
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,9 +342,7 @@ class EventSourceEmitter:
         dedupe_key: str | None = None,
     ) -> int:
         """Emit one normalized event stamped with this emitter's source_id, failing closed once inactive."""
-        if not self._registry._is_active_token(self.source_id, self.token):
-            msg = f"Event source {self.source_id!r} emitter is no longer active"
-            raise EventSourceInactiveError(msg)
+        self._require_active()
         stripped_kind = kind.strip()
         stripped_event_id = event_id.strip()
         if not stripped_kind or not stripped_event_id:
@@ -317,6 +371,45 @@ class EventSourceEmitter:
             dedupe_key=dedupe_key,
         )
 
+    async def delivery_receipts(
+        self,
+        *,
+        owner_user_id: str,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
+        trigger_id: str | None = None,
+        room_id: str | None = None,
+    ) -> EventSourceDeliveryReceipts:
+        """Look up all retained receipts for an owner, matching every supplied filter."""
+        self._require_active()
+        owner = _receipt_arg(owner_user_id, "owner_user_id")
+        if event_id is None and dedupe_key is None:
+            msg = "At least one of event_id or dedupe_key is required"
+            raise ValueError(msg)
+        event_id = _receipt_arg(event_id, "event_id") if event_id is not None else None
+        dedupe_key = _receipt_arg(dedupe_key, "dedupe_key") if dedupe_key is not None else None
+        trigger_id = _receipt_arg(trigger_id, "trigger_id") if trigger_id is not None else None
+        room_id = _receipt_arg(room_id, "room_id") if room_id is not None else None
+        handler = self._registry._receipt_handler
+        if handler is None:
+            msg = "Event source delivery receipt handler is unavailable"
+            raise EventSourceReceiptReadError(msg)
+        result = await handler(
+            self.source_id,
+            owner_user_id=owner,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+            trigger_id=trigger_id,
+            room_id=room_id,
+        )
+        self._require_active()
+        return result
+
+    def _require_active(self) -> None:
+        if not self._registry._is_active_token(self.source_id, self.token):
+            msg = f"Event source {self.source_id!r} emitter is no longer active"
+            raise EventSourceInactiveError(msg)
+
 
 @dataclass(frozen=True, slots=True)
 class _RegisteredEventSource:
@@ -328,9 +421,15 @@ class _RegisteredEventSource:
 class EventSourceRegistry:
     """Reload-safe, token-fenced registry of built-in and plugin-owned EventSources."""
 
-    def __init__(self, config_provider: Callable[[], Config], emit_handler: _EventSourceEmitHandler) -> None:
+    def __init__(
+        self,
+        config_provider: Callable[[], Config],
+        emit_handler: _EventSourceEmitHandler,
+        receipt_handler: _EventSourceReceiptHandler | None = None,
+    ) -> None:
         self._config_provider = config_provider
         self._emit_handler = emit_handler
+        self._receipt_handler = receipt_handler
         self._lock = threading.RLock()
         self._entries: dict[str, _RegisteredEventSource] = {}
 

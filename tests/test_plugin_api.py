@@ -14,7 +14,7 @@ import inspect
 import json
 import pkgutil
 from datetime import datetime
-from typing import TYPE_CHECKING, get_type_hints
+from typing import TYPE_CHECKING, Literal, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -103,9 +103,14 @@ _EXPORTS = [
     "EventSource",
     "EventSourceAccessDenial",
     "EventSourceContext",
+    "EventSourceDeliveryReceipt",
+    "EventSourceDeliveryReceipts",
+    "EventSourceDeliveryState",
     "EventSourceDescriptor",
     "EventSourceEmitter",
+    "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceReceiptReadError",
     "File",
     "FinalResponseDraft",
     "FinalResponseTransformContext",
@@ -301,6 +306,10 @@ _SIGNATURES = {
         "(owner_user_id, config, runtime_paths, target_room_id, target_agent, target_room_state, "
         "calling_room_state, client, credentials_manager)"
     ),
+    "EventSourceDeliveryReceipt": (
+        "(*, trigger_id, room_id, event_id, dedupe_key, state, firing_status, matrix_event_id, created_at, updated_at)"
+    ),
+    "EventSourceDeliveryReceipts": "(*, source_id, outcome, receipts, retention_seconds)",
     "EventSourceDescriptor": (
         "(source_id, description, allowed_kinds, match_fields, example, default_once, default_new_thread, "
         "default_thread_key_from_event, default_reopen_on_fire, private_room_only, default_max_fires_per_hour)"
@@ -508,6 +517,7 @@ _SIGNATURES = {
 _ANNOTATION_TYPES = [
     "Config",
     "EventSourceInactiveError",
+    "EventSourceReceiptReadError",
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
@@ -633,6 +643,7 @@ _MEMBERS = {
         "check_history_access": "(self, ctx, *, rule, event)",
     },
     "mindroom.plugin_api.EventSourceEmitter": {
+        "delivery_receipts": "(self, *, owner_user_id, event_id, dedupe_key, trigger_id, room_id)",
         "emit": (
             "(self, *, kind, event_id, text, title, summary, actor, thread_key, data, timestamp, "
             "owner_user_ids, audience, dedupe_key)"
@@ -786,6 +797,7 @@ _HTTP_EXPORTS = [
     "client_rooms",
     "client_stream",
     "client_user_oauth_access_token",
+    "event_source_delivery_receipts",
     "event_source_emitter",
     "plugin_context",
     "plugin_origin_url",
@@ -817,6 +829,7 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.client_rooms": "(request, candidates)",
     "mindroom.plugin_http.client_stream": "(websocket, room_id, *, admit, allow_native_bearer, on_invalidation)",
     "mindroom.plugin_http.client_user_oauth_access_token": "(request, user, provider_id, agent_name)",
+    "mindroom.plugin_http.event_source_delivery_receipts": "(request, user, source_id, *, event_id, dedupe_key, trigger_id, room_id)",
     "mindroom.plugin_http.event_source_emitter": "(request, source_id)",
     "mindroom.plugin_http.plugin_context": "(connection)",
     "mindroom.plugin_http.plugin_origin_url": "(connection, label)",
@@ -837,7 +850,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 59), "82176afe633a63f337166eae4802fd3418ac067facd8232e13234cc6d9408519")
+_PINNED_VERSION = ((1, 60), "ff2d1d9ceac2407404a6b154445d26a79f18ed6de5184de9ee512b1edd042a13")
 
 
 def _is_enum(obj: object) -> bool:
@@ -922,6 +935,7 @@ def test_each_exported_callable_keeps_its_parameter_names_and_kinds() -> None:
         name: _parameter_shape(obj)
         for name, obj in exported.items()
         if callable(obj)
+        and get_origin(obj) is not Literal
         and not _is_enum(obj)
         and not typing_extensions.is_protocol(obj)
         and name not in _ANNOTATION_TYPES
@@ -1028,6 +1042,23 @@ def test_approval_info_types_resolve_runtime_annotations() -> None:
     assert request_hints["expires_at"] is datetime
     assert request_hints["scheduled_for"] == datetime | None
     assert decision_hints["outcome"] is plugin_api.ApprovalOutcome
+
+
+def test_event_source_receipt_types_resolve_runtime_annotations() -> None:
+    """FastAPI and other schema generators can resolve the receipt fields at runtime."""
+    receipt = get_type_hints(plugin_api.EventSourceDeliveryReceipt)
+    response = get_type_hints(plugin_api.EventSourceDeliveryReceipts)
+    assert receipt["state"] == plugin_api.EventSourceDeliveryState == Literal["pending", "delivered", "not_delivered"]
+    assert (
+        receipt["firing_status"]
+        == plugin_api.EventSourceFiringStatus
+        == Literal["pending", "claimed", "delivered", "triaged_no", "failed", "skipped"]
+    )
+    assert response["receipts"] == tuple[plugin_api.EventSourceDeliveryReceipt, ...]
+    assert response["outcome"] == Literal["found", "unknown"]
+    assert (
+        get_type_hints(plugin_http.event_source_delivery_receipts)["return"] is plugin_api.EventSourceDeliveryReceipts
+    )
 
 
 async def _room_access_context(

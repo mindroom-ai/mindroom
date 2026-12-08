@@ -14426,6 +14426,7 @@ depends_on = [
     "mindroom.api.plugin_routes",
     "mindroom.constants",
     "mindroom.entity_directory",
+    "mindroom.event_sources",
     "mindroom.hooks.types",
     "mindroom.logging_config",
     "mindroom.matrix.history_visibility",
@@ -14472,6 +14473,7 @@ expose = [
     "client_rooms",
     "client_stream",
     "client_user_oauth_access_token",
+    "event_source_delivery_receipts",
     "event_source_emitter",
     "plugin_context",
     "plugin_origin_url",
@@ -17271,9 +17273,11 @@ depends_on = ["mindroom.config.judgment"]
 [[modules]]
 path = "mindroom.reactive_triggers.store"
 depends_on = [
+    "mindroom.event_sources",
     "mindroom.reactive_triggers.models",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.matrix.state",
     "mindroom.sqlite_utils",
 ]
 

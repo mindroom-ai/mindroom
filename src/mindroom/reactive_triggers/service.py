@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.event_journal.models import ConversationCursor
-from mindroom.event_sources import EventSourceRegistry
+from mindroom.event_sources import EventSourceDeliveryReceipts, EventSourceReceiptReadError, EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
@@ -53,7 +53,7 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller, ScriptCheckTickRunner
-from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
+from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.reactive_triggers.triage import evaluate_triage
 from mindroom.requester_identity import (
     equivalent_requester_ids,
@@ -282,6 +282,7 @@ class ReactiveTriggerService:
         self.event_sources = EventSourceRegistry(
             config_provider=self.config_provider,
             emit_handler=self._emit_event,
+            receipt_handler=self._lookup_delivery_receipts,
         )
 
     @property
@@ -441,6 +442,43 @@ class ReactiveTriggerService:
         if enqueued > 0:
             self.notify_work(poll_github_prs=False)
         return enqueued
+
+    async def _lookup_delivery_receipts(
+        self,
+        source_id: str,
+        *,
+        owner_user_id: str,
+        event_id: str | None,
+        dedupe_key: str | None,
+        trigger_id: str | None,
+        room_id: str | None,
+    ) -> EventSourceDeliveryReceipts:
+        store = self._store
+        if store is None:
+            msg = "Event source delivery receipt store is unavailable"
+            raise EventSourceReceiptReadError(msg)
+        config = self.config_provider()
+        owners = equivalent_requester_ids(owner_user_id, config, self.runtime_paths)
+        try:
+            receipts = await asyncio.to_thread(
+                store.delivery_receipts,
+                source_id=source_id,
+                owner_user_ids=owners,
+                runtime_paths=self.runtime_paths,
+                event_id=event_id,
+                dedupe_key=dedupe_key,
+                trigger_id=trigger_id,
+                room_id=room_id,
+            )
+        except _STORE_PERSIST_ERRORS as exc:
+            msg = "Could not read event source delivery receipts"
+            raise EventSourceReceiptReadError(msg) from exc
+        return EventSourceDeliveryReceipts(
+            source_id=source_id,
+            outcome="found" if receipts else "unknown",
+            receipts=receipts,
+            retention_seconds=FIRING_RETENTION_SECONDS,
+        )
 
     def _schedule_thread_tag_reconcile(self) -> None:
         """Schedule background thread_tag reconciliation without blocking config hot-reload."""

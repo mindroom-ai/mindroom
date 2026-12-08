@@ -397,7 +397,7 @@ def test_target_and_record_origin_validations() -> None:
 
 
 def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
-    """The store requires control state and initializes a DELETE-mode database at schema version 6."""
+    """The store requires control state and initializes a DELETE-mode database at schema version 7."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -414,7 +414,7 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 6
+        assert version == 7
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -428,7 +428,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
         assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         legacy.execute("BEGIN")
-        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (6,)
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (7,)
         database_before_write = store.db_path.read_bytes()
         record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
         assert store.db_path.read_bytes() == database_before_write
@@ -450,6 +450,58 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
     assert not list(store.db_path.parent.glob("reactive_triggers.db-*"))
     with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+
+def test_v6_receipt_migration_preserves_data_and_indexes_exact_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A populated v6 ledger upgrades even with unrelated malformed legacy JSON."""
+    paths = _runtime_paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    rule = store.create_trigger(
+        _make_record(source=ExternalEventSourceSpec(source_id="acme", kind="ping", source_origin="registered")),
+    )
+    event = _make_event(source_type="external_event", source_id="acme", kind="ping", event_id="original")
+    assert store.enqueue_firing(rule.trigger_id, "key", event)
+    assert store.enqueue_firing(rule.trigger_id, "corrupt", event)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("DROP INDEX idx_reactive_triggers_source_owner")
+        conn.execute("DROP INDEX idx_trigger_firings_receipt_event")
+        conn.execute("UPDATE schema_version SET version = 6")
+        conn.execute("UPDATE trigger_firings SET event_json = 'not json' WHERE dedupe_key = 'corrupt'")
+
+    upgraded = ReactiveTriggerStore(paths)
+    with closing(sqlite3.connect(upgraded.db_path)) as conn:
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (7,)
+        assert conn.execute("SELECT COUNT(*) FROM trigger_firings").fetchone() == (2,)
+
+    statements: list[str] = []
+    connect = trigger_store_module._connect
+
+    def trace_connect(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(trigger_store_module, "_connect", trace_connect)
+    for filters, indexed_term in (
+        ({"event_id": "original"}, "idx_trigger_firings_receipt_event (trigger_id=? AND <expr>=?)"),
+        ({"dedupe_key": "key"}, "(trigger_id=? AND dedupe_key=?)"),
+    ):
+        receipts = upgraded.delivery_receipts(
+            source_id="acme",
+            owner_user_ids=[_OWNER, _OTHER_OWNER],
+            runtime_paths=paths,
+            **filters,
+        )
+        assert [(receipt.event_id, receipt.dedupe_key) for receipt in receipts] == [("original", "key")]
+        query = next(sql for sql in statements if sql.lstrip().startswith("SELECT"))
+        statements.clear()
+        with closing(sqlite3.connect(upgraded.db_path)) as conn:
+            plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+        assert any("SEARCH f " in step and indexed_term in step for step in plan), plan
+        assert any("SEARCH rt USING INDEX idx_reactive_triggers_source_owner" in step for step in plan), plan
 
 
 def test_store_reopens_current_schema_without_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1517,7 +1569,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
 
     store = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 

@@ -24,6 +24,7 @@ from starlette.requests import Request
 from mindroom import integrations, plugin_http
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_sessions import client_session_store
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.config.agent import AgentConfig
@@ -45,9 +46,12 @@ from mindroom.event_sources import (
     EventSource,
     EventSourceAccessDenial,
     EventSourceContext,
+    EventSourceDeliveryReceipt,
+    EventSourceDeliveryReceipts,
     EventSourceDescriptor,
     EventSourceEmitter,
     EventSourceInactiveError,
+    EventSourceReceiptReadError,
     EventSourceRegistry,
     ValidatedSubscription,
 )
@@ -58,6 +62,7 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
+from mindroom.plugin_http import event_source_delivery_receipts
 from mindroom.plugin_lifecycle import PluginLifecycle, PluginLifespans
 from mindroom.reactive_triggers import store as store_mod
 from mindroom.reactive_triggers.dispatch import (
@@ -79,7 +84,7 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
-from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveError
@@ -434,6 +439,8 @@ async def test_event_source_registry_reload_token_fencing(tmp_path: Path) -> Non
 
     assert isinstance(old_emitter, EventSourceEmitter)
     assert new_emitter.token != old_emitter.token
+    with pytest.raises(EventSourceReceiptReadError, match="handler"):
+        await new_emitter.delivery_receipts(owner_user_id=_OWNER, event_id="ev")
 
     # Old lifespan teardown must NOT remove replacement; old emitter fails closed.
     assert registry.unregister("acme_builds", old_emitter.token) is False
@@ -458,19 +465,43 @@ async def test_event_source_registry_reload_token_fencing(tmp_path: Path) -> Non
         await new_emitter.emit(kind="message", event_id="after-stop")
 
 
+@pytest.mark.asyncio
+async def test_delivery_receipts_fence_before_and_after_read(tmp_path: Path) -> None:
+    """A replacement during an in-flight lookup fences the old emitter's result."""
+    config, _ = _make_config(tmp_path)
+    source = _SimpleSource()
+
+    async def replace_during_read(*_args: object, **_kwargs: object) -> EventSourceDeliveryReceipts:
+        registry.register(_SimpleSource(), owner_plugin="acme")
+        return EventSourceDeliveryReceipts(
+            source_id=source.source_id,
+            outcome="unknown",
+            receipts=(),
+            retention_seconds=FIRING_RETENTION_SECONDS,
+        )
+
+    read = AsyncMock(side_effect=replace_during_read)
+    registry = EventSourceRegistry(lambda: config, AsyncMock(), receipt_handler=read)
+    stale = registry.register(source, owner_plugin="acme")
+    for _ in range(2):
+        with pytest.raises(EventSourceInactiveError):
+            await stale.delivery_receipts(owner_user_id=_OWNER, event_id="ev")
+    read.assert_awaited_once()
+
+
 def test_store_v3_migrations_import_once_and_bound_thread_keys(tmp_path: Path) -> None:
     """Schema v2->v3 auto-migrates, import_triggers_once is idempotent, and thread keys batch-query + prune."""
     _, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     with closing(sqlite3.connect(store.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         conn.execute("DROP TABLE applied_migrations")
         conn.execute("UPDATE schema_version SET version = 2")
         conn.commit()
 
     upgraded = ReactiveTriggerStore(runtime_paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         assert "applied_migrations" in {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
@@ -881,9 +912,12 @@ async def lifespan(lifecycle):
         manifest["routes_module"] = "routes.py"
         (root / "routes.py").write_text(
             """
-from fastapi import APIRouter, Request
+from typing import Annotated
 
-from mindroom.plugin_http import event_source_emitter
+from fastapi import APIRouter, Depends, Request
+
+from mindroom.plugin_api import EventSourceDeliveryReceipts
+from mindroom.plugin_http import ClientUser, event_source_delivery_receipts, event_source_emitter, require_client_user
 
 router = APIRouter()
 
@@ -893,6 +927,13 @@ async def emit_route(request: Request, source_id: str) -> dict[str, int]:
     emitter = event_source_emitter(request, source_id)
     enqueued = await emitter.emit(kind="build.failed", event_id=f"http-{source_id}")
     return {"enqueued": enqueued}
+
+
+@router.get("/receipts/{source_id}")
+async def receipts_route(
+    request: Request, source_id: str, user: Annotated[ClientUser, Depends(require_client_user)], event_id: str,
+) -> EventSourceDeliveryReceipts:
+    return await event_source_delivery_receipts(request, user, source_id, event_id=event_id)
 """,
             encoding="utf-8",
         )
@@ -931,6 +972,194 @@ def _make_service(
         store=store,
     )
     return store, service
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipt_survives_restart_and_newer_firings(tmp_path: Path) -> None:
+    """An exact receipt is not paged out by newer events and is readable with delivery disabled."""
+    config, paths = _make_config(tmp_path)
+    store, service = _make_service(paths, lambda: config, trigger_id="durable")
+    emitter = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    assert await emitter.emit(kind="build.failed", event_id="original", text="not in the receipt") == 1
+    with (
+        patch(
+            "mindroom.reactive_triggers.dispatch.read_room_state",
+            new=AsyncMock(return_value=_room_state(_ROOM_B, _OWNER)),
+        ),
+        patch(
+            "mindroom.reactive_triggers.dispatch.send_matrix_message",
+            new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$original", content_sent={})),
+        ) as send,
+    ):
+        await service._drain_due_firings_once()
+    send.assert_awaited_once()
+    (original,) = store.list_firings(trigger_id="durable")
+    for i in range(101):
+        assert await emitter.emit(kind="build.failed", event_id=f"newer-{i}") == 1
+    assert original not in store.list_firings(trigger_id="durable", limit=100)
+
+    config.triggers.reactive_enabled = False
+    restarted = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+    )
+    emitter = restarted.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    assert await emitter.delivery_receipts(owner_user_id=_OWNER, event_id="original") == EventSourceDeliveryReceipts(
+        source_id="acme_builds",
+        outcome="found",
+        receipts=(
+            EventSourceDeliveryReceipt(
+                trigger_id="durable",
+                room_id=_ROOM_B,
+                event_id="original",
+                dedupe_key="original",
+                state="delivered",
+                firing_status="delivered",
+                matrix_event_id="$original",
+                created_at=original.created_at,
+                updated_at=original.updated_at,
+            ),
+        ),
+        retention_seconds=30 * 86400,
+    )
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipts_scope_fanout_and_keys(tmp_path: Path) -> None:
+    """Aliases are equivalent, but keys cannot cross owners, origins, sources or rule identities."""
+    config, paths = _make_config(tmp_path, aliases={_OWNER: [_OWNER_ALIAS]})
+    store, service = _make_service(paths, lambda: config, trigger_id="acme_rule")
+    state = MatrixState()
+    state.add_room("private", _PRIVATE_ROOM, "#private:localhost", "Private")
+    save_matrix_state(state, paths)
+    room_rule = _make_rule(
+        trigger_id="room_rule",
+        owner_user_id=_OWNER_ALIAS,
+        target=TriggerTargetSpec(agent="research", room_id="private", prompt="Handle event."),
+    )
+    store.create_trigger(room_rule)
+    source = _SimpleSource()
+    emitter = service.event_sources.register(source, owner_plugin="acme")
+    other = service.event_sources.register(FakeEventSource("other"), owner_plugin="other")
+    emit = functools.partial(emitter.emit, kind="build.failed", event_id="original")
+    assert await emit(dedupe_key="one") == 2
+    assert await emit(dedupe_key="two") == 2
+    assert await emit(event_id="coalesced", dedupe_key="one") == 0
+
+    for rule in (
+        _make_rule(trigger_id="yaml_rule", source_origin="yaml"),
+        _make_rule(trigger_id="other_rule", source_id="other"),
+        _make_rule(trigger_id="stale_rule"),
+        _make_rule(trigger_id="corrupt_rule"),
+    ):
+        store.create_trigger(rule)
+        assert isinstance(rule.source, ExternalEventSourceSpec)
+        assert store.enqueue_firing(rule.trigger_id, "one", _ext_event(rule.source.source_id, "original"))
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE trigger_firings SET rule_uid = 'stale' WHERE trigger_id = 'stale_rule'")
+        conn.execute("UPDATE reactive_triggers SET spec_json = 'corrupt' WHERE trigger_id = 'corrupt_rule'")
+
+    lookup = functools.partial(emitter.delivery_receipts, owner_user_id=f" {_OWNER} ", event_id=" original ")
+    with (
+        patch.object(source, "check_delivery_access", side_effect=AssertionError("not a delivery")),
+        patch.object(source, "check_history_access", side_effect=AssertionError("not a payload read")),
+    ):
+        receipts = (await lookup()).receipts
+    assert [(r.trigger_id, r.dedupe_key) for r in receipts] == [
+        ("acme_rule", "one"),
+        ("room_rule", "one"),
+        ("acme_rule", "two"),
+        ("room_rule", "two"),
+    ]
+    assert (await lookup(dedupe_key=" one ")).receipts == receipts[:2]
+    assert (await lookup(event_id=None, dedupe_key="one")).receipts == receipts[:2]
+    assert (await lookup(event_id="coalesced", dedupe_key="one")).outcome == "unknown"
+    assert (await lookup(trigger_id=" acme_rule ", dedupe_key="one")).receipts == (receipts[0],)
+    assert receipts[1].room_id == _PRIVATE_ROOM
+    for room_id in (_PRIVATE_ROOM, " private ", "#private:localhost"):
+        assert (await lookup(room_id=room_id, dedupe_key="one")).receipts == (receipts[1],)
+    assert (await lookup(room_id=_SHARED_ROOM)).outcome == "unknown"
+    denied = await lookup(owner_user_id=_OTHER, trigger_id="room_rule")
+    assert (denied.outcome, denied.receipts) == ("unknown", ())
+    assert (await other.delivery_receipts(owner_user_id=_OWNER, dedupe_key="one")).receipts[
+        0
+    ].trigger_id == "other_rule"
+    for bad_args in (
+        {"owner_user_id": " "},
+        {"event_id": None},
+        {"event_id": " "},
+        {"dedupe_key": " "},
+        {"trigger_id": " "},
+        {"room_id": " "},
+    ):
+        with pytest.raises(ValueError, match=next(iter(bad_args))):
+            await lookup(**bad_args)
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipts_status_and_corruption(tmp_path: Path) -> None:
+    """All ledger states map to payload-free receipts; bad status or delivery metadata fails closed."""
+    config, paths = _make_config(tmp_path)
+    store, service = _make_service(paths, lambda: config, trigger_id="statuses")
+    emitter = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    statuses = ("pending", "claimed", "delivered", "triaged_no", "failed", "skipped")
+    for status in statuses:
+        assert await emitter.emit(kind="build.failed", event_id="status-test", dedupe_key=status) == 1
+    ids = {f.dedupe_key: f.id for f in store.list_firings()}
+    for status in ("claimed", "delivered", "failed"):
+        assert store.claim_firing(ids[status]) == "claimed"
+    assert store.mark_delivered(ids["delivered"], "$delivered")
+    assert store.mark_triaged_no(ids["triaged_no"], "internal triage reason")
+    assert store.mark_delivery_retry(ids["failed"], "internal failure text", max_attempts=1) == "failed"
+    assert store.mark_skipped(ids["skipped"], "internal skip reason")
+
+    lookup = functools.partial(emitter.delivery_receipts, owner_user_id=_OWNER, event_id="status-test")
+    receipts = (await lookup()).receipts
+    assert tuple(r.firing_status for r in receipts) == statuses
+    assert tuple(r.state for r in receipts) == ("pending", "pending", "delivered", *("not_delivered",) * 3)
+    assert tuple(r.matrix_event_id for r in receipts) == (None, None, "$delivered", None, None, None)
+    for corrupt_status, matrix_event_id, error in (
+        ("delivered", None, "Matrix event ID"),
+        ("delivered", "  ", "Matrix event ID"),
+        ("other", None, "status"),
+    ):
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE trigger_firings SET status = ?, matrix_event_id = ? WHERE id = ?",
+                (corrupt_status, matrix_event_id, ids["delivered"]),
+            )
+        with pytest.raises(EventSourceReceiptReadError, match=error):
+            await lookup()
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipts_for_retired_rules_until_pruned_or_deleted(tmp_path: Path) -> None:
+    """Retirement does not remove retained receipts or pin a rule after its ledger expires."""
+    config, paths = _make_config(tmp_path)
+    store, service = _make_service(paths, lambda: config, trigger_id="disabled")
+    emitter = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    once_rule = _make_rule(trigger_id="once").model_copy(update={"once": True})
+    store.create_trigger(once_rule)
+    store.create_trigger(_make_rule(trigger_id="expired", expires_at=1.0))
+    event = _ext_event("acme_builds", "retained", kind="build.failed")
+    for trigger_id in ("once", "disabled", "expired"):
+        assert store.enqueue_firing(trigger_id, "key", event)
+    (once,) = store.list_firings(trigger_id="once")
+    assert store.claim_firing(once.id, now=1.0) == "claimed"
+    assert store.mark_delivered(once.id, "$retired")
+    assert store.set_enabled("disabled", False) is not None
+    assert store.prune_old_firings() == 0
+
+    lookup = functools.partial(emitter.delivery_receipts, owner_user_id=_OWNER, dedupe_key="key")
+    receipts = (await lookup()).receipts
+    assert [r.trigger_id for r in receipts] == ["once", "disabled", "expired"]
+    assert receipts[0].matrix_event_id == "$retired"
+    assert store.delete_trigger("disabled")
+    assert (await lookup(trigger_id="disabled")).outcome == "unknown"
+    assert store.prune_old_firings(now=receipts[0].updated_at + FIRING_RETENTION_SECONDS + 1) == 1
+    assert (await lookup(trigger_id="once")).outcome == "unknown"
 
 
 @pytest.mark.asyncio
@@ -998,6 +1227,48 @@ async def test_plugin_lifespan_event_source_registration_reload_and_cleanup(tmp_
         ended_lifecycle.register_event_source(FakeEventSource("acme_builds"))
 
 
+def _assert_http_delivery_receipts(
+    app: FastAPI,
+    client: TestClient,
+    store: ReactiveTriggerStore,
+    registry: EventSourceRegistry,
+) -> None:
+    receipts_url = "/api/plugins/acme/receipts/acme_builds"
+    params = {"event_id": "http-acme_builds", "owner_user_id": _OWNER}
+    sessions = client_session_store(app)
+    owner_headers = {"Authorization": f"Bearer {sessions.create(_OWNER).token}"}
+    other_headers = {"Authorization": f"Bearer {sessions.create(_OTHER).token}"}
+    assert client.get(receipts_url, params=params).status_code == 401
+    found = client.get(receipts_url, headers=owner_headers, params=params)
+    assert found.status_code == 200
+    assert found.json()["outcome"] == "found"
+    assert found.json()["receipts"][0]["trigger_id"] == "acme_http_rule"
+    denied = client.get(receipts_url, headers=other_headers, params=params)
+    assert (denied.status_code, denied.json()["outcome"], denied.json()["receipts"]) == (200, "unknown", [])
+    assert (
+        client.get(receipts_url.replace("/acme/", "/other/"), headers=owner_headers, params=params).status_code == 503
+    )
+    with pytest.raises(ValueError, match="event_id"):
+        client.get(receipts_url, headers=owner_headers, params={"event_id": " "})
+    with patch.object(store, "delivery_receipts", side_effect=sqlite3.OperationalError("ledger unavailable")):
+        assert client.get(receipts_url, headers=owner_headers, params=params).status_code == 503
+
+    # Unregister only after the lookup has completed, exercising the in-flight fence as well as HTTP translation.
+    emitter = registry.emitter_for_plugin("acme", "acme_builds")
+    assert emitter is not None
+    read_receipts = store.delivery_receipts
+
+    def read_then_unregister(**kwargs: Any) -> tuple[EventSourceDeliveryReceipt, ...]:  # noqa: ANN401
+        receipts = read_receipts(**kwargs)
+        assert registry.unregister(emitter.source_id, emitter.token)
+        return receipts
+
+    with patch.object(store, "delivery_receipts", side_effect=read_then_unregister):
+        unavailable = client.get(receipts_url, headers=owner_headers, params=params)
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"] == "Event source delivery receipts are unavailable."
+
+
 @pytest.mark.asyncio
 async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
     tmp_path: Path,
@@ -1023,8 +1294,12 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
     await lifespans.apply_published()
 
     try:
+        plain_request = Request({"type": "http", "app": app, "headers": []})
+        owner = plugin_http.ClientUser(_OWNER)
         with pytest.raises(RuntimeError, match="event_source_emitter"):
-            plugin_http.event_source_emitter(Request({"type": "http", "app": app, "headers": []}), "acme_builds")
+            plugin_http.event_source_emitter(plain_request, "acme_builds")
+        with pytest.raises(RuntimeError, match="event_source_emitter"):
+            await event_source_delivery_receipts(plain_request, owner, "acme_builds", event_id="ev")
 
         client = TestClient(app)
         assert client.post("/api/plugins/acme/emit/acme_builds").status_code == 503
@@ -1041,6 +1316,8 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
             "/api/plugins/other/emit/acme_builds",
         ):
             assert client.post(path).status_code == 503
+
+        _assert_http_delivery_receipts(app, client, store, service.event_sources)
 
         # Integration binding forwards explicit reactive_triggers and defaults to None when omitted.
         seen_triggers: list[object] = []
@@ -1065,6 +1342,8 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
         stale_request = Request({"type": "http", "app": app, "headers": [], PLUGIN_NAME_SCOPE_KEY: "acme"})
         with pytest.raises(PluginInactiveError):
             plugin_http.event_source_emitter(stale_request, "acme_builds")
+        with pytest.raises(PluginInactiveError):
+            await event_source_delivery_receipts(stale_request, owner, "acme_builds", event_id="ev")
     finally:
         await lifespans.stop()
 

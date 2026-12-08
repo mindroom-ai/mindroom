@@ -38,6 +38,11 @@ from mindroom.config.agent import RoomReplyMode  # noqa: TC001 - Pydantic resolv
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.entity_directory import entity_directory
+from mindroom.event_sources import (
+    EventSourceDeliveryReceipts,
+    EventSourceInactiveError,
+    EventSourceReceiptReadError,
+)
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
@@ -108,6 +113,7 @@ __all__ = [
     "client_rooms",
     "client_stream",
     "client_user_oauth_access_token",
+    "event_source_delivery_receipts",
     "event_source_emitter",
     "plugin_context",
     "plugin_origin_url",
@@ -722,6 +728,33 @@ def event_source_emitter(request: Request, source_id: str) -> EventSourceEmitter
     if emitter is None:
         raise HTTPException(503, f"Event source {source_id!r} is not available for plugin {plugin_name!r}.")
     return emitter
+
+
+async def event_source_delivery_receipts(
+    request: Request,
+    user: ClientUser,
+    source_id: str,
+    *,
+    event_id: str | None = None,
+    dedupe_key: str | None = None,
+    trigger_id: str | None = None,
+    room_id: str | None = None,
+) -> EventSourceDeliveryReceipts:
+    """Read receipts for the authenticated client user and the serving plugin's own source.
+
+    Pass the ``ClientUser`` resolved by a dependency like ``require_client_user``, never one built from request data.
+    """
+    emitter = event_source_emitter(request, source_id)
+    try:
+        return await emitter.delivery_receipts(
+            owner_user_id=user.user_id,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+            trigger_id=trigger_id,
+            room_id=room_id,
+        )
+    except (EventSourceInactiveError, EventSourceReceiptReadError) as exc:
+        raise HTTPException(503, "Event source delivery receipts are unavailable.") from exc
 
 
 def plugin_context(connection: HTTPConnection) -> PluginContext:
