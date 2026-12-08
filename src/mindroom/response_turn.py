@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_continuation import AttemptContinuation
     from mindroom.usage.storage import IndependentUsageKind
@@ -452,8 +453,8 @@ class ResponseTurnContext:
     supports_native_tool_approval: bool = False
     # A caller-owned agent build reused across sequential turns, as a voice call does.
     reusable_build: AgentBuild | None = None
-    # Internal CLI approval state for the first attempt after process recovery.
-    initial_toolkit_state: dict[str, Any] | None = None
+    # Primary-process state carried across builds in this reply, not conversation history.
+    initial_toolkit_state: InitialToolkitState | None = None
     owner_run: OwnerRun | None = None
     goal_start_invocation: str | None = None
 

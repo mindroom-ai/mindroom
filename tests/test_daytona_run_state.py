@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
 
-from mindroom.tool_system.toolkit_run_state import checkpoint_metadata, checkpoint_states
+from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
 from mindroom.tools.daytona import _DaytonaTools
+from tests.runtime_fixture_helpers import test_runtime_paths
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _tool(client: Mock, **config: object) -> _DaytonaTools:
@@ -167,11 +171,19 @@ def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[s
     ],
     ids=["userinfo", "query", "fragment", "empty-query", "empty-fragment", "scheme", "no-host", "malformed"],
 )
-def test_daytona_rejects_unsupported_checkpoint_endpoints(url: str) -> None:
+def test_daytona_rejects_unsupported_checkpoint_endpoints(url: str, tmp_path: Path) -> None:
     """Persist only a refusal marker, without any URL parts, hashes, or credentials."""
     marker = "credential_bearing_url"
-    stored = json.dumps(checkpoint_metadata(None, {"daytona": _checkpoint(api_url=url)}))
-    states = checkpoint_states(json.loads(stored))
+    paths = test_runtime_paths(tmp_path)
+    paths.storage_root.mkdir(exist_ok=True)
+    save_toolkit_run_state(
+        paths,
+        session_id="s",
+        run_id="r",
+        agent_id="a",
+        states={"daytona": _checkpoint(api_url=url)},
+    )
+    states = load_toolkit_run_state(paths, session_id="s", run_id="r", agent_id="a")
     assert states is not None
     assert states == {"daytona": {"version": 1, marker: True}}
     _assert_latched(states["daytona"], marker, api_url=url)

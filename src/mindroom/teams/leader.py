@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import SubagentCost
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
@@ -46,6 +47,7 @@ class LeaderRun:
 
     built: BuiltTeam
     storage: RunStorage
+    runtime_paths: RuntimePaths
     hooks: LoopHooks
     request_template: ModelRequest
     model_name: str
@@ -75,6 +77,7 @@ class LeaderRun:
                 metadata=metadata,
                 history_scope=self.storage.scope,
                 model_name=self.model_name,
+                runtime_paths=self.runtime_paths,
                 compaction_requests=self.compaction_requests,
                 tool_output_reader=self.tool_output_reader,
             ),
@@ -102,6 +105,7 @@ class LeaderRun:
             plan,
             user_id=user_id,
             model_name=self.model_name,
+            runtime_paths=self.runtime_paths,
             history_scope=self.storage.scope,
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,

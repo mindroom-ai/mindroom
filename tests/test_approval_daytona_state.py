@@ -5,32 +5,35 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import nullcontext
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.approval.resume import resume_inputs
 from mindroom.config.main import Config
-from mindroom.constants import TOOLKIT_RUN_STATE_KEY
+from mindroom.constants import tracking_dir
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
-from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.daytona_helpers import FakeDaytona
 from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
-from tests.history_helpers import _ALL_HISTORY_SETTINGS
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.types import ConversationSession
+
 _CWD = "/home/daytona/project"
 _ROOT_FILE = "/home/daytona/state.txt"
 _PROJECT_FILE = f"{_CWD}/state.txt"
+_IGNORED_METADATA_KEY = "mindroom_toolkit_state"
+_INVALID_CHECKPOINTS = frozenset({"deleted", "corrupt", "version", "session_id", "run_id", "agent_id", "symlink"})
 _IDENTITY = ToolExecutionIdentity(
     channel="matrix",
     agent_name="general",
@@ -79,9 +82,10 @@ def _model(scenario: str, interruption: BaseException | None) -> ScriptedModel:
         "gated-cd-batch": [calls(gated_cd, mutate)],
         "unrelated": [calls(cd), calls(calc), calls(mutate)],
         "chained": [calls(cd), calls(calc), calls(calc_again), calls(mutate)],
-        "legacy": [calls(cd), calls(mutate, calc)],
-        "corrupt": [calls(cd), calls(mutate, calc)],
-    }.get(scenario, [calls(cd), calls(mutate)])
+    }.get(
+        scenario,
+        [calls(cd), calls(mutate, calc)] if scenario in _INVALID_CHECKPOINTS else [calls(cd), calls(mutate)],
+    )
 
     async def interrupt() -> None:
         assert interruption is not None
@@ -93,9 +97,9 @@ def _model(scenario: str, interruption: BaseException | None) -> ScriptedModel:
 def _assert_file_results(record: RunRecord, files: dict[str, str], *, scenario: str) -> None:
     expected = {_ROOT_FILE: "root"}
     if scenario != "explicit-delete":
-        expected[_PROJECT_FILE] = "before" if scenario in {"missing", "legacy", "corrupt"} else "updated"
+        expected[_PROJECT_FILE] = "before" if scenario in _INVALID_CHECKPOINTS or scenario == "missing" else "updated"
     assert files == expected
-    if scenario in {"missing", "legacy", "corrupt"}:
+    if scenario in _INVALID_CHECKPOINTS or scenario == "missing":
         results = {tool.tool_call_id: tool.result for tool in record.tools or ()}
         failure = json.loads(str(results["mutate"]))
         assert failure["status"] == "error"
@@ -104,6 +108,44 @@ def _assert_file_results(record: RunRecord, files: dict[str, str], *, scenario: 
             assert json.loads(str(results["calc"]))["result"] == 5
         else:
             assert "Cannot reconnect" in failure["message"]
+
+
+def _tamper(
+    scenario: str,
+    sdk: FakeDaytona,
+    store: ConversationStore,
+    session: ConversationSession,
+    paused: RunRecord,
+    checkpoint: Path,
+    envelope: dict,
+    replacement: Path,
+) -> dict[str, str] | None:
+    other = None
+    if scenario.startswith("forged-metadata"):
+        other = sdk.add_sandbox("other")
+        forged_states = (
+            {}
+            if scenario.endswith("empty")
+            else {
+                "daytona": envelope["toolkits"]["daytona"]
+                | {"working_directory": "/home/daytona", "established_sandbox_id": other.id},
+            }
+        )
+        paused.metadata = {**(paused.metadata or {}), _IGNORED_METADATA_KEY: {"version": 1, "toolkits": forged_states}}
+        store.save_run(session, paused, record_usage=False)
+    if scenario == "deleted":
+        checkpoint.unlink()
+        # Even a formerly legitimate envelope copied to worker-writable metadata cannot replace the file.
+        paused.metadata = {**(paused.metadata or {}), _IGNORED_METADATA_KEY: envelope}
+        store.save_run(session, paused, record_usage=False)
+    elif scenario == "corrupt":
+        checkpoint.write_text("{", encoding="utf-8")
+    elif scenario == "symlink":
+        checkpoint.rename(replacement)
+        checkpoint.symlink_to(replacement)
+    elif scenario in _INVALID_CHECKPOINTS:
+        checkpoint.write_text(json.dumps({**envelope, scenario: "mismatched"}), encoding="utf-8")
+    return None if other is None else other.files
 
 
 @pytest.mark.asyncio
@@ -117,8 +159,9 @@ def _assert_file_results(record: RunRecord, files: dict[str, str], *, scenario: 
         "ungated-cd-batch",
         "gated-cd-batch",
         "missing",
-        "legacy",
-        "corrupt",
+        *sorted(_INVALID_CHECKPOINTS),
+        "forged-metadata-empty",
+        "forged-metadata-sandbox",
         "error",
         "cancelled",
     ],
@@ -153,38 +196,32 @@ async def test_native_approval_preserves_daytona_state(  # noqa: PLR0915
     assert session is not None
     assert isinstance(paused, RunRecord)
     assert paused.status is RunStatus.paused
-    assert paused.metadata is not None
-    envelope = paused.metadata[TOOLKIT_RUN_STATE_KEY]
-    assert envelope["version"] == 1
+    digest = sha256(f"{attempt.session_id}\0{run_id}".encode()).hexdigest()
+    checkpoint = tracking_dir(paths) / "toolkit_run_state" / f"{digest}.json"
+    assert _IGNORED_METADATA_KEY not in (paused.metadata or {})
+    payload = checkpoint.read_text(encoding="utf-8")
+    envelope = json.loads(payload)
+    assert (envelope["version"], envelope["session_id"], envelope["run_id"], envelope["agent_id"]) == (
+        1,
+        attempt.session_id,
+        run_id,
+        "general",
+    )
+    states = envelope["toolkits"]
     if scenario == "gated-cd-batch":
-        assert envelope["toolkits"] == {}
+        assert states == {}
     else:
-        assert envelope["toolkits"]["daytona"]["working_directory"] == _CWD
-    payload = json.dumps(envelope)
+        assert states["daytona"]["working_directory"] == _CWD
     assert "fixture-key" not in payload
     assert "fixture-env" not in payload
-    _, context = resume_inputs(
-        paused,
-        RunStorage(store, session, None),
-        _ALL_HISTORY_SETTINGS,
-        None,
-        user_id=_IDENTITY.requester_id,
-        model_name="default",
-        history_scope=None,
-    )
-    assert TOOLKIT_RUN_STATE_KEY not in (context(run_id).metadata or {})
 
     sandbox_id = explicit_id or "auto1"
     files = sdk.sandboxes[sandbox_id].files
     files.update({_ROOT_FILE: "root", _PROJECT_FILE: "before"})
     if scenario == "missing":
         sdk.sandboxes.pop(sandbox_id)
-    if scenario in {"legacy", "corrupt"}:
-        if scenario == "legacy":
-            paused.metadata.pop(TOOLKIT_RUN_STATE_KEY)
-        else:
-            paused.metadata[TOOLKIT_RUN_STATE_KEY] = {**envelope, "version": 0}
-        store.save_run(session, paused, record_usage=False)
+    replacement = tmp_path / "other-checkpoint.json"
+    other = _tamper(scenario, sdk, store, session, paused, checkpoint, envelope, replacement)
 
     with pytest.raises(type(interruption)) if interruption is not None else nullcontext():
         for leg in range(2 if scenario == "chained" else 1):
@@ -193,7 +230,7 @@ async def test_native_approval_preserves_daytona_state(  # noqa: PLR0915
                 halfway = store.get_run(run_id)
                 assert isinstance(halfway, RunRecord)
                 assert halfway.status is RunStatus.paused
-                assert (halfway.metadata or {})[TOOLKIT_RUN_STATE_KEY] == envelope
+                assert json.loads(checkpoint.read_text(encoding="utf-8")) == envelope
             approvals = approval_calls_for(
                 attempt,
                 default_agent="general",
@@ -217,6 +254,12 @@ async def test_native_approval_preserves_daytona_state(  # noqa: PLR0915
     assert isinstance(terminal, RunRecord)
     expected_status = {"error": RunStatus.error, "cancelled": RunStatus.cancelled}.get(scenario, RunStatus.completed)
     assert terminal.status is expected_status
-    assert TOOLKIT_RUN_STATE_KEY not in (terminal.metadata or {})
+    if scenario == "symlink":
+        assert checkpoint.is_symlink()
+        assert replacement.read_text(encoding="utf-8") == payload
+    else:
+        assert not checkpoint.exists()
+    if other is not None:
+        assert other == {}
     assert sdk.created == ([] if explicit_id else [sandbox_id])
     _assert_file_results(terminal, files, scenario=scenario)

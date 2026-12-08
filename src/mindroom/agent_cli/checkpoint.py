@@ -11,12 +11,14 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.tools import tool_result_message
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.tool_system.toolkit_run_state import checkpoint_metadata, checkpoint_states
+from mindroom.tool_system.toolkit_run_state import delete_toolkit_run_state, save_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -50,7 +52,6 @@ class BatchCheckpoint:
         self._batch: _Batch | None = None
         self._lock = asyncio.Lock()
         self._saved_parent: str | None = None
-        self._saved_toolkit_state: dict[str, Any] | None = None
         self._approval_handed_off = False
 
     async def capture(self, state: LoopState, planned: Sequence[PlannedCall]) -> None:
@@ -117,9 +118,9 @@ class BatchCheckpoint:
         """The approval wait ended without a decision and recovery now owns it."""
         self._approval_handed_off = True
 
-    def handed_off_toolkit_state(self) -> dict[str, Any] | None:
-        """Keep the saved snapshot, not a new one taken after Bash began unwinding."""
-        return self._saved_toolkit_state if self._approval_handed_off else None
+    def preserve_cancelled_toolkit_state(self) -> bool:
+        """Keep the checkpoint saved before the wait, not a new snapshot after Bash began unwinding."""
+        return self._approval_handed_off
 
     async def persist(self, call_id: str, *, refresh: bool = False) -> None:
         """Save the batch of ``call_id`` once, or again with ``refresh``; storage failures propagate unchanged."""
@@ -155,6 +156,17 @@ class BatchCheckpoint:
         if store is None:
             msg = "CLI history requires persisted session storage"
             raise RuntimeError(msg)
-        run.metadata = checkpoint_metadata(run.metadata, self.catalog.snapshot_run_state())
-        if await save_run_checkpoint(store, self.catalog.session, run) == "written":
-            self._saved_toolkit_state = checkpoint_states(run.metadata)
+        runtime_paths = self.catalog.runtime_paths
+        identity = {"session_id": run.session_id, "run_id": run.run_id}
+        if self.catalog.has_stateful_toolkits:
+            await run_blocking_until_complete(
+                partial(
+                    save_toolkit_run_state,
+                    runtime_paths,
+                    agent_id=self.catalog.agent_name,
+                    states=self.catalog.snapshot_run_state(),
+                    **identity,
+                ),
+            )
+        if await save_run_checkpoint(store, self.catalog.session, run) == "final":
+            await run_blocking_until_complete(partial(delete_toolkit_run_state, runtime_paths, **identity))

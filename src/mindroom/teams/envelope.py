@@ -285,6 +285,7 @@ def _leader_run(
     return LeaderRun(
         built=built,
         storage=storage,
+        runtime_paths=runtime_paths,
         hooks=leader_loop_hooks(
             built,
             HookTurn(

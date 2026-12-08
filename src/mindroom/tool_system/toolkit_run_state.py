@@ -3,27 +3,42 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
+from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
 
-from mindroom.constants import TOOLKIT_RUN_STATE_KEY
+from mindroom.constants import tracking_dir
+from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.toolkits import toolkit_has_local_calls
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "InitialToolkitState",
     "ToolkitRunState",
-    "checkpoint_metadata",
-    "checkpoint_states",
+    "delete_toolkit_run_state",
+    "load_toolkit_run_state",
     "restore_toolkit_states",
     "run_state_checkpoint",
+    "save_toolkit_run_state",
     "snapshot_toolkit_states",
-    "without_toolkit_state",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class InitialToolkitState:
+    """State handed to a fresh build within this reply; None inside the wrapper means restore must fail closed."""
+
+    states: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,8 +53,7 @@ class ToolkitRunState:
 def run_state_checkpoint(
     toolkit: Toolkit,
     *,
-    authored_name: str,
-    registered_name: str | None,
+    registered_name: str,
 ) -> ToolkitRunState | None:
     """Attach checkpointing only to local toolkits that implement it."""
     cls = type(toolkit)
@@ -47,10 +61,7 @@ def run_state_checkpoint(
         return None
     if not toolkit_has_local_calls(toolkit):
         return None
-    key = quote(authored_name, safe="")
-    if registered_name is not None and registered_name != authored_name:
-        key += ":" + quote(registered_name, safe="")
-    return ToolkitRunState(key, toolkit.snapshot_run_state, toolkit.restore_run_state)
+    return ToolkitRunState(registered_name, toolkit.snapshot_run_state, toolkit.restore_run_state)
 
 
 def _json_states(states: Mapping[str, Any]) -> dict[str, Any]:
@@ -58,20 +69,6 @@ def _json_states(states: Mapping[str, Any]) -> dict[str, Any]:
         msg = "Toolkit checkpoint snapshots must be JSON mappings"
         raise TypeError(msg)
     return json.loads(json.dumps({key: dict(state) for key, state in states.items()}, allow_nan=False))
-
-
-def checkpoint_states(metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Read v1 snapshots, distinguishing untouched toolkits from a missing or invalid envelope."""
-    envelope = (metadata or {}).get(TOOLKIT_RUN_STATE_KEY)
-    if not isinstance(envelope, dict) or type(envelope.get("version")) is not int or envelope["version"] != 1:
-        return None
-    states = envelope.get("toolkits")
-    if not isinstance(states, dict):
-        return None
-    try:
-        return _json_states(states)
-    except (ValueError, TypeError, RecursionError):
-        return None
 
 
 def snapshot_toolkit_states(checkpoints: Iterable[ToolkitRunState]) -> dict[str, Any] | None:
@@ -98,15 +95,107 @@ def restore_toolkit_states(checkpoints: Iterable[ToolkitRunState], states: Mappi
             checkpoint.restore(states[checkpoint.key])
 
 
-def without_toolkit_state(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Remove internal state without mutating metadata shared with a run context or changing an untouched row."""
-    if metadata is not None and TOOLKIT_RUN_STATE_KEY in metadata:
-        return {key: value for key, value in metadata.items() if key != TOOLKIT_RUN_STATE_KEY} or None
-    return metadata
+def _checkpoint_path(runtime_paths: RuntimePaths, session_id: str, run_id: str, *, create: bool = False) -> Path:
+    # Both directories are primary-only. Refuse pre-existing links rather than letting mkdir or open traverse them.
+    tracking = tracking_dir(runtime_paths)
+    directory = tracking / "toolkit_run_state"
+    for parent in (tracking, directory):
+        if create:
+            try:
+                parent.mkdir(mode=0o700, parents=parent == tracking)
+            except FileExistsError:
+                pass
+            else:
+                fsync_directory_durable(parent.parent)
+        if not S_ISDIR(parent.lstat().st_mode):
+            msg = f"Toolkit checkpoint parent is not a real directory: {parent}"
+            raise NotADirectoryError(msg)
+    digest = sha256(f"{session_id}\0{run_id}".encode()).hexdigest()
+    return directory / f"{digest}.json"
 
 
-def checkpoint_metadata(metadata: dict[str, Any] | None, states: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Write a private, JSON-only snapshot, or leave runs with no stateful toolkits alone."""
+def _check_regular_file(path: Path) -> None:
+    if not S_ISREG(path.lstat().st_mode):
+        msg = f"Toolkit checkpoint is not a regular file: {path}"
+        raise OSError(msg)
+
+
+def save_toolkit_run_state(
+    runtime_paths: RuntimePaths | None,
+    *,
+    session_id: str,
+    run_id: str,
+    agent_id: str | None,
+    states: Mapping[str, Any] | None,
+) -> None:
+    """Publish a paused run's local toolkit state before publishing the paused run itself."""
     if states is None:
-        return without_toolkit_state(metadata)
-    return {**(metadata or {}), TOOLKIT_RUN_STATE_KEY: {"version": 1, "toolkits": _json_states(states)}}
+        delete_toolkit_run_state(runtime_paths, session_id=session_id, run_id=run_id)
+        return
+    if runtime_paths is None:
+        # An unstored run cannot publish a durable checkpoint. Any attempted resume will fail closed.
+        return
+    path = _checkpoint_path(runtime_paths, session_id, run_id, create=True)
+    with suppress(FileNotFoundError):
+        _check_regular_file(path)
+    write_json_file_durable(
+        path,
+        {
+            "version": 1,
+            "session_id": session_id,
+            "run_id": run_id,
+            "agent_id": agent_id,
+            "toolkits": _json_states(states),
+        },
+        strict_atomic_replace=True,
+    )
+
+
+def _open_state_file(path: str, flags: int) -> int:
+    # The lstat also rejects non-regular files; O_NOFOLLOW protects the actual open on supported platforms.
+    if os.name != "nt":
+        flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+    return os.open(path, flags)
+
+
+def load_toolkit_run_state(
+    runtime_paths: RuntimePaths | None,
+    *,
+    session_id: str,
+    run_id: str,
+    agent_id: str | None,
+) -> dict[str, Any] | None:
+    """Load only a valid snapshot for this run; absence is not proof of untouched toolkits."""
+    if runtime_paths is None:
+        return None
+    try:
+        path = _checkpoint_path(runtime_paths, session_id, run_id)
+        _check_regular_file(path)
+        with open(path, encoding="utf-8", opener=_open_state_file) as stream:
+            envelope = json.load(stream)
+        if (
+            not isinstance(envelope, dict)
+            or envelope.keys() != {"version", "session_id", "run_id", "agent_id", "toolkits"}
+            or type(envelope["version"]) is not int
+            or envelope["version"] != 1
+            or envelope["session_id"] != session_id
+            or envelope["run_id"] != run_id
+            or envelope["agent_id"] != agent_id
+            or not isinstance(envelope["toolkits"], dict)
+        ):
+            return None
+        return _json_states(envelope["toolkits"])
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def delete_toolkit_run_state(runtime_paths: RuntimePaths | None, *, session_id: str, run_id: str) -> None:
+    """Best-effort removal of one run's state, without traversing any checkpoint symlinks."""
+    if runtime_paths is None:
+        return
+    try:
+        path = _checkpoint_path(runtime_paths, session_id, run_id)
+        _check_regular_file(path)
+        path.unlink()
+    except OSError:
+        pass

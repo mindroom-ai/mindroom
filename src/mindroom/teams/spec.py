@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -66,8 +66,8 @@ class TeamMember:
     ``id`` is the member id the leader delegates to and the stored ``agent_id``, ``name`` the roster name and stored
     ``agent_name``, and ``role`` the member's authored role, which the leader's roster shows; all three come from
     config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking; the
-    member's first run builds it (``ensure_built``); subsequent runs reuse it unless the build holds run state. A
-    member the leader never calls is never built.
+    member's first run builds it (``ensure_built``); every fresh run reuses that build. A resume uses a separate
+    build when it could restore toolkit state (``build_for_resume``). A member the leader never calls is never built.
     """
 
     id: str
@@ -76,23 +76,25 @@ class TeamMember:
     build: Callable[[], MemberBuild] = field(repr=False)
     built: MemberBuild | None = field(default=None, init=False, repr=False)
     _building: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
-    _used_for_run: bool = field(default=False, init=False, repr=False)
 
-    async def ensure_built(self, *, for_run: bool = False) -> MemberBuild:
-        """Return ``built``, building the member off the event loop first if no run has yet.
+    async def ensure_built(self) -> MemberBuild:
+        """Return the cached build for fresh runs and approval checks, building off the event loop if needed.
 
         Runs that start together wait for one build. A build that raises leaves the member unbuilt, so the next run
         tries again.
         """
         async with self._building:
-            if self.built is None or (
-                for_run
-                and self._used_for_run
-                and any(toolkit.run_state is not None for toolkit in self.built.spec.toolkits)
-            ):
+            if self.built is None:
                 self.built = await run_blocking_until_complete(self.build)
-            self._used_for_run |= for_run
             return self.built
+
+    async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
+        """Isolate each checkpoint restore from other runs without resetting the resumed run's hooks."""
+        if not any(toolkit.run_state is not None for toolkit in built.spec.toolkits):
+            return built
+        async with self._building:
+            resumed = await run_blocking_until_complete(self.build)
+        return replace(resumed, _hooks_by_run=built._hooks_by_run)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -112,8 +114,7 @@ class TeamSpec:
     def tool_owners(self) -> dict[tuple[str, str], str]:
         """Return the authored toolkit of each function the built members offer, keyed ``(member id, function)``.
 
-        Only a member that ran is built, and only a run can wait on a call, so no approval names a call of a member
-        not built yet.
+        A member's first delegation builds it, or a saved approval builds it before resuming its paused run.
         """
         return {
             key: toolkit

@@ -15,7 +15,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import unquote
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
@@ -96,7 +95,7 @@ class DeferredAgentToolkit:
     name: str
     description: str
     materialize: Callable[[], Awaitable[AdaptedToolkit]]
-    checkpoints_run_state: bool = False
+    checkpoint_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,24 +204,29 @@ class PreparedAgentToolCatalog:
     _pending_states: dict[str, Any] = field(default_factory=dict, init=False)
     _restore_missing: bool = field(default=False, init=False)
 
+    @property
+    def has_stateful_toolkits(self) -> bool:
+        """Whether this catalog holds local run state, including toolkits not yet bound."""
+        return bool(self._checkpoints) or any(toolkit.checkpoint_key is not None for toolkit in self._deferred.values())
+
     def restore_run_state(self, states: Mapping[str, Any] | None) -> None:
         """Restore eager toolkits and hold deferred state until an approved call or a Bash CLI call binds it."""
         restore_toolkit_states(self._checkpoints.values(), states)
         self._pending_states = {
-            key: state for key, state in (states or {}).items() if unquote(key.rpartition(":")[2]) in self._deferred
+            key: states[key]
+            for toolkit in self._deferred.values()
+            if (key := toolkit.checkpoint_key) is not None and states is not None and key in states
         }
         self._restore_missing = states is None
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Carry state of both bound and still-deferred toolkits through a checkpoint."""
-        current = snapshot_toolkit_states(self._checkpoints.values())
-        if (
-            current is not None
-            or self._pending_states
-            or (not self._restore_missing and any(toolkit.checkpoints_run_state for toolkit in self._deferred.values()))
-        ):
-            return {**self._pending_states, **(current or {})}
-        return None
+        if not self.has_stateful_toolkits:
+            return None
+        if self._restore_missing and any(toolkit.checkpoint_key is not None for toolkit in self._deferred.values()):
+            # An empty snapshot would turn a deferred refusal into an untouched toolkit on the next restore.
+            return None
+        return {**self._pending_states, **(snapshot_toolkit_states(self._checkpoints.values()) or {})}
 
     def __post_init__(self) -> None:
         """Refuse a run outside a stored session, since the catalog's checkpoints and delegations write its session."""

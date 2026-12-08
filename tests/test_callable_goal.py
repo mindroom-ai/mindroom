@@ -32,6 +32,7 @@ from mindroom.approval.response import plan_approval_calls, timed_grant_operatio
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
@@ -71,6 +72,7 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import make_test_agent_bot
+from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
@@ -283,6 +285,70 @@ async def _publish_goal_proposal(
     if before_decision is not None:
         before_decision()
     return bot, await _accept_published_call(bot, waiting, approved=approved), ctx, published
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("mode", ["standard", "minimal"])
+async def test_approved_start_goal_keeps_daytona_state_in_the_same_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    mode: Literal["standard", "minimal"],
+) -> None:
+    """A new goal build writes relative to the directory opened before consent, in the same sandbox."""
+    remote = FakeDaytona(monkeypatch)
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell", {"daytona": {"defer": mode == "minimal"}}],
+    )
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "fixture-key"})
+    cd = {"action": "shell", "command": "cd /home/daytona/project"}
+    write = {"action": "create_file", "path": "goal.txt", "content": "approved goal"}
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        owner = shell_cli_owner(registry)
+        function, arguments = ("daytona_run", cd) if args == "cd" else ("daytona_files", write)
+        queued = await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=uuid4(),
+                toolkit="daytona",
+                function=function,
+                arguments=arguments,
+            ),
+        )
+        receipt = await settled_receipt(owner, queued["call_id"])
+        assert receipt["status"] == "completed"
+        return str(receipt["outcome"])
+
+    install_scripted_shell(monkeypatch, shell)
+    open_project = tool_call("daytona_run", "cd", **cd) if mode == "standard" else tool_call("bash", "cd", command="cd")
+    create_file = (
+        tool_call("daytona_files", "write", **write)
+        if mode == "standard"
+        else tool_call("bash", "write", command="write")
+    )
+    model = ScriptedModel(
+        [
+            calls(open_project),
+            calls(tool_call("start_goal", "goal", goal="Write the project file.")),
+            calls(create_file),
+            calls(tool_call("complete_goal", "receipt")),
+            answer("Goal finished."),
+        ],
+    )
+    bot, ready, _ctx, cards = await _publish_goal_proposal(runtime, model, mode, monkeypatch, card_publication)
+    [sandbox_id] = remote.created
+    result = await _resume_claimed(bot, ready, runtime)
+
+    assert result.final_visible_body == "Goal finished."
+    assert remote.created == remote.lookups == [sandbox_id]
+    assert remote.sandboxes[sandbox_id].files == {"/home/daytona/project/goal.txt": "approved goal"}
+    assert cards.empty()
 
 
 @pytest.mark.asyncio

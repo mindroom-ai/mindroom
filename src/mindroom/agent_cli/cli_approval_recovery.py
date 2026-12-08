@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.delegation import advance_cli_delegation
@@ -16,8 +17,7 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, reload_stop_text
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.tool_owners import validate_approval_tool_owners
-from mindroom.constants import TOOLKIT_RUN_STATE_KEY
-from mindroom.delegation.state import DelegationState
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.interrupted_replay import (
     build_interrupted_replay_snapshot,
     persist_interrupted_replay_snapshot,
@@ -45,7 +45,7 @@ from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolC
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.toolkit_run_state import checkpoint_metadata, without_toolkit_state
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState, delete_toolkit_run_state, load_toolkit_run_state
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
@@ -112,8 +112,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         persisted.metadata = metadata
     approved = tuple(call for call in continuation.calls if call.approved)
     external = payload.external_requirement
-    state = DelegationState.from_metadata(persisted.metadata)
-    check_owners = state.pending_child_id is None and payload.toolkit != "agent"
+    check_owners = external is None and payload.toolkit != "agent"
     deferred = any(toolkit.name == payload.toolkit for toolkit in build.surface.deferred)
     if check_owners and not deferred:
         validate_approval_tool_owners(tool_owners_by_agent(build), approved, payload.requirements)
@@ -139,8 +138,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         run_id=continuation.run_id,
         user_id=continuation.requester_id,
         session=session,
-        metadata=deepcopy(without_toolkit_state(persisted.metadata)),
+        metadata=deepcopy(persisted.metadata),
         model_name=active_model_name,
+        runtime_paths=runtime_context.runtime_paths,
         compaction_requests=None,
         tool_output_reader=bind_tool_output_reader(None if continuation.history_replay_disabled else storage),
     )
@@ -153,7 +153,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         room_id=continuation.room_id,
         thread_id=continuation.thread_id,
         requester_id=continuation.requester_id,
-        matrix_run_metadata=deepcopy(without_toolkit_state(persisted.metadata)),
+        matrix_run_metadata=deepcopy(persisted.metadata),
         owner_run=restore_owner_run(persisted) if payload.delegation_depth == 0 else None,
         agent_mode="minimal",
         scheduled_history_budget=continuation.scheduled_history_budget,
@@ -226,7 +226,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
 
     result = "Bash was interrupted and its saved command was not resumed."
     controls: list[ReportedCall] = []
-    carry = persisted.metadata
     await presentation.publish(progress)
     try:
         if runtime_context.turn_restrictions.no_tools:
@@ -326,7 +325,20 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             if recovery_owner is not None:
                 controls = recovery_owner.control_calls
         if catalog is not None:
-            carry = checkpoint_metadata(None, catalog.snapshot_run_state())
+            carry = catalog.snapshot_run_state()
+        elif build.spec.toolkit_checkpoints or any(toolkit.checkpoint_key for toolkit in build.surface.deferred):
+            # Denying a call or refusing to replay the outer Bash did not build a live catalog.
+            carry = await run_blocking_until_complete(
+                partial(
+                    load_toolkit_run_state,
+                    runtime_context.runtime_paths,
+                    session_id=run.session_id,
+                    run_id=run.run_id,
+                    agent_id=build.spec.id,
+                ),
+            )
+        else:
+            carry = None
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:
@@ -354,7 +366,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
-        run_metadata=owner_run_metadata(without_toolkit_state(persisted.metadata), turn.owner_run),
+        run_metadata=owner_run_metadata(persisted.metadata, turn.owner_run),
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
         turn_input=turn_input,
@@ -371,6 +383,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             snapshot=snapshot,
             state=state,
         ),
+    )
+    await run_blocking_until_complete(
+        partial(delete_toolkit_run_state, runtime_context.runtime_paths, session_id=run.session_id, run_id=run.run_id),
     )
     count = continuation.continuation_count
     decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
@@ -394,7 +409,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         ctx=replace(
             turn,
             prompt_meta=EMPTY_META if wake_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
-            matrix_run_metadata=deepcopy(without_toolkit_state(persisted.metadata)),
+            matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=active_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(
                 EnrichmentItem(
@@ -406,8 +421,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             prompt=prompt if switch is None else switch.prompt,
             reusable_build=build if switch is None else None,
             # The driver may discard even a reusable build (e.g. an active goal adds owner tools).
-            # An empty dict signals a missing checkpoint, not a fresh run (None).
-            initial_toolkit_state=(carry or {}).get(TOOLKIT_RUN_STATE_KEY) or {},
+            initial_toolkit_state=InitialToolkitState(carry),
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(

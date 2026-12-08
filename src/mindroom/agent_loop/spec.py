@@ -10,12 +10,14 @@ from mindroom.tool_system.invocation import ToolCallContext
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.constants import RuntimePaths
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.types import HistoryScope
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
+    from mindroom.tool_system.toolkit_run_state import ToolkitRunState
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -39,6 +41,11 @@ class AgentSpec:
     max_model_calls_per_turn: int | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
     model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
+
+    @property
+    def toolkit_checkpoints(self) -> tuple[ToolkitRunState, ...]:
+        """The stateful toolkits that execute in this run's process."""
+        return tuple(toolkit.run_state for toolkit in self.toolkits if toolkit.run_state is not None)
 
     def __post_init__(self) -> None:
         """Index the functions the toolkits offer by name, refusing a name two of them offer."""
@@ -94,6 +101,7 @@ class RunContext:
     model_name: str | None = None
     compaction_requests: dict[HistoryScope, str | None] | None = field(default_factory=dict)
     tool_output_reader: ToolOutputReader | None = None
+    runtime_paths: RuntimePaths | None = None
 
     @property
     def session_id(self) -> str:

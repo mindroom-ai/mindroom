@@ -1494,7 +1494,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         adapted = replace(
             adapted,
             connect=run_connection(toolkit),
-            run_state=run_state_checkpoint(toolkit, authored_name=authored_name, registered_name=tool_name),
+            run_state=run_state_checkpoint(toolkit, registered_name=tool_name),
         )
         return _ToolkitEntry(adapted=adapted, toolkit=toolkit, deferral=deferral)
 
@@ -1768,10 +1768,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 deferred_entry.name,
                 metadata.description if metadata else "",
                 materialize,
-                checkpoints_run_state=bool(
-                    metadata
+                checkpoint_key=(
+                    deferred_entry.name
+                    if metadata
                     and metadata.checkpoints_run_state
-                    and not agent_tools.runs_in_worker(deferred_entry.name, placement),
+                    and not agent_tools.runs_in_worker(deferred_entry.name, placement)
+                    else None
                 ),
             ),
         )

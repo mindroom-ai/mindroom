@@ -10,7 +10,7 @@ import json
 import shlex
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.context import minimal_system_message
@@ -20,7 +20,7 @@ from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
-from mindroom.constants import TOOLKIT_RUN_STATE_KEY
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import (
@@ -32,7 +32,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.toolkit_run_state import ToolkitRunState, checkpoint_states
+from mindroom.tool_system.toolkit_run_state import ToolkitRunState, load_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -49,8 +49,10 @@ if TYPE_CHECKING:
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 
 __all__ = [
     "MinimalTurn",
@@ -255,6 +257,23 @@ def _raise_failure(build: AgentBuild, delegation_depth: int, exc: BaseException)
     raise MinimalModeUnavailableError(_failure(build, delegation_depth, failure_text(exc))) from exc
 
 
+def _minimal_tool_authority(build: AgentBuild, run: RunContext, delegation_depth: int) -> ToolExecutionContext:
+    runtime = get_tool_runtime_context()
+    if runtime is not None and run.user_id == runtime.requester_id:
+        return runtime
+    if (
+        runtime is None
+        and (detached := get_detached_requester_context()) is not None
+        and (identity := current_execution_identity()) is not None
+        and run.user_id == detached.requester_id == identity.requester_id
+        and headless_agent_cli_endpoint(identity) is not None
+    ):
+        return DetachedToolRuntime(detached, identity)
+    raise MinimalModeUnavailableError(
+        _failure(build, delegation_depth, "Minimal catalog requires its authenticated requester"),
+    )
+
+
 async def prepare_minimal_catalog(
     build: AgentBuild,
     *,
@@ -262,7 +281,7 @@ async def prepare_minimal_catalog(
     storage: RunStorage,
     delegation_depth: int,
     record: RunRecord | None = None,
-    initial_toolkit_state: dict[str, Any] | None = None,
+    initial_toolkit_state: InitialToolkitState | None = None,
     defer_connect: bool = False,
 ) -> PreparedAgentToolCatalog:
     """Prepare the build's tools behind Bash, without starting a shell worker.
@@ -270,21 +289,7 @@ async def prepare_minimal_catalog(
     The effective surface is checked before a catalog is published or gains authority: the agent's own shell must be
     offered.
     """
-    runtime = get_tool_runtime_context()
-    if runtime is not None and run.user_id == runtime.requester_id:
-        authority = runtime
-    elif (
-        runtime is None
-        and (detached := get_detached_requester_context()) is not None
-        and (identity := current_execution_identity()) is not None
-        and run.user_id == detached.requester_id == identity.requester_id
-        and headless_agent_cli_endpoint(identity) is not None
-    ):
-        authority = DetachedToolRuntime(detached, identity)
-    else:
-        raise MinimalModeUnavailableError(
-            _failure(build, delegation_depth, "Minimal catalog requires its authenticated requester"),
-        )
+    authority = _minimal_tool_authority(build, run, delegation_depth)
     catalog = tool_catalog(build, run=run, authority=authority, storage=storage, record=record)
     try:
         await catalog.prepare(build.spec.toolkits)
@@ -292,10 +297,20 @@ async def prepare_minimal_catalog(
         for deferred in build.surface.deferred:
             if deferred.name not in loaded:
                 catalog.add_deferred(deferred)
-        if record is not None:
-            catalog.restore_run_state(checkpoint_states(record.metadata))
-        elif initial_toolkit_state is not None:
-            catalog.restore_run_state(checkpoint_states({TOOLKIT_RUN_STATE_KEY: initial_toolkit_state}))
+        if catalog.has_stateful_toolkits:
+            if record is not None:
+                states = await run_blocking_until_complete(
+                    partial(
+                        load_toolkit_run_state,
+                        catalog.runtime_paths,
+                        session_id=run.session_id,
+                        run_id=run.run_id,
+                        agent_id=build.spec.id,
+                    ),
+                )
+                catalog.restore_run_state(states)
+            elif initial_toolkit_state is not None:
+                catalog.restore_run_state(initial_toolkit_state.states)
         if not defer_connect:
             await catalog.connect(build.spec.toolkits)
         try:
@@ -369,7 +384,7 @@ async def minimal_attempt(
         run=run,
         storage=storage,
         delegation_depth=delegation_depth,
-        initial_toolkit_state=response_context.initial_toolkit_state if lifetime.owner is None else None,
+        initial_toolkit_state=response_context.initial_toolkit_state,
         defer_connect=True,
     )
     try:
@@ -396,7 +411,9 @@ async def minimal_attempt(
     bash = replace(
         minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only),
         connect=connect,
-        run_state=ToolkitRunState(None, catalog.snapshot_run_state, catalog.restore_run_state),
+        run_state=ToolkitRunState(None, catalog.snapshot_run_state, catalog.restore_run_state)
+        if catalog.has_stateful_toolkits
+        else None,
     )
     return (
         replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
@@ -404,6 +421,6 @@ async def minimal_attempt(
             hooks,
             tool_middleware=(),
             before_dispatch=owner.checkpoint.capture,
-            cancelled_toolkit_state=owner.checkpoint.handed_off_toolkit_state,
+            preserve_cancelled_toolkit_state=owner.checkpoint.preserve_cancelled_toolkit_state,
         ),
     )

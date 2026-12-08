@@ -137,6 +137,11 @@ from mindroom.tool_system.events import (
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.toolkit_run_state import (
+    InitialToolkitState,
+    restore_toolkit_states,
+    snapshot_toolkit_states,
+)
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
@@ -307,6 +312,7 @@ class _StreamingAttemptState:
     first_token_logged: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
+    toolkit_state: InitialToolkitState | None = None
 
     @property
     def pending_tools(self) -> list[Any]:
@@ -688,7 +694,7 @@ async def _start_agent_run(
     attempt: _AgentAttempt,
     *,
     storage: RunStorage,
-    terminal: TerminalRecord[RunRecord],
+    state: _StreamingAttemptState,
     include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
@@ -711,6 +717,7 @@ async def _start_agent_run(
         metadata=attempt.metadata,
         session=storage.session,
         model_name=prepared.runtime_model_name,
+        runtime_paths=run_context.runtime_paths,
         tool_output_reader=bind_tool_output_reader(
             storage,
             include_folded=include_folded_tool_outputs,
@@ -726,6 +733,9 @@ async def _start_agent_run(
     )
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
+    initial_state = run_context.turn.initial_toolkit_state
+    if not minimal and initial_state is not None:
+        restore_toolkit_states(spec.toolkit_checkpoints, initial_state.states)
     if cli and minimal:
         spec, hooks = await minimal_attempt(
             build,
@@ -753,7 +763,7 @@ async def _start_agent_run(
         attempt.run_input,
         ctx=run,
         hooks=hooks,
-        persist=persist_into(terminal, storage),
+        persist=persist_into(state.terminal, storage),
         request_template=run_context.request_template,
         metadata=run.metadata,
     )
@@ -765,7 +775,7 @@ async def _start_agent_run(
             spec=spec,
             hooks=hooks,
             storage=storage,
-            terminal=terminal,
+            terminal=state.terminal,
             compaction_requests=run.compaction_requests,
             tool_output_reader=run.tool_output_reader,
         ),
@@ -782,6 +792,8 @@ async def _start_agent_run(
     async with closing_async_stream(driven):
         async for event in driven:
             yield event
+    if spec.toolkit_checkpoints:
+        state.toolkit_state = InitialToolkitState(snapshot_toolkit_states(spec.toolkit_checkpoints))
 
 
 @dataclass(frozen=True)
@@ -813,6 +825,7 @@ class _TurnRunContinuation:
             plan=prepared.prepared_history.replay_plan,
             user_id=self.run_context.turn.requester_id,
             model_name=prepared.runtime_model_name,
+            runtime_paths=self.run_context.runtime_paths,
             hooks=self.hooks,
             persist=persist_into(self.terminal, self.storage),
             request_template=self.run_context.request_template,
@@ -1684,7 +1697,7 @@ async def _stream_agent_attempt_chunks(
                 run_context,
                 attempt,
                 storage=storage,
-                terminal=state.terminal,
+                state=state,
                 include_folded_tool_outputs=include_folded_tool_outputs,
                 on_usage_updated=on_usage_updated,
                 on_login_fallback=state.login_fallback.note,
@@ -1796,14 +1809,17 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         yield FailedReply(text, e)
         return
 
-    async def _run_attempt(  # noqa: C901
+    toolkit_state = ctx.initial_toolkit_state
+
+    async def _run_attempt(  # noqa: C901, PLR0915
         run: TurnRunState,
         continuation_state: TurnContinuationRunState,
     ) -> AsyncGenerator[AIStreamChunk | AttemptResolved]:
         """Stream one agent attempt, ending with its ``AttemptResolved`` sentinel."""
+        nonlocal toolkit_state
         try:
             run_context = await _prepare_agent_run_context(
-                ctx,
+                replace(ctx, initial_toolkit_state=toolkit_state),
                 continuation_state,
                 session_id=session_id,
                 runtime_paths=runtime_paths,
@@ -1910,6 +1926,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 ),
             )
             return
+
+        toolkit_state = state.toolkit_state or toolkit_state
 
         control_calls = cli_control_calls(attempt.run_id)
         if stopped := reload_stop_text(control_calls):

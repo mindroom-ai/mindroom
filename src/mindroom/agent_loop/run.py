@@ -18,11 +18,12 @@ import time
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, ModelCallBudget, run_model_loop
 from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_context_gauge_message, is_own_model_message
@@ -31,12 +32,13 @@ from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.context_scope import turn_disallows_tools
+from mindroom.tool_system.context_scope import get_tool_runtime_context, turn_disallows_tools
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
 from mindroom.tool_system.toolkit_run_state import (
-    checkpoint_metadata,
-    checkpoint_states,
+    delete_toolkit_run_state,
+    load_toolkit_run_state,
     restore_toolkit_states,
+    save_toolkit_run_state,
     snapshot_toolkit_states,
 )
 
@@ -44,11 +46,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import AgentSpec, RunContext
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.tool_system.tool_function import ToolFunction, ToolkitClose, ToolRunBind
+    from mindroom.tool_system.toolkit_run_state import ToolkitRunState
 
 logger = get_logger(__name__)
 
@@ -338,6 +342,61 @@ def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHo
     return hooks
 
 
+@dataclass(frozen=True, slots=True)
+class _RunToolkitCheckpoint:
+    """Bind the primary-only checkpoint to this run, independently of the persisted record's metadata."""
+
+    runtime_paths: RuntimePaths | None
+    run: RunContext
+    agent_id: str | None
+    toolkits: tuple[ToolkitRunState, ...]
+
+    @classmethod
+    def for_run(cls, spec: AgentSpec, run: RunContext, record: AnyRunRecord) -> _RunToolkitCheckpoint:
+        runtime = get_tool_runtime_context()
+        paths = run.runtime_paths or (runtime.runtime_paths if runtime is not None else None)
+        return cls(paths, run, spec.id if isinstance(record, RunRecord) else None, spec.toolkit_checkpoints)
+
+    async def restore(self, *, resuming: bool) -> None:
+        if resuming and self.toolkits:
+            states = await run_blocking_until_complete(
+                partial(
+                    load_toolkit_run_state,
+                    self.runtime_paths,
+                    session_id=self.run.session_id,
+                    run_id=self.run.run_id,
+                    agent_id=self.agent_id,
+                ),
+            )
+            restore_toolkit_states(self.toolkits, states)
+
+    async def finish(self, *, paused: bool, resuming: bool) -> None:
+        if paused and self.toolkits:
+            await run_blocking_until_complete(
+                partial(
+                    save_toolkit_run_state,
+                    self.runtime_paths,
+                    session_id=self.run.session_id,
+                    run_id=self.run.run_id,
+                    agent_id=self.agent_id,
+                    states=snapshot_toolkit_states(self.toolkits),
+                ),
+            )
+        elif not paused and (self.toolkits or resuming):
+            await self.discard()
+
+    async def discard(self, preserve: Callable[[], bool] | None = None) -> None:
+        if self.runtime_paths is not None and not (preserve and preserve()):
+            await run_blocking_until_complete(
+                partial(
+                    delete_toolkit_run_state,
+                    self.runtime_paths,
+                    session_id=self.run.session_id,
+                    run_id=self.run.run_id,
+                ),
+            )
+
+
 async def drive_run[R: AnyRunRecord](
     spec: AgentSpec,
     record: R,
@@ -367,11 +426,11 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
-    checkpoints = tuple(toolkit.run_state for toolkit in spec.toolkits if toolkit.run_state is not None)
+    toolkit_checkpoint = _RunToolkitCheckpoint.for_run(spec, ctx, record)
+    # Only a team resume supplies entry; it can have no leader calls to resume.
+    resuming = resumed is not None or entry is not None
     try:
-        # Only a team resume supplies entry; it can have no leader calls to resume.
-        if checkpoints and (resumed is not None or entry is not None):
-            restore_toolkit_states(checkpoints, checkpoint_states(record.metadata))
+        await toolkit_checkpoint.restore(resuming=resuming)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes)
         if entry is not None:
             await entry()
@@ -398,18 +457,31 @@ async def drive_run[R: AnyRunRecord](
         finally:
             if hooks.turn_control is not None:
                 hooks.turn_control.discard_unsent()
-        record.metadata = checkpoint_metadata(record.metadata, snapshot_toolkit_states(checkpoints) if paused else None)
+        await toolkit_checkpoint.finish(paused=paused, resuming=resuming)
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)
     except (asyncio.CancelledError, GeneratorExit):
         # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
         # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
-        toolkit_state = hooks.cancelled_toolkit_state() if hooks.cancelled_toolkit_state is not None else None
-        await _store_interrupted(record, messages, started, persist, error=None, toolkit_state=toolkit_state)
+        await _store_interrupted(
+            record,
+            messages,
+            started,
+            persist,
+            error=None,
+            discard_checkpoint=partial(toolkit_checkpoint.discard, hooks.preserve_cancelled_toolkit_state),
+        )
         raise
     except Exception as error:
-        await _store_interrupted(record, messages, started, persist, error=error)
+        await _store_interrupted(
+            record,
+            messages,
+            started,
+            persist,
+            error=error,
+            discard_checkpoint=toolkit_checkpoint.discard,
+        )
         # A failed run's record ends its stream as a finished run's does, so a reader such as a delegated child's
         # observer takes every record it can report from the stream; the failure follows on the next read.
         yield RunFinished(record)
@@ -464,7 +536,7 @@ async def _store_interrupted[R: AnyRunRecord](
     persist: Persist[R] | None,
     *,
     error: Exception | None,
-    toolkit_state: Mapping[str, Any] | None = None,
+    discard_checkpoint: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """End a cancelled (``error`` None) or failed run and store it before its ending propagates.
 
@@ -473,7 +545,6 @@ async def _store_interrupted[R: AnyRunRecord](
     finishes even if the waiter is cancelled again, so a record the caller writes for the same run afterwards is never
     overwritten by this one.
     """
-    record.metadata = checkpoint_metadata(record.metadata, toolkit_state)
     if error is None:
         _end(record, messages, started, RunStatus.cancelled)
         for tool in record.tools or ():
@@ -483,11 +554,17 @@ async def _store_interrupted[R: AnyRunRecord](
     else:
         _end(record, messages, started, RunStatus.error)
         record.error = redact_sensitive_text(failure_text(error))
+
     # An approval resume that fails or is cancelled after settlement replaces the paused row on purpose: a row
     # kept paused could allow reapproval of a call that already ran. A CLI handoff remains recoverable through its
     # separate approval record, which names the exact pending call in this cancelled run.
-    if persist is not None:
-        await run_coroutine_until_complete(_persist_quietly(persist, record))
+    async def settle() -> None:
+        if discard_checkpoint is not None:
+            await discard_checkpoint()
+        if persist is not None:
+            await _persist_quietly(persist, record)
+
+    await run_coroutine_until_complete(settle())
 
 
 def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, status: RunStatus) -> None:

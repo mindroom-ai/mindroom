@@ -60,6 +60,20 @@ def golden_runtime(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Conf
     return root, config, runtime_paths
 
 
+def test_registered_checkpoint_flags_match_the_toolkit_implementation() -> None:
+    """Lazy catalogs must know whether an untouched toolkit needs a checkpoint without importing its SDK."""
+    for name, metadata in builtin_tool_registry().entries.items():
+        if metadata.factory is None:
+            assert not metadata.checkpoints_run_state, name
+            continue
+        cls = metadata.factory()
+        implements_checkpoint = issubclass(cls, Toolkit) and (
+            cls.snapshot_run_state is not Toolkit.snapshot_run_state
+            or cls.restore_run_state is not Toolkit.restore_run_state
+        )
+        assert metadata.checkpoints_run_state == implements_checkpoint, name
+
+
 def test_the_tool_goldens_cover_every_registered_tool(golden_runtime: tuple[Path, Config, RuntimePaths]) -> None:
     """A registered tool without a golden fails here, as does a golden of a tool no longer registered.
 

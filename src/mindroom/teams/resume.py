@@ -512,6 +512,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         leader = LeaderRun(
             built=built,
             storage=storage,
+            runtime_paths=runtime_paths,
             hooks=leader_loop_hooks(
                 built,
                 HookTurn(

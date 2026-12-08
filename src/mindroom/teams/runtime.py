@@ -128,7 +128,8 @@ def continue_team(
     Every member whose paused run the resume continues must be built (``TeamMember.ensure_built``): its run in this
     team built it, or a saved approval's resume builds it first. Every call the team waits for must be covered
     exactly, as ``resume_agent`` requires, and every decision must name a waiting call, else ``ValueError`` here
-    before anything runs.
+    before anything runs. A member that can restore toolkit state runs on a separate build checked before any
+    member resumes.
     A member whose resumed run ends answers the delegation call that waited on it (``answer_delegation``), even while
     another member still waits, so the leader reads every member's result once none waits; a member that pauses
     again keeps the team paused, waiting on its new calls, and the leader sends no request.
@@ -151,8 +152,9 @@ def continue_team(
     decisions.require_consumed()
 
     async def entry(members: _MemberRuns) -> None:
-        for plan in plans:
-            resumed = await members.resume(plan)
+        builds = [await plan.prepare_build() for plan in plans]
+        for plan, build in zip(plans, builds, strict=True):
+            resumed = await members.resume(plan, build)
             if resumed.status is RunStatus.paused:
                 record.member_responses.append(resumed)
             else:
@@ -231,8 +233,22 @@ class TeamDecisions:
 @dataclass(frozen=True, slots=True)
 class _MemberResume:
     member: TeamMember
+    built: MemberBuild
     paused: RunRecord
     plan: ResumePlan
+    approved: tuple[ApprovedCall, ...]
+
+    async def prepare_build(self) -> MemberBuild:
+        """Isolate restored toolkit state, checking approvals against the build that will run them."""
+        build = await self.member.build_for_resume(self.built)
+        if build is not self.built:
+            check_approved_tools_offered(build.spec, self.approved)
+            for call in self.approved:
+                key = (self.member.id, call.tool_name)
+                if build.toolkit_owners.get(key) != self.built.toolkit_owners.get(key):
+                    msg = f"Approved tool {call.tool_name!r} no longer has its original toolkit; retry the request"
+                    raise ValueError(msg)
+        return build
 
 
 def _plan_member_resumes(spec: TeamSpec, paused: TeamRunRecord, decisions: TeamDecisions) -> list[_MemberResume]:
@@ -257,7 +273,7 @@ def _plan_member_resumes(spec: TeamSpec, paused: TeamRunRecord, decisions: TeamD
             denied=decided.denied,
             external_results=decided.external_results,
         )
-        plans.append(_MemberResume(member, member_record, plan))
+        plans.append(_MemberResume(member, build, member_record, plan, decided.approved))
     return plans
 
 
@@ -347,7 +363,7 @@ class _MemberRuns:
         ctx = self._member_context(str(uuid4()))
         run_input = [Message(role="user", content=task)]
         try:
-            build = await member.ensure_built(for_run=True)
+            build = await member.ensure_built()
         except Exception as error:
             logger.warning(
                 "team_member_build_failed",
@@ -374,9 +390,8 @@ class _MemberRuns:
         )
         return await self._finish(member, ctx.run_id, stream)
 
-    async def resume(self, planned: _MemberResume) -> RunRecord:
+    async def resume(self, planned: _MemberResume, build: MemberBuild) -> RunRecord:
         """Resume a member's paused run, under that run's hooks, from its stored messages, which hold no history."""
-        build = await planned.member.ensure_built(for_run=True)
         paused = planned.paused
         stream = resume_planned(
             build.spec,

@@ -176,7 +176,7 @@ class _DaytonaTools(Toolkit):
         if state is None or state.get("legacy_missing") is True:
             self._latch_restore_failure(
                 "legacy_missing",
-                "this paused run was created before sandbox state checkpointing was enabled",
+                "this paused run has no valid sandbox state checkpoint",
             )
             return
 

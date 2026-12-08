@@ -18,6 +18,7 @@ from mindroom.event_journal.approval_continuations import ApprovalContinuation, 
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
 from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
 from tests.reply_span_helpers import paused_for_approval
 from tests.reply_turn_helpers import runner_for
@@ -77,6 +78,8 @@ async def test_source_failure_cancels_children_before_finishing(tmp_path: Path) 
     continuation = _continuation()
     order: list[str] = []
 
+    checkpoint = {"session_id": continuation.session_id, "run_id": continuation.run_id, "agent_id": "leader"}
+
     async def cancel(*_args: object, **_kwargs: object) -> None:
         order.append("children")
 
@@ -85,7 +88,10 @@ async def test_source_failure_cancels_children_before_finishing(tmp_path: Path) 
         return True
 
     with _settling(tmp_path, continuation, finish=finish, cancel=cancel) as (approvals, cancel_children):
+        paths = approvals.deps.runtime_paths
+        save_toolkit_run_state(paths, **checkpoint, states={})
         assert await approvals._settle(continuation, ApprovalFailure(ApprovalFailureKind.USER_STOP))
+        assert load_toolkit_run_state(paths, **checkpoint) is None
         cancel_children.assert_awaited_once_with(
             continuation,
             config=approvals.deps.runtime.config,

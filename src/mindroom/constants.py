@@ -147,7 +147,6 @@ __all__ = [
     "TEAM_MEMBERS_CONTENT_KEY",
     "THREAD_SUMMARY_CONTENT_KEY",
     "TODO_POKE_CONTENT_KEY",
-    "TOOLKIT_RUN_STATE_KEY",
     "TOOL_TRACE_CONTENT_KEY",
     "TRIGGER_HEALTH_KEY",
     "TRIGGER_HEALTH_SOURCE_KIND",
@@ -1459,8 +1458,6 @@ TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
 # Exact delivery and revision on which the goal proposal was offered.
 GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"
-# Internal checkpoint of local toolkit state for a suspended run.
-TOOLKIT_RUN_STATE_KEY = "mindroom_toolkit_state"
 
 # Run metadata key holding the usage of the attempts the run's turn spent before it, summed, as run metrics are stored.
 PRIOR_USAGE_RUN_METADATA_KEY = "mindroom_prior_usage"

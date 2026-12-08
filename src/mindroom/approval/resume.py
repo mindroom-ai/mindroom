@@ -27,7 +27,6 @@ from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.toolkit_run_state import without_toolkit_state
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -101,6 +100,7 @@ def resume_inputs(
     *,
     user_id: str | None,
     model_name: str,
+    runtime_paths: RuntimePaths | None = None,
     history_scope: HistoryScope | None,
     compaction_requests: dict[HistoryScope, str | None] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
@@ -118,10 +118,11 @@ def resume_inputs(
         lambda run_id: RunContext(
             run_id=run_id,
             user_id=user_id,
-            metadata=deepcopy(without_toolkit_state(paused.metadata)),
+            metadata=deepcopy(paused.metadata),
             session=session,
             history_scope=history_scope,
             model_name=model_name,
+            runtime_paths=runtime_paths,
             compaction_requests={} if compaction_requests is None else compaction_requests,
             tool_output_reader=tool_output_reader or bind_tool_output_reader(storage, replay_plan=plan),
         ),
@@ -141,6 +142,7 @@ def resume_from_session(
     persist: Persist[RunRecord],
     request_template: ModelRequest,
     model_name: str,
+    runtime_paths: RuntimePaths | None = None,
     compaction_requests: dict[HistoryScope, str | None] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
     prepare_wire: _PrepareWire | None = None,
@@ -158,6 +160,7 @@ def resume_from_session(
         plan,
         user_id=user_id,
         model_name=model_name,
+        runtime_paths=runtime_paths,
         history_scope=None,
         compaction_requests=compaction_requests,
         tool_output_reader=tool_output_reader,
@@ -354,6 +357,7 @@ class ResumeRunner:
             persist=persist_into(None, self.storage),
             request_template=template,
             model_name=self.model_name,
+            runtime_paths=self.runtime_paths,
             compaction_requests=self._compaction_requests,
             tool_output_reader=self._tool_output_reader,
             prepare_wire=self.prepare_wire,
