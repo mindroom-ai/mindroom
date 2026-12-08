@@ -607,7 +607,8 @@ async def _run_managed_call(
                     reply_id=None if reply is None else reply.reply_id,
                     reply_stop_order=None if reply is None else reply.reply.stop_receipt_order,
                     span_stopped=None if span is None else span.stopped,
-                    pre_execution_approval=job.pre_execution_approval,
+                    # Only the service default has no work allowance in which to evaluate the approval policy.
+                    pre_execution_approval=service and background_after is None and job.pre_execution_approval,
                 )
             except BaseException:
                 if job.refused is not None:

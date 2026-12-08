@@ -595,16 +595,37 @@ def _async_shell_rule(
     return module.started, module.release
 
 
-async def _service_turn(run: _GatedRun, body: AsyncMock, **budget: float) -> RunRecord:
-    """Call the managed shell as a service, with a controllable command body."""
+async def _shell_turn(run: _GatedRun, body: AsyncMock, *, service: bool = True, **budget: float) -> RunRecord:
+    """Call the managed shell with a controllable command body."""
     toolkit = shell_tools()(runtime_paths=run.paths)
     [tool] = toolkit_job_tools(toolkit, authored_name="shell").values()
     function = replace(tool.function, gate=ToolGate.JOB, entrypoint=body)
     actor = job_actor(replace(tool, function=function))
-    call = tool_call(function.name, "serve", args="true", service=True, **budget)
+    call = tool_call(function.name, "shell-call", args="true", service=service, **budget)
     model = ScriptedModel([calls(call), answer("done")])
     with tool_runtime_context(run.context):
         return await run_job_turn(actor, model)
+
+
+@pytest.mark.asyncio
+async def test_shell_job_returns_inline_after_async_auto_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary call spends its work budget on policy evaluation, not its allowance for a human decision."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=0) as run:
+        evaluating, release = _async_shell_rule(run, False)
+        body = AsyncMock(return_value="command output")
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
+            reply = tasks.create_task(_shell_turn(run, body, service=False))
+            await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
+            done, _ = await asyncio.wait({reply}, timeout=0.05)
+            assert not done, "The approval timeout detached a non-service call before policy resolved"
+            body.assert_not_awaited()
+            release.set()
+            assert _tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)) == "command output"
+        assert not run.cards.requested
+        body.assert_awaited_once_with(args="true")
 
 
 @pytest.mark.asyncio
@@ -626,7 +647,7 @@ async def test_service_job_waits_for_approval_but_not_work(
         body = AsyncMock(side_effect=serve)
         loop = asyncio.get_running_loop()
         async with execution_resources(), asyncio.TaskGroup() as tasks:
-            reply = tasks.create_task(_service_turn(run, body))
+            reply = tasks.create_task(_shell_turn(run, body))
             await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
             done, _ = await asyncio.wait({reply}, timeout=0.05)
             assert not done, "Service detached before its approval rule resolved"
@@ -668,7 +689,7 @@ async def test_service_job_detaches_after_async_auto_approval(tmp_path: Path, mo
         evaluating, release = _async_shell_rule(run, False)
         body = AsyncMock(side_effect=serve)
         async with execution_resources(), asyncio.TaskGroup() as tasks:
-            reply = tasks.create_task(_service_turn(run, body))
+            reply = tasks.create_task(_shell_turn(run, body))
             await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
             done, _ = await asyncio.wait({reply}, timeout=0.05)
             assert not done, "Service detached before its approval rule resolved"
@@ -676,7 +697,7 @@ async def test_service_job_detaches_after_async_auto_approval(tmp_path: Path, mo
             release.set()
             handle = json.loads(_tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)))
             assert (handle["status"], handle["service"], run.cards.requested) == ("running", True, [])
-            reattached = await asyncio.wait_for(_service_turn(run, body), JOB_TEST_TIMEOUT)
+            reattached = await asyncio.wait_for(_shell_turn(run, body), JOB_TEST_TIMEOUT)
             assert json.loads(_tool_result(reattached))["job_id"] == handle["job_id"]
             finish.set()
             await wait_for_status(run.runtime, handle["job_id"], "completed")
@@ -701,7 +722,7 @@ async def test_service_wait_can_end_while_its_approval_script_is_blocked(
         async with execution_resources(), asyncio.TaskGroup() as tasks:
             with pending_human_messages_context(newer):
                 started = loop.time()
-                reply = tasks.create_task(_service_turn(run, body, **budget))
+                reply = tasks.create_task(_shell_turn(run, body, **budget))
                 await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
                 if detach_on == "newer-message":
                     done, _ = await asyncio.wait({reply}, timeout=0.05)
@@ -729,7 +750,7 @@ async def test_ended_service_approval_releases_default_wait(
         evaluating, release = _async_shell_rule(run, result)
         body = AsyncMock()
         async with execution_resources(), asyncio.TaskGroup() as tasks:
-            reply = tasks.create_task(_service_turn(run, body))
+            reply = tasks.create_task(_shell_turn(run, body))
             await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
             release.set()
             response = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)

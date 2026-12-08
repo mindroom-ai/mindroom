@@ -219,7 +219,7 @@ class JobSpec:
     to cleanup. ``cancel`` settles the job's own work after a cancellation or shutdown in this process, before the
     runtime's cleanup for its kind. ``refused`` undoes what preparing the job wrote when the runtime refuses the job
     and holds none with its ID, and ``handle`` words what a call that stops waiting for the job returns, the job's
-    summary when None. ``pre_execution_approval`` tells a work-budget wait to wait for the operation's initial gate.
+    summary when None. ``pre_execution_approval`` identifies an operation that checks approval before doing work.
     """
 
     tool_name: str
@@ -629,7 +629,7 @@ class _Entry:
     drain: asyncio.Task[BackgroundJob] | None = None
     # The running tool's latest bounded raw report; snapshots redact it and terminal outcomes discard it.
     progress: LatestProgress | None = None
-    # A launched operation still has to pass its initial approval gate. This is not a saved job status.
+    # The caller opted in to waiting for the operation's initial approval gate. This is not a saved job status.
     pre_execution_approval_pending: bool = False
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
@@ -822,7 +822,7 @@ class _WorkAllowance:
     paused: bool = False
 
     def deadline(self, entry: _Entry, now: float) -> float | None:
-        """Spend work time only after approval; a posted card has its own allowance, independent of this one."""
+        """Spend time outside human waits and any opted-in initial approval check."""
         if not self.paused:
             self.left -= now - self.since
         awaiting = entry.job.status == "awaiting_approval"
@@ -1931,9 +1931,9 @@ class ToolJobRuntime:
 
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
-        during this wait. With a work budget, the initial approval check gets its own ``approval_timeout`` before
-        the wait releases, so the work timer cannot detach the caller before policy is evaluated. ``timeout`` bounds
-        it all. ``while_waiting_on`` returns early if the live reason for an ongoing human wait does not match.
+        during this wait. A default service wait also gives the initial approval check its own ``approval_timeout``
+        so the zero work budget cannot detach the caller before policy is evaluated. ``timeout`` bounds it all.
+        ``while_waiting_on`` returns early if the live reason for an ongoing human wait does not match.
         """
         timeout = validate_wait_seconds(timeout, argument="wait_timeout")
         started = asyncio.get_running_loop().time()
