@@ -134,7 +134,8 @@ async def test_personal_room_reconciliation_does_not_delay_sync_ack(
         assert not release.is_set()
         bot._sync_shutdown_budget = ShutdownBudget.start(0.01)
         preparation = asyncio.create_task(bot.prepare_for_sync_shutdown())
-        done, _ = await asyncio.wait((preparation,), timeout=SETTLE_TIMEOUT_SECONDS)
+        # Finish on the injected 0.01s budget, not the 5s default.
+        done, _ = await asyncio.wait((preparation,), timeout=2)
         assert preparation in done, "maintenance cancellation exceeded the shutdown budget"
         await preparation
         assert stopped.is_set() is not resists_cancellation
@@ -168,17 +169,25 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
     bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
     entered = asyncio.Event()
     release = asyncio.Event()
+    exited = asyncio.Event()
     dispatched = asyncio.Event()
     dispatched_ids: list[str] = []
 
-    @hook(EVENT_BOT_READY)
+    # A hook timeout must not unblock the pump before the test deadline.
+    @hook(EVENT_BOT_READY, timeout_ms=int((SETTLE_TIMEOUT_SECONDS + 5) * 1000))
     async def slow_ready(_ctx: object) -> None:
         entered.set()
-        await release.wait()
+        try:
+            await release.wait()
+        finally:
+            exited.set()
 
     async def slow_reconcile(_room_id: str, _only: set[str] | None) -> set[str]:
         entered.set()
-        await release.wait()
+        try:
+            await release.wait()
+        finally:
+            exited.set()
         return set()
 
     if slow_side_effect == "bot_ready_hook":
@@ -241,8 +250,9 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
             while "$next:localhost" not in dispatched_ids:
                 dispatched.clear()
                 await dispatched.wait()
-        assert session.acked == [batch, next_batch]
-        assert not release.is_set()
+            assert session.acked == [batch, next_batch]
+            assert not release.is_set()
+            assert not exited.is_set()
     finally:
         release.set()
         await frames
@@ -917,7 +927,8 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
             quiescing = asyncio.create_task(bot.quiesce_matrix_ingestion())
             await asyncio.sleep(0)
             release_recovery.set()
-            await asyncio.wait_for(quiescing, timeout=SETTLE_TIMEOUT_SECONDS)
+            # With no recovery, quiesce must return on the patched budget, not the 5s default.
+            await asyncio.wait_for(quiescing, timeout=1)
             if projection_recovers:
                 await asyncio.wait_for(sync, timeout=SETTLE_TIMEOUT_SECONDS)
                 assert not source.cancelled()
@@ -1129,6 +1140,7 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
     async with _owned_session(bot) as session:
         assert bot.client is not None
         monkeypatch.setattr(bot.client, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[ROOM])))
+        assert ROOM in bot.client.rooms
         # The room's settings are read as the client, not through the transport, before an event of it is handled.
         no_setting = nio.RoomGetStateEventError("Not found", "M_NOT_FOUND")
         monkeypatch.setattr(bot.client, "room_get_state_event", AsyncMock(return_value=no_setting))
@@ -1162,6 +1174,9 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
             for task in sync_tasks:
                 task.cancel()
             await asyncio.gather(*sync_tasks, return_exceptions=True)
+    # Sending the request is not enough: the leave must settle before removal closes the store.
+    async with _owned_session(bot) as session:
+        assert ROOM not in session.client.rooms
 
 
 @pytest.mark.asyncio
