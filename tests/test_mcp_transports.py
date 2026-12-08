@@ -182,11 +182,13 @@ async def test_open_sse_interpolates_headers_and_passes_timeouts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_after", [None, 0.1, -1.0], ids=["fallback", "deadline", "expired"])
 async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_http_client(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    close_after: float | None,
 ) -> None:
-    """Open streamable HTTP transports on a guarded client carrying headers and timeouts."""
+    """Preserve active HTTP timeouts, but shorten them before the SDK sends its teardown DELETE."""
     runtime_paths = _runtime_paths(tmp_path)
     read_stream = object()
     write_stream = object()
@@ -204,6 +206,10 @@ async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_
         assert http_client.headers["X-Token"] == "secret-token"
         assert http_client.timeout == httpx2.Timeout(3.5, read=4.5)
         yield read_stream, write_stream
+        # The SDK sends its session-termination DELETE at this point, with the client still open.
+        assert not http_client.is_closed
+        budget = server_config.close_timeout_seconds if close_after is None else max(0.01, close_after)
+        assert all(value is not None and 0 < value <= budget for value in http_client.timeout.as_dict().values())
 
     monkeypatch.setattr(transport_module, "streamable_http_client", fake_streamable_http_client)
     server_config = MCPServerConfig(
@@ -212,12 +218,17 @@ async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_
         headers={"X-Token": "${API_TOKEN}"},
         startup_timeout_seconds=3.5,
         call_timeout_seconds=4.5,
+        close_timeout_seconds=0.25,
     )
 
-    handle = build_transport_handle("demo", server_config, runtime_paths)
+    loop = asyncio.get_running_loop()
+    close_request = loop.create_future()
+    handle = build_transport_handle("demo", server_config, runtime_paths, close_request=close_request)
 
     async with handle.opener() as streams:
         assert streams == (read_stream, write_stream)
+        if close_after is not None:
+            close_request.set_result(loop.time() + close_after)
 
     assert captured == {"url": "https://mcp.example/mcp", "http_client_closed": False, "max_sse_event_size": None}
 
