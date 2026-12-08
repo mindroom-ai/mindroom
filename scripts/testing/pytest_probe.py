@@ -44,13 +44,13 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
     }
 
 
-_PROBE_STACK: list[_Probe] = []
+_ACTIVE_PROBE: _Probe | None = None
 _AUDIT_INSTALLED = False
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
-    if _PROBE_STACK:
-        _PROBE_STACK[-1]._on_audit(event, args)
+    if (probe := _ACTIVE_PROBE) is not None:
+        probe._on_audit(event, args)
 
 
 def _claim_tool() -> int:
@@ -77,7 +77,7 @@ class _Probe:
         self.monitor = sys.monitoring
         tool = _claim_tool()
         self.tool: int | None = tool
-        global _AUDIT_INSTALLED
+        global _AUDIT_INSTALLED, _ACTIVE_PROBE
         try:
             self.monitor.register_callback(tool, self.monitor.events.PY_START, self._start)
             if not _AUDIT_INSTALLED:
@@ -86,7 +86,7 @@ class _Probe:
         except BaseException:
             self.close()
             raise
-        _PROBE_STACK.append(self)
+        _ACTIVE_PROBE = self
 
     def _start(self, code: CodeType, _offset: int) -> object:
         if (row := self.active) is None:
@@ -140,8 +140,9 @@ class _Probe:
 
     def close(self) -> None:
         self.active = None
-        if self in _PROBE_STACK:
-            _PROBE_STACK.remove(self)  # Resume the outer probe, if this pytest session was nested.
+        global _ACTIVE_PROBE
+        if _ACTIVE_PROBE is self:
+            _ACTIVE_PROBE = None
         if (tool := self.tool) is not None:
             self.monitor.set_events(tool, 0)
             self.monitor.register_callback(tool, self.monitor.events.PY_START, None)
@@ -158,6 +159,8 @@ class _Probe:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Install the probe in workers or a non-distributed pytest process, never the controller."""
+    if _ACTIVE_PROBE is not None:
+        return  # Nested pytest runs belong to the active outer test, not a second report.
     worker = getattr(config, "workerinput", None)
     if (output := os.environ.get("MINDROOM_TIA_OUT")) and (
         worker is not None or not config.getoption("numprocesses", 0)

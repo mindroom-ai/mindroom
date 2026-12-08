@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import gc
 import gzip
 import json
 import os
 import re
 import subprocess
 import sys
-import weakref
 from fnmatch import filter as matching_files
 from pathlib import Path
 from textwrap import dedent
@@ -151,25 +149,47 @@ def test_mixed_constant_and_function_imports_reach_runtime_consumers(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    ("statement", "read", "facade"),
+    ("statement", "signature", "read"),
     [
-        ("import pkg.facade as facade", "facade.TIMEOUT", "facade.py"),
-        ("from pkg import facade", "getattr(facade, 'TIMEOUT')", "facade.py"),
-        ("import pkg.facade", "pkg.TIMEOUT", "__init__.py"),
+        ("from pkg import facade", "", "assert facade.TIMEOUT == 5"),
+        ("import pkg.facade", "", "assert pkg.facade.TIMEOUT == 5"),
+        ("import pkg.facade as alias", "", "assert alias.TIMEOUT == 5"),
+        ("from pkg import facade", "", "assert getattr(facade, 'TIMEOUT') == 5"),
+        ("import pkg.facade", "", "assert getattr(pkg.facade, 'TIMEOUT') == 5"),
+        ("from pkg import facade", "monkeypatch", "monkeypatch.setattr(facade, 'TIMEOUT', 9)"),
     ],
 )
-def test_qualified_reads_follow_reexports(tmp_path: Path, statement: str, read: str, facade: str) -> None:
-    """A module import can access re-exported values that are never referenced in the facade."""
-    impl = "src/pkg/impl.py"
-    api, helper = "tests/test_api.py", "tests/test_impl.py"
+def test_qualified_and_dynamic_reads_follow_only_the_relevant_reexports(
+    tmp_path: Path,
+    statement: str,
+    signature: str,
+    read: str,
+) -> None:
+    """One named consumer of TIMEOUT must not inherit opaque readers' dependencies on OTHER."""
+    impl, other = "src/pkg/impl.py", "src/other.py"
     _write(tmp_path, impl, "TIMEOUT = 5\ndef helper(): return 1\n")
-    if facade == "__init__.py":
-        _write(tmp_path, "src/pkg/facade.py", "")
-    _write(tmp_path, f"src/pkg/{facade}", "from pkg.impl import TIMEOUT\n")
-    _write(tmp_path, api, f"{statement}\ndef test_timeout(): assert {read} == 5\n")
-    _write(tmp_path, helper, "from pkg.impl import helper\ndef test_helper(): assert helper() == 1\n")
-    files = {api: _row(), helper: _row(impl), "tests/test_other.py": _row()}
-    assert pytest_plan._select(tmp_path, {impl}, set(files), files)[0] == {api, helper}
+    _write(tmp_path, other, "OTHER = 1\n")
+    _write(tmp_path, "src/pkg/__init__.py", "")
+    _write(tmp_path, "src/pkg/facade.py", "from pkg.impl import TIMEOUT\nfrom other import OTHER\n")
+    prefix = "from pkg import facade\n"
+    opaque = {
+        "getattr": prefix + "def test_timeout(): assert getattr(facade, NAME) == 5\nNAME = 'TIMEOUT'\n",
+        "vars": "import pkg.facade\ndef test_timeout(): assert vars(pkg.facade)['TIMEOUT'] == 5\n",
+        "indirect": "from reader import read\ndef test_timeout(): assert read('TIMEOUT') == 5\n",
+    }
+    _write(tmp_path, "src/reader.py", prefix + "def read(name): return getattr(facade, name)\n")
+    sources = opaque | {
+        "api": f"{statement}\ndef test_timeout({signature}): {read}\n",
+        "impl": "from pkg.impl import helper\ndef test_helper(): assert helper() == 1\n",
+        "typing": prefix + "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    vars(facade)\n",
+        "unrelated": "def test_ok(): pass\n",
+    }
+    for name, source in sources.items():
+        _write(tmp_path, f"tests/test_{name}.py", source)
+    tests = pytest_plan.discover_tests(tmp_path)
+    matched = pytest_plan._python_tests(tmp_path, {impl, other}, tests, {impl: {"tests/test_impl.py"}})
+    assert matched[impl] == {f"tests/test_{name}.py" for name in opaque.keys() | {"api", "impl", "typing"}}
+    assert matched[other] == {f"tests/test_{name}.py" for name in opaque}
 
 
 def test_module_values_propagate_through_reexports_but_not_typing_edges(tmp_path: Path) -> None:
@@ -699,63 +719,63 @@ def test_probe_recognizes_warm_unix_daemon_clients(tmp_path: Path) -> None:
     }
 
 
-def test_nested_probe_help_restores_outer_audit(
+def test_nested_probe_preserves_outer_audit_across_inner_test_and_help(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> None:
-    """An inner pytest.main must neither blind the running outer probe nor leave its own state behind."""
-    stack = pytest_probe._PROBE_STACK
-    if not stack:
-        # Under CI's probe use the actual outer session; otherwise start a stand-in for this test.
-        outer = pytest_probe._Probe(ROOT, tmp_path / "outer.json")
+    """Nested pytest runs belong to the active outer test, even with the same report path."""
+    if (outer := pytest_probe._ACTIVE_PROBE) is None:
+        outer = pytest_probe._Probe(ROOT, tmp_path / "outer/master.json")
         request.addfinalizer(outer.close)
         outer.pytest_runtest_logstart(request.node.nodeid)
-    outer = stack[-1]
     row = outer.active
     assert row is not None
     opened = row["opened"]
-    opened.discard("pyproject.toml")
-    (ROOT / "pyproject.toml").read_bytes()
-    assert "pyproject.toml" in opened
     owners = [sys.monitoring.get_tool(tool) for tool in range(6)]
 
     class Observe:
-        inner: weakref.ReferenceType[pytest_probe._Probe] | None = None
-
         @pytest.hookimpl(trylast=True)
         def pytest_configure(self) -> None:
-            probe = stack[-1]
-            assert probe is not outer
-            assert probe.tool != outer.tool
-            self.inner = weakref.ref(probe)
+            assert pytest_probe._ACTIVE_PROBE is outer
+            assert [sys.monitoring.get_tool(tool) for tool in range(6)] == owners
 
-    observer = Observe()
     _write(tmp_path, "pytest.ini", "[pytest]\n")
-    monkeypatch.setenv("MINDROOM_TIA_OUT", str(tmp_path / "inner"))
+    inner_test = tmp_path / "tests/test_nested_probe_reader.py"
+    _write(
+        tmp_path,
+        inner_test.relative_to(tmp_path).as_posix(),
+        f"""
+        from pathlib import Path
+
+        def test_read():
+            assert Path({str(ROOT / "uv.lock")!r}).read_bytes()
+    """,
+    )
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
-    args = [
-        "-c",
-        str(tmp_path / "pytest.ini"),
-        "--noconftest",
-        "-o",
-        "addopts=",
-        "-p",
-        "scripts.testing.pytest_probe",
-        "--help",
-    ]
-    assert pytest.main(args, plugins=[observer]) == pytest.ExitCode.OK
-    assert stack[-1] is outer
+    args = ["-c", str(tmp_path / "pytest.ini"), "--noconftest", "-o", "addopts=", "-p", "scripts.testing.pytest_probe"]
+    (ROOT / "pyproject.toml").read_bytes()
+    for output, extra in (
+        (tmp_path / "inner", "--help"),
+        (tmp_path / "inner", str(inner_test)),
+        (outer.output.parent, str(inner_test)),
+    ):
+        report = output / "master.json"
+        before = report.read_bytes() if report.is_file() else None
+        monkeypatch.setenv("MINDROOM_TIA_OUT", str(output))
+        opened.discard("uv.lock")
+        assert pytest.main([*args, extra], plugins=[Observe()]) == pytest.ExitCode.OK
+        if extra != "--help":
+            assert "uv.lock" in opened
+        assert pytest_probe._ACTIVE_PROBE is outer
+        assert [sys.monitoring.get_tool(tool) for tool in range(6)] == owners
+        assert (report.read_bytes() if report.is_file() else None) == before
     opened.discard("README.md")
     (ROOT / "README.md").read_bytes()
-    assert {"pyproject.toml", "README.md"} <= opened
-    assert [sys.monitoring.get_tool(tool) for tool in range(6)] == owners
+    assert {"pyproject.toml", "uv.lock", "README.md"} <= opened
     assert not (tmp_path / "inner").exists()
-    gc.collect()
-    assert observer.inner is not None
-    assert observer.inner() is None
 
 
 def test_probe_releases_monitoring_and_records_twice_for_multiprocessing_spawn(tmp_path: Path) -> None:
@@ -801,7 +821,8 @@ def test_probe_releases_monitoring_and_records_twice_for_multiprocessing_spawn(t
         class Observe:
             @pytest.hookimpl(trylast=True)
             def pytest_configure(self):
-                probe = pytest_probe._PROBE_STACK[-1]
+                probe = pytest_probe._ACTIVE_PROBE
+                assert probe is not None
                 assert probe.tool != monitor.COVERAGE_ID
                 assert monitor.get_tool(probe.tool) == "mindroom-tia"
                 tool_ids.append(probe.tool)
@@ -811,7 +832,7 @@ def test_probe_releases_monitoring_and_records_twice_for_multiprocessing_spawn(t
             assert pytest.main([*args, *extra], plugins=[Observe()]) == 0
             assert all(monitor.get_tool(i) != "mindroom-tia" for i in range(6))
             assert monitor.get_tool(monitor.COVERAGE_ID) == "coverage stand-in"
-            assert not pytest_probe._PROBE_STACK
+            assert pytest_probe._ACTIVE_PROBE is None
         assert len(tool_ids) == 3
 
         # Test retention independently of pytest's own references to configured plugins.
