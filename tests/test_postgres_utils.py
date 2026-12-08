@@ -9,22 +9,33 @@ from typing import TYPE_CHECKING, LiteralString, cast
 
 import pytest
 
+from mindroom import postgres_utils
 from mindroom.postgres_utils import (
     PostgresPoolRegistry,
     PostgresPoolSettings,
     acquire_postgres_pool,
     advisory_lock_key,
     close_all_postgres_pools,
+    default_keepalive_kwargs,
     describe_postgres_connection,
     qualify_identifier,
     release_postgres_pool,
     run_with_retry,
     validate_postgres_schema_name,
 )
-from tests.support.postgres import postgres_schema_target
+from tests.support.postgres import postgres_schema_target, trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
+
+
+def test_keepalive_defaults_respect_dsn() -> None:
+    """An operator can override tuning or disable keepalives altogether."""
+    pytest.importorskip("psycopg")
+    assert default_keepalive_kwargs("host=db.test keepalives=0") == {"tcp_user_timeout": 60_000}
+    defaults = default_keepalive_kwargs("postgresql://db.test/store?keepalives_idle=80&tcp_user_timeout=1234")
+    assert defaults == {"keepalives": 1, "keepalives_interval": 10, "keepalives_count": 3}
 
 
 @pytest.mark.parametrize(
@@ -252,6 +263,26 @@ def test_pool_replaces_terminated_idle_connection(postgres_journal_url: str, reg
     with pool.connection() as conn:
         assert conn.info.backend_pid != pid
         assert conn.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_pool_checkout_round_trips(
+    postgres_journal_url: str,
+    registry: PostgresPoolRegistry,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A warm connection needs no packets, but a quiet, long-idle connection gets a ping."""
+    pool = registry.acquire(postgres_journal_url, PostgresPoolSettings(max_size=1))
+    with pool.connection() as conn:
+        pass
+    path = tmp_path / "wire"
+    with trace_protocol(conn, path), pool.connection() as warm:
+        assert warm is conn
+    assert path.read_bytes() == b""
+    monkeypatch.setattr(postgres_utils, "_IDLE_CHECK_SECONDS", 0.0)
+    with trace_protocol(conn, path), pool.connection() as idle:
+        assert idle is conn
+    assert path.read_bytes().count(b"ReadyForQuery") == 1
 
 
 def test_default_registry_closes_and_ignores_stale_releases(postgres_journal_url: str) -> None:

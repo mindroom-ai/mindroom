@@ -19,7 +19,7 @@ from mindroom.postgres_utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from uuid import UUID
 
     from psycopg import Connection, Cursor
@@ -48,12 +48,13 @@ class StoreKey:
 
 @dataclass(frozen=True, slots=True)
 class PostgresSession:
-    """One borrowed transaction, bound to a store (or to an absent catalog entry for a read)."""
+    """A borrowed connection scoped by a store ID, a catalog key, or neither when lookup found no store."""
 
     raw: Connection[tuple[Any, ...]]
     schema: str
     names: TableNames
     store_id: int | None
+    store_key: str | None = None
 
     def table(self, name: str) -> str:
         """Map a logical conversation table to its qualified physical relation."""
@@ -73,7 +74,18 @@ class PostgresSession:
 
     def execute(self, statement: str, params: tuple[object, ...] = ()) -> Cursor[tuple[Any, ...]]:
         """Execute package SQL with bound parameters, never interpolating user values."""
+        if self.store_key is not None:
+            target = self.table(self.names.log_meta)
+            statement = f"WITH target_store AS (SELECT * FROM {target} WHERE store_key = ?) {statement}"  # noqa: S608
+            params = (self.store_key, *params)
         return _execute(self.raw, statement, params)
+
+    @contextmanager
+    def commit_pipeline(self) -> Iterator[None]:
+        """End an explicitly begun transaction in the same batch as its last statements."""
+        with self.raw.pipeline():
+            yield
+            self.raw.execute("COMMIT", prepare=False)
 
 
 def _execute(
@@ -85,15 +97,39 @@ def _execute(
 
 
 @contextmanager
-def _transaction(pool: ConnectionPool, *, write: bool) -> Iterator[Connection[tuple[Any, ...]]]:
-    with pool.connection() as raw, raw.transaction():
-        # Override server defaults, in particular to see commits made while waiting for a session lock.
-        raw.execute(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
-            if write
-            else "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-        )
-        yield raw
+def _borrow(pool: ConnectionPool, *, write: bool | None) -> Iterator[Connection[tuple[Any, ...]]]:
+    """Configure BEGIN, or use autocommit (write=None) for one-shot reads and explicit pipelines."""
+    from psycopg import Error, IsolationLevel  # noqa: PLC0415 - optional postgres extra
+    from psycopg.pq import TransactionStatus  # noqa: PLC0415
+
+    with pool.connection() as raw:
+        original_autocommit, original_isolation, original_read_only = raw.autocommit, raw.isolation_level, raw.read_only
+        try:
+            if write is None:
+                raw.autocommit = True
+                yield raw
+            else:
+                # A writer must see commits made while it waited for the session lock, regardless of role defaults.
+                raw.isolation_level = IsolationLevel.READ_COMMITTED if write else IsolationLevel.REPEATABLE_READ
+                raw.read_only = not write
+                with raw.transaction():
+                    yield raw
+        finally:
+            if not raw.closed:
+                try:
+                    if not raw.broken and raw.info.transaction_status in (
+                        TransactionStatus.INTRANS,
+                        TransactionStatus.INERROR,
+                    ):
+                        raw.rollback()
+                    if raw.broken or raw.info.transaction_status != TransactionStatus.IDLE:
+                        raw.close()
+                    elif write is None:
+                        raw.autocommit = original_autocommit
+                    else:
+                        raw.isolation_level, raw.read_only = original_isolation, original_read_only
+                except Error:
+                    raw.close()
 
 
 @dataclass(slots=True)
@@ -104,6 +140,8 @@ class PostgresBackend:
     schema: str
     generation: str
     owns_pool: bool = False
+    _store_ids: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _store_ids_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @classmethod
     def open(cls, settings: ResolvedStoreDatabase) -> PostgresBackend:
@@ -128,6 +166,29 @@ class PostgresBackend:
             self.owns_pool = False
         release_postgres_pool(self.pool)
 
+    def _store_id_hint(self, key: StoreKey) -> int | None:
+        with self._store_ids_lock:
+            return self._store_ids.get(key.store_key)
+
+    def _forget_store_id(self, key: StoreKey, hint: int) -> None:
+        with self._store_ids_lock:
+            if self._store_ids.get(key.store_key) == hint:
+                del self._store_ids[key.store_key]
+
+    @property
+    def _stores_table(self) -> str:
+        return qualify_identifier(self.schema, "ss_stores")
+
+    def _session_lock(self, store_id: int, session_id: str) -> int:
+        return advisory_lock_key("msess", self.generation, str(store_id), session_id)
+
+    def _verified_lock(self, raw: Connection, key: StoreKey, store_id: int, session_id: str) -> Cursor[tuple[Any, ...]]:
+        return _execute(
+            raw,
+            f"SELECT pg_advisory_xact_lock(?) FROM {self._stores_table} WHERE store_id = ? AND store_key = ?",  # noqa: S608
+            (self._session_lock(store_id, session_id), store_id, key.store_key),
+        )
+
     @contextmanager
     def transaction(
         self,
@@ -138,68 +199,125 @@ class PostgresBackend:
         session_id: str | None,
     ) -> Iterator[PostgresSession]:
         """Resolve the catalog entry, then lock a session before mutating its rows or allocating sequence numbers."""
-        stores = qualify_identifier(self.schema, "ss_stores")
-        with _transaction(self.pool, write=write) as raw:
-            row = _execute(raw, f"SELECT store_id FROM {stores} WHERE store_key = ?", (key.store_key,)).fetchone()  # noqa: S608
+        with _borrow(self.pool, write=write) as raw:
             if write:
                 assert session_id is not None
-                if row is None:
-                    # Only unpublished stores take this lock. No existing session writer takes it or locks the
-                    # catalog row before its session lock. Recheck after waiting for a first writer to publish.
-                    _execute(
-                        raw,
-                        "SELECT pg_advisory_xact_lock(?)",
-                        (advisory_lock_key("mscatalog", self.generation, key.store_key),),
-                    )
-                    row = _execute(
-                        raw,
-                        f"SELECT store_id FROM {stores} WHERE store_key = ?",  # noqa: S608
-                        (key.store_key,),
-                    ).fetchone()
-                new = row is None
-                if new:
-                    # Identity gaps are harmless; reserve an ID so even the first session takes its lock before
-                    # inserting into the store catalog. Run sequence numbers use a transactional counter instead.
-                    row = _execute(raw, "SELECT nextval(pg_get_serial_sequence(?, 'store_id'))", (stores,)).fetchone()
-                assert row is not None
-                store_id = row[0]
-                lock = advisory_lock_key("msess", self.generation, str(store_id), session_id)
-                _execute(raw, "SELECT pg_advisory_xact_lock(?)", (lock,))
-                if new:
-                    _execute(
-                        raw,
-                        f"INSERT INTO {stores} "  # noqa: S608
-                        "(store_id, store_key, storage_name, source_class, owner_kind, owner_id, private_requester, next_seq) "
-                        "OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
-                        (
-                            store_id,
-                            key.store_key,
-                            key.storage_name,
-                            key.source_class,
-                            key.owner_kind,
-                            key.owner_id,
-                            key.private_requester,
-                        ),
-                    )
-            yield PostgresSession(raw, self.schema, names, None if row is None else row[0])
+                store_id = self._lock_store(raw, key, session_id)
+            else:
+                store_id = self._lookup_store(raw, key)
+            yield PostgresSession(raw, self.schema, names, store_id)
+        if store_id is not None:
+            with self._store_ids_lock:
+                self._store_ids[key.store_key] = store_id
+
+    def _lookup_store(self, raw: Connection, key: StoreKey) -> int | None:
+        row = _execute(
+            raw,
+            f"SELECT store_id FROM {self._stores_table} WHERE store_key = ?",  # noqa: S608
+            (key.store_key,),
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def _lock_store(self, raw: Connection, key: StoreKey, session_id: str) -> int:
+        if (hint := self._store_id_hint(key)) is not None:
+            if self._verified_lock(raw, key, hint, session_id).fetchone() is not None:
+                return hint
+            self._forget_store_id(key, hint)
+        store_id = self._lookup_store(raw, key)
+        if store_id is None:
+            # Only unpublished stores take the catalog lock. Recheck after a concurrent first publisher commits.
+            _execute(
+                raw,
+                "SELECT pg_advisory_xact_lock(?)",
+                (advisory_lock_key("mscatalog", self.generation, key.store_key),),
+            )
+            store_id = self._lookup_store(raw, key)
+        new = store_id is None
+        if new:
+            # Reserve the identity so even the first writer takes the session lock before inserting in the catalog.
+            row = _execute(
+                raw,
+                "SELECT nextval(pg_get_serial_sequence(?, 'store_id'))",
+                (self._stores_table,),
+            ).fetchone()
+            assert row is not None
+            store_id = cast("int", row[0])
+        assert store_id is not None
+        _execute(
+            raw,
+            "SELECT pg_advisory_xact_lock(?)",
+            (self._session_lock(store_id, session_id),),
+        )
+        if new:
+            _execute(
+                raw,
+                f"INSERT INTO {self._stores_table} "  # noqa: S608
+                "(store_id, store_key, storage_name, source_class, owner_kind, owner_id, private_requester, next_seq) "
+                "OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                (
+                    store_id,
+                    key.store_key,
+                    key.storage_name,
+                    key.source_class,
+                    key.owner_kind,
+                    key.owner_id,
+                    key.private_requester,
+                ),
+            )
+        return store_id
+
+    @staticmethod
+    def pipeline_supported() -> bool:
+        """Whether libpq supports queuing a batch before the next round trip."""
+        from psycopg import Pipeline  # noqa: PLC0415 - optional postgres extra
+
+        return Pipeline.is_supported()
+
+    @contextmanager
+    def read_connection(self, names: TableNames, key: StoreKey) -> Iterator[PostgresSession]:
+        """Borrow an autocommit connection whose SELECTs scope themselves by catalog key."""
+        with _borrow(self.pool, write=None) as raw:
+            yield PostgresSession(raw, self.schema, names, None, key.store_key)
+
+    @contextmanager
+    def pipelined_write[T](
+        self,
+        names: TableNames,
+        key: StoreKey,
+        session_id: str,
+        read: Callable[[PostgresSession], T],
+    ) -> Iterator[tuple[PostgresSession, T] | None]:
+        """Batch the verified lock and reads. The caller finishes with commit_pipeline()."""
+        if (hint := self._store_id_hint(key)) is not None and self.pipeline_supported():
+            with _borrow(self.pool, write=None) as raw:
+                connection = PostgresSession(raw, self.schema, names, hint)
+                with raw.pipeline():
+                    raw.execute("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", prepare=False)
+                    locked = self._verified_lock(raw, key, hint, session_id)
+                    rows = read(connection)
+                if locked.fetchone() is not None:
+                    yield connection, rows
+                    return
+                self._forget_store_id(key, hint)
+        # Roll back and return the connection before the caller tries the ordinary write path.
+        yield None
 
     @contextmanager
     def read_transaction(self) -> Iterator[Connection[tuple[Any, ...]]]:
         """Borrow a read-only snapshot for catalog-wide reporting."""
-        with _transaction(self.pool, write=False) as raw:
+        with _borrow(self.pool, write=False) as raw:
             yield raw
 
     def stores(self, *, keys: list[str] | None = None) -> list[StoreKey]:
         """Discover only published catalog entries, optionally restricted to resolved store keys."""
-        stores = qualify_identifier(self.schema, "ss_stores")
         where = " WHERE store_key = ANY(?::text[])" if keys is not None else ""
-        with _transaction(self.pool, write=False) as raw:
+        with _borrow(self.pool, write=None) as raw:
             return [
                 StoreKey(*row)
                 for row in _execute(
                     raw,
                     "SELECT store_key, storage_name, source_class, owner_kind, owner_id, private_requester "  # noqa: S608
-                    f"FROM {stores}{where} ORDER BY store_key",
+                    f"FROM {self._stores_table}{where} ORDER BY store_key",
                     () if keys is None else (keys,),
                 )
             ]
@@ -251,7 +369,7 @@ def _initialize(
     *,
     initialize: bool,
 ) -> PostgresBackend | None:
-    with _transaction(pool, write=initialize and settings.expected_generation is None) as raw:
+    with _borrow(pool, write=initialize and settings.expected_generation is None) as raw:
         target = ensure_postgres_schema(
             raw,
             schema=settings.postgres_schema,
