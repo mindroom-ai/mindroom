@@ -2045,7 +2045,7 @@
         {
           "authored_override": false,
           "default": null,
-          "description": "Environment variables for every command (JSON format)",
+          "description": "Environment variables for code and commands run in Bash (JSON format)",
           "env": [],
           "label": "Machine Environment Variables",
           "name": "machine_env_vars",
@@ -2097,7 +2097,7 @@
         {
           "authored_override": true,
           "default": 300,
-          "description": "Timeout for machine operations in seconds",
+          "description": "Timeout in seconds",
           "env": [],
           "label": "Timeout",
           "name": "timeout",

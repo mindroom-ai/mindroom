@@ -187,7 +187,7 @@ If multiple MindRoom installations use one boxd account, give each a distinct `m
 Machines created from scratch are isolated from other machines in the boxd organization and have no platform-injected credentials.
 Machines created with `from_snapshot` also have no platform-injected credentials, but can inherit named networks, files, and credentials from the snapshot itself.
 An explicit `machine_id` uses that existing machine's networking and credentials.
-The API key stays in MindRoom and is never sent to the machine, and `machine_env_vars` reach every command.
+The API key stays in MindRoom and is never sent to the machine.
 A machine in standby wakes on the next call; a stopped machine is started.
 The tool never deletes machines, so delete the ones you no longer need in the boxd console.
 The working directory starts at `/home/boxd` and lasts for the current toolkit build: one text reply, or across turns of a voice call until the agent build is rebuilt.
@@ -206,11 +206,11 @@ It fails to load when no API key is available, reporting `boxd API key is requir
 | `from_snapshot` | `text` | `null` | Snapshot to create new machines from, such as one with your tools preinstalled. |
 | `size` | `select` | `null` | `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB of memory) for new machines; `null` uses the organization's default. |
 | `auto_suspend_timeout` | `number` | `null` | Seconds without network traffic before a new machine goes to standby; `0` disables standby. |
-| `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for every command. |
+| `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for code and commands run in Bash. |
 | `machine_labels` | `text` | `{}` | JSON object of string label names and values used to find machines and label new ones. |
 | `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names that also separates machine lookups. |
 | `language` | `text` | `python` | `python` or `javascript` for the `code` action. |
-| `timeout` | `number` | `300` | Timeout in seconds for commands and for a machine to become ready. |
+| `timeout` | `number` | `300` | Timeout in seconds for each tool call, including preparing the machine. |
 | `instructions` | `text` | `null` | Custom toolkit instructions replacing the default ones. |
 
 ```yaml
