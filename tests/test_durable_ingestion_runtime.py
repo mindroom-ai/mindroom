@@ -122,7 +122,7 @@ async def test_personal_room_reconciliation_does_not_delay_sync_ack(
     session = Session(batch)
     preparation = None
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await _consume_one_ingestion_batch(
                 session,
                 principal,
@@ -134,7 +134,7 @@ async def test_personal_room_reconciliation_does_not_delay_sync_ack(
         assert not release.is_set()
         bot._sync_shutdown_budget = ShutdownBudget.start(0.01)
         preparation = asyncio.create_task(bot.prepare_for_sync_shutdown())
-        done, _ = await asyncio.wait((preparation,), timeout=2)
+        done, _ = await asyncio.wait((preparation,), timeout=SETTLE_TIMEOUT_SECONDS)
         assert preparation in done, "maintenance cancellation exceeded the shutdown budget"
         await preparation
         assert stopped.is_set() is not resists_cancellation
@@ -233,7 +233,7 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
 
     frames = asyncio.create_task(pump())
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await entered.wait()
             await dispatched.wait()
             # Neither holds the frame's acknowledgement, so the batch behind it is admitted and dispatched as well.
@@ -440,7 +440,7 @@ async def _consume_frame(bot: AgentBot, session: DurableSync, frame: bytes) -> N
         completed = True
 
     try:
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             while not completed:
                 facts = await _consume_one_ingestion_batch(
                     session,
@@ -482,7 +482,7 @@ async def _consume_repaired_frame(
         complete = True
 
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             while not complete:
                 batch = await session.next_batch()
                 if batch is not None:
@@ -714,7 +714,7 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
             monkeypatch.setattr(session, waiting, wait_for_release)
         task = asyncio.create_task(_handle_invite(bot, room, event))
         try:
-            await asyncio.wait_for(reached.wait(), 2)
+            await asyncio.wait_for(reached.wait(), SETTLE_TIMEOUT_SECONDS)
             if replacement is None:
                 bot.client.invited_rooms.pop(room.room_id)
             else:
@@ -722,7 +722,7 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
             if wait_at == "lock":
                 bot._local_membership_lock.release()
             release.set()
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
             request.assert_not_awaited()
             assert room.room_id not in bot._room_lifecycle.invited_room_ids()
             assert not bot._room_lifecycle.decrypt_notice_is_fenced(room.room_id)
@@ -909,7 +909,7 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
         monkeypatch.setattr(bot, "_recover_unacknowledged_matrix_deliveries", recover_projection)
         sync = asyncio.create_task(bot.sync_forever())
         try:
-            await asyncio.wait_for(recovery_attempted.wait(), timeout=2)
+            await asyncio.wait_for(recovery_attempted.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             source = session._running
             assert source is not None
             if process_shutdown:
@@ -917,9 +917,9 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
             quiescing = asyncio.create_task(bot.quiesce_matrix_ingestion())
             await asyncio.sleep(0)
             release_recovery.set()
-            await asyncio.wait_for(quiescing, timeout=1)
+            await asyncio.wait_for(quiescing, timeout=SETTLE_TIMEOUT_SECONDS)
             if projection_recovers:
-                await asyncio.wait_for(sync, timeout=1)
+                await asyncio.wait_for(sync, timeout=SETTLE_TIMEOUT_SECONDS)
                 assert not source.cancelled()
                 assert await session.next_batch() is None
                 assert await principal.load_event("$reaction") is not None
@@ -1069,8 +1069,8 @@ async def test_startup_cleanup_leaves_room_before_first_membership_observation(
         skip_crypto_maintenance(session)
         runner = asyncio.create_task(session.run())
         try:
-            await asyncio.wait_for(first_poll.wait(), timeout=2)
-            await asyncio.wait_for(bot._room_lifecycle.leave_unconfigured_rooms(), timeout=2)
+            await asyncio.wait_for(first_poll.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(bot._room_lifecycle.leave_unconfigured_rooms(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert len(leave_requests) == 1
             facts = await _consume_one_ingestion_batch(session, principal, account_id=bot.agent_user.user_id)
             assert facts is not None
@@ -1094,7 +1094,7 @@ async def _retain_membership_before_admission(bot: AgentBot, retained: str) -> N
         skip_crypto_maintenance(session)
         runner = asyncio.create_task(session.run())
         try:
-            await asyncio.wait_for(session.wait_for_work(), timeout=2)
+            await asyncio.wait_for(session.wait_for_work(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert await principal.ingestion_membership_position(ROOM) == (
                 RoomMembershipPosition("join", 0) if retained == "leave" else None
             )
@@ -1154,7 +1154,7 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
         monkeypatch.setattr(entity_fleet, "sync_forever_with_restart", run_source)
         orchestrator.fleet.start_sync([bot])
         try:
-            await asyncio.wait_for(orchestrator.fleet.remove({bot.agent_name}), timeout=2)
+            await asyncio.wait_for(orchestrator.fleet.remove({bot.agent_name}), timeout=SETTLE_TIMEOUT_SECONDS)
             assert len(leaves) == 1
             assert bot.agent_name not in orchestrator.agent_bots
             assert [task.done() for task in sync_tasks] == [True]
