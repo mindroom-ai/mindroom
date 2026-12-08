@@ -1325,6 +1325,31 @@ async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch,
 
 
 @pytest.mark.asyncio
+async def test_structured_reply_at_cost_cap_ignores_earlier_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At the cost cap, parse the final answer without losing the earlier streamed text."""
+    config = _config()
+    config["models"]["default"] = _priced_model()
+    draft = '```json\n{"count": 1}\n```'
+    final = '{"count": 2}'
+    metrics = usage(50_000, 0)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "work", args="echo 2"), content=draft, metrics=metrics),
+            answer(final, metrics),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    schema = {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}
+
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=schema)
+
+    assert (result.stop_reason, result.model_calls, result.tool_calls) == ("max_cost_usd", 2, 1)
+    assert result.parsed == {"count": 2}
+    assert result.text == f"{draft}\n\n{final}"
+
+
+@pytest.mark.asyncio
 async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesis(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

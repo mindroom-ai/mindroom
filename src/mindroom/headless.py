@@ -352,11 +352,15 @@ class _StructuredOutput:
             raise ValueError(msg) from exc
         return cls(snapshot, model, schema_prompt(prompt, snapshot))
 
-    def validate(self, result: HeadlessResult, *, final_at_cost_limit: bool = False) -> HeadlessResult:
-        if result.stop_reason != "completed" and not (result.stop_reason == "max_cost_usd" and final_at_cost_limit):
+    def validate(self, result: HeadlessResult, *, final_text_at_cost_limit: str | None = None) -> HeadlessResult:
+        if result.stop_reason == "completed":
+            text = result.text
+        elif result.stop_reason == "max_cost_usd" and final_text_at_cost_limit is not None:
+            text = final_text_at_cost_limit
+        else:
             return result
         try:
-            value = extract_json(result.text)
+            value = extract_json(text)
             problem = validation_error(value, self.schema)
             if problem is None:
                 if self.model is not None:
@@ -577,7 +581,7 @@ class _TurnControl:
     config: Config
     cost_budget: RunCostBudget | None = None
     budget_stopped: bool = False
-    final_at_cost_limit: bool = False
+    final_text_at_cost_limit: str | None = None
     record: AnyRunRecord | None = None
     send_finished: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
@@ -636,9 +640,9 @@ class _TurnControl:
             state.staged_message_ids.remove(message_id)
             self.staged = None
 
-    async def continue_after_text(self, state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+    async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if self.record_spend(state.record):
-            self.final_at_cost_limit = True
+            self.final_text_at_cost_limit = turn.message.get_content_string()
             return StopText()
         return ContinueText() if self.steering.has_pending else PassText()
 
@@ -1154,9 +1158,9 @@ class HeadlessSession:
             error=HeadlessError(type=error["kind"], message=error["summary"]) if error else None,
             undelivered_steers=undelivered,
         )
-        return (
-            reply if structured is None else structured.validate(reply, final_at_cost_limit=control.final_at_cost_limit)
-        )
+        if structured is None:
+            return reply
+        return structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
 
     def steer(self, message: str) -> None:
         """Queue a note for the active send's next model request."""
