@@ -357,19 +357,23 @@ class ToolJobRuntimeCoordinator:
             return None
         try:
             engine = self.workflow_engine()
-            # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
             run = await asyncio.to_thread(engine.store.get_run, run_id)
-            if run.owner == job.job_id and run.state not in TERMINAL_RUN_STATES:
+            still_running = run.owner == job.job_id and run.state not in TERMINAL_RUN_STATES
+            if still_running and job.status in ("cancelled", "denied"):
+                # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
                 await engine.cancel(
                     run_id,
                     owner=job.job_id,
                     **engine.job_stop(run, "The run's job was stopped before its next attempt started."),
                 )
+                still_running = False
             cost = await asyncio.to_thread(engine.store.invocation_cost, run_id, job.job_id)
         except WorkflowRunStoreError:
             # A pruned or unavailable ledger cannot tell us the price of a saved result.
             return None, True
-        return None if cost is None else (cost.usd, cost.unknown)
+        if cost is None:
+            return (None, True) if still_running else None
+        return cost.usd, cost.unknown or still_running
 
     async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:
         """Settle a stopped job's own cleanup and reconcile a subagent's child; the save of its end denies its cards."""

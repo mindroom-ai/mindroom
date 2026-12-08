@@ -279,6 +279,32 @@ async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(
 
 
 @pytest.mark.asyncio
+async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_reply(stack: WorkflowStack) -> None:
+    """An explicit resume is not covered by the already-completed group handle of the original start."""
+    root = await stack.start(_SOURCE, owner="turn:reply:delivery")
+    start = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
+    started = await stack.submit("@0", "tool", start)
+    child = await _nested(stack, root.run_id)
+    await _report(stack, child.run_id, "Original child report")
+    assert (await stack.settled(started)).state == "completed"
+    assert _group(stack, child).state is _COMPLETED
+
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id)
+    await stack.submit("@1", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    assert stack.store.get_run(child.run_id).attempt == 2
+
+    async def reply_closed(entity: str, reply_id: str, delivery_id: str) -> bool:
+        assert (entity, reply_id, delivery_id) == (root.agent_name, "reply", "delivery")
+        return False
+
+    await stack.restart(kill=True)
+    assert await stack.maintain(reply_open=reply_closed) == []
+    assert stack.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.INTERRUPTED
+
+
+@pytest.mark.asyncio
 async def test_maintenance_leaves_a_nested_run_resumed_as_a_separate_job(stack: WorkflowStack) -> None:
     """A later explicit resume owns the run, regardless of its historical parent."""
     root = await stack.start(_SOURCE, owner="turn:reply:delivery")

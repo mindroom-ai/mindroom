@@ -30,6 +30,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
@@ -46,6 +47,7 @@ from mindroom.script_runs.reasons import (
     WORKFLOW_TOOL_REMOVED,
 )
 from mindroom.tool_jobs import runtime as job_runtime_module
+from mindroom.tool_jobs.consumption import consume_tool_job
 from mindroom.tool_jobs.runtime import workflow_job_standing
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
@@ -1065,18 +1067,35 @@ async def test_call_that_may_have_run_is_not_run_because_a_call_before_it_ran_ag
 
 
 @pytest.mark.asyncio
-async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(stack: WorkflowStack) -> None:
-    """A job the coordinator ended instead of continuing delivers nothing; the run goes on, and its report can be read."""
+@pytest.mark.parametrize("prior_cost", [None, 0.25], ids=["no-usage", "subtotal"])
+async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(
+    stack: WorkflowStack,
+    prior_cost: float | None,
+) -> None:
+    """Collecting an interrupted job reports incomplete spend but leaves the replay under its owner."""
     handle = await _started(stack)
+    job_id = handle["job_id"]
+    if prior_cost is not None:
+        run = stack.store.get_run(stack.run_id)
+        assert stack.store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": prior_cost}, epoch=run.epoch)
     await stack.restart(kill=True)
-    await stack.jobs.continue_stopped(handle["job_id"], None)
+    await stack.jobs.continue_stopped(job_id, None)
 
     assert await stack.recover() == [stack.run_id]
+    waited = await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)
+    assert waited.job.status == "interrupted"
+    assert waited.claim is not None
+    cost = SubagentCost()
+    with receiving_subagent_cost(cost):
+        await consume_tool_job(stack.jobs, waited.job, waited.claim)
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert cost.workflows_usd == prior_cost
+    assert cost.reply_cost_unknown(has_cost=prior_cost is not None)
 
     await stack.finish_attempt(result="the report")
     status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
     assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
-    assert (await _ended_job(stack, handle["job_id"])).status == "interrupted"
+    assert (await _ended_job(stack, job_id)).status == "interrupted"
 
 
 @pytest.mark.asyncio
