@@ -35,6 +35,8 @@ from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.providers import model_http_client
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
+from mindroom.tool_system.context_scope import get_detached_requester_context
+from mindroom.tool_system.output_files import current_tool_workdir
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
@@ -61,6 +63,17 @@ def _config(**agent: object) -> dict[str, Any]:
         "defaults": {"allow_shell_without_worker": True},
         "agents": {"coder": {"display_name": "Coder", "tools": ["shell", "file"], **agent}},
     }
+
+
+def _path_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str) -> dict[str, str | Path]:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = {"storage": tmp_path / "storage", "config_dir": tmp_path / "cfg", "workdir": tmp_path}
+    if form == "relative":
+        return {key: str(path.relative_to(tmp_path)) for key, path in paths.items()}
+    if form == "tilde":
+        return {key: f"~/{path.relative_to(tmp_path)}" for key, path in paths.items()}
+    return {key: str(path) if form in ("absolute", key) else path for key, path in paths.items()}
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, *steps: object) -> ScriptedProvider:
@@ -535,6 +548,53 @@ def test_shell_output_destination_keeps_the_workdir_flag_across_the_supervisor()
     destination = ShellOutputDestination(workspace_root="/w", path="out.txt", max_bytes=1, tools_use_workdir=True)
 
     assert ShellOutputDestination.from_payload(dataclasses.asdict(destination)) == destination
+
+
+@pytest.mark.parametrize("form", ["path", "absolute", "relative", "tilde", "storage", "config_dir", "workdir"])
+def test_validate_config_accepts_path_forms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str) -> None:
+    """Validation accepts path spellings interchangeably, including for a config-relative plugin."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    _plugin(config_dir)
+    config = _config()
+    config["plugins"] = [{"path": "./plugin", "required": True}]
+    validated = validate_config(config, agent="coder", **_path_options(tmp_path, monkeypatch, form))
+    assert set(validated.agents) == {"coder"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["run_turn", "run_agent", "run_team", "session"])
+@pytest.mark.parametrize("form", ["path", "relative", "tilde"])
+async def test_headless_turn_accepts_path_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    form: str,
+) -> None:
+    """Each SDK turn binds the same canonical paths for its tools and runtime."""
+
+    async def check_paths() -> None:
+        context = get_detached_requester_context()
+        assert context is not None
+        assert context.runtime_paths.config_path == tmp_path / "cfg" / "config.yaml"
+        assert context.runtime_paths.config_dir == tmp_path / "cfg"
+        assert context.runtime_paths.storage_root == tmp_path / "storage"
+        assert current_tool_workdir() == tmp_path
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(check_paths), *answer("done")]])})
+    options = _path_options(tmp_path, monkeypatch, form)
+    config = _config()
+    if entrypoint == "run_turn":
+        result = await run_turn(config, agent="coder", prompt="go", **options)
+    elif entrypoint == "run_agent":
+        result = await headless.run_agent("go", model="scripted", **options)
+    elif entrypoint == "run_team":
+        config["teams"] = {"crew": {"display_name": "Crew", "role": "Plan", "agents": ["coder"]}}
+        result = await headless.run_team(config, team="crew", prompt="go", **options)
+    else:
+        async with HeadlessSession(config, agent="coder", **options) as session:
+            result = await session.send("go")
+    assert (result.completed, result.text) == (True, "done")
 
 
 def test_validate_config_returns_the_config_or_names_every_problem(tmp_path: Path) -> None:
