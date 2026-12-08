@@ -431,7 +431,10 @@ async def test_service_rejected_by_direct_unmanaged_invocation(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("budget", [{}, {"background_after": None}, {"background_after": 0.01}])
+@pytest.mark.parametrize(
+    "budget",
+    [{}, {"background_after": None}, {"background_after": 0.0}, {"background_after": 0.01}],
+)
 async def test_service_handle_reattaches_and_supports_explicit_management(
     tmp_path: Path,
     mocker: MockerFixture,
@@ -456,7 +459,10 @@ async def test_service_handle_reattaches_and_supports_explicit_management(
         async with execution_resources():
             with tool_runtime_context(context):
                 result = await asyncio.wait_for(call_job_tool(actor, tool.function.name, arguments), JOB_TEST_TIMEOUT)
-                assert wait.call_args.kwargs["timeout"] == (budget.get("background_after") or 0.0)
+                # An explicit budget bounds the whole wait; a service's default only bounds work.
+                background_after = budget.get("background_after")
+                assert wait.call_args.kwargs["timeout"] == background_after
+                assert wait.call_args.kwargs["work_timeout"] == (0.0 if background_after is None else None)
                 handle = json.loads(result.content)
                 job_id = handle["job_id"]
                 assert (handle["status"], handle["service"]) == ("running", True)
