@@ -25,6 +25,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
@@ -671,6 +672,41 @@ async def test_openrouter_webp_url_download_timeout_beside_local_webp_does_not_t
 
 
 # --- OpenAI Responses ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "error", "expected", "marker"),
+    [
+        (
+            400,
+            {"code": "forall_budget_exceeded", "message": "The request exceeds the trial's agent budget"},
+            ProviderError,
+            QUOTA_EXHAUSTED,
+        ),
+        (401, {"message": "Unauthorized"}, AuthenticationFailed, None),
+        (403, {"message": "This API key is not authorized for this resource"}, AuthenticationFailed, None),
+    ],
+)
+async def test_billing_and_auth_rejections_neither_strip_media_nor_teach_the_route(
+    tmp_path: Path,
+    status: int,
+    error: dict[str, str],
+    expected: type[ProviderError],
+    marker: str | None,
+) -> None:
+    """Once the rejection is resolved, the route still sends inline images normally."""
+    spec = FAMILIES["openai_responses"]
+    wire = Wire(httpx.Response(status, json={"error": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_PHOTO])])
+
+    with pytest.raises(expected) as raised:
+        await complete(provider, request)
+
+    assert (type(raised.value), raised.value.code, len(wire.requests)) == (expected, marker, 1)
+    assert (await complete(provider, request)).content == "ok"
+    assert all(sends(wire.body(index), b"PNG photo") for index in (0, 1))
 
 
 @pytest.mark.asyncio

@@ -100,6 +100,15 @@ _REQUEST_TOO_LARGE = (
         (524, "A timeout occurred", None, ProviderUnavailable, True),
         (501, "not implemented", None, ProviderUnavailable, True),
         (418, "teapot", None, ProviderError, False),
+        (None, "Upstream idle timeout exceeded", None, ProviderUnavailable, True),
+        (None, "Upstream request timeout exceeded", None, ProviderUnavailable, True),
+        (None, "The stream failed", "Upstream_Error", ProviderUnavailable, True),
+        (None, "The stream failed", "UPSTREAM_TIMEOUT", ProviderUnavailable, True),
+        (400, "Upstream idle timeout exceeded", "upstream_error", InvalidRequest, False),
+        (400, "thinking.budget_tokens must be less than max_tokens", None, InvalidRequest, False),
+        (400, "The token budget has been exceeded", "token_budget_exceeded", InvalidRequest, False),
+        (400, "Thinking budget exceeded", "custom_thinking_budget_exceeded", InvalidRequest, False),
+        (429, "Resource has been exhausted (e.g. check quota).", "RESOURCE_EXHAUSTED", RateLimited, True),
     ],
 )
 def test_statuses_and_wording_classify_the_same_for_every_family(
@@ -197,6 +206,35 @@ def test_an_account_out_of_credit_or_past_its_limits_fails_at_once(
         code,
     )
     assert (str(error), error.status_code) == (message, status)
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "error_type"),
+    [
+        ("The request exceeds the trial's agent budget", "forall_budget_exceeded", None),
+        ("The request exceeds the trial's agent budget", None, None),
+        ("Budget has been exceeded", "budget_exceeded", None),
+        ("Budget has been exceeded", None, None),
+        ("Not allowed", "Spend_Limit_Exceeded", None),
+        ("Not allowed", None, "PROJECT_QUOTA_EXCEEDED"),
+        ("Insufficient credits", None, None),
+        ("Insufficient balance", None, None),
+    ],
+)
+def test_a_proxy_budget_denial_is_quota_exhaustion(
+    message: str,
+    code: str | None,
+    error_type: str | None,
+) -> None:
+    """A budget denial using HTTP 400 is final, just like a billing stop at other statuses."""
+    error = classify_provider_error(message, provider="Test", status_code=400, code=code, error_type=error_type)
+
+    assert (type(error), error.retryable, error.code, error.provider_code) == (
+        ProviderError,
+        False,
+        QUOTA_EXHAUSTED,
+        code,
+    )
 
 
 @pytest.mark.parametrize(

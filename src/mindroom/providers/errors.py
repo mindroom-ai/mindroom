@@ -127,12 +127,25 @@ _QUOTA_EXHAUSTED_WORDING = (
     "key limit exceeded",
     "the usage limit has been reached",
 )
+# Proxy billing denials, not generation budgets or Z.ai's limited extra usage on a resetting allowance.
+_BILLING_DENIAL = re.compile(
+    r"\bexceed(?:s|ed)? (?:the |its |your )?"
+    r"(?:(?:trial|account|org(?:anization)?|project)['\u2019]s )?"
+    r"(?:monthly |daily )?(?:agent |trial |account |org(?:anization)? |project |spending )?budget\b"
+    r"|(?<!\btoken[ -])(?<!\bthinking[ -])\bbudget (?:has been )?exceeded\b"
+    r"|\binsufficient (?:credits|balance)\b(?! for extra usage\b)",
+)
 # The name Anthropic gives rejected credentials, with or without its 401 status.
 _AUTHENTICATION_ERROR_TYPE = "authentication_error"
 # Anthropic reports an overloaded model with this error type, with or without a 529 status.
 _OVERLOADED_ERROR_TYPE = "overloaded_error"
-# Wording providers (Anthropic, OpenAI Codex) use when overloaded without a transient status or error type.
-_OVERLOADED_WORDING = (_OVERLOADED_ERROR_TYPE, "currently overloaded")
+# Wording providers use when overloaded or when an upstream times out without a transient status or error type.
+_TRANSIENT_WORDING = (
+    _OVERLOADED_ERROR_TYPE,
+    "currently overloaded",
+    "upstream idle timeout",
+    "upstream request timeout",
+)
 # The names providers give a transient failure: Anthropic's error types, where ``timeout_error`` is a gateway
 # timeout, the types OpenAI-compatible servers send, and the Responses codes.
 _TRANSIENT_NAMES = frozenset(
@@ -143,6 +156,8 @@ _TRANSIENT_NAMES = frozenset(
         "internal_server_error",
         "api_error",
         "timeout_error",
+        "upstream_error",
+        "upstream_timeout",
         "vector_store_timeout",
     },
 )
@@ -218,6 +233,20 @@ def _is_context_window_error(lowered: str, *, code: str | None) -> bool:
     return code == "context_length_exceeded" or any(marker in lowered for marker in _CONTEXT_WINDOW_MARKERS)
 
 
+def _is_quota_exhausted(names: set[str], lowered: str) -> bool:
+    """Match permanent billing or budget denials, not throttling or per-request token budgets."""
+    return (
+        bool(names & _QUOTA_EXHAUSTED_NAMES)
+        or any(
+            name.endswith(("budget_exceeded", "quota_exceeded", "spend_limit_exceeded"))
+            and not name.endswith(("token_budget_exceeded", "thinking_budget_exceeded"))
+            for name in names
+        )
+        or any(wording in lowered for wording in _QUOTA_EXHAUSTED_WORDING)
+        or _BILLING_DENIAL.search(lowered) is not None
+    )
+
+
 def classify_provider_error(  # noqa: PLR0911 - one return per rule
     message: str,
     *,
@@ -244,9 +273,9 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     3. A 401 status or Anthropic's ``authentication_error`` is ``AuthenticationFailed``.
     4. Wording or a code that names the context window, on a client error or an event without a status, is
        ``ContextWindowExceeded``: a retry cannot make the request fit. A 5xx that mentions it stays transient.
-    5. A transient name, or Anthropic's overloaded wording, is ``ProviderUnavailable``, unless the status is a client
-       error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint names every status but
-       400 and 404 ``api_error``.
+    5. A transient name, or wording that reports overload or an upstream timeout, is ``ProviderUnavailable``, unless
+       the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
+       names every status but 400 and 404 ``api_error``.
     6. Wording that names the credentials, on a client error or an event without a status, is
        ``AuthenticationFailed``.
     7. An invalid-request status is ``InvalidRequest``.
@@ -257,7 +286,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     account's billing lets it through, except OpenRouter's in-flight-budget 402, which stays final too.
     """
     status = status_code if status_code is not None else (int(code) if code is not None and code.isdecimal() else None)
-    names = {code, error_type}
+    names = {value.casefold() for value in (code, error_type) if value}
     lowered = message.casefold()
     client_side = status is None or status in _HTTP_CLIENT_ERROR_RANGE
 
@@ -272,11 +301,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
             explicit_rejection=True,
         )
 
-    if (
-        status == _PAYMENT_REQUIRED_STATUS
-        or names & _QUOTA_EXHAUSTED_NAMES
-        or any(wording in lowered for wording in _QUOTA_EXHAUSTED_WORDING)
-    ):
+    if status == _PAYMENT_REQUIRED_STATUS or _is_quota_exhausted(names, lowered):
         return typed(ProviderError, marker=QUOTA_EXHAUSTED)
     over_tokens_per_minute = _REQUEST_TOO_LARGE in lowered
     if status == _RATE_LIMIT_STATUS or (names & _RATE_LIMIT_NAMES and (status is None or over_tokens_per_minute)):
@@ -289,7 +314,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     if client_side and _is_context_window_error(lowered, code=code):
         return typed(ContextWindowExceeded)
     if (
-        names & _TRANSIENT_NAMES or any(wording in lowered for wording in _OVERLOADED_WORDING)
+        names & _TRANSIENT_NAMES or any(wording in lowered for wording in _TRANSIENT_WORDING)
     ) and status not in _HTTP_CLIENT_ERROR_RANGE:
         return typed(ProviderUnavailable)
     if client_side and _CREDENTIAL_WORDING.search(lowered):

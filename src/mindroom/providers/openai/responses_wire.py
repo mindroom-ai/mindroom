@@ -67,6 +67,7 @@ __all__ = [
     "ResponsesTurnParts",
     "ResponsesWire",
     "conversation_digest",
+    "is_heartbeat_event",
     "replays_encrypted_state",
     "request_replay",
     "request_store",
@@ -604,6 +605,17 @@ def responses_stop_reason(status: str | None, incomplete_reason: str | None, *, 
             return "output_limit"
         return "content_filter" if incomplete_reason == "content_filter" else "incomplete"
     return None if status is None else "incomplete"
+
+
+def is_heartbeat_event(event: ResponseStreamEvent) -> bool:
+    """Return whether the decoded frame carries neither response activity nor an error."""
+    # The SDK can decode proxy frames that are not members of ResponseStreamEvent, even without a type.
+    kind = getattr(event, "type", None)
+    return (
+        not isinstance(kind, str)
+        or kind == "response.keepalive"
+        or (kind != "error" and not kind.startswith("response."))
+    )
 
 
 @dataclass(slots=True)

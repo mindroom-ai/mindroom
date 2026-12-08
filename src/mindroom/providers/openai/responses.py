@@ -45,6 +45,7 @@ from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
     ResponsesWire,
     conversation_digest,
+    is_heartbeat_event,
     replays_encrypted_state,
     request_replay,
     request_store,
@@ -425,6 +426,8 @@ class ResponsesAdapter:
                     record_codex_headers(normalize_codex_scope_key(self.settings.codex_home), headers)
         try:
             async for event in sdk_stream:
+                if is_heartbeat_event(event):
+                    continue
                 if (
                     timer.first_decode_at is not None
                     and event.type == "response.output_item.added"

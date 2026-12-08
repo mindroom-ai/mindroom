@@ -69,6 +69,7 @@ __all__ = [
     "deepseek_request_thinks",
     "folds_chat_tool_context_gauge",
     "function_definition",
+    "is_empty_keepalive_chunk",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -664,12 +665,16 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
 
 
+def _groq_chunk_usage(chunk: ChatCompletionChunk) -> Mapping[str, Any] | None:
+    groq = _extra(chunk).get("x_groq")
+    usage = groq.get("usage") if isinstance(groq, Mapping) else None
+    return usage if isinstance(usage, Mapping) else None
+
+
 def _chunk_usage(chunk: ChatCompletionChunk, wire: ChatWire) -> Mapping[str, Any] | None:
     """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
     if wire.route == "groq":
-        groq = _extra(chunk).get("x_groq")
-        usage = groq.get("usage") if isinstance(groq, Mapping) else None
-        return usage if isinstance(usage, Mapping) else None
+        return _groq_chunk_usage(chunk)
     return None if chunk.usage is None else chunk.usage.model_dump()
 
 
@@ -724,6 +729,28 @@ def _reasoning_field(fields: Mapping[str, Any]) -> object:
     return fields.get("reasoning") if reasoning is None else reasoning
 
 
+def is_empty_keepalive_chunk(chunk: ChatCompletionChunk) -> bool:
+    """Return whether the chunk has no usage, stop reason, or semantic delta on any choice."""
+    if chunk.usage or _groq_chunk_usage(chunk) is not None:
+        return False
+    for choice in chunk.choices:
+        if choice.finish_reason is not None or _extra(choice).get("native_finish_reason"):
+            return False
+        if (delta := choice.delta) is None:
+            continue
+        fields = _extra(delta)
+        if (
+            delta.content
+            or delta.refusal
+            or delta.tool_calls
+            or _reasoning_field(fields) is not None  # An explicit empty string matters for thinking replay.
+            or fields.get("reasoning_details")
+            or fields.get("executed_tools")
+        ):
+            return False
+    return True
+
+
 def _thinking_text(thinking: object) -> str:
     """Return the text of a typed ``thinking`` part: a string, or a list of ``text`` parts."""
     if isinstance(thinking, str):
@@ -753,6 +780,11 @@ class ChatStream:
     # When the call was sent or last sent text. OpenRouter sends a call's reasoning in one burst once the model has
     # finished it, so its reasoning carries this as the thought's start; other routes stream reasoning as it is written.
     _output_at: float = field(default_factory=time.monotonic)
+
+    def record_empty_chunk_metadata(self, chunk: ChatCompletionChunk) -> None:
+        """Keep the reply envelope sent with explicit empty content, without reporting progress."""
+        if chunk.choices and (delta := chunk.choices[0].delta) is not None and delta.content is not None:
+            self.parts.provider_data.update(_reply_metadata(chunk))
 
     def add(self, chunk: ChatCompletionChunk) -> list[StreamEvent]:
         """Fold one chunk and return the events it carried: a partial report of usage it carried, then its deltas.

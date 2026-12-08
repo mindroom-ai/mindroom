@@ -41,6 +41,7 @@ from mindroom.providers.openai.chat_wire import (
     chat_stop_reason,
     chat_turn_error,
     folds_chat_tool_context_gauge,
+    is_empty_keepalive_chunk,
     wraps_openrouter_gemini_tool_results,
 )
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
@@ -318,6 +319,9 @@ class ChatAdapter:
             sdk_stream.response.stream = body
             try:
                 async for chunk in sdk_stream:
+                    if is_empty_keepalive_chunk(chunk):
+                        accumulator.record_empty_chunk_metadata(chunk)
+                        continue
                     for event in timer.chunk(accumulator.add(chunk)):
                         yield event
             finally:
