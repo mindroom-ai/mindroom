@@ -60,6 +60,7 @@ from mindroom.usage.stats_storage import (
 )
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 from tests.support.postgres import postgres_schema_target
+from tests.test_postgres_utils import trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -282,6 +283,59 @@ def test_concurrent_writers_keep_unique_gap_free_allocations(
 def pg_database(postgres_journal_url: str) -> ResolvedStoreDatabase:
     target = postgres_schema_target(postgres_journal_url, prefix="ss_contract")
     return target.store_database()
+
+
+def test_postgres_read_round_trips(tmp_path: Path, pg_database: ResolvedStoreDatabase) -> None:
+    db = replace(pg_database, pool=PostgresPoolSettings(max_size=1, prepared_statements=False))
+    with closing(_store(tmp_path, db, explicit=True)) as store:
+        assert store.postgres is not None
+        store.save_run(_session(), _run("record"), record_usage=False)
+        with store.postgres.pool.connection() as raw:
+            pass
+        for read in (
+            lambda: store.read_session_metadata("s"),
+            lambda: store.get_run("record"),
+            lambda: store.load_session("s"),
+        ):
+            path = tmp_path / "wire"
+            with trace_protocol(raw, path):
+                read()
+            wire = path.read_bytes()
+            assert wire.count(b"ReadyForQuery") == 1, wire
+        assert b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" in wire
+        with store.postgres.pool.connection() as raw:
+            assert not raw.autocommit
+            assert raw.execute("SELECT name FROM pg_prepared_statements").fetchall() == []
+
+
+def test_store_id_hint_survives_catalog_reset(tmp_path: Path, pg_database: ResolvedStoreDatabase) -> None:
+    from psycopg import connect, sql  # noqa: PLC0415
+
+    store = _store(tmp_path, pg_database)
+    assert store.postgres is not None
+    assert store.store_key is not None
+    sibling_key = state_store_key("other", HistoryScope(kind="agent", scope_id="other"))
+    sibling = replace(store, store_key=sibling_key)
+    store.update_metadata(_session(), lambda _: {"old": True})
+    hint = store.postgres._store_id_hint(store.store_key)
+    assert hint is not None
+    failed = ValueError("rollback")
+    with pytest.raises(ValueError, match="rollback"), sibling.transaction(write=True, session_id="s"):
+        raise failed
+    assert store.postgres._store_id_hint(sibling_key) is None
+    assert store.postgres.stores() == [store.store_key]
+    assert pg_database.database_url is not None
+    assert pg_database.postgres_schema is not None
+    catalog = sql.Identifier(pg_database.postgres_schema, "ss_stores")
+    with connect(pg_database.database_url, autocommit=True) as raw:
+        raw.execute(sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(catalog))
+    sibling.update_metadata(_session(), lambda _: {"sibling": True})
+    assert store.postgres._store_id_hint(sibling_key) == hint
+    assert store.read_session_metadata("s") is None
+    store.update_metadata(_session(), lambda _: {"new": True})
+    assert store.postgres._store_id_hint(store.store_key) != hint
+    assert store.read_session_metadata("s") == {"new": True}
+    assert sibling.read_session_metadata("s") == {"sibling": True}
 
 
 def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedStoreDatabase) -> None:

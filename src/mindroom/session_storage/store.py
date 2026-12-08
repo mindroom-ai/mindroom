@@ -21,7 +21,7 @@ import sqlite3
 import stat
 import threading
 from collections import defaultdict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -70,6 +70,8 @@ from mindroom.usage.storage import helper_usage_snapshot, run_usage_snapshot
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
+
+    from psycopg import Cursor
 
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.provider import ModelIdentity
@@ -276,9 +278,20 @@ class ConversationStore:
         with closing(connection), begun(connection, write=write):
             yield connection
 
+    @contextmanager
+    def _read_connection(self) -> Iterator[Connection]:
+        """Read a single statement, resolving the PostgreSQL catalog key in that statement's snapshot."""
+        if self.postgres is None:
+            with self.transaction(write=False) as connection:
+                yield connection
+        else:
+            assert self.store_key is not None
+            with self.postgres.read_connection(self.names, self.store_key) as connection:
+                yield connection
+
     def read_session_metadata(self, session_id: str) -> dict[str, Any] | None:
         """Read one session row's metadata without its state or runs, or None when the row is missing or holds none."""
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             return _read_session_metadata(connection, self.names, session_id)
 
     @contextmanager
@@ -361,7 +374,7 @@ class ConversationStore:
 
     def has_session(self, session_id: str) -> bool:
         """Return whether session ``session_id`` has a stored row, without reading its state or runs."""
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             row = connection.execute(
                 f"SELECT 1 FROM {relation(connection, self.names.sessions)} WHERE session_id = ?",  # noqa: S608
                 (session_id,),
@@ -375,8 +388,7 @@ class ConversationStore:
         summary row does not cover, every paused, cancelled, or errored one wherever it sits, and the member runs of
         those, in ``seq`` order, each in its replay view.
         """
-        with self.transaction(write=False) as connection:
-            loaded = self.read_log(connection, session_id)
+        loaded = self._load_log(session_id)
         if loaded is None:
             return None
         session_state, metadata, created_at, updated_at = loaded.row
@@ -394,42 +406,29 @@ class ConversationStore:
             updated_at=updated_at,
         )
 
+    def _load_log(self, session_id: str) -> _Load | None:
+        if self.postgres is not None and self.postgres.pipeline_supported():
+            assert self.store_key is not None
+            with self.postgres.read_connection(self.names, self.store_key) as connection:
+                raw = connection.raw
+                with raw.pipeline():
+                    raw.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", prepare=False)
+                    header, entries = _select_pg_log(connection, self.names, session_id)
+                    raw.execute("COMMIT", prepare=False)
+                return _decode_pg_log(header, entries)
+        with self.transaction(write=False) as connection:
+            return self.read_log(connection, session_id)
+
     def read_log(self, connection: Connection, session_id: str) -> _Load | None:
         """Read what a load of session ``session_id`` returns, in the caller's transaction."""
         names = self.names
-        runs, summaries = relation(connection, names.log_runs), relation(connection, names.log_summaries)
-        loaded = (
-            f"run.session_id = ? AND ({_loads_sql('run', summaries)} OR run.parent_run_id IN "  # noqa: S608
-            f"(SELECT top.run_id FROM {runs} AS top WHERE top.session_id = ? AND {_loads_sql('top', summaries)}))"
-        )
-        sessions = relation(connection, names.sessions)
         if isinstance(connection, PostgresSession):
-            stores = relation(connection, names.log_meta)
-            with connection.raw.pipeline():
-                header = connection.execute(
-                    "SELECT s.session_state, s.metadata, s.created_at, COALESCE(s.updated_at, s.created_at), "  # noqa: S608
-                    "owner_kind, owner_id, latest.summary, latest.created_at, latest.id "
-                    f"FROM {sessions} AS s CROSS JOIN {stores} AS owner "
-                    f"LEFT JOIN LATERAL (SELECT summary, created_at, id FROM {summaries} "
-                    "WHERE session_id = s.session_id AND scope_key = owner_kind || ':' || owner_id "
-                    "ORDER BY id DESC LIMIT 1) AS latest ON TRUE WHERE s.session_id = ?",
-                    (session_id,),
-                )
-                entries = _select_pg_runs(connection, names, f"{loaded} ORDER BY run.seq", (session_id, session_id))
-            row = header.fetchone()
-            if row is None:
-                return None
-            kind, owner_id, text, at, row_id = row[4:]
-            summary = (
-                None
-                if text is None
-                else ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
-            )
-            records = _with_members(_decode_pg_runs(entries), [])
-            return _Load(HistoryScope(kind=kind, scope_id=owner_id), row[:4], [entry.run for entry in records], summary)
+            with connection.raw.pipeline() if PostgresBackend.pipeline_supported() else nullcontext():
+                header, entries = _select_pg_log(connection, names, session_id)
+            return _decode_pg_log(header, entries)
         row = connection.execute(
             "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
-            f"FROM {sessions} WHERE session_id = ?",
+            f"FROM {relation(connection, names.sessions)} WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -438,8 +437,14 @@ class ConversationStore:
         return _Load(
             owner=owner,
             row=row,
-            runs=_read_runs(connection, names, loaded, (session_id, session_id), members_in_result=True),
-            summary=_replay_summary(connection, summaries, session_id, owner.key),
+            runs=_read_runs(
+                connection,
+                names,
+                _load_condition(connection, names),
+                (session_id, session_id),
+                members_in_result=True,
+            ),
+            summary=_replay_summary(connection, relation(connection, names.log_summaries), session_id, owner.key),
         )
 
     def write_transaction[T](
@@ -471,9 +476,7 @@ class ConversationStore:
 
     def reload_log(self, session: ConversationSession) -> None:
         """Make ``session``'s runs and summary what a load returns now, after another writer changed its log."""
-        with self.transaction(write=False) as connection:
-            loaded = self.read_log(connection, session.session_id)
-        _adopt_log(session, loaded)
+        _adopt_log(session, self._load_log(session.session_id))
 
     def save_run(
         self,
@@ -671,7 +674,16 @@ class ConversationStore:
 
     def get_run(self, run_id: str) -> AnyRunRecord | None:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
+            if isinstance(connection, PostgresSession):
+                runs = _read_runs(
+                    connection,
+                    self.names,
+                    "run.run_id = ? OR (run.parent_run_id = ? AND run.status = ?)",
+                    (run_id, run_id, RunStatus.paused.value),
+                    members_in_result=True,
+                )
+                return next((run for run in runs if run.run_id == run_id), None)
             return next(iter(_read_runs(connection, self.names, "run.run_id = ?", (run_id,))), None)
 
     def agent_run_with_predecessor(self, session_id: str, agent_id: str, run_id: str) -> list[RunRecord]:
@@ -681,7 +693,7 @@ class ConversationStore:
         The caller checks evidence against the full replay only if this pair makes it worth loading.
         """
         agent_scope = HistoryScope(kind="agent", scope_id=agent_id)
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             runs = relation(connection, self.names.log_runs)
             records = _decoded_runs(
                 connection,
@@ -704,7 +716,7 @@ class ConversationStore:
     ) -> tuple[ProviderCall, ...]:
         """Read the named runs' attempts in run order, even if only their usage snapshots survive."""
         by_run: dict[str, list[ProviderCall]] = {run_id: [] for run_id in run_ids}
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             owner = "run_id"
             if include_members:
                 # A team member's usage is stored separately, naming its root in its snapshot.
@@ -729,7 +741,7 @@ class ConversationStore:
 
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             return _read_runs(connection, self.names, "run.session_id = ?", (session_id,), members_in_result=True)
 
     def logged_runs(self, session_id: str) -> list[LoggedRun]:
@@ -739,7 +751,7 @@ class ConversationStore:
 
     def log_end(self) -> int:
         """Return the last place the database's log handed out, or 0 before its first run; later saves place after it."""
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             singleton = "" if isinstance(connection, PostgresSession) else " WHERE id = 1"
             row = connection.execute(
                 f"SELECT next_seq FROM {relation(connection, self.names.log_meta)}{singleton}",  # noqa: S608
@@ -811,7 +823,7 @@ class ConversationStore:
         a visible run at the log's end (a new one, or one saved visible over its paused, cancelled, or errored row), so a
         reader following ``seq`` learns of every run that finished, however it was saved.
         """
-        with self.transaction(write=False) as connection:
+        with self._read_connection() as connection:
             return connection.execute(
                 "SELECT session_id, COALESCE(updated_at, created_at) AS updated "  # noqa: S608
                 f"FROM {relation(connection, self.names.sessions)} WHERE COALESCE(updated_at, created_at) > ? "
@@ -899,6 +911,45 @@ class _Load:
     row: tuple[Any, ...]
     runs: list[AnyRunRecord]
     summary: ScopeSummary | None
+
+
+def _load_condition(connection: Connection, names: TableNames) -> str:
+    runs, summaries = relation(connection, names.log_runs), relation(connection, names.log_summaries)
+    return (
+        f"run.session_id = ? AND ({_loads_sql('run', summaries)} OR run.parent_run_id IN "  # noqa: S608
+        f"(SELECT top.run_id FROM {runs} AS top WHERE top.session_id = ? AND {_loads_sql('top', summaries)}))"
+    )
+
+
+def _select_pg_log(
+    connection: PostgresSession,
+    names: TableNames,
+    session_id: str,
+) -> tuple[Cursor[tuple[Any, ...]], Iterable[tuple[Any, ...]]]:
+    header = connection.execute(
+        "SELECT s.session_state, s.metadata, s.created_at, COALESCE(s.updated_at, s.created_at), "  # noqa: S608
+        "owner_kind, owner_id, latest.summary, latest.created_at, latest.id "
+        f"FROM {relation(connection, names.sessions)} AS s CROSS JOIN {relation(connection, names.log_meta)} AS owner "
+        f"LEFT JOIN LATERAL (SELECT summary, created_at, id FROM {relation(connection, names.log_summaries)} "
+        "WHERE session_id = s.session_id AND scope_key = owner_kind || ':' || owner_id "
+        "ORDER BY id DESC LIMIT 1) AS latest ON TRUE WHERE s.session_id = ?",
+        (session_id,),
+    )
+    condition = _load_condition(connection, names)
+    entries = _select_pg_runs(connection, names, f"{condition} ORDER BY run.seq", (session_id, session_id))
+    return header, entries
+
+
+def _decode_pg_log(header: Cursor[tuple[Any, ...]], entries: Iterable[tuple[Any, ...]]) -> _Load | None:
+    row = header.fetchone()
+    if row is None:
+        return None
+    kind, owner_id, text, at, row_id = row[4:]
+    summary = (
+        None if text is None else ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
+    )
+    records = _with_members(_decode_pg_runs(entries), [])
+    return _Load(HistoryScope(kind=kind, scope_id=owner_id), row[:4], [entry.run for entry in records], summary)
 
 
 def _adopt_log(session: ConversationSession, loaded: _Load | None) -> None:
