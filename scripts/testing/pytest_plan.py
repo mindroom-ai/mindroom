@@ -172,14 +172,22 @@ def _imports(file: Path, package: str, requested: dict[str, set[str]]) -> tuple[
     for node, top in _runtime_nodes(ast.parse(file.read_bytes(), filename=str(file))):
         match node:
             case ast.Import(names=names):
-                imports.extend((a.name, a.asname or a.name.partition(".")[0], top) for a in names)
+                for alias in names:
+                    imports.append((alias.name, alias.asname or alias.name.partition(".")[0], top))
+                    target = alias.name
+                    while target:  # Qualified access can reach any member of the imported modules.
+                        requested[target].add("*")
+                        target = target.rpartition(".")[0]
             case ast.ImportFrom(module=module, level=level, names=names):
                 try:
                     base = resolve_name("." * level + (module or ""), package)
                 except ImportError:
                     continue
-                requested[base].update(a.name for a in names)
-                imports.extend((f"{base}.{a.name}", a.asname or a.name, top) for a in names)
+                for alias in names:
+                    target = f"{base}.{alias.name}"
+                    requested[base].add(alias.name)
+                    requested[target].add("*")  # The imported name may be a submodule.
+                    imports.append((target, alias.asname or alias.name, top))
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
             case (
