@@ -40,6 +40,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.toolkit_run_state import without_toolkit_state
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
@@ -267,6 +268,7 @@ async def interrupt_child(
             record_usage = checkpoint_has_settled_usage(response)
             response.status = RunStatus.cancelled if status == "cancelled" else RunStatus.error
             response.error = reason
+            response.metadata = without_toolkit_state(response.metadata)
             for tool in response.tools or ():
                 if tool.is_paused:
                     tool.result = reason

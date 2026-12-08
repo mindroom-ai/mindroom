@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import CapabilityRequirement
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.toolkit_run_state import ToolkitRunState
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
@@ -219,6 +220,7 @@ class AdaptedToolkit:
     connect: ToolkitConnect | None = None
     model_visible: bool = True
     minimal_wire_policy: Literal["always", "sandbox_only", "ordinary"] = "ordinary"
+    run_state: ToolkitRunState | None = None
 
 
 async def connect_toolkits(toolkits: Iterable[AdaptedToolkit], closes: list[ToolkitClose]) -> None:

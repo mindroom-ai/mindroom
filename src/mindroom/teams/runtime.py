@@ -231,7 +231,6 @@ class TeamDecisions:
 @dataclass(frozen=True, slots=True)
 class _MemberResume:
     member: TeamMember
-    build: MemberBuild
     paused: RunRecord
     plan: ResumePlan
 
@@ -258,7 +257,7 @@ def _plan_member_resumes(spec: TeamSpec, paused: TeamRunRecord, decisions: TeamD
             denied=decided.denied,
             external_results=decided.external_results,
         )
-        plans.append(_MemberResume(member, build, member_record, plan))
+        plans.append(_MemberResume(member, member_record, plan))
     return plans
 
 
@@ -348,7 +347,7 @@ class _MemberRuns:
         ctx = self._member_context(str(uuid4()))
         run_input = [Message(role="user", content=task)]
         try:
-            build = await member.ensure_built()
+            build = await member.ensure_built(for_run=True)
         except Exception as error:
             logger.warning(
                 "team_member_build_failed",
@@ -377,7 +376,8 @@ class _MemberRuns:
 
     async def resume(self, planned: _MemberResume) -> RunRecord:
         """Resume a member's paused run, under that run's hooks, from its stored messages, which hold no history."""
-        build, paused = planned.build, planned.paused
+        build = await planned.member.ensure_built(for_run=True)
+        paused = planned.paused
         stream = resume_planned(
             build.spec,
             planned.plan,

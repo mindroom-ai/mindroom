@@ -41,7 +41,8 @@ from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, TOOLKIT_RUN_STATE_KEY
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
@@ -84,7 +85,11 @@ from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
+from mindroom.tool_system.agent_tool_calls import (
+    AgentToolCallWaiting,
+    PreparedAgentToolCatalog,
+    execute_agent_tool_call,
+)
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation
@@ -106,6 +111,7 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import make_test_agent_bot
+from tests.daytona_helpers import FakeDaytona
 from tests.delegation_helpers import ScriptedAgents, default_delegation_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -1404,6 +1410,110 @@ async def _checkpointed_batch(
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
         assert receipt.to_dict() == completed_receipt.to_dict()
     return persisted, saved_session
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a_cli_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recovered relative write hits the original sandbox; only recovery owns its checkpoint metadata."""
+    remote = FakeDaytona(monkeypatch)
+    runtime = _helper_runtime(tmp_path, tools=["shell", {"daytona": {"defer": True}}])
+    runtime.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="daytona_files", action="require_approval")],
+    )
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    storage = RunStorage(store, session, None)
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    record = RunRecord(run_id=run.run_id, session_id=session.session_id, agent_id="helper", metadata={"source": "test"})
+    key = ToolKey("daytona", "daytona_files")
+    arguments = {"action": "create_file", "path": "state.txt", "content": "approved"}
+    with tool_runtime_context(runtime):
+        catalog = await prepare_minimal_catalog(_minimal_build(runtime), run=run, storage=storage, delegation_depth=0)
+        assert catalog.is_deferred("daytona")
+        checkpoint = BatchCheckpoint(catalog)
+        [bash] = minimal_bash_toolkit().functions
+        batch = [PlannedCall(function=bash, execution=bash.planned_execution("parent", {"command": "never replay"}))]
+        assistant = Message(role="assistant", tool_calls=[tool_call("bash", "parent", command="never replay")])
+        await checkpoint.capture(checkpoint_loop_state([assistant], run, record), batch)
+        await checkpoint.persist("parent")
+        untouched = store.get_run(run.run_id)
+        assert isinstance(untouched, RunRecord)
+        assert (untouched.metadata or {})[TOOLKIT_RUN_STATE_KEY] == {"version": 1, "toolkits": {}}
+        cd = await catalog.bind(ToolKey("daytona", "daytona_run"))
+        chdir = {"action": "shell", "command": "cd /home/daytona/project"}
+        _ = [event async for event in execute_agent_tool_call(cd, "cd", chdir)]
+        [sandbox_id] = remote.created
+        files = remote.sandboxes[sandbox_id].files
+        files.update({"/home/daytona/state.txt": "root", "/home/daytona/project/state.txt": "before"})
+        [waiting] = [event async for event in execute_agent_tool_call(await catalog.bind(key), "write", arguments)]
+        assert isinstance(waiting, AgentToolCallWaiting)
+        await checkpoint.persist_approval("parent")
+        await catalog.close()
+
+    persisted = store.get_run(run.run_id)
+    reloaded = store.load_session(session.session_id)
+    assert isinstance(persisted, RunRecord)
+    assert reloaded is not None
+    assert persisted.status is RunStatus.cancelled
+    assert persisted.metadata is not None
+    envelope = persisted.metadata[TOOLKIT_RUN_STATE_KEY]
+    snapshot = envelope["toolkits"]["daytona"]
+    assert (snapshot["working_directory"], snapshot["established_sandbox_id"]) == ("/home/daytona/project", sandbox_id)
+    assert "daytona-test-key" not in json.dumps(envelope)
+    assert record.metadata == {"source": "test"}
+    payload = CliApprovalCall(key.toolkit, key.function, arguments, "write", "parent", (waiting.requirement,), 0)
+    approval = ApprovalCall(
+        payload.call_id,
+        key.function,
+        "helper",
+        100,
+        decision=ApprovalDecision.APPROVED,
+        human_approval_required=True,
+        toolkit_name=key.toolkit,
+        arguments_digest=approval_arguments_digest(arguments),
+    )
+    continuation = approval_continuation(
+        run_id=run.run_id,
+        session_id=session.session_id,
+        entity_name="helper",
+        room_id=runtime.room_id,
+        requester_id=runtime.requester_id,
+        state="claimed",
+        calls=(approval,),
+        cli_call=payload.to_dict(),
+    )
+    authorize = AsyncMock()
+    with tool_runtime_context(runtime):
+        follow_up = await cli_approval_recovery.continue_cli_approval(
+            _minimal_build(runtime),
+            continuation,
+            CliApprovalCall.from_dict(continuation.cli_call),
+            persisted,
+            RunStorage(store, reloaded, None),
+            paused_answer=PausedAnswer(),
+            runtime_context=runtime,
+            tool_trace_collector=[],
+            authorize=authorize,
+            progress=None,
+        )
+
+    assert remote.created == remote.lookups == [sandbox_id]
+    assert files == {"/home/daytona/state.txt": "root", "/home/daytona/project/state.txt": "approved"}
+    authorize.assert_awaited_once()
+    assert authorize.await_args.args[0].catalog.run.metadata == {"source": "test"}
+    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert follow_up.ctx.matrix_run_metadata == {"source": "test"}
+    assert follow_up.ctx.initial_toolkit_state == envelope
+    replay = store.get_run(run.run_id)
+    assert isinstance(replay, RunRecord)
+    assert replay.metadata is not None
+    assert replay.metadata["mindroom_replay_state"] == "interrupted"
+    assert TOOLKIT_RUN_STATE_KEY not in replay.metadata
 
 
 @pytest.mark.asyncio

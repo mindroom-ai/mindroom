@@ -68,6 +68,7 @@ from mindroom.run_telemetry import project_turn_usage
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
 from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.toolkit_run_state import without_toolkit_state
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
 if TYPE_CHECKING:
@@ -1078,7 +1079,7 @@ def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparation
             else ()
         )
         # The run's metadata is the same for every message, so only the first snapshot shows it to the summarizer.
-        metadata = deepcopy(record.metadata) if index == 0 else None
+        metadata = deepcopy(without_toolkit_state(record.metadata)) if index == 0 else None
         snapshots.append(_snapshot_run(record, [*lead, message], metadata))
     return snapshots
 

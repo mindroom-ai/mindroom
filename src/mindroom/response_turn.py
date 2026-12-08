@@ -452,6 +452,8 @@ class ResponseTurnContext:
     supports_native_tool_approval: bool = False
     # A caller-owned agent build reused across sequential turns, as a voice call does.
     reusable_build: AgentBuild | None = None
+    # Internal CLI approval state for the first attempt after process recovery.
+    initial_toolkit_state: dict[str, Any] | None = None
     owner_run: OwnerRun | None = None
     goal_start_invocation: str | None = None
 

@@ -28,6 +28,7 @@ from mindroom.owner_run_options import restore_owner_run
 from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
+from mindroom.tool_system.toolkit_run_state import without_toolkit_state
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
@@ -215,7 +216,7 @@ def _recover_run_tail(
         tools=tools,
         status=RunStatus.completed,
         error=None,
-        metadata={**(run.metadata or {}), _RECOVERED_RUN_KEY: True},
+        metadata={**(without_toolkit_state(run.metadata) or {}), _RECOVERED_RUN_KEY: True},
     )
     carry_request_usage(recovered, cut_off)
     return store.save_run(session, recovered, record_usage=True) == "written"
@@ -355,7 +356,15 @@ def recover_interrupted_turn(
         recovered = _recover_interrupted_attempt(store, session, run, natively=natively)
         was_recovered = is_recovered_run(run)
         if not natively and was_recovered and is_model_history_visible_run(run) and run.run_id in loaded:
-            store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
+            store.save_interrupted_record(
+                session,
+                replace(
+                    run,
+                    status=RunStatus.error,
+                    error=_CRASH_LOOP_ERROR,
+                    metadata=without_toolkit_state(run.metadata),
+                ),
+            )
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
             # An unfinished attempt spends its requests even if it left nothing to recover into history. A goal's
@@ -371,7 +380,7 @@ def recover_interrupted_turn(
             members = [member for member in runs if member.parent_run_id == run.run_id]
             own = team_run_usage(run.metrics, (member.metrics for member in members))
             usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
-            ran.update({record.run_id: record.metadata for record in (run, *members)})
+            ran.update({record.run_id: without_toolkit_state(record.metadata) for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
     return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run, model_calls)
 

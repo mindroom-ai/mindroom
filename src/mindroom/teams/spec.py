@@ -66,8 +66,8 @@ class TeamMember:
     ``id`` is the member id the leader delegates to and the stored ``agent_id``, ``name`` the roster name and stored
     ``agent_name``, and ``role`` the member's authored role, which the leader's roster shows; all three come from
     config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking; the
-    member's first run builds it (``ensure_built``), and every later run and resume of the member in this team runs
-    ``built``. A member the leader never calls is never built.
+    member's first run builds it (``ensure_built``); subsequent runs reuse it unless the build holds run state. A
+    member the leader never calls is never built.
     """
 
     id: str
@@ -76,17 +76,23 @@ class TeamMember:
     build: Callable[[], MemberBuild] = field(repr=False)
     built: MemberBuild | None = field(default=None, init=False, repr=False)
     _building: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _used_for_run: bool = field(default=False, init=False, repr=False)
 
-    async def ensure_built(self) -> MemberBuild:
+    async def ensure_built(self, *, for_run: bool = False) -> MemberBuild:
         """Return ``built``, building the member off the event loop first if no run has yet.
 
         Runs that start together wait for one build. A build that raises leaves the member unbuilt, so the next run
         tries again.
         """
         async with self._building:
-            if self.built is None:
+            if self.built is None or (
+                for_run
+                and self._used_for_run
+                and any(toolkit.run_state is not None for toolkit in self.built.spec.toolkits)
+            ):
                 self.built = await run_blocking_until_complete(self.build)
-        return self.built
+            self._used_for_run |= for_run
+            return self.built
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

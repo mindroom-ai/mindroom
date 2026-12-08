@@ -10,7 +10,7 @@ import json
 import shlex
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.context import minimal_system_message
@@ -20,6 +20,7 @@ from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
+from mindroom.constants import TOOLKIT_RUN_STATE_KEY
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import (
@@ -31,6 +32,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.toolkit_run_state import ToolkitRunState, checkpoint_states
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -227,6 +229,7 @@ def _minimal_wire_toolkits(
         *(
             replace(
                 toolkit,
+                run_state=None,  # The Bash catalog owns checkpointing for all tools.
                 functions=tuple(
                     replace(function, middleware=(*middleware, *function.middleware)) for function in toolkit.functions
                 ),
@@ -259,6 +262,8 @@ async def prepare_minimal_catalog(
     storage: RunStorage,
     delegation_depth: int,
     record: RunRecord | None = None,
+    initial_toolkit_state: dict[str, Any] | None = None,
+    defer_connect: bool = False,
 ) -> PreparedAgentToolCatalog:
     """Prepare the build's tools behind Bash, without starting a shell worker.
 
@@ -283,11 +288,16 @@ async def prepare_minimal_catalog(
     catalog = tool_catalog(build, run=run, authority=authority, storage=storage, record=record)
     try:
         await catalog.prepare(build.spec.toolkits)
-        await catalog.connect(build.spec.toolkits)
         loaded = {item["toolkit"] for item in catalog.metadata()}
         for deferred in build.surface.deferred:
             if deferred.name not in loaded:
                 catalog.add_deferred(deferred)
+        if record is not None:
+            catalog.restore_run_state(checkpoint_states(record.metadata))
+        elif initial_toolkit_state is not None:
+            catalog.restore_run_state(checkpoint_states({TOOLKIT_RUN_STATE_KEY: initial_toolkit_state}))
+        if not defer_connect:
+            await catalog.connect(build.spec.toolkits)
         try:
             await catalog.bind(ToolKey("shell", SHELL_FUNCTION))
         except ValueError as exc:
@@ -349,7 +359,8 @@ async def minimal_attempt(
     """
     sandbox_only = build.surface.worker_sandbox is not None
     runtime = get_tool_runtime_context()
-    if current_cli_lifetime() is None or (runtime is not None and not sandbox_only and runtime.orchestrator is None):
+    lifetime = current_cli_lifetime()
+    if lifetime is None or (runtime is not None and not sandbox_only and runtime.orchestrator is None):
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal Bash requires an active managed response owner"),
         )
@@ -358,6 +369,8 @@ async def minimal_attempt(
         run=run,
         storage=storage,
         delegation_depth=delegation_depth,
+        initial_toolkit_state=response_context.initial_toolkit_state if lifetime.owner is None else None,
+        defer_connect=True,
     )
     try:
         owner = bind_minimal_owner(
@@ -372,7 +385,19 @@ async def minimal_attempt(
     except BaseException as exc:
         await catalog.close()
         _raise_failure(build, delegation_depth, exc)
-    bash = minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only)
+
+    async def connect() -> None:
+        try:
+            await catalog.connect(build.spec.toolkits)
+        except BaseException as exc:
+            await catalog.close()
+            _raise_failure(build, delegation_depth, exc)
+
+    bash = replace(
+        minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only),
+        connect=connect,
+        run_state=ToolkitRunState(None, catalog.snapshot_run_state, catalog.restore_run_state),
+    )
     return (
         replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
         replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture),

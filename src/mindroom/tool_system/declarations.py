@@ -260,6 +260,8 @@ class ToolMetadata:
     retired_functions: Mapping[str, str] = field(default_factory=dict)
     managed_init_args: tuple[ToolManagedInitArg, ...] = ()
     supports_toolkit_filters: bool = False
+    # Lets the CLI mark an untouched lazy toolkit as checkpointed without materializing it.
+    checkpoints_run_state: bool = False
     factory: Callable[[], type] | None = None
     # Set only on the entry of one configured MCP server.
     mcp_server_id: str | None = None

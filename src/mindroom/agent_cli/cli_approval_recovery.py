@@ -16,6 +16,7 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, reload_stop_text
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.tool_owners import validate_approval_tool_owners
+from mindroom.constants import TOOLKIT_RUN_STATE_KEY
 from mindroom.delegation.state import DelegationState
 from mindroom.history.interrupted_replay import (
     build_interrupted_replay_snapshot,
@@ -44,6 +45,7 @@ from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolC
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.toolkit_run_state import checkpoint_metadata, without_toolkit_state
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
@@ -111,10 +113,11 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     approved = tuple(call for call in continuation.calls if call.approved)
     external = payload.external_requirement
     state = DelegationState.from_metadata(persisted.metadata)
-    if state.pending_child_id is None and payload.toolkit != "agent":
-        # Generated functions have no configured toolkit; the rebuilt binding's authorization checks them.
+    check_owners = state.pending_child_id is None and payload.toolkit != "agent"
+    deferred = any(toolkit.name == payload.toolkit for toolkit in build.surface.deferred)
+    if check_owners and not deferred:
         validate_approval_tool_owners(tool_owners_by_agent(build), approved, payload.requirements)
-    requirements = apply_exact_approval_decisions(list(payload.requirements), continuation.calls)
+    requirements = apply_exact_approval_decisions(deepcopy(payload.requirements), continuation.calls)
     # The saved call is named by the toolkit its approval names until the rebuilt agent binds it, and then by the
     # registered tool it is reached under there, which differs for an implied or preset tool.
     key = ToolKey(payload.toolkit, payload.function)
@@ -136,7 +139,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         run_id=continuation.run_id,
         user_id=continuation.requester_id,
         session=session,
-        metadata=deepcopy(persisted.metadata),
+        metadata=deepcopy(without_toolkit_state(persisted.metadata)),
         model_name=active_model_name,
         compaction_requests=None,
         tool_output_reader=bind_tool_output_reader(None if continuation.history_replay_disabled else storage),
@@ -150,7 +153,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         room_id=continuation.room_id,
         thread_id=continuation.thread_id,
         requester_id=continuation.requester_id,
-        matrix_run_metadata=deepcopy(persisted.metadata),
+        matrix_run_metadata=deepcopy(without_toolkit_state(persisted.metadata)),
         owner_run=restore_owner_run(persisted) if payload.delegation_depth == 0 else None,
         agent_mode="minimal",
         scheduled_history_budget=continuation.scheduled_history_budget,
@@ -183,7 +186,15 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             delegation_depth=payload.delegation_depth,
             record=persisted,
         )
+        if catalog.is_deferred(payload.toolkit):
+            await catalog.bind(key)
         binding = catalog.approved_binding(payload.toolkit, payload.function)
+        if check_owners and deferred:
+            validate_approval_tool_owners(
+                {(build.spec.id, binding.function.name): binding.approval_toolkit},
+                approved,
+                payload.requirements,
+            )
         key = binding.key
         if key.toolkit == "shell":
             lifetime = await resources.enter_async_context(response_cli_lifetime())
@@ -340,7 +351,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
-        run_metadata=owner_run_metadata(persisted.metadata, turn.owner_run),
+        run_metadata=owner_run_metadata(without_toolkit_state(persisted.metadata), turn.owner_run),
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
         turn_input=turn_input,
@@ -374,13 +385,18 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         prompt = (
             "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
         )
+    initial_toolkit_state = None
+    if catalog is None or switch is not None or build.surface.deferred:
+        carry = persisted.metadata if catalog is None else checkpoint_metadata(None, catalog.snapshot_run_state())
+        # An empty dict signals a missing checkpoint, not a fresh run (None).
+        initial_toolkit_state = (carry or {}).get(TOOLKIT_RUN_STATE_KEY) or {}
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return CliFollowUpTurn(
         ctx=replace(
             turn,
             prompt_meta=EMPTY_META if wake_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
-            matrix_run_metadata=deepcopy(persisted.metadata),
+            matrix_run_metadata=deepcopy(without_toolkit_state(persisted.metadata)),
             active_model_name=active_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(
                 EnrichmentItem(
@@ -391,6 +407,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             ),
             prompt=prompt if switch is None else switch.prompt,
             reusable_build=build if switch is None else None,
+            initial_toolkit_state=initial_toolkit_state,
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(

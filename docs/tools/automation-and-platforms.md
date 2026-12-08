@@ -140,10 +140,13 @@ agents:
 
 `daytona` runs code and shell commands in a remote Daytona sandbox.
 It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
-With `persistent: true`, the same sandbox is reused across calls within one reply, and each new reply creates a new sandbox unless `sandbox_id` is set.
-The working directory persists only within one reply, so later relative paths in that reply resolve from it and the next reply starts in `/home/daytona`.
+With `persistent: true`, Daytona reuses the same sandbox across calls within one reply, including after an approval pause.
+An explicit `sandbox_id` selects an existing sandbox even with `persistent: false`; without a `sandbox_id`, `persistent: false` creates a new sandbox for each call if creation is enabled.
+The working directory also survives approval pauses in the same reply, so relative paths still resolve from it. A new reply starts in `/home/daytona`.
 Change it with `daytona_files(action="change_directory", ...)` or a standalone `daytona_run(action="shell", command="cd <directory>")` call.
-When no reusable sandbox is found, the tool creates one, even with `auto_create_sandbox: false`.
+Daytona creates a sandbox only if `auto_create_sandbox` is enabled and no explicit or previously selected sandbox ID is available.
+If a selected sandbox cannot be found or started, the tool returns an error instead of creating a replacement.
+If a paused reply's saved state is missing, invalid, or incompatible with the current sandbox configuration, retry the Daytona call in a new reply.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 
 `verify_ssl: false` disables TLS certificate checks for that Daytona toolkit instance, exposing its API key and sandbox traffic to anyone who can intercept the connection.
@@ -163,7 +166,7 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `sandbox_labels` | `text` | `{}` | JSON object of string label names and values. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Create a replacement sandbox when finding, creating, or starting one fails. |
+| `auto_create_sandbox` | `boolean` | `true` | Allow creating a sandbox when no explicit or previously selected sandbox ID is available. Never replace one on error. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
 | `persistent` | `boolean` | `true` | Reuse one sandbox across calls within one reply. |
 | `sandbox_public` | `boolean` | `null` | Make created sandboxes public. |

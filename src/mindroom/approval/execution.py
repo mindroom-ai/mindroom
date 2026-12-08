@@ -89,6 +89,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
+from mindroom.tool_system.toolkit_run_state import without_toolkit_state
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -520,7 +521,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     prompt = "" if prompt_folded else continuation.request_body
     runtime_event = persisted_input.prompt_runtime_event or response_input.prompt_runtime_event
     meta = MessageMeta(runtime_event=runtime_event) if prompt and runtime_event is not None else EMPTY_META
-    metadata = dict(response.metadata or {})
+    metadata = dict(without_toolkit_state(response.metadata) or {})
     if goal_started:
         # Link the consent row even on providers that reported no usage for it.
         metadata[CONTINUED_RUNS_METADATA_KEY] = [*metadata.get(CONTINUED_RUNS_METADATA_KEY, ()), response.run_id]
@@ -565,7 +566,7 @@ def _continuation_turn_context(
         room_id=continuation.room_id,
         thread_id=continuation.thread_id,
         requester_id=continuation.requester_id,
-        matrix_run_metadata=deepcopy(metadata),
+        matrix_run_metadata=deepcopy(without_toolkit_state(metadata)),
         agent_mode="minimal" if (metadata or {}).get("agent_mode") == "minimal" else "standard",
         active_model_name=model_name,
         active_event_ids=frozenset(continuation.source_event_ids),

@@ -242,6 +242,13 @@ class Toolkit:
     def close(self) -> None:
         """Close a run-scoped connection when ``requires_connect`` is True."""
 
+    def snapshot_run_state(self) -> Mapping[str, Any] | None:
+        """Snapshot non-secret JSON state when a run pauses, or return None for untouched defaults."""
+        return None
+
+    def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
+        """Restore a resumed run in memory; None marks a missing or invalid checkpoint, not untouched defaults."""
+
 
 def tool_attributes(cls: type[Toolkit]) -> tuple[str, ...]:
     """Return the attributes of ``cls`` that ``@tool`` marks as its functions, in the order the class defines them."""

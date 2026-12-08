@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.runs import RunRecord, ToolExecution
+from mindroom.tool_system.toolkit_run_state import checkpoint_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -144,4 +145,5 @@ class BatchCheckpoint:
         if store is None:
             msg = "CLI history requires persisted session storage"
             raise RuntimeError(msg)
+        run.metadata = checkpoint_metadata(run.metadata, self.catalog.snapshot_run_state())
         await save_run_checkpoint(store, self.catalog.session, run)

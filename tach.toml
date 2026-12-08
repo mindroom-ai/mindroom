@@ -233,6 +233,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.checkpoint"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_loop",
     "mindroom.history.run_checkpoint",
     "mindroom.llm",
@@ -1158,6 +1159,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.goal_mode",
     "mindroom.tool_system.owner_tools",
     "mindroom.ai_policy",
@@ -1740,6 +1742,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.events",
     "mindroom.agent_cli.lifetime",
@@ -1793,6 +1796,7 @@ visibility = ["mindroom.approval.continuation_runner"]
 [[modules]]
 path = "mindroom.approval.resume"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_loop",
     "mindroom.approval.receipt_readers",
     "mindroom.history.native",
@@ -10368,6 +10372,10 @@ path = "mindroom.tool_system.tool_function"
 depends_on = ["mindroom.llm", "mindroom.turn_restrictions"]
 
 [[modules]]
+path = "mindroom.tool_system.toolkit_run_state"
+depends_on = ["mindroom.constants", "mindroom.tool_system.authoring", "mindroom.tool_system.toolkits"]
+
+[[modules]]
 path = "mindroom.tool_system.toolkit_connections"
 depends_on = [
     "mindroom.tool_system.toolkits",
@@ -11342,6 +11350,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_loop"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.goal_mode",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",
@@ -14273,6 +14282,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.recovery"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.constants",
     "mindroom.delegation.cost",
     "mindroom.tool_jobs.control",
@@ -15479,6 +15489,7 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 [[modules]]
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.ai_policy",
     "mindroom.runtime_resolution",
     "mindroom.workers.placements",
@@ -15528,6 +15539,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
+    "mindroom.constants",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",
@@ -15595,6 +15608,8 @@ visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents"]
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
+    "mindroom.constants",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.bash",
     "mindroom.agent_loop.prompt",
@@ -16927,6 +16942,7 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
@@ -16962,6 +16978,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.run_checkpoint"
 depends_on = [
+    "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_loop",
     "mindroom.ai_run_metadata",
     "mindroom.constants",
@@ -18029,7 +18046,6 @@ depends_on = [
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
     "mindroom.tools.string_mapping",
-    "mindroom.logging_config",
 ]
 
 [[modules]]

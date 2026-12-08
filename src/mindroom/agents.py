@@ -110,6 +110,7 @@ from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolk
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, AdaptedToolkit, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, run_sync_tool_entrypoint
 from mindroom.tool_system.toolkit_connections import run_connection
+from mindroom.tool_system.toolkit_run_state import run_state_checkpoint
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
     with_offered_instructions,
@@ -1490,7 +1491,11 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 replace(function, middleware=(*function.middleware, announcement)) for function in adapted.functions
             )
             adapted = replace(adapted, functions=functions)
-        adapted = replace(adapted, connect=run_connection(toolkit))
+        adapted = replace(
+            adapted,
+            connect=run_connection(toolkit),
+            run_state=run_state_checkpoint(toolkit, authored_name=authored_name, registered_name=tool_name),
+        )
         return _ToolkitEntry(adapted=adapted, toolkit=toolkit, deferral=deferral)
 
     dynamic_tools_entry = resolved_tool_configs.pop("dynamic_tools", None)
@@ -1759,7 +1764,16 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
 
         metadata = agent_tools.tools.get(deferred_entry.name)
         cli_deferred.append(
-            DeferredAgentToolkit(deferred_entry.name, metadata.description if metadata else "", materialize),
+            DeferredAgentToolkit(
+                deferred_entry.name,
+                metadata.description if metadata else "",
+                materialize,
+                checkpoints_run_state=bool(
+                    metadata
+                    and metadata.checkpoints_run_state
+                    and not agent_tools.runs_in_worker(deferred_entry.name, placement),
+                ),
+            ),
         )
     prompt_tools = (
         _PromptToolCapabilities()

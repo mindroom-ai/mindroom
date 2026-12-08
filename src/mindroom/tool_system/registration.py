@@ -56,6 +56,7 @@ def register_tool_with_metadata(
     worker_inert_agent_functions: tuple[str, ...] = (),
     managed_init_args: tuple[ToolManagedInitArg, ...] = (),
     supports_toolkit_filters: bool = True,
+    checkpoints_run_state: bool = False,
 ) -> Callable[[Callable[[], type]], Callable[[], type]]:
     """Register a tool factory and its declarative metadata."""
     del worker_inert_agent_functions  # Retained as a no-op parameter for plugin API v1.x compatibility.
@@ -105,6 +106,7 @@ def register_tool_with_metadata(
             retired_functions=dict(retired_functions or {}),
             managed_init_args=managed_init_args,
             supports_toolkit_filters=supports_toolkit_filters,
+            checkpoints_run_state=checkpoints_run_state,
             factory=factory,
         )
         register_tool(metadata)

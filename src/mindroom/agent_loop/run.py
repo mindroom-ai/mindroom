@@ -33,6 +33,13 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
+from mindroom.tool_system.toolkit_run_state import (
+    checkpoint_metadata,
+    checkpoint_states,
+    restore_toolkit_states,
+    snapshot_toolkit_states,
+    without_toolkit_state,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -361,7 +368,11 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
+    checkpoints = tuple(toolkit.run_state for toolkit in spec.toolkits if toolkit.run_state is not None)
     try:
+        # Only a team resume supplies entry; it can have no leader calls to resume.
+        if checkpoints and (resumed is not None or entry is not None):
+            restore_toolkit_states(checkpoints, checkpoint_states(record.metadata))
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes)
         if entry is not None:
             await entry()
@@ -388,6 +399,7 @@ async def drive_run[R: AnyRunRecord](
         finally:
             if hooks.turn_control is not None:
                 hooks.turn_control.discard_unsent()
+        record.metadata = checkpoint_metadata(record.metadata, snapshot_toolkit_states(checkpoints) if paused else None)
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)
@@ -460,6 +472,7 @@ async def _store_interrupted[R: AnyRunRecord](
     finishes even if the waiter is cancelled again, so a record the caller writes for the same run afterwards is never
     overwritten by this one.
     """
+    record.metadata = without_toolkit_state(record.metadata)
     if error is None:
         _end(record, messages, started, RunStatus.cancelled)
         for tool in record.tools or ():

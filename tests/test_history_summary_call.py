@@ -24,6 +24,7 @@ from mindroom.constants import (
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     OWNER_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
+    TOOLKIT_RUN_STATE_KEY,
 )
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.storage import read_scope_state
@@ -513,6 +514,7 @@ def test_build_summary_input_oversized_run_omits_empty_filtered_metadata() -> No
     run.metadata = {
         MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {"$request": "x" * 2_000},
         "model_params": {"temperature": 0.2},
+        TOOLKIT_RUN_STATE_KEY: {"version": 1, "toolkits": {"daytona": {"working_directory": "/home/daytona/project"}}},
     }
 
     summary_input, included_runs = build_summary_input(
@@ -526,6 +528,7 @@ def test_build_summary_input_oversized_run_omits_empty_filtered_metadata() -> No
     assert included_runs == [run]
     assert "Run truncated to fit compaction budget." in summary_input
     assert "<run_metadata>" not in summary_input
+    assert "/home/daytona/project" not in summary_input
 
 
 def test_build_summary_input_normal_run_omits_empty_filtered_metadata() -> None:
@@ -588,6 +591,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "workflow_peer_continued_answer": "Internal copy of the final answer",
         "model_params": {"temperature": 0.2},
         PRIOR_USAGE_RUN_METADATA_KEY: {"input_tokens": 100, "output_tokens": 5},
+        TOOLKIT_RUN_STATE_KEY: {"version": 1, "toolkits": {"daytona": {"working_directory": "/home/daytona/project"}}},
     }
     run.metadata = metadata.copy()
 
@@ -612,6 +616,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
     assert GOAL_START_INVOCATION_METADATA_KEY not in summary_input
     assert CONTINUED_RUNS_METADATA_KEY not in summary_input
+    assert TOOLKIT_RUN_STATE_KEY not in summary_input
+    assert "/home/daytona/project" not in summary_input
     assert "$request" in summary_input
     assert "2026-07-17T20:00:00Z" in summary_input
     assert "durable_outcome" in summary_input

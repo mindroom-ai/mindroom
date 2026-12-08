@@ -95,6 +95,11 @@ def requires_connect(toolkit: Toolkit) -> bool:
     """
     if not isinstance(toolkit, authoring.Toolkit) or not toolkit.requires_connect:
         return False
+    return toolkit_has_local_calls(toolkit)
+
+
+def toolkit_has_local_calls(toolkit: Toolkit) -> bool:
+    """Whether the toolkit runs any calls in this process."""
     return toolkit_worker_stand_ins(toolkit) is None or isinstance(toolkit, SupportsPrimaryCallPlacement)
 
 

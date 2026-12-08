@@ -27,6 +27,7 @@ from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.toolkit_run_state import without_toolkit_state
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -117,7 +118,7 @@ def resume_inputs(
         lambda run_id: RunContext(
             run_id=run_id,
             user_id=user_id,
-            metadata=deepcopy(paused.metadata),
+            metadata=deepcopy(without_toolkit_state(paused.metadata)),
             session=session,
             history_scope=history_scope,
             model_name=model_name,

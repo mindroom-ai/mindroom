@@ -1,0 +1,168 @@
+"""Daytona checkpoint and fail-closed reconnect behavior with a fake SDK client."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from mindroom.tools.daytona import _DaytonaTools
+
+
+def _tool(client: Mock, **config: object) -> _DaytonaTools:
+    tool = _DaytonaTools(api_key="test-api-key", **config)
+    tool._client = client
+    return tool
+
+
+def _sandbox(sandbox_id: str = "sandbox-123") -> SimpleNamespace:
+    return SimpleNamespace(
+        id=sandbox_id,
+        state="started",
+        process=SimpleNamespace(exec=Mock(return_value=SimpleNamespace(exit_code=0, result="exists"))),
+    )
+
+
+def _checkpoint() -> dict[str, Any]:
+    original = _tool(Mock(create=Mock(return_value=_sandbox())))
+    assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
+    state = original.snapshot_run_state()
+    assert state is not None
+    return state
+
+
+@pytest.mark.parametrize("sandbox_id", [None, "named-sandbox"])
+def test_daytona_round_trip_reconnects_to_actual_sandbox_id(sandbox_id: str | None) -> None:
+    """A rebuilt toolkit uses the original sandbox ID and cwd, including when config used a name."""
+    sandbox = _sandbox()
+    client = Mock(get=Mock(return_value=sandbox), create=Mock(return_value=sandbox))
+    config = {"sandbox_id": sandbox_id, "persistent": sandbox_id is None}
+    original = _tool(client, **config, sandbox_env_vars={"EXAMPLE": "test-env-value"})
+    assert original.snapshot_run_state() is None
+    assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
+    if sandbox_id is not None:
+        client.get.assert_called_once_with(sandbox_id)
+        assert original.daytona_run("shell", command="pwd") == "exists"
+        client.get.assert_called_with(sandbox.id)
+
+    saved = json.dumps(original.snapshot_run_state())
+    assert "test-api-key" not in saved
+    assert "test-env-value" not in saved
+    checkpoint = json.loads(saved)
+    checkpoint["working_directory"] = "/home/daytona/./project"
+    reconnect = Mock(get=Mock(return_value=sandbox))
+    rebuilt = _tool(reconnect, **config, api_url="https://app.daytona.io/api")
+    rebuilt.restore_run_state(checkpoint)
+    assert reconnect.mock_calls == []
+    assert rebuilt.snapshot_run_state() == json.loads(saved)
+    assert rebuilt.daytona_files("create_file", "state.txt", "example") == (
+        "File created/updated: /home/daytona/project/state.txt"
+    )
+    reconnect.get.assert_called_once_with(sandbox.id)
+    assert sandbox.process.exec.call_args.args[0].endswith(" > /home/daytona/project/state.txt")
+
+    replacement = _sandbox("different-id")
+    reconnect.get.return_value = replacement
+    assert "different sandbox" in rebuilt.daytona_files("delete_file", "state.txt")
+    replacement.process.exec.assert_not_called()
+    reconnect.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("sandbox_id", "auto_create_sandbox"),
+    [("sandbox-123", True), ("sandbox-123", False), (None, True)],
+)
+@pytest.mark.parametrize("failure", ["missing", "get-error", "start-error"])
+def test_daytona_reconnect_failure_never_creates_replacement(
+    sandbox_id: str | None,
+    *,
+    auto_create_sandbox: bool,
+    failure: str,
+) -> None:
+    """Missing, inaccessible, or unstartable configured and restored sandboxes fail closed."""
+    sandbox = _sandbox()
+    client = Mock()
+    client.get.return_value = sandbox if failure == "start-error" else None
+    if failure == "get-error":
+        client.get.side_effect = RuntimeError("lookup failed")
+    sandbox.state = "stopped"
+    client.start.side_effect = RuntimeError("start failed")
+
+    tool = _tool(client, sandbox_id=sandbox_id, auto_create_sandbox=auto_create_sandbox)
+    if sandbox_id is None:
+        tool.restore_run_state(_checkpoint())
+    result = json.loads(tool.daytona_files("delete_file", "state.txt"))
+    assert result["status"] == "error"
+    assert ("start failed" if failure == "start-error" else "Cannot reconnect") in result["message"]
+    client.get.assert_called_once_with(sandbox.id)
+    client.create.assert_not_called()
+    sandbox.process.exec.assert_not_called()
+
+
+def test_daytona_respects_disabled_creation_without_a_target() -> None:
+    """No sandbox is created if there is no target and creation is disabled."""
+    client = Mock()
+    assert "auto_create_sandbox is disabled" in _tool(client, auto_create_sandbox=False).daytona_inspect("list_files")
+    assert client.mock_calls == []
+
+
+def test_daytona_without_persistence_still_creates_a_sandbox_each_call() -> None:
+    """Without a configured ID, this mode restores cwd without pinning an ephemeral sandbox."""
+    first, second = _sandbox("first"), _sandbox("second")
+    client = Mock(create=Mock(side_effect=[first, second]))
+    original = _tool(client, persistent=False)
+    assert original.daytona_run("shell", command="cd project") == "Changed directory to: /home/daytona/project"
+    rebuilt = _tool(client, persistent=False)
+    rebuilt.restore_run_state(original.snapshot_run_state())
+    assert rebuilt.daytona_run("shell", command="pwd") == "exists"
+    second.process.exec.assert_called_once_with("pwd", cwd="/home/daytona/project")
+    assert client.create.call_count == 2
+    client.get.assert_not_called()
+
+
+def _assert_latched(state: dict[str, Any] | None, marker: str, **config: object) -> None:
+    client = Mock()
+    rebuilt = _tool(client, **config)
+    rebuilt.restore_run_state(state)
+    latch = rebuilt.snapshot_run_state()
+    assert latch == {"version": 1, marker: True}
+    chained = _tool(client)
+    chained.restore_run_state(json.loads(json.dumps(latch)))
+    assert chained.snapshot_run_state() == latch
+    for tool in (rebuilt, chained):
+        assert "Cannot safely resume Daytona call" in tool.daytona_files("delete_file", "state.txt")
+    assert client.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"sandbox_id": "other-id"},
+        {"api_url": "https://daytona.example/api"},
+        {"organization_id": "other-org"},
+        {"sandbox_target": "other-target"},
+        {"persistent": False},
+    ],
+)
+def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[str, object]) -> None:
+    """Once a resume fails configuration validation, chained pauses cannot re-enable the call."""
+    _assert_latched(_checkpoint(), "config_changed", **config)
+
+
+@pytest.mark.parametrize(
+    ("override", "marker"),
+    [
+        (None, "legacy_missing"),
+        ({"working_directory": "relative/path"}, "invalid_state"),
+        ({"established_sandbox_id": " "}, "invalid_state"),
+        ({"established_sandbox_id": None}, "invalid_state"),
+        ({"version": True, "untrusted_field": "test-secret-value"}, "invalid_state"),
+        ({"config_binding": {"untrusted_field": "test-secret-value"}}, "config_changed"),
+    ],
+)
+def test_daytona_latches_unsafe_state_without_copying_fields(override: dict[str, object] | None, marker: str) -> None:
+    """Legacy and malformed checkpoints stay refused without repersisting their data."""
+    _assert_latched(None if override is None else {**_checkpoint(), **override}, marker)
