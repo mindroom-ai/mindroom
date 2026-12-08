@@ -775,7 +775,6 @@ class AgentBot:
                 runtime_paths=self.runtime_paths,
                 agent_name=self.agent_name,
                 resolver=self._conversation_resolver,
-                normalizer=self._inbound_turn_normalizer,
                 ingress=self._ingress_validator,
                 response_runner=self._response_runner,
                 delivery_gateway=self._delivery_gateway,

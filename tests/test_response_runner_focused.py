@@ -203,7 +203,7 @@ from tests.approval_continuation_helpers import (
 from tests.bot_helpers import unique_room_send_responses
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
-from tests.matrix_state_helpers import save_matrix_state
+from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
 from tests.reply_span_helpers import paused_for_approval, response_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -9320,31 +9320,7 @@ async def _seed_cross_room_fork_with_attachments(
         target_room.add_member("@outsider:localhost", "Outsider", None)
 
     bot.client.rooms = {source_room_id: source_room, target_room_id: target_room}
-    bot.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in bot.client.rooms[room_id].users
-                ],
-            )
-            if room_id in bot.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
-    bot.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": bot.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in bot.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
+    bot.client.room_get_state = make_room_get_state_mock(bot.client)
     await seed_thread_history(
         bot,
         room_id=source_room_id,

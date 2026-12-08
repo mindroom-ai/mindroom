@@ -851,6 +851,7 @@ visibility = [
     "mindroom.thread_export.projected_history",
     "mindroom.model_selection_scope",
     "mindroom.custom_tools.room_read_history",
+    "mindroom.response_runner",
 ]
 
 [[modules]]
@@ -4648,6 +4649,7 @@ visibility = [
     "mindroom.custom_tools.thread_move",
     "mindroom.custom_tools.thread_summary",
     "mindroom.custom_tools.thread_tags",
+    "mindroom.matrix_rtc.call_origin",
 ]
 
 [[modules]]
@@ -6221,6 +6223,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.event_journal",
     "mindroom.history.manual",
     "mindroom.history.runtime",
@@ -8547,6 +8550,7 @@ depends_on = [
     "mindroom.matrix_rtc.key_transport",
     "mindroom.matrix_rtc.transcript",
     "mindroom.matrix_rtc.voice_agent",
+    "mindroom.requester_identity",
     "mindroom.response_admission",
     "mindroom.tool_system.dependencies",
     "mindroom.matrix.personal_room_store",
@@ -8621,6 +8625,7 @@ depends_on = [
 path = "mindroom.matrix_rtc.call_origin"
 depends_on = [
     "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.room_read_history",
     "mindroom.entity_resolution",
     "mindroom.matrix.conversation_reads",
     "mindroom.thread_summary.state",
@@ -10927,8 +10932,6 @@ depends_on = [
     "mindroom.contacts.store",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.history_visibility",
-    "mindroom.matrix.room_membership",
-    "mindroom.matrix.state_failures",
     "mindroom.matrix.thread_forks",
     "mindroom.requester_identity",
 ]
@@ -10967,7 +10970,6 @@ depends_on = [
     "mindroom.ai_run_metadata",
     "mindroom.constants",
     "mindroom.delivery_gateway",
-    "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
     "mindroom.response_sources",

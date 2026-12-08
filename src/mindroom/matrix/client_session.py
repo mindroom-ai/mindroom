@@ -128,10 +128,11 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
 
     nio validates every event with jsonschema on the event loop, hundreds of milliseconds per read of a room with
     thousands of state events. A body that is not a list answers with nio's error response, and an entry without the
-    required fields is dropped. History readers separately reject snapshots marked as unsafe.
+    required fields is dropped. Authorization readers separately reject snapshots with dropped policy entries.
     """
 
     has_invalid_history_state: bool = False
+    has_invalid_encryption_state: bool = False
 
     @classmethod
     def from_dict(cls, parsed_dict: Any, room_id: str) -> _RoomStateResponse | nio.RoomGetStateError:  # noqa: ANN401
@@ -140,14 +141,18 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
             return cls.create_error(parsed_dict, room_id)
         events = []
         invalid_history = False
+        invalid_encryption = False
         for event in parsed_dict:
             valid_shape = _is_state_event(event)
             if valid_shape:
                 events.append(event)
+            elif isinstance(event, dict) and event.get("type") == "m.room.encryption":
+                invalid_encryption = True
             if not invalid_history:
                 invalid_history = not is_valid_history_state(event, has_wire_fields=valid_shape)
         response = cls(events, room_id)
         response.has_invalid_history_state = invalid_history
+        response.has_invalid_encryption_state = invalid_encryption
         return response
 
 
