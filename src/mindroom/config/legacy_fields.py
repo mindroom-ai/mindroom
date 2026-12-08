@@ -407,11 +407,17 @@ def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] =
     return tuple(dict.fromkeys(probes))
 
 
+def _approval_scalar_covers(earlier: object, later: object) -> bool:
+    if isinstance(earlier, str) and isinstance(later, str):
+        return earlier == later if any(char in later for char in "*?[") else fnmatchcase(later, earlier)
+    # Runtime scalar equality does not equate booleans and numbers.
+    return later == earlier and isinstance(later, bool) == isinstance(earlier, bool)
+
+
 def _approval_matcher_covers(earlier: object, later: object) -> bool:
-    if isinstance(earlier, str) and isinstance(later, str) and not any(char in later for char in "*?["):
-        return fnmatchcase(later, earlier)
-    # JSON distinguishes booleans from numbers.
-    return json.dumps(earlier) == json.dumps(later)
+    earlier_items = earlier if isinstance(earlier, list) else (earlier,)
+    later_items = later if isinstance(later, list) else (later,)
+    return all(any(_approval_scalar_covers(item, candidate) for item in earlier_items) for candidate in later_items)
 
 
 def _approval_filter_covers(earlier: Mapping[str, Any] | None, later: Mapping[str, Any]) -> bool:

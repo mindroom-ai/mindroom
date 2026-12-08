@@ -1392,16 +1392,24 @@ def test_consolidation_allows_explicit_override_that_shadows_a_shared_rule(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("first_thread", "reject"),
+    ("first_thread", "later_thread", "reject"),
     [
-        pytest.param("$target", False, id="shadowed"),
-        pytest.param("$tar*", False, id="shadowed-by-glob"),
-        pytest.param("$oth*", True, id="unshadowed-by-glob"),
-        pytest.param("$other", True, id="unshadowed"),
+        pytest.param("$target", "$target", False, id="shadowed"),
+        pytest.param("$tar*", "$target", False, id="shadowed-by-glob"),
+        pytest.param("$oth*", "$target", True, id="unshadowed-by-glob"),
+        pytest.param("$other", "$target", True, id="unshadowed"),
+        pytest.param(["$oth*", "$tar*"], "$target", False, id="shadowed-by-glob-list"),
+        pytest.param(["$oth*", "$tar*"], ["$target", "$other"], False, id="fully-shadowed-list"),
+        pytest.param("$tar*", ["$target", "$other"], True, id="partially-shadowed-list"),
     ],
 )
-def test_consolidation_respects_first_matching_approval_rule(tmp_path: Path, first_thread: str, reject: bool) -> None:
-    """An approval rule for a different thread cannot shadow the projected rule."""
+def test_consolidation_respects_first_matching_approval_rule(
+    tmp_path: Path,
+    first_thread: str | list[str],
+    later_thread: str | list[str],
+    reject: bool,
+) -> None:
+    """The projected rule is unreachable only if an earlier rule covers every thread it matches."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     data = {
@@ -1413,7 +1421,7 @@ def test_consolidation_respects_first_matching_approval_rule(tmp_path: Path, fir
                 {"match": "*snooze*", "arguments": {"thread_id": first_thread}, "action": "require_approval"},
                 {
                     "match": "*snooze*",
-                    "arguments": {"thread_id": "$target", "action": "unsnooze"},
+                    "arguments": {"thread_id": later_thread, "action": "unsnooze"},
                     "action": "auto_approve",
                 },
             ],
