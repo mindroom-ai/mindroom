@@ -193,28 +193,47 @@ def _truncate_error_text(text: str, max_chars: int) -> str:
     return f"{text[: max_chars - 1].rstrip()}…"
 
 
-def _is_raw_json_envelope(text: str) -> bool:
-    """Detect provider response bodies that are not safe to show as quota prose."""
-    stripped = text.strip()
+def _extract_quota_json_detail(raw_error: str) -> tuple[bool, str, str | None]:
+    """Identify JSON envelopes and select only their display message and code."""
+    stripped = raw_error.strip()
     if (stripped[:1], stripped[-1:]) not in {("{", "}"), ("[", "]")}:
-        return False
+        return False, "", None
     try:
-        return isinstance(json.loads(stripped), dict | list)
+        parsed = json.loads(stripped)
     except json.JSONDecodeError:
-        return False
+        return False, "", None
     except (ValueError, RecursionError):
         # Keep potential envelopes private even when the decoder hits a size or depth limit.
-        return True
+        return True, "", None
+    if isinstance(parsed, dict):
+        detail = parsed.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            return True, detail, None
+        if isinstance(detail, dict):
+            msg = detail.get("message")
+            raw_code = detail.get("code")
+            code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
+            return True, msg if isinstance(msg, str) else "", code
+    return isinstance(parsed, dict | list), "", None
 
 
 def _quota_error_detail(error: ProviderError, safe_error: str, *, raw_error: str) -> str:
     """Keep the redacted quota reason and symbolic provider code without billing links or raw JSON."""
-    detail = "" if _is_raw_json_envelope(raw_error) else safe_error.strip()
+    is_json, extracted_text, extracted_code = _extract_quota_json_detail(raw_error)
+    if is_json:
+        detail = (
+            _redact_user_error_text(extracted_text, max_length=_MAX_ERROR_DETAIL_CHARS).strip()
+            if extracted_text
+            else ""
+        )
+    else:
+        detail = safe_error.strip()
     if _QUOTA_URL_RE.search(detail):
         detail = " ".join(_QUOTA_URL_RE.sub("", detail).split())
 
-    if error.provider_code:
-        code = _redact_user_error_text(error.provider_code, max_length=_MAX_ERROR_CODE_CHARS).strip()
+    raw_code = error.provider_code or extracted_code
+    if raw_code:
+        code = _redact_user_error_text(raw_code, max_length=_MAX_ERROR_CODE_CHARS).strip()
         if (
             code
             and not code.isdecimal()

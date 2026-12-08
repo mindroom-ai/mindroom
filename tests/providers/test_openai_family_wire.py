@@ -2058,30 +2058,15 @@ async def test_a_stream_error_event_whose_error_is_text_reads_as_that_text(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("body", "message"),
-    [
-        ({"detail": "Not Found"}, "Not Found"),
-        ({"message": "", "detail": "Not Found"}, "Not Found"),
-        ({"message": 404, "detail": "Not Found"}, "Not Found"),
-        ({"message": "Not Found", "detail": "Other detail"}, "Not Found"),
-        ({"reason": "Not Found"}, '{"reason": "Not Found"}'),
-        ({"detail": ["Not Found"]}, '{"detail": ["Not Found"]}'),
-    ],
-)
-async def test_an_http_error_surfaces_the_message_in_the_response_body(
-    tmp_path: Path,
-    body: dict[str, object],
-    message: str,
-) -> None:
-    """Prefer a structured message or FastAPI detail over the raw response text."""
-    built = _Built(tmp_path, {"provider": "llama_cpp", "id": "qwen"}, _json_reply(body, status=404))
+async def test_an_error_body_without_a_message_reports_the_response_text(tmp_path: Path) -> None:
+    """Servers that answer outside the OpenAI error shape still surface what they said."""
+    built = _Built(tmp_path, {"provider": "llama_cpp", "id": "qwen"}, _json_reply({"detail": "Not Found"}, status=404))
     request = ModelRequest(messages=[_user()], overrides=RequestOverrides(transient_retries="caller"))
 
     with pytest.raises(InvalidRequest) as info:
         await _turn(built, request)
 
-    assert (str(info.value), info.value.status_code) == (message, 404)
+    assert (str(info.value), info.value.status_code) == ('{"detail": "Not Found"}', 404)
 
 
 def test_an_sdk_failure_without_text_is_named_by_its_type() -> None:

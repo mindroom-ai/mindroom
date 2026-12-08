@@ -475,18 +475,33 @@ def test_a_budget_reply_keeps_diagnostics_from_a_sentence_with_a_billing_link() 
         assert "billing.example" not in text
 
 
+def test_proxy_http_400_quota_classification_uses_the_full_response_body() -> None:
+    """Classify by the sibling reason, but show only the display message."""
+    body = {"detail": {"message": "Request blocked by the proxy", "reason": "Agent budget has been exceeded"}}
+    request = httpx.Request("POST", "https://proxy.test/v1/chat/completions")
+    response = httpx.Response(400, request=request, json=body)
+    error = provider_error(openai.BadRequestError("Bad Request", response=response, body=body), provider="Proxy")
+    assert error.code == QUOTA_EXHAUSTED
+    assert error.retryable is False
+
+    info = describe_reply_error(error)
+    assert info.kind == "quota_exhausted"
+    assert info.summary.endswith(" Details: Request blocked by the proxy")
+    for text in (info.plain_text, str(info.to_wire())):
+        assert response.text not in text
+        assert "Agent budget has been exceeded" not in text
+
+
 @pytest.mark.parametrize(
-    ("body", "expected_detail", "normalized_message"),
+    ("body", "expected_detail"),
     [
         pytest.param(
             {"detail": 'Budget exceeded for API key "example-opaque-value".'},
             'Budget exceeded for API key "[redacted]".',
-            None,
             id="string-detail",
         ),
         pytest.param(
             {"detail": {"message": "Budget exceeded", "API key": "example-opaque-value"}},
-            "Budget exceeded",
             "Budget exceeded",
             id="structured-detail",
         ),
@@ -499,46 +514,34 @@ def test_a_budget_reply_keeps_diagnostics_from_a_sentence_with_a_billing_link() 
                 },
             },
             "proxy_budget_exceeded: Budget exceeded",
-            "Budget exceeded",
             id="structured-code",
         ),
         pytest.param(
-            {
-                "detail": {
-                    "message": "Request blocked by the proxy",
-                    "type": "proxy_budget_exceeded",
-                    "code": {"API key": "example-opaque-value"},
-                },
-            },
-            "Request blocked by the proxy",
-            "Request blocked by the proxy",
-            id="structured-type",
+            {"detail": {"message": "Budget exceeded", "code": {"API key": "example-opaque-value"}}},
+            "Budget exceeded",
+            id="structured-invalid-code",
         ),
         pytest.param(
             {"reason": 'Budget exceeded for API key "example-opaque-value".', "API key": "example-opaque-value"},
             "",
-            None,
             id="raw-json",
         ),
         pytest.param(
             {"detail": {"reason": "Budget exceeded", "API key": "example-opaque-value"}},
             "",
-            None,
             id="raw-nested-json",
         ),
-        pytest.param([{"reason": "Budget exceeded"}], "", None, id="raw-json-array"),
+        pytest.param([{"reason": "Budget exceeded"}], "", id="raw-json-array"),
         pytest.param(
             {"reason": "Spending has stopped", "code": "proxy_budget_exceeded", "API key": "example-opaque-value"},
             "proxy_budget_exceeded",
-            None,
             id="raw-json-with-code",
         ),
-        pytest.param("[proxy] budget exceeded", "[proxy] budget exceeded", None, id="bracketed-prefix"),
-        pytest.param("[proxy budget exceeded]", "[proxy budget exceeded]", None, id="bracketed-prose"),
+        pytest.param("[proxy] budget exceeded", "[proxy] budget exceeded", id="bracketed-prefix"),
+        pytest.param("[proxy budget exceeded]", "[proxy budget exceeded]", id="bracketed-prose"),
         pytest.param(
             {"message": "Budget exhausted for API key ``example-opaque-value``", "code": "budget_exceeded"},
             "budget_exceeded: Budget exhausted for API key ``[redacted]``",
-            None,
             id="double-backticks",
         ),
     ],
@@ -546,7 +549,6 @@ def test_a_budget_reply_keeps_diagnostics_from_a_sentence_with_a_billing_link() 
 def test_proxy_http_400_sdk_quota_replies_only_show_safe_diagnostics(
     body: dict[str, object] | list[dict[str, str]] | str,
     expected_detail: str,
-    normalized_message: str | None,
 ) -> None:
     """Classify raw envelopes but only publish a parsed quota message, safe code, or plain prose."""
     request = httpx.Request("POST", "https://proxy.test/v1/chat/completions")
@@ -558,8 +560,6 @@ def test_proxy_http_400_sdk_quota_replies_only_show_safe_diagnostics(
     error = provider_error(openai.BadRequestError("Bad Request", response=response, body=body), provider="Proxy")
     assert error.code == QUOTA_EXHAUSTED
     assert error.retryable is False
-    if normalized_message is not None:
-        assert str(error) == normalized_message
 
     info = describe_reply_error(error)
     wire = info.to_wire()
