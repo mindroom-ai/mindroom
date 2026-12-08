@@ -64,10 +64,14 @@ _BEARER_TOKEN_PATTERN = re.compile(
 )
 # Don't backtrack into the label and mask "provided" instead of the value. A quoted value ends at
 # its matching unescaped delimiter or at the end of that line, even after a trailing backslash.
+# Compare a backtick delimiter only once per run, and stop escaped quotes at a raw envelope's closing quote.
 _API_KEY_MESSAGE_PATTERN = re.compile(
     r"(?P<prefix>(?:(?:incorrect|invalid)\s++)?api\s++key(?:\s++provided(?=[:=\s]))?+"
     r"(?:[^\S\r\n]*+[:=]\s*+|\s++))"
-    r"""(?:(?P<quote>["'`])(?P<quoted>(?:\\[^\r\n]?+|(?!(?P=quote))[^\\\r\n])*+)(?P=quote)?+"""
+    r"""(?:(?P<quote>["'])(?P<quoted>(?:\\[^\r\n]?+|(?!(?P=quote))[^\\\r\n])*+)(?P=quote)?+"""
+    r"|(?P<ticks>`++)(?P<ticked>(?:\\[^\r\n]?+|[^`\\\r\n]++|(?!(?P=ticks)(?!`))`++)*+)(?P=ticks)?+"
+    r"""|(?P<esc_quote>\\(?P<esc_char>["']))(?P<esc_quoted>(?:\\\\|(?!(?P=esc_quote)|(?P=esc_char))[^\r\n])*+)"""
+    r"(?P=esc_quote)?+"
     r"|(?P<token>[A-Za-z0-9._~+/=-]++))",
     re.IGNORECASE,
 )
@@ -202,7 +206,6 @@ _ORDINARY_WORD_PATTERN = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*\.?")
 # generated token, and a colon, an Authorization header, or "invalid"/"provided" labels the next word a credential.
 _PROSE_WORD_PATTERN = re.compile(r"[A-Z]?[a-z]+(?:-[a-z]+)*\.?")
 _BARE_CREDENTIAL_PHRASE_PATTERN = re.compile(r"(?:api\s+key|bearer(?:\s+token)?)\s+", re.IGNORECASE)
-_API_KEY_ENV_NAME_PATTERN = re.compile(r"(?:[A-Z][A-Z0-9_]*_)?API_KEY")
 # GitHub Actions grants a job's OIDC token with `id-token: write`, so one of these words names a permission, alone
 # or before a YAML comment or the end of a Markdown code span.
 _ID_TOKEN_PERMISSION_PATTERN = re.compile(r"(?:none|read|write)(?=\s*(?:#|`|$))", re.IGNORECASE)
@@ -812,16 +815,6 @@ def _redact_url_match(match: re.Match[str]) -> str:
 def _redact_prose_token(match: re.Match[str]) -> str:
     """Keep an ordinary word or kebab-case name that authored prose holds where a log would hold a token."""
     token = match.group("token")
-    if token is None:
-        # A bare phrase can name the variable in inline code; an explicit label still introduces a secret.
-        if (
-            match["quote"] == "`"
-            and match[0].endswith("`")
-            and _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match["prefix"])
-            and _API_KEY_ENV_NAME_PATTERN.fullmatch(match["quoted"])
-        ):
-            return match[0]
-        return _redact_matched_token(match, "quoted")
     ordinary = _ORDINARY_WORD_PATTERN.fullmatch(token) and not token.lower().startswith(_KEBAB_PREFIXES)
     if ordinary or not _looks_generated(token):
         return match.group(0)
@@ -830,12 +823,20 @@ def _redact_prose_token(match: re.Match[str]) -> str:
 
 def _redact_phrase_token(match: re.Match[str]) -> str:
     """Keep a prose word after a bare "API key" or "bearer"; a labeled value is hidden whatever it looks like."""
-    token = match.group("token")
-    if token is None:
-        return _redact_matched_token(match, "quoted")
-    if _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match["prefix"]) and _PROSE_WORD_PATTERN.fullmatch(token):
+    if _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match["prefix"]) and _PROSE_WORD_PATTERN.fullmatch(match["token"]):
         return match.group(0)
     return _redact_matched_token(match)
+
+
+def _redact_api_key_message(match: re.Match[str], *, prose: bool, document: bool) -> str:
+    """Mask quoted values in diagnostic text, not references in authored text."""
+    if match["token"] is not None:
+        return _redact_prose_token(match) if prose else _redact_phrase_token(match)
+    if not (prose or document):
+        for group_name in ("quoted", "ticked", "esc_quoted"):
+            if match[group_name] is not None:
+                return _redact_matched_token(match, group_name)
+    return match[0]
 
 
 def redact_private_keys(value: str) -> str:
@@ -893,15 +894,16 @@ def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[st
 
         redacted = _PRIVATE_KEY_PATTERN.sub(mask_key, redacted)
     redacted = URL_PATTERN.sub(_redact_url_match, redacted) if has_url else redacted
-    redact_token = _redact_prose_token if prose else _redact_matched_token
-    redact_phrase_token = _redact_prose_token if prose else _redact_phrase_token
     if has_bearer:
-        redacted = _BEARER_TOKEN_PATTERN.sub(redact_phrase_token, redacted)
+        redacted = _BEARER_TOKEN_PATTERN.sub(_redact_prose_token if prose else _redact_phrase_token, redacted)
     if has_api_key_message:
-        redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
+        redacted = _API_KEY_MESSAGE_PATTERN.sub(
+            lambda match: _redact_api_key_message(match, prose=prose, document=document),
+            redacted,
+        )
     redacted = redact_issued_tokens(redacted)
     if has_token:
-        redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
+        redacted = _TOKEN_LIKE_PATTERN.sub(_redact_prose_token if prose else _redact_matched_token, redacted)
     redacted, assignments_incomplete = _redact_secret_assignments(redacted, document=document)
     incomplete |= assignments_incomplete
     if has_password_option:
@@ -984,8 +986,8 @@ def redact_document_text(value: str, *, max_input_chars: int = 1_000_000) -> tup
 def redact_config_text(value: str) -> str:
     """Redact credential patterns in authored config text, showing the prose words log patterns would mask.
 
-    An ordinary word after "API key" or "bearer" and a kebab-case name such as ``sk-learn`` stay
-    visible; URL credentials, secret assignments, and generated tokens are masked as in logs.
+    An ordinary word after "API key" or "bearer", a quoted API-key reference, and a kebab-case name such as
+    ``sk-learn`` stay visible; URL credentials, secret assignments, and generated tokens are masked as in logs.
     """
     if len(value) > REDACTION_MAX_TEXT_INPUT_CHARS:
         return REDACTION_FAILED

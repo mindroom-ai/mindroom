@@ -187,7 +187,19 @@ def test_redact_sensitive_text_keeps_prose_about_credentials(text: str) -> None:
         ("API key provided=`example value`", f"API key provided=`{REDACTED}`"),
         ("API\tkey: `example value`.", f"API\tkey: `{REDACTED}`."),
         (r"API key `ex\`ample`.", f"API key `{REDACTED}`."),
+        ("API key ``example-opaque-value``.", f"API key ``{REDACTED}``."),
+        ("API key ```example`opaque``value```.", f"API key ```{REDACTED}```."),
+        ("API key ``example```opaque-value``.", f"API key ``{REDACTED}``."),
         (r'API key "ex\"ample".', f'API key "{REDACTED}".'),
+        (
+            r'{"reason":"Budget exceeded for API key \"example-opaque-value\"."}',
+            rf'{{"reason":"Budget exceeded for API key \"{REDACTED}\"."}}',
+        ),
+        (
+            r'{"reason":"Budget exceeded for API key \"example-opaque-value"}',
+            rf'{{"reason":"Budget exceeded for API key \"{REDACTED}"}}',
+        ),
+        (r"API key \'example-opaque-value\'.", rf"API key \'{REDACTED}\'."),
         ('API key\n"example"', f'API key\n"{REDACTED}"'),
         ('API key: "example\\\r\nBudget spent.', f'API key: "{REDACTED}\r\nBudget spent.'),
         (
@@ -212,20 +224,38 @@ def test_redact_sensitive_text_still_hides_credentials_spelled_like_words(text: 
     assert redact_sensitive_text(text) == expected
 
 
-def test_config_prose_distinguishes_api_key_references_from_generated_tokens() -> None:
+@pytest.mark.parametrize("document", [False, True], ids=["config", "document"])
+def test_authored_prose_distinguishes_api_key_references_from_generated_tokens(document: bool) -> None:
     """Keep prose words and code references to env names, not generated credentials."""
-    prose = "Keep the API key server-side. Read the API key `SERVICE_API_KEY` from the environment."
-    assert redact_config_text(f"{prose} Invalid API key: `sk-Fake0Key1Fake2Key3`.") == (
-        f"{prose} Invalid API key: `{REDACTED}`."
+    prose = (
+        "Keep the API key server-side. "
+        "Load the API key `${SERVICE_API_KEY}` before starting. "
+        "Read the API key `SERVICE_API_KEY` from the environment."
     )
+    text = f"{prose} Invalid API key: `sk-Fake0Key1Fake2Key3`."
+    expected = f"{prose} Invalid API key: `{REDACTED}`."
+    if document:
+        assert redact_document_text(text) == (expected, False)
+    else:
+        assert redact_config_text(text) == expected
 
 
-def test_api_key_phrase_redaction_stays_linear_over_many_quotes() -> None:
+@pytest.mark.parametrize("opener", ["`", r"\""])
+def test_api_key_phrase_redaction_stays_linear_over_many_quotes(opener: str) -> None:
     """A missing closing delimiter does not drive rescans or hide the next line."""
     with cpu_budget(0.25):
-        redacted = redact_sensitive_text("API key=`x\\\n" * 5_000)
+        redacted = redact_sensitive_text(f"API key={opener}x\\\n" * 5_000)
 
-    assert redacted == f"API key=`{REDACTED}\n" * 5_000
+    assert redacted == f"API key={opener}{REDACTED}\n" * 5_000
+
+
+def test_api_key_phrase_redaction_stays_linear_over_long_backtick_runs() -> None:
+    """An almost-matching run must not retry the closing delimiter at each tick."""
+    opener = "`" * 20_000
+    with cpu_budget(0.25):
+        redacted = redact_sensitive_text(f"API key {opener}prefix{opener[:-1]}suffix{opener}.")
+
+    assert redacted == f"API key {opener}{REDACTED}{opener}."
 
 
 @pytest.mark.parametrize(

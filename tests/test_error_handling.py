@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import httpx
+import openai
 import pytest
 from structlog.testing import capture_logs
 
@@ -39,6 +41,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error
+from mindroom.providers.openai.errors import provider_error
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 
@@ -325,58 +328,70 @@ def test_minimal_subagent_failure_suggests_a_standard_subagent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status_code", "code", "reason", "billing_text"),
+    ("status_code", "code", "message", "reason"),
     [
         pytest.param(
             402,
             None,
-            "Insufficient credits.",
-            " Add more using https://openrouter.ai/settings/credits",
+            "Insufficient credits. Add more using https://openrouter.ai/settings/credits",
+            "Insufficient credits. Add more using",
             id="openrouter-402",
         ),
         pytest.param(
             403,
             None,
-            "Key limit exceeded (monthly limit).",
-            " Manage it using https://openrouter.ai/settings/keys",
+            "Key limit exceeded (monthly limit). Manage it using https://openrouter.ai/settings/keys",
+            "Key limit exceeded (monthly limit). Manage it using",
             id="openrouter-key-limit",
         ),
         pytest.param(
             403,
             None,
-            "Key limit exceeded (monthly limit).",
-            " Manage API key: https://openrouter.ai/settings/keys",
+            "Key limit exceeded (monthly limit). Manage API key: https://openrouter.ai/settings/keys",
+            "Key limit exceeded (monthly limit). Manage API key:",
             id="openrouter-key-limit-redacted-url",
         ),
         pytest.param(
             402,
             None,
+            "Refill your credits: HTTPS://openrouter.ai/settings/credits",
             "Refill your credits:",
-            " HTTPS://openrouter.ai/settings/credits",
             id="one-sentence-with-link",
         ),
-        pytest.param(402, None, "", "https://openrouter.ai/settings/credits", id="link-only"),
+        pytest.param(402, None, "https://openrouter.ai/settings/credits", "", id="link-only"),
         pytest.param(402, None, "", "", id="no-message"),
-        pytest.param(402, None, "Insufficient Balance", "", id="deepseek"),
+        pytest.param(402, None, "Insufficient Balance", "Insufficient Balance", id="deepseek"),
         pytest.param(
             429,
             "1113",
             "Insufficient balance or no resource package. Please recharge.",
-            "",
+            "Insufficient balance or no resource package. Please recharge.",
             id="zai",
         ),
-        pytest.param(429, "1309", "Your GLM Coding Plan package has expired.", "", id="zai-plan-expired"),
-        pytest.param(429, "1314", "Your enterprise package has expired.", "", id="zai-package-expired"),
+        pytest.param(
+            429,
+            "1309",
+            "Your GLM Coding Plan package has expired.",
+            "Your GLM Coding Plan package has expired.",
+            id="zai-plan-expired",
+        ),
+        pytest.param(
+            429,
+            "1314",
+            "Your enterprise package has expired.",
+            "Your enterprise package has expired.",
+            id="zai-package-expired",
+        ),
     ],
 )
-def test_a_used_up_ai_budget_says_so_without_the_providers_billing_text(
+def test_a_used_up_ai_budget_says_so_without_the_providers_billing_links(
     status_code: int,
     code: str | None,
+    message: str,
     reason: str,
-    billing_text: str,
 ) -> None:
     """Quota guidance preserves the provider's reason without including its billing links."""
-    error = classify_provider_error(reason + billing_text, provider="openrouter", status_code=status_code, code=code)
+    error = classify_provider_error(message, provider="openrouter", status_code=status_code, code=code)
     info = describe_reply_error(error)
     reply = info.plain_text
     assert "openrouter.ai" not in reply
@@ -442,6 +457,50 @@ def test_proxy_http_400_budget_replies_preserve_the_reason(message: str, expecte
     assert "detail" not in wire
     assert wire["code"] == QUOTA_EXHAUSTED
     assert wire["status_code"] == 400
+
+
+def test_a_budget_reply_keeps_diagnostics_from_a_sentence_with_a_billing_link() -> None:
+    """A billing URL must not hide the budget scope or limit stated in the same sentence."""
+    error = classify_provider_error(
+        "Budget exceeded. Agent X hit its $3 daily limit; see https://billing.example/manage.",
+        provider="Proxy",
+        status_code=400,
+        code="budget_exceeded",
+    )
+
+    info = describe_reply_error(error)
+    for text in (info.plain_text, json.dumps(info.to_wire())):
+        assert "budget_exceeded" in text
+        assert "Agent X hit its $3 daily limit" in text
+        assert "billing.example" not in text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"detail": 'Budget exceeded for API key "example-opaque-value".'}, id="fastapi-detail"),
+        pytest.param({"reason": 'Budget exceeded for API key "example-opaque-value".'}, id="raw-json"),
+        pytest.param(
+            {"message": "Budget exhausted for API key ``example-opaque-value``", "code": "budget_exceeded"},
+            id="double-backticks",
+        ),
+    ],
+)
+def test_proxy_http_400_sdk_errors_keep_budget_diagnostics_without_the_api_key(body: dict[str, str]) -> None:
+    """An SDK error's parsed message or raw response must be safe all the way to the reply payload."""
+    response = httpx.Response(400, request=httpx.Request("POST", "https://proxy.test/v1/chat/completions"), json=body)
+    error = provider_error(openai.BadRequestError("Bad Request", response=response, body=body), provider="Proxy")
+
+    info = describe_reply_error(error)
+    assert info.kind == "quota_exhausted"
+    for text in (info.plain_text, info.summary, info.detail or "", json.dumps(info.to_wire())):
+        assert "example-opaque-value" not in text
+        assert '{"detail":' not in text
+        if text:
+            assert "for API key" in text
+            assert "[redacted]" in text
+    if "detail" in body:
+        assert 'Budget exceeded for API key "[redacted]".' in info.plain_text
 
 
 def test_proxy_http_400_budget_replies_redact_message_and_code() -> None:

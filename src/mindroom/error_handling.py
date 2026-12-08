@@ -54,7 +54,6 @@ logger = get_logger(__name__)
 
 _USER_REDACTED = "[redacted]"
 _STALL_DURATION_RE = re.compile(r"\bfor\s+(\d+(?:\.\d+)?)s\b")
-_QUOTA_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
 # Credential redaction can mask the scheme while leaving the destination after ://.
 _QUOTA_URL_RE = re.compile(rf"""(?:https?|{re.escape(_USER_REDACTED)})://[^\s<>"'`]*""", re.IGNORECASE)
 # Bound exception-derived fields in ``io.mindroom.ai_run.error`` so oversized provider errors
@@ -197,12 +196,7 @@ def _quota_error_detail(error: ProviderError, safe_error: str) -> str:
     """Keep the redacted quota reason and symbolic provider code without billing links."""
     detail = safe_error.strip()
     if _QUOTA_URL_RE.search(detail):
-        without_link_sentences = " ".join(
-            sentence.strip()
-            for sentence in _QUOTA_SENTENCE_BREAK_RE.split(detail)
-            if not _QUOTA_URL_RE.search(sentence)
-        ).strip()
-        detail = without_link_sentences or _QUOTA_URL_RE.sub("", detail).strip()
+        detail = " ".join(_QUOTA_URL_RE.sub("", detail).split())
 
     if error.provider_code:
         code = _redact_user_error_text(error.provider_code, max_length=_MAX_ERROR_CODE_CHARS).strip()
