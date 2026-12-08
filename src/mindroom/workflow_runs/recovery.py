@@ -99,7 +99,11 @@ async def recover_runs(  # noqa: C901
                     and not engine.attended(run.owner)
                 )
                 may_launch = reply_owner is None or engine.attended(reply_owner)
-                launched = mine and may_launch and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
+                launched = (
+                    mine
+                    and may_launch
+                    and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch, recovering=True)
+                )
                 if launched and launched.attempt > settled.attempt:
                     resumed.append(run.run_id)
         except WorkflowRunNotFoundError:

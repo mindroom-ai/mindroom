@@ -842,6 +842,7 @@ class WorkflowEngine:
         *,
         owner: str | None = None,
         epoch: int | None = None,
+        recovering: bool = False,
     ) -> WorkflowRun:
         """Start the attempt a run waits for, if `admit` allows one now; a refusal ends the run with the reason.
 
@@ -851,11 +852,11 @@ class WorkflowEngine:
         The engine owns a launch once it began: a caller that goes away leaves no process its run does not name, and
         only the engine's stop ends a launch, which leaves the run starting for the next primary. The run also stays
         as it is, for whoever launches it to try again, while `admit` cannot answer, when the script runtime refuses
-        a replay, and when a script runtime that is still starting refuses an attempt of a job's run.
+        a replay, or when the script runtime is not ready and a job or the recovery pass can retry the launch.
         """
         if self.closed:
             return await run_blocking_until_complete(self.store.get_run, run_id)
-        task = self.spawn(None, self._launch(run_id, caller, limits, owner, epoch))
+        task = self.spawn(None, self._launch(run_id, caller, limits, owner, epoch, recovering=recovering))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -872,6 +873,8 @@ class WorkflowEngine:
         limits: WorkflowLimits | None,
         owner: str | None,
         epoch: int | None,
+        *,
+        recovering: bool,
     ) -> WorkflowRun:
         # Held until the run names the attempt: the new process's first request waits instead of being refused, and
         # a stop finds either no attempt or the one it has to end.
@@ -907,7 +910,9 @@ class WorkflowEngine:
                     if not run_state.refused:
                         logger.warning("workflow_launch_refused", run_id=run_id, error=str(exc))
                     run_state.refused = True
-                    if replay or (run.job_id is not None and isinstance(exc, ScriptRuntimeNotReadyError)):
+                    if replay or (
+                        (recovering or run.job_id is not None) and isinstance(exc, ScriptRuntimeNotReadyError)
+                    ):
                         if needs_binding:
                             self.unbind_run_budget(run_id)
                         return run

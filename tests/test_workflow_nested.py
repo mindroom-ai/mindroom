@@ -25,6 +25,7 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError, ScriptToolBroker, drain_script_tool_cleanup
+from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import ScriptCallState, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, OWNER_AGENT_REMOVED, PLUGIN_TOOLS_CHANGED
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -878,6 +879,35 @@ async def test_attempt_revocation_of_a_script_waiting_inline(
     else:
         recovered = await stack.maintain()
         assert (preserved, set(recovered)) == (child_state, {parent.run_id, child.run_id})
+
+
+@pytest.mark.asyncio
+async def test_recovery_waits_for_reload_before_starting_a_nested_run(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child handed off before its first attempt can start once reload reopens launch admission."""
+    parent = await stack.start(_SOURCE)
+    with monkeypatch.context() as patch:
+        access = stack.engine.owner_access
+        patch.setattr(stack.engine, "owner_access", lambda run: "pending" if run.parent_run_id else access(run))
+        await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+        child = await _nested(stack, parent.run_id, WorkflowRunState.STARTING)
+        # The script manager fences launches until the reload publishes its config.
+        stack.scripts.refuse_launch = ScriptRuntimeNotReadyError(
+            "Background script runtime reconciliation is in progress.",
+        )
+        await _retire_attempts(stack, parent, reason=PLUGIN_TOOLS_CHANGED)
+
+    assert not stack.engine.attended(child.owner)
+    assert await stack.maintain() == []
+    waiting = stack.store.get_run(child.run_id)
+    assert (waiting.state, waiting.attempt, waiting.error) == (WorkflowRunState.STARTING, 0, None)
+
+    stack.scripts.refuse_launch = None
+    assert set(await stack.maintain()) == {parent.run_id, child.run_id}
+    started = stack.store.get_run(child.run_id)
+    assert (started.state, started.attempt) == (WorkflowRunState.RUNNING, 1)
 
 
 @pytest.mark.asyncio
