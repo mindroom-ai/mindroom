@@ -70,7 +70,9 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES
 from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -335,6 +337,7 @@ class ToolJobRuntimeCoordinator:
                 continues=_continues,
                 source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
+                workflow_cost=self._reconcile_workflow_job_cost,
             )
         self._initialized = True
 
@@ -345,6 +348,32 @@ class ToolJobRuntimeCoordinator:
             msg = "Background tool jobs are not running."
             raise RuntimeError(msg)
         return self._runtime
+
+    async def _reconcile_workflow_job_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+        """Resolve this job's invocation in the workflow ledger when its result is claimed."""
+        if job.kind != "workflow" or self.workflow_engine is None:
+            return None
+        if not isinstance(run_id := job.adapter.get("workflow"), str) or not run_id:
+            return None
+        try:
+            engine = self.workflow_engine()
+            run = await asyncio.to_thread(engine.store.get_run, run_id)
+            still_running = run.owner == job.job_id and run.state not in TERMINAL_RUN_STATES
+            if still_running and job.status in ("cancelled", "denied"):
+                # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
+                await engine.cancel(
+                    run_id,
+                    owner=job.job_id,
+                    **engine.job_stop(run, "The run's job was stopped before its next attempt started."),
+                )
+                still_running = False
+            cost = await asyncio.to_thread(engine.store.invocation_cost, run_id, job.job_id)
+        except WorkflowRunStoreError:
+            # A pruned or unavailable ledger cannot tell us the price of a saved result.
+            return None, True
+        if cost is None:
+            return (None, True) if still_running else None
+        return cost.usd, cost.unknown or still_running
 
     async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:
         """Settle a stopped job's own cleanup and reconcile a subagent's child; the save of its end denies its cards."""

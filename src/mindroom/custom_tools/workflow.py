@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -20,7 +20,10 @@ from mindroom.budgets.run_budget import (
     workflow_budget_stopped,
 )
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.constants import (
+    WORKFLOW_SCOPE_RECEIPT_PREFIX,
+    RuntimePaths,  # resolved by tool contract introspection
+)
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
@@ -67,11 +70,13 @@ from mindroom.workflow_runs.limits import (
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
+    NESTED_CALLER_OWNER_PREFIX,
     TERMINAL_RUN_STATES,
     WorkflowNodeState,
     WorkflowRun,
     WorkflowRunState,
     display_run_status,
+    nested_owner_parent,
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state
@@ -374,11 +379,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
             op = partial(reserve_workflow, self.limits, engine, context, origin, arguments, outer=outer, source=text)
-        return await _inline_delivery(
-            engine,
-            await engine.attend(origin, op, context, self.limits),
-            nested=outer is not None,
-        )
+        return await _attend_inline(engine, context, self.limits, origin, op, nested=outer is not None)
 
     async def _help(self) -> str:
         config, agent_name, room_id, paths = self._authoring_context
@@ -537,16 +538,26 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     async def _resume(self, arguments: dict[str, Any]) -> str:
         engine, context = _waiting_runtime()
         origin = _inline_origin(context)
+        nested = False
+        if (outer := _outer_call()) is not None:
+            target = await asyncio.to_thread(_owned, engine.store, context, str(arguments.get("run_id")))
+            is_script_call = running_child_run() is None and calling_node() is not None
+            nested = is_script_call or await asyncio.to_thread(_inside_workflow_tree, engine.store, target, outer[0])
+            if nested and origin not in (target.owner, *target.claims):
+                origin = f"{NESTED_CALLER_OWNER_PREFIX}{outer[0]}:{origin}"
         run, request = await _resumption(engine, context, arguments, self.limits, owner=origin)
         if run.owner != origin and (report := run.claims.get(origin)) is not None:
             # This call took the run before and another has it now: it gets the report of its own attempt.
+            await receive_workflow_attempt_cost(
+                engine.store,
+                run,
+                nested=nested,
+                owner=origin,
+                receipt_id=f"{WORKFLOW_SCOPE_RECEIPT_PREFIX}{run.run_id}:{origin}",
+            )
             return report
-        # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
-        outer = _outer_call()
-        resumed = await engine.attend(origin, reopen, context, self.limits)
-        nested = outer is not None and await asyncio.to_thread(_inside_workflow_tree, engine.store, resumed, outer[0])
-        return await _inline_delivery(engine, resumed, nested=nested)
+        return await _attend_inline(engine, context, self.limits, origin, reopen, nested=nested, run_id=run.run_id)
 
     async def _reopen_headless(
         self,
@@ -680,19 +691,45 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
 
 def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str) -> bool:
-    """Tell whether the caller's workflow already includes the resumed run's usage in its tree."""
+    """Tell whether a nested owner would attribute this run's usage to the caller's workflow."""
     seen = {run.run_id}
     parent_id = run.parent_run_id
     while parent_id is not None and parent_id not in seen:
+        if parent_id == outer_run_id:
+            return True
         try:
             parent = store.get_run(parent_id)
         except WorkflowRunNotFoundError:
             return False
-        if parent_id == outer_run_id:
-            return True
         seen.add(parent_id)
-        parent_id = parent.parent_run_id
+        parent_id = nested_owner_parent(parent.owner, parent.parent_run_id)
     return False
+
+
+async def _attend_inline(
+    engine: WorkflowEngine,
+    context: ToolRuntimeContext,
+    limits: WorkflowLimits,
+    origin: str,
+    reserve: Callable[[], Awaitable[WorkflowRun]],
+    *,
+    nested: bool,
+    run_id: str | None = None,
+) -> str:
+    try:
+        run = await engine.attend(origin, reserve, context, limits)
+        return await _inline_delivery(engine, run, nested=nested)
+    except asyncio.CancelledError:
+        if not nested:
+            with suppress(WorkflowRunStoreError):
+                run = (
+                    await asyncio.to_thread(engine.store.get_run, run_id)
+                    if run_id is not None
+                    else await asyncio.to_thread(engine.store.run_at_origin, origin)
+                )
+                if run is not None and run.owner == origin:
+                    await receive_workflow_attempt_cost(engine.store, run, nested=False)
+        raise
 
 
 async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: bool) -> str:

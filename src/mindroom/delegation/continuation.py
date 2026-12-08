@@ -270,7 +270,7 @@ async def _continued_cost(
         _, own_usd, usage_unknown = child_own_usage(run, config)
         own_unknown |= usage_unknown
         ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
-        received = await carried_job_cost(ran, runtime.delegation_jobs)
+        received = await carried_job_cost(ran, runtime.receipt_jobs)
         cost.add(received.receipts)
         cost.received.update(received.received)
         if own_usd is not None:

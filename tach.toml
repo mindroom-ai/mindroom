@@ -1099,7 +1099,7 @@ from = ["mindroom.ai_run_metadata"]
 visibility = ["mindroom.reply_ai_run_progress"]
 expose = [
     "PROVISIONAL_METRIC_KEYS",
-    "ai_run_metrics_fields",
+    "ai_run_metrics_summary",
     "prepared_context_tokens_from_metadata",
 ]
 
@@ -1113,10 +1113,7 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.reply_ai_run_progress"]
-expose = [
-    "ReplyAiRunProgress",
-    "build_provisional_ai_run_content",
-]
+expose = ["ReplyAiRunProgress"]
 
 [[modules]]
 path = "mindroom.model_usage"
@@ -4019,6 +4016,7 @@ expose = [
     "DispatchHandle",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",
+    "NESTED_CALLER_OWNER_PREFIX",
     "NodeReceipt",
     "NodeRequest",
     "RECHECK_SECONDS",
@@ -4030,6 +4028,7 @@ expose = [
     "WorkflowRun",
     "WorkflowRunState",
     "display_run_status",
+    "nested_owner_parent",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]
@@ -4062,6 +4061,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.workflow_runs.store"]
 expose = [
+    "InvocationCost",
     "SCHEMA_VERSION",
     "SupersededAttemptError",
     "UsageSummary",
@@ -4297,6 +4297,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.limits"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.budgets.limits",
     "mindroom.delegation.cost",
     "mindroom.delegation.state",
@@ -15087,6 +15088,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.parent_updates",
     "mindroom.tool_jobs.background_after",
     "mindroom.ai_runtime",
@@ -15226,7 +15228,9 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.context_scope",
+    "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.peer_delivery",
+    "mindroom.workflow_runs.store",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -15380,6 +15384,7 @@ expose = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.parent_updates",
     "mindroom.llm",
     "mindroom.tool_jobs.execution_authority",

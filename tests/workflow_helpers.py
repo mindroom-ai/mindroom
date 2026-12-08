@@ -878,6 +878,18 @@ class WorkflowStack:
         """Return the run and its current nodes."""
         return self.store.get_run(run_id), self.store.nodes(run_id)
 
+    def tree_usage_entries(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Read the usage ledger of a run and all nested workflows from one snapshot."""
+        seed = 'CAST(? AS TEXT) COLLATE "C"' if self.store.is_postgres else "CAST(? AS TEXT)"
+        with self.store.read_connection() as connection:
+            rows = connection.execute(
+                f"WITH RECURSIVE runs(id) AS (SELECT {seed} UNION ALL "  # noqa: S608 - fixed seed expressions
+                "SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+                "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
+                (self.run_id if run_id is None else run_id,),
+            )
+            return [json.loads(row["usage_json"]) for row in rows]
+
     def node_job(self, key: str) -> BackgroundJob:
         """Return the job of the agent node at *key*, as the job runtime holds it."""
         node = self.store.get_node(self.run_id, key)
@@ -1012,6 +1024,7 @@ class WorkflowStack:
             grant=lambda _job: self.admission,
             # What the coordinator's runtime does for a job whose own handler is gone or declined.
             cancel=coordinator._interrupt,
+            workflow_cost=coordinator._reconcile_workflow_job_cost,
             continues=lambda job: self.continues(job),
         )
         start = self.jobs.start

@@ -41,6 +41,7 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
 from mindroom.workflow_runs.store import (
+    InvocationCost,
     SupersededAttemptError,
     WorkflowRunConflictError,
     WorkflowRunNotFoundError,
@@ -934,6 +935,44 @@ def test_unknown_price_marks_totals_unknown(open_store: OpenStore, tmp_path: Pat
     }
 
 
+def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """An existing store gains attribution on upgrade; legacy usage is withheld when ownership is ambiguous."""
+    path = tmp_path / "w.sqlite3"
+    store = open_backend_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.reserve_run(
+        _run(
+            _RUN_B,
+            owner="nested:child",
+            origin_job_id="nested:child",
+            parent_run_id=_RUN_A,
+            claims={"null": "a report containing \0"},
+        ),
+    )
+    store.reserve_run(_run(_RUN_C, owner="nested:other", parent_run_id=_RUN_A, claims={"different-owner": None}))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.125})
+    with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_usage_owners")
+    store.close()
+    store = open_backend_store(path)
+    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, False)
+    with store.write_transaction() as connection:
+        connection.execute(
+            "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (_RUN_C, "@0", 1, "1", 1, '{"cost_usd": 0.125}'),
+        )
+    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, True)
+
+    store.add_usage(_RUN_A, "@0", 1, 2, 1, {"cost_usd": 0.5})
+    set_run(store, _RUN_A, state=WorkflowRunState.FAILED)
+    set_run(store, _RUN_A, owner="resume", state=WorkflowRunState.STARTING)
+    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.0625})
+    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.5, True)
+    assert store.invocation_cost(_RUN_A, "resume") == InvocationCost(0.0625, True)
+    assert store.invocation_cost(_RUN_A, "refused-resume") is None
+
+
 def test_large_result_spills_to_a_file_and_prune_removes_it(open_store: OpenStore, tmp_path: Path) -> None:
     """A result over 8 MiB lives in a file; the row keeps its path and a 64 KiB preview."""
     store, node = _store_with_node(open_store, tmp_path)
@@ -1033,6 +1072,49 @@ def test_prune_removes_only_old_finished_runs(open_backend_store: OpenStore, tmp
         assert store.usage_summary(run_id).totals["cost_usd"] == 1.0
         assert store.log(run_id) == ["placeholder line"]
     assert store.prune("2026-11-05T00:00:00Z") == 0
+
+
+def test_pruning_billed_workflow_keeps_usage_attribution_on_a_retained_child(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """The historical parent must not see a pruned unrelated owner's usage as legacy spend."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="parent", origin_job_id="parent"))
+    store.reserve_run(_run(_RUN_C, owner="unrelated", origin_job_id="unrelated"))
+    store.reserve_run(_run(_RUN_B, owner=f"nested-caller:{_RUN_C}:resume", parent_run_id=_RUN_A))
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    assert store.invocation_cost(_RUN_C, "unrelated") == InvocationCost(0.25, False)
+
+    finished_at = "2026-11-01T00:00:00Z"
+    cutoff = "2026-11-05T00:00:00Z"
+    set_run(store, _RUN_C, state=WorkflowRunState.COMPLETED, finished_at=finished_at)
+    assert store.prune(cutoff) == 1
+    assert store.usage_summary(_RUN_B).totals["cost_usd"] == 0.25
+    assert store.invocation_usage_entries(_RUN_A, "parent") == ([], False)
+    assert store.invocation_usage_entries(_RUN_C, "unrelated") == ([], True)
+
+    for run_id in (_RUN_A, _RUN_B):
+        set_run(store, run_id, state=WorkflowRunState.COMPLETED, finished_at=finished_at)
+    assert store.prune(cutoff) == 2
+    with store.read_connection() as connection:
+        assert connection.execute("SELECT 1 FROM workflow_usage_owners").fetchone() is None
+
+
+def test_prune_keeps_usage_billed_to_a_kept_headless_run(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """PostgreSQL primary maintenance retains headless runs and spend billed to them across trees."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="headless", room_id="headless:owner"))
+    store.reserve_run(_run(_RUN_B, owner=f"nested-caller:{_RUN_A}:resume"))
+    for run_id in (_RUN_A, _RUN_B):
+        set_run(store, run_id, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.add_usage(_RUN_B, "@0", 1, "sub:call", 1, {"cost_usd": 0.25})
+
+    cutoff = "2026-11-05T00:00:00Z"
+    if store.is_postgres:
+        assert store.prune(cutoff, keep_headless=True) == 0
+        assert store.invocation_cost(_RUN_A, "headless") == InvocationCost(0.25, False)
+    assert store.prune(cutoff) == 2
 
 
 def test_prune_compares_instants_at_an_exact_second_cutoff(open_backend_store: OpenStore, tmp_path: Path) -> None:
@@ -1815,8 +1897,8 @@ def test_worker_sources_questions_and_nested_usage(open_backend_store: OpenStore
     """Snapshots, lookup projections and large counters round-trip through the real store."""
     store = open_backend_store(tmp_path / "workflow.sqlite3")
     large = 2**40
-    run, _ = store.reserve_run(_run(epoch=large, attempt=large))
-    child, _ = store.reserve_run(_run(_RUN_B, parent_run_id=run.run_id))
+    run, _ = store.reserve_run(_run(epoch=large, attempt=large, owner="root"))
+    child, _ = store.reserve_run(_run(_RUN_B, parent_run_id=run.run_id, owner="nested:child"))
     source = "# 雪\0".encode()
     assert store.put_source(run.run_id, large, large, "é.py", source, "digest") == (source, "digest")
     assert store.put_source(run.run_id, large, large, "é.py", b"later", "changed") == (source, "digest")
@@ -1831,7 +1913,7 @@ def test_worker_sources_questions_and_nested_usage(open_backend_store: OpenStore
     assert worker(workspace_root="/unused", sandbox_json=None, commit=False) == admitted
     assert store.add_usage(run.run_id, "@0", large, "sub:call", large, {"cost_usd": 1.25}, epoch=large)
     assert store.add_usage(child.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    assert sorted(row["cost_usd"] for row in store.tree_usage_entries(run.run_id)) == [0.25, 1.25]
+    assert store.invocation_cost(run.run_id, "root") == InvocationCost(1.5, False)
 
     question = store.put_node(
         _node(kind="ask", attempt=large, generation=large, state=WorkflowNodeState.WAITING, request={"text": "When?"}),

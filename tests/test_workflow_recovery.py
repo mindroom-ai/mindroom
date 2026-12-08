@@ -32,6 +32,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
@@ -50,6 +51,7 @@ from mindroom.script_runs.reasons import (
 )
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_jobs import runtime as job_runtime_module
+from mindroom.tool_jobs.consumption import consume_tool_job
 from mindroom.tool_jobs.runtime import workflow_job_standing
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
@@ -102,9 +104,9 @@ def _scripts_can_run_here(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
+async def stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime, which keeps the jobs the coordinator continues after a restart."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
         stack.continues = coordinator_module._continues
         await stack.open_jobs()
         yield stack
@@ -1125,18 +1127,35 @@ async def test_postgres_orchestrator_rejects_foreign_maintenance_with_a_live_job
 
 
 @pytest.mark.asyncio
-async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(stack: WorkflowStack) -> None:
-    """A job the coordinator ended instead of continuing delivers nothing; the run goes on, and its report can be read."""
+@pytest.mark.parametrize("prior_cost", [None, 0.25], ids=["no-usage", "subtotal"])
+async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(
+    stack: WorkflowStack,
+    prior_cost: float | None,
+) -> None:
+    """Collecting an interrupted job reports incomplete spend but leaves the replay under its owner."""
     handle = await _started(stack)
+    job_id = handle["job_id"]
+    if prior_cost is not None:
+        run = stack.store.get_run(stack.run_id)
+        assert stack.store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": prior_cost}, epoch=run.epoch)
     await stack.restart(kill=True)
-    await stack.jobs.continue_stopped(handle["job_id"], None)
+    await stack.jobs.continue_stopped(job_id, None)
 
     assert await stack.recover() == [stack.run_id]
+    waited = await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)
+    assert waited.job.status == "interrupted"
+    assert waited.claim is not None
+    cost = SubagentCost()
+    with receiving_subagent_cost(cost):
+        await consume_tool_job(stack.jobs, waited.job, waited.claim)
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert cost.workflows_usd == prior_cost
+    assert cost.reply_cost_unknown(has_cost=prior_cost is not None)
 
     await stack.finish_attempt(result="the report")
     status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
     assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
-    assert (await _ended_job(stack, handle["job_id"])).status == "interrupted"
+    assert (await _ended_job(stack, job_id)).status == "interrupted"
 
 
 @pytest.mark.asyncio
@@ -1417,17 +1436,22 @@ def _script_runtime(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True], ids=["descendant", "cross-tree"])
 async def test_maintenance_reads_live_runs_and_nested_owners_off_loop(
     tmp_path: Path,
     workflow_database: ResolvedStoreDatabase,
     monkeypatch: pytest.MonkeyPatch,
+    external: bool,
 ) -> None:
     """A live nested workflow follows its reply owner without reading the store on the event loop."""
     with workflow_stack(tmp_path, database=workflow_database) as stack:
         views = stack.show()
         try:
             owner = stack.reserve(owner="turn:reply:delivery")
-            nested = stack.reserve(owner=f"nested:{owner.run_id}", parent_run_id=owner.run_id)
+            if external:
+                owned_run = stack.reserve(owner=f"nested-caller:{owner.run_id}:inline")
+            else:
+                owned_run = stack.reserve(owner="nested:child", parent_run_id=owner.run_id)
             loop_thread = threading.get_ident()
             checked: list[tuple[str, str, str]] = []
 
@@ -1446,7 +1470,7 @@ async def test_maintenance_reads_live_runs_and_nested_owners_off_loop(
                 await lifecycle._maintain()
 
             assert checked == [(owner.agent_name, "reply", "delivery")] * 2
-            assert stack.store.get_run(nested.run_id).state is WorkflowRunState.STARTING
+            assert stack.store.get_run(owned_run.run_id).state is WorkflowRunState.STARTING
         finally:
             await views.close()
             await stack.engine.close()
