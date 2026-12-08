@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
+from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget, run_cost_budget_scope
 from mindroom.config.models import ModelPricing
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
@@ -1235,3 +1236,34 @@ async def test_resuming_nested_launch_with_boolean_instead_of_int_starts_new_chi
     parent_node = stack.store.get_node(parent, "@0")
     assert parent_node is not None
     assert (parent_node.state, parent_node.result) == (WorkflowNodeState.COMPLETED, "checked args")
+
+
+@pytest.mark.asyncio
+async def test_resume_clamps_cumulative_workflow_cap_to_already_spent_plus_child_reserve(stack: WorkflowStack) -> None:
+    """A resume under a fresh parent budget neither recharges earlier work nor replenishes the reserve."""
+    gate = await _over_the_limit(stack)
+    gate.set()
+    run_id = stack.run_id
+    await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.INTERRUPTED)
+    assert run_usage(stack.store, run_id)["cost_usd"] == pytest.approx(1.8)
+
+    exhausted = RunCostBudget(1)
+    exhausted.record_spend("child", 0.75, is_child=True)
+    with run_cost_budget_scope(exhausted), pytest.raises(CallFailed, match="synthesize now"):
+        await stack.call("workflow_write", action="resume", run_id=run_id, max_cost_usd=10, call_id="exhausted")
+    assert stack.store.get_run(run_id).state is WorkflowRunState.INTERRUPTED
+
+    budget = RunCostBudget(1)
+    budget.record_spend("other", 0.25, is_child=True)
+    with run_cost_budget_scope(budget):
+        await stack.call("workflow_write", action="resume", run_id=run_id, max_cost_usd=10, call_id="resume-clamped")
+    await stack.until(lambda: stack.store.get_run(run_id).attempt == 2)
+    assert stack.store.get_run(run_id).max_cost_usd == pytest.approx(2.3)
+    assert lookup_workflow_budget(run_id) is budget
+    assert (await stack.submit("@0", "agent", {"prompt": "Look into part 0."})).cached is True
+    assert len(stack.models["watcher"].requests) == 2
+    await stack.finish_attempt(result="Replayed")
+    await stack.until(
+        lambda: stack.store.get_run(run_id).state in (WorkflowRunState.COMPLETED, WorkflowRunState.INTERRUPTED),
+    )
+    assert lookup_workflow_budget(run_id) is None

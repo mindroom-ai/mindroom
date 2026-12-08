@@ -282,6 +282,9 @@ class DelegationChild:
     workflow_run_id: str | None = None
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
+    # Defaults also read snapshots written before per-turn cost limits existed.
+    max_cost_usd: float | None = None
+    budget_stopped: bool = False
 
     def adopt_retained_attempt(self, retained: DelegationChild) -> None:
         """Reconcile attempt identity within one delegation turn, never across follow-ups sharing its subagent_id."""

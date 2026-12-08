@@ -12,10 +12,16 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
-from mindroom.delegation.lifecycle import authorize_delegation, prepare_child_turn
+from mindroom.delegation.lifecycle import (
+    authorize_delegation,
+    child_budget_result,
+    delegation_cost_limit,
+    prepare_child_turn,
+)
 from mindroom.delegation.personas import list_profiles, render_profile_listing
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
 from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
@@ -227,6 +233,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         mount_read_only: bool | None = None,
         *,
         title: str | None = None,
+        max_cost_usd: float | None = None,
     ) -> str | ToolOutcome:
         """Run a fresh subagent and return its response.
 
@@ -247,6 +254,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_dir: Workspace-relative directory to mount (self-copy only; implies sandbox=true).
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
+            max_cost_usd: Optional USD limit for this child turn, checked between model requests.
 
         """
         return await self._run_direct(
@@ -267,6 +275,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 "sandbox": sandbox,
                 "mount_dir": mount_dir,
                 "mount_read_only": mount_read_only,
+                "max_cost_usd": max_cost_usd,
             },
         )
 
@@ -453,12 +462,18 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             cap=self._persona,
         )
 
-    async def _prepare(
+    async def _prepare(  # noqa: PLR0911
         self,
         function_name: str,
         arguments: Mapping[str, object],
     ) -> tuple[DelegationChild, Config, str | None] | str:
         """Resolve and authorize one call's child and prepare its turn: the child, its live config, and parent run."""
+        if (budget := current_run_cost_budget()) is not None and budget.children_exhausted:
+            return budget.child_refusal()
+        try:
+            max_cost_usd = delegation_cost_limit(arguments.get("max_cost_usd"))
+        except ValueError as exc:
+            return str(exc)
         target = await self._target(function_name, arguments)
         if isinstance(target, str):
             return target
@@ -514,6 +529,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             dedicated_worker=target.dedicated_worker,
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
+            max_cost_usd=max_cost_usd,
         )
         return child, config, parent.context.run_id if parent is not None else None
 
@@ -543,5 +559,5 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         direct = child if self._delegation_depth else None
         receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown, direct=direct)
         # The stable child record reference follows the child's answer.
-        text = f"{result.text}\n\n{result.receipt}" if result.receipt else result.text
+        text = child_budget_result(child, result.text, result.receipt)
         return text if result.completed else ToolOutcome(content=text, is_error=True)

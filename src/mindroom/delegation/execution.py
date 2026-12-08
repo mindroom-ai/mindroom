@@ -19,6 +19,7 @@ from mindroom.approval.receipt_readers import add_approval_receipt_reader, appro
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
@@ -26,8 +27,10 @@ from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
+    child_budget_result,
     child_run_context,
     child_tool_runtime_context,
+    delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
     note_child_run_id,
@@ -776,7 +779,7 @@ def _child_result_text(child: DelegationChild, receipt: str) -> str:
     result = child.result or "Agent completed the task but returned no content."
     if child.status != "completed":
         result = f"Delegation to '{child.child_agent_name}' {child.status}: {result}"
-    return f"{result}\n\n{receipt}"
+    return child_budget_result(child, result, receipt)
 
 
 def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
@@ -1164,6 +1167,14 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     except ValueError as error:
         return resolve_result(str(error), failed=True)
     args = application_arguments(tool.tool_args)
+    budget = current_run_cost_budget()
+    budget_refusal = budget.child_refusal() if budget is not None and budget.children_exhausted else None
+    if retained is None and budget_refusal is not None:
+        return resolve_result(budget_refusal, failed=True)
+    try:
+        max_cost_usd = delegation_cost_limit(args.get("max_cost_usd"))
+    except ValueError as exc:
+        return resolve_result(str(exc), failed=True)
     target = await resolve_delegation_target(
         tool,
         retained,
@@ -1193,6 +1204,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         depth=delegation_depth,
         model=target.model,
     )
+    if retained is not None and retained.result is None and budget_refusal is not None:
+        authorization = budget_refusal
     if not isinstance(authorization, str):
         sandbox_refusal = validate_sandbox_target(
             caller_name=caller,
@@ -1306,6 +1319,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             dedicated_worker=target.dedicated_worker,
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
+            max_cost_usd=max_cost_usd,
         )
         state.children.append(child)
     channel = ParentChannelState()

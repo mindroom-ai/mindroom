@@ -22,6 +22,12 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.budgets.run_budget import (
+    current_run_cost_budget,
+    lookup_workflow_budget,
+    register_workflow_budget,
+    unregister_workflow_budget,
+)
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
@@ -58,6 +64,7 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
@@ -200,6 +207,17 @@ class WorkflowEngine:
         self._node_events: WeakValueDictionary[tuple[str, str], asyncio.Event] = WeakValueDictionary()
         self._attending: Counter[str | None] = Counter()
         self._inline_runs: dict[str, str] = {}
+        self._budget_bindings: dict[str, object] = {}
+
+    def bind_run_budget(self, run: WorkflowRun, budget: RunCostBudget) -> None:
+        """Make the owning call's scope available to workflow jobs dispatched through RPC."""
+        if run.state not in TERMINAL_RUN_STATES:
+            self._budget_bindings[run.run_id] = register_workflow_budget(run.run_id, budget)
+
+    def unbind_run_budget(self, run_id: str) -> None:
+        """Release this engine's binding, leaving any successor's binding alone."""
+        if (token := self._budget_bindings.pop(run_id, None)) is not None:
+            unregister_workflow_budget(run_id, token)
 
     def condition(self, run_id: str) -> asyncio.Condition:
         """Return the per-run condition variable, creating one if absent."""
@@ -948,14 +966,14 @@ class WorkflowEngine:
                 await nodes.reconcile(self, current, full, run.epoch, stop=ended)
         return current
 
-    async def end_run(
+    async def end_run(  # noqa: C901
         self,
         run: WorkflowRun,
         state: WorkflowRunState,
         error: str | None,
         *,
-        finished_at: str | None | _Unset = _UNSET,
-        previous_source_digest: str | None | _Unset = _UNSET,
+        finished_at: str | _Unset | None = _UNSET,
+        previous_source_digest: str | _Unset | None = _UNSET,
         budget_stop: bool = False,
     ) -> WorkflowRun:
         """End *run*: stop its node tasks, read each unsettled node from its handle, store the state, wake waiters.
@@ -987,10 +1005,17 @@ class WorkflowEngine:
                 left = self._time_left(current)
                 attempt = current.script_run_id or ""
 
+                binding = self._budget_bindings.get(run.run_id)
+
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
+                        if (
+                            written.result().state in TERMINAL_RUN_STATES
+                            and self._budget_bindings.get(run.run_id) is binding
+                        ):
+                            self.unbind_run_budget(run.run_id)
 
                 commit_end = partial(
                     self.store.update_run,
@@ -1159,7 +1184,13 @@ class WorkflowEngine:
         try:
             async with self.condition(run_id):
                 # Waited for also by a caller that is cancelled here, so the run it finds says whether it took it.
-                return await run_blocking_until_complete(take)
+                reopened = await run_blocking_until_complete(take)
+                budget = current_run_cost_budget()
+                if budget is None and reopened.parent_run_id is not None:
+                    budget = lookup_workflow_budget(reopened.parent_run_id)
+                if budget is not None:
+                    self.bind_run_budget(reopened, budget)
+                return reopened
         except SupersededAttemptError:
             raise WorkflowRunStoreError(_TAKEN.format(run_id)) from None
 
@@ -1268,6 +1299,8 @@ class WorkflowEngine:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for run_id in tuple(self._budget_bindings):
+            self.unbind_run_budget(run_id)
         for holder in holders:
             with suppress(Exception):
                 await run_coroutine_until_complete(holder.release_parent())

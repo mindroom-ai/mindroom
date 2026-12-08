@@ -12,9 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
+from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.personas import persona_allows
+from mindroom.delegation.workers import resource_profiles_available
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
@@ -144,6 +146,20 @@ async def reserve_workflow(
         msg = "max_concurrent is too large for the workflow store."
         raise WorkflowRunStoreError(msg)
     require_workflow_placement(context.config, context.runtime_paths)
+    if arguments.get("resource_profile") is not None and not (
+        workflow_placement(context.config, context.runtime_paths) == "worker"
+        and resource_profiles_available(context.runtime_paths)
+    ):
+        msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
+        raise WorkflowRunStoreError(msg)
+    budget = (
+        current_run_cost_budget() if outer is None else lookup_workflow_budget(outer[0]) or current_run_cost_budget()
+    )
+    if budget is not None:
+        remaining = budget.remaining_child_usd
+        if remaining <= 0:
+            raise WorkflowRunStoreError(budget.child_refusal())
+        max_cost = remaining if max_cost is None else min(max_cost, remaining)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     raw_desc = arguments.get("description")
@@ -193,6 +209,8 @@ async def reserve_workflow(
     run, created = await run_blocking_or_compensate(reserve, take_back)
     if outer is not None and created:
         await engine.nest(run)
+    if budget is not None:
+        engine.bind_run_budget(run, budget)
     return run
 
 

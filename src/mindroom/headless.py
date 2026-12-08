@@ -46,15 +46,19 @@ from mindroom._headless_workflow import (
 )
 from mindroom.agent_loop.model_loop import (
     ContinueText,
+    EndRun,
     ModelCallBudget,
     PassText,
     SendRequest,
+    StopText,
     StreamSteerHook,
 )
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope, validate_child_budget_fraction
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
@@ -69,9 +73,11 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
+from mindroom.providers.identity import model_identity
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
@@ -108,6 +114,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookCallback
     from mindroom.llm.provider import TurnCompleted
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.events import StreamInputChunk
@@ -147,7 +154,17 @@ __all__ = [
 ]
 
 
-type HeadlessStopReason = Literal["completed", "max_model_calls", "max_tool_calls", "interrupted", "error"]
+logger = get_logger(__name__)
+
+
+type HeadlessStopReason = Literal[
+    "completed",
+    "max_model_calls",
+    "max_tool_calls",
+    "max_cost_usd",
+    "interrupted",
+    "error",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -507,6 +524,16 @@ def _validate_model_call_limit(limit: int | None) -> None:
         raise HeadlessConfigError(["max_model_calls must be an integer >= 1 or None"])
 
 
+def _warn_if_unpriced(config: Config, model_name: str, budget: RunCostBudget) -> None:
+    model = config.models.get(model_name)
+    if model is not None:
+        identity = model_identity(model)
+        if (identity.provider, identity.id) in model_prices(config):
+            return
+    logger.warning("headless_cost_budget_unpriced_model", model=model_name, max_cost_usd=budget.max_cost_usd)
+    budget.record_spend("", None, is_child=False, unknown=True)
+
+
 def _validate_goal(goal: object, *, allow_none: bool = False) -> None:
     if not isinstance(goal, bool) and not (allow_none and goal is None):
         expected = "a bool or None" if allow_none else "a bool"
@@ -547,13 +574,35 @@ class _OpenSession:
 @dataclass(slots=True)
 class _TurnControl:
     task: asyncio.Task[Any]
+    config: Config
+    cost_budget: RunCostBudget | None = None
+    budget_stopped: bool = False
+    record: AnyRunRecord | None = None
     send_finished: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
     # A note is visible to compaction before it is acknowledged at request start.
     staged: tuple[LoopState, str, int] | None = None
 
-    async def before_compaction(self, state: LoopState) -> SendRequest:
+    def record_spend(self, record: AnyRunRecord | None) -> bool:
+        budget = self.cost_budget
+        if budget is None or record is None:
+            return False
+        self.record = record
+        cost, unknown, _ = price_run_usage(
+            record.metrics,
+            record.provider_calls,
+            model_provider=record.model_provider,
+            model_id=record.model,
+            prices=model_prices(self.config),
+        )
+        budget.record_spend(record.run_id, cost, is_child=False, unknown=unknown)
+        self.budget_stopped = budget.remaining_run_usd <= 0
+        return self.budget_stopped
+
+    async def before_compaction(self, state: LoopState) -> SendRequest | EndRun:
+        if self.record_spend(state.record):
+            return EndRun("interrupted")
         if notes := self.steering.peek():
             update = "\n\n".join(notes)
             message = Message(
@@ -580,14 +629,16 @@ class _TurnControl:
             state.staged_message_ids.remove(message_id)
             self.staged = None
 
-    async def continue_after_text(self, _state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+    async def continue_after_text(self, state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+        if self.record_spend(state.record):
+            return StopText()
         return ContinueText() if self.steering.has_pending else PassText()
 
     def stream_steer(self) -> StreamSteerHook:
         return StreamSteerHook(self.interrupted.wait, self.interrupted.is_set, carry_request_usage)
 
     def is_interrupted(self) -> bool:
-        return self.interrupted.is_set()
+        return self.budget_stopped or self.interrupted.is_set()
 
     def settle(self) -> None:
         self.steering.seal()
@@ -696,9 +747,13 @@ class _RuntimeOptions(TypedDict, total=False):
 
 class _AgentOptions(_RuntimeOptions, total=False):
     minimal: bool
+    max_cost_usd: float | None
+    child_budget_fraction: float
 
 
 class _SendOptions(TypedDict, total=False):
+    max_cost_usd: float | None
+    child_budget_fraction: float
     goal: bool | None
     max_model_calls: int | None
     request_headers: RequestHeadersSpec | None
@@ -733,7 +788,8 @@ class HeadlessSession:
     """An async context manager for sequential, steerable turns in one headless conversation.
 
     Omit storage for an invocation-owned temporary directory. An optional approval callback decides only the
-    foreground call it receives; it cannot pause a run for approval in another process.
+    foreground call it receives; it cannot pause a run for approval in another process. A cost limit counts known
+    spend across sends and their descendants. It is checked between requests, so in-flight calls can overshoot it.
     """
 
     def __init__(
@@ -751,6 +807,8 @@ class HeadlessSession:
         minimal: bool = False,
         goal: bool = False,
         max_model_calls: int | None = None,
+        max_cost_usd: float | None = None,
+        child_budget_fraction: float = 0.75,
         session_id: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
@@ -778,6 +836,8 @@ class HeadlessSession:
         self._goal = goal
         self._request_headers = request_headers
         self._max_model_calls = max_model_calls
+        validate_child_budget_fraction(child_budget_fraction)
+        self._cost_budget = None if max_cost_usd is None else RunCostBudget(max_cost_usd, child_budget_fraction)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._entering = False
         self._open: _OpenSession | None = None
@@ -803,6 +863,8 @@ class HeadlessSession:
         minimal: bool = False,
         goal: bool = False,
         max_model_calls: int | None = None,
+        max_cost_usd: float | None = None,
+        child_budget_fraction: float = 0.75,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
     ) -> Self:
@@ -821,6 +883,8 @@ class HeadlessSession:
             minimal=minimal,
             goal=goal,
             max_model_calls=max_model_calls,
+            max_cost_usd=max_cost_usd,
+            child_budget_fraction=child_budget_fraction,
             on_approval=on_approval,
             approval_timeout=approval_timeout,
         )
@@ -933,6 +997,8 @@ class HeadlessSession:
         *,
         goal: bool | None = None,
         max_model_calls: int | None = None,
+        max_cost_usd: float | None = None,
+        child_budget_fraction: float = 0.75,
         request_headers: RequestHeadersSpec | None = None,
         on_event: EventHandler | None = None,
         include_reasoning: bool = False,
@@ -942,6 +1008,7 @@ class HeadlessSession:
 
         The observer runs in stream order and may be sync or async. Its errors abort the turn and propagate.
         Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
+        A send's cost limit counts only this send and never overrides a tighter session limit.
         """
         _validate_goal(goal, allow_none=True)
         opened = self._require_open()
@@ -949,11 +1016,20 @@ class HeadlessSession:
             msg = "HeadlessSession already has an active send"
             raise RuntimeError(msg)
         structured = _StructuredOutput.prepare(schema, prompt)
+        validate_child_budget_fraction(child_budget_fraction)
+        cost_budget = self._cost_budget
+        if max_cost_usd is not None:
+            cost_budget = (
+                RunCostBudget(max_cost_usd, child_budget_fraction)
+                if cost_budget is None
+                else cost_budget.for_send(max_cost_usd, child_budget_fraction)
+            )
         return await self._send(
             opened,
             prompt,
             goal=goal,
             max_model_calls=max_model_calls,
+            cost_budget=cost_budget,
             request_headers=request_headers,
             on_event=on_event,
             include_reasoning=include_reasoning,
@@ -971,6 +1047,7 @@ class HeadlessSession:
         on_event: EventHandler | None,
         include_reasoning: bool,
         structured: _StructuredOutput | None,
+        cost_budget: RunCostBudget | None = None,
     ) -> HeadlessResult:
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
@@ -982,11 +1059,14 @@ class HeadlessSession:
         headers = partial(_headers_scope, agent, effective_headers)
         task = asyncio.current_task()
         assert task is not None
-        control = _TurnControl(task)
+        cost_budget = cost_budget or self._cost_budget
+        control = _TurnControl(task, config, cost_budget)
         self._active = control
         token = _ACTIVE_SENDS.set((*_ACTIVE_SENDS.get(), control))
         try:
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
+            if cost_budget is not None:
+                _warn_if_unpriced(config, model.model_name, cost_budget)
             turn = detached_turn_context(
                 agent,
                 session_id=self.session_id,
@@ -1006,35 +1086,46 @@ class HeadlessSession:
                     ),
                 )
             observer = None if on_event is None else _Events(on_event, include_reasoning).emit
-            async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
-                result = await ai_response(
-                    replace(
-                        turn,
-                        show_tool_calls=False,
-                        show_reasoning=include_reasoning,
-                        agent_mode="minimal" if self._minimal else "standard",
-                        model_prompt=None if structured is None else structured.model_prompt,
-                        preserve_raw_prompt=structured is not None,
-                        owner_run=owner_run,
-                    ),
-                    paths,
-                    config,
-                    sinks=TurnSinks(
-                        model_call_budget=budget,
-                        loop_control=control,
-                        inline_tool_approval=opened.approval_plan(
-                            self._on_approval,
-                            self._approval_timeout,
-                            control.interrupted,
+
+            async def observe(chunk: StreamInputChunk) -> None:
+                # The lead has billed this request and the announced tools have not started yet.
+                if isinstance(chunk, ToolStarted):
+                    control.record_spend(control.record)
+                if observer is not None:
+                    await observer(chunk)
+
+            with run_cost_budget_scope(cost_budget):
+                async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
+                    result = await ai_response(
+                        replace(
+                            turn,
+                            show_tool_calls=False,
+                            show_reasoning=include_reasoning,
+                            agent_mode="minimal" if self._minimal else "standard",
+                            model_prompt=None if structured is None else structured.model_prompt,
+                            preserve_raw_prompt=structured is not None,
+                            owner_run=owner_run,
                         ),
-                    ),
-                    on_update=observer,
-                )
+                        paths,
+                        config,
+                        sinks=TurnSinks(
+                            model_call_budget=budget,
+                            loop_control=control,
+                            inline_tool_approval=opened.approval_plan(
+                                self._on_approval,
+                                self._approval_timeout,
+                                control.interrupted,
+                            ),
+                        ),
+                        on_update=observe if cost_budget is not None else observer,
+                    )
         finally:
             _ACTIVE_SENDS.reset(token)
             undelivered = control.steering.close()
             self._active = None
             control.send_finished.set_result(None)
+            # A tool or request-limit stop can bypass both loop hooks after the last billed call.
+            control.record_spend(control.record)
         metadata = result.run_metadata
         error = ai_run_error_from_metadata(metadata) or (
             result.failed.error_info if result.failed is not None else None
@@ -1045,8 +1136,10 @@ class HeadlessSession:
             completed=not failed,
             failed=failed,
             tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
-            run_metadata=metadata,
-            stop_reason=result.stop_reason,
+            run_metadata=metadata
+            if cost_budget is None
+            else {**metadata, "run_cost_budget": cost_budget.format_budget_status()},
+            stop_reason="max_cost_usd" if control.budget_stopped and not failed else result.stop_reason,
             model_calls=result.model_calls,
             error=HeadlessError(type=error["kind"], message=error["summary"]) if error else None,
             undelivered_steers=undelivered,
@@ -1131,6 +1224,8 @@ async def run_turn(
     minimal: bool = False,
     goal: bool = False,
     max_model_calls: int | None = None,
+    max_cost_usd: float | None = None,
+    child_budget_fraction: float = 0.75,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
@@ -1140,7 +1235,8 @@ async def run_turn(
     """Answer ``prompt`` in a new conversation, using temporary storage unless a path is supplied.
 
     With ``minimal=True``, the lead agent reaches its tools through Bash and cannot use inline approvals.
-    ``max_model_calls`` limits lead requests. Cancelling the call drains the turn and its running tools.
+    ``max_model_calls`` limits lead requests. ``max_cost_usd`` limits known spend at request boundaries and
+    ``child_budget_fraction`` reserves the rest for the lead. Cancelling the call drains the turn and its tools.
     """
     structured = _StructuredOutput.prepare(schema, prompt)
     async with HeadlessSession(
@@ -1156,6 +1252,8 @@ async def run_turn(
         minimal=minimal,
         goal=goal,
         max_model_calls=max_model_calls,
+        max_cost_usd=max_cost_usd,
+        child_budget_fraction=child_budget_fraction,
         on_approval=on_approval,
         approval_timeout=approval_timeout,
     ) as session:
@@ -1216,6 +1314,8 @@ async def run_agent(
     minimal: bool = False,
     goal: bool = False,
     max_model_calls: int | None = None,
+    max_cost_usd: float | None = None,
+    child_budget_fraction: float = 0.75,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
@@ -1240,6 +1340,8 @@ async def run_agent(
         minimal=minimal,
         goal=goal,
         max_model_calls=max_model_calls,
+        max_cost_usd=max_cost_usd,
+        child_budget_fraction=child_budget_fraction,
         on_approval=on_approval,
         approval_timeout=approval_timeout,
     ) as session:
@@ -1452,7 +1554,7 @@ async def run_workflow(
         )
         plugins = load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
-        with detached_child_run_scope():
+        with detached_child_run_scope(), run_cost_budget_scope(None):
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
                 _headless_http_connections(),

@@ -1,0 +1,99 @@
+"""Live cost accounting, branch fairness, and scope isolation."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from mindroom.budgets.run_budget import (
+    RunCostBudget,
+    current_run_cost_budget,
+    lookup_workflow_budget,
+    register_workflow_budget,
+    run_cost_budget_scope,
+    unregister_workflow_budget,
+)
+
+
+@pytest.mark.parametrize(("limit", "fraction"), [(0, 0.75), (float("inf"), 0.75), (1, 0), (1, 1.01), (1, True)])
+def test_budget_rejects_invalid_limits(limit: float, fraction: float) -> None:
+    """The run and child pool both have a valid finite limit."""
+    with pytest.raises(ValueError, match=r"max_cost_usd|child_budget_fraction"):
+        RunCostBudget(limit, fraction)
+
+
+def test_cumulative_own_spend_is_monotonic_across_parallel_branches() -> None:
+    """A final or out-of-order report never re-charges a root, sibling, or grandchild."""
+    budget = RunCostBudget(1)
+    budget.record_spend("root", 0.1, is_child=False)
+    for key, branch in [("left", "left"), ("right", "right"), ("grandchild", "left")]:
+        budget.register_child(key, branch, None)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reports = [("left", 0.3), ("left", 0.25), ("right", 0.3), ("right", 0.3), ("grandchild", 0.15)]
+        list(pool.map(lambda report: budget.record_spend(*report, is_child=True), reports))
+    budget.record_spend("root", 0.08, is_child=False)
+
+    assert budget.child_spend_usd == pytest.approx(0.75)
+    assert budget.total_spend_usd == pytest.approx(0.85)
+    assert budget.children_exhausted
+    assert budget.remaining_run_usd == pytest.approx(0.15)
+
+
+def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> None:
+    """One branch cannot use its sibling's share, even by delegating farther down."""
+    budget = RunCostBudget(1)
+    for key, branch in [("left", "left"), ("right", "right"), ("grandchild", "left")]:
+        budget.register_child(key, branch, None)
+    budget.record_spend("left", 0.15, is_child=True)
+    budget.record_spend("grandchild", 0.24, is_child=True)
+    assert not budget.children_exhausted
+    assert budget.child_limit_decision("grandchild", request_index=1, explicit_cap_usd=None) == "wrap_up"
+    assert budget.child_limit_decision("grandchild", request_index=2, explicit_cap_usd=None) == "stop"
+    assert budget.child_limit_decision("left", request_index=1, explicit_cap_usd=None) == "wrap_up"
+    assert budget.child_limit_decision("right", request_index=0, explicit_cap_usd=None) == "allow"
+    budget.unregister_child("left")
+    budget.record_spend("right", 0.35, is_child=True)
+    assert budget.child_limit_decision("right", request_index=1, explicit_cap_usd=None) == "allow"
+
+
+@pytest.mark.parametrize(
+    ("root_spend", "request_index", "expected"),
+    [(0.25, 1, "wrap_up"), (0.65, 1, "stop"), (0, 0, "stop")],
+)
+def test_explicit_cap_wraps_only_after_work_and_with_root_headroom(
+    root_spend: float,
+    request_index: int,
+    expected: str,
+) -> None:
+    """The explicit cap tightens the share; no wrap-up at 90% of the run cap or before any request."""
+    budget = RunCostBudget(1)
+    budget.register_child("child", "child", 0.25)
+    budget.record_spend("root", root_spend, is_child=False)
+    budget.record_spend("child", 0.25, is_child=True)
+    assert budget.child_limit_decision("child", request_index=request_index, explicit_cap_usd=0.25) == expected
+
+
+@pytest.mark.asyncio
+async def test_scopes_and_registry_do_not_replace_other_executions() -> None:
+    """Tasks inherit scope; explicit isolation and cleanup leave other bindings untouched."""
+    first, second = RunCostBudget(1), RunCostBudget(2)
+
+    async def active() -> RunCostBudget | None:
+        return current_run_cost_budget()
+
+    with run_cost_budget_scope(first):
+        task = asyncio.create_task(active())
+        with run_cost_budget_scope(None):
+            assert current_run_cost_budget() is None
+            assert await task is first
+    assert current_run_cost_budget() is None
+    old = register_workflow_budget("wf", first)
+    new = register_workflow_budget("wf", second)
+    try:
+        unregister_workflow_budget("wf", old)
+        assert lookup_workflow_budget("wf") is second
+    finally:
+        unregister_workflow_budget("wf", new)
+    assert lookup_workflow_budget("wf") is None

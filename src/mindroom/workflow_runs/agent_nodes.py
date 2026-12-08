@@ -16,6 +16,7 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
+from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget, run_cost_budget_scope
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
@@ -170,6 +171,7 @@ class _ChildOutcome:
     kind: str
     text: str
     cause: str | None = None
+    budget_stopped: bool = False
 
 
 class AgentNodeError(Exception):
@@ -456,7 +458,7 @@ def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRunti
     return None
 
 
-async def launch_child(
+async def launch_child(  # noqa: C901
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -482,6 +484,10 @@ async def launch_child(
     *correction*: it is authorized as the first was, and is a job and a ledger entry of its own. *made* says
     whether an earlier turn started a tool call, which the node keeps.
     """
+    budget = lookup_workflow_budget(run.run_id) or current_run_cost_budget()
+    if budget is not None and budget.children_exhausted:
+        budget.mark_workflow_stopped(run.run_id)
+        raise AgentNodeError(budget.child_refusal())
     context, runtime = engine.authorize(run), engine.agents()
     if context is None:
         raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
@@ -513,6 +519,7 @@ async def launch_child(
 
     job_id = _turn_job_id(run, node.key, node.generation, turn)
     with (
+        run_cost_budget_scope(budget),
         entity_ai_policy_scope(context.current_config, run.agent_name),
         runtime.node_scope(run, node),
         tool_execution_scope(context),
@@ -805,7 +812,11 @@ async def _job_outcome(
         outcome = (
             _ChildOutcome("indeterminate", _NO_ANSWER)
             if record is None
-            else _ChildOutcome("completed", peer_continuation_answer(record, structured="schema" in node.request))
+            else _ChildOutcome(
+                "completed",
+                peer_continuation_answer(record, structured="schema" in node.request),
+                budget_stopped=child.budget_stopped,
+            )
         )
         return outcome, usage
     # An unread run may have written; a call still waiting for approval has not started.
@@ -995,7 +1006,11 @@ def _turn_outcome(
     """
     kind, text = outcome.kind, outcome.text
     if kind == "completed":
-        return _answer_outcome(node, text, last=last, made=made, stopping=stopping)
+        answer = _answer_outcome(node, text, last=last, made=made, stopping=stopping)
+        if isinstance(answer, str) and outcome.budget_stopped:
+            msg = "The cost-limited agent's final answer did not match the requested schema."
+            return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": msg}), msg)
+        return answer
     if kind == "indeterminate" or node.links.get("made"):
         if kind == "interrupted":
             # Only the correction turn didn't start a tool call; the earlier turn may already have written.
