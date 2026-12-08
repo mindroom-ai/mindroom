@@ -4307,6 +4307,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.interactions"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",

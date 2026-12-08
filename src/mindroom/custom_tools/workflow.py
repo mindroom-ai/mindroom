@@ -6,13 +6,13 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -95,7 +95,7 @@ from mindroom.workflow_runs.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     import nio
 
@@ -292,7 +292,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         validated = _validate_workflow_params(_WORKFLOW_READ, action, params)
         if validated == "help":
             return await self._help()
-        with _storage() as (store, context):
+        async with _storage() as (store, context):
             if validated == "list":
                 return await self._list(store, context)
             assert run_id is not None
@@ -335,8 +335,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return await self._cancel(run_id)
         assert run_id is not None
         assert name is not None
-        with _storage() as (store, owner):
-            return await self._save(owner, _owned(store, owner, run_id), name, description)
+        async with _storage() as (store, owner):
+            run = await run_blocking_until_complete(_owned, store, owner, run_id)
+            return await self._save(owner, run, name, description)
 
     async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
         budget = current_run_cost_budget()
@@ -417,15 +418,21 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if nodes not in _NODE_FILTERS:
             msg = f"Invalid nodes filter {nodes!r}. Expected one of: active, failed, all."
             raise WorkflowRunStoreError(msg)
-        listed = await asyncio.to_thread(store.nodes, run.run_id, light=True)
+        listed = await run_blocking_until_complete(partial(store.nodes, run.run_id, light=True))
         calls = [node for node in listed if node.kind != "group"]
         shown = _NODE_FILTERS[nodes]
-        previews = await asyncio.to_thread(store.node_previews, run.run_id) if nodes == "all" else {}
-        logs = await asyncio.to_thread(store.log, run.run_id, _LOG_LINES, attempt=run.attempt)
+        previews = await run_blocking_until_complete(store.node_previews, run.run_id) if nodes == "all" else {}
+        logs = await run_blocking_until_complete(partial(store.log, run.run_id, _LOG_LINES, attempt=run.attempt))
         # What each call used, over every time it ran; a call that asked no model has none.
-        summary = await asyncio.to_thread(store.usage_summary, run.run_id, attempt=run.attempt)
+        summary = await run_blocking_until_complete(partial(store.usage_summary, run.run_id, attempt=run.attempt))
         used = summary.by_node
-        usage, breakdown = await asyncio.to_thread(run_usage_with_breakdown, store, run.run_id, summary, listed)
+        usage, breakdown = await run_blocking_until_complete(
+            run_usage_with_breakdown,
+            store,
+            run.run_id,
+            summary,
+            listed,
+        )
         status: dict[str, Any] = {
             "run_id": run.run_id,
             "title": run.title,
@@ -464,21 +471,26 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if include_source:
             status["source"] = run.source
         if messages:
-            status["messages"] = await asyncio.to_thread(all_messages, store, run.run_id)
-            status["shared_state"] = await asyncio.to_thread(all_state, store, run.run_id)
+            status["messages"] = await run_blocking_until_complete(all_messages, store, run.run_id)
+            status["shared_state"] = await run_blocking_until_complete(all_state, store, run.run_id)
         if run.state in TERMINAL_RUN_STATES:
             # The report, or why there is none, also for a run whose caller is gone.
             status["result"] = run.outcome_text()
         return json.dumps(status, indent=2)
 
     async def _node(self, store: WorkflowRunStore, run: WorkflowRun, node_id: str) -> str:
-        node = await asyncio.to_thread(store.node_by_id, run.run_id, node_id)
+        node = await run_blocking_until_complete(store.node_by_id, run.run_id, node_id)
         if node is None:
             msg = f"Run {run.run_id} has no call {node_id}."
             raise WorkflowRunStoreError(msg)
         output_request = current_tool_output_file_request()
         if output_request is not None:
-            return await asyncio.to_thread(_serialize_full_node_detail, store, node, output_request.policy.max_bytes)
+            return await run_blocking_until_complete(
+                _serialize_full_node_detail,
+                store,
+                node,
+                output_request.policy.max_bytes,
+            )
 
         detail = _node_detail(node)
         truncated_fields: list[str] = []
@@ -505,7 +517,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     async def _cancel(self, run_id: str) -> str:
         if (detached := _headless_context()) is not None:
-            with _detached_store(detached) as store:
+            async with _detached_store(detached) as store:
                 run = await _current_owned_run(store, detached, run_id)
                 if run.state not in TERMINAL_RUN_STATES:
                     msg = "Cancel the awaiting tool call or headless send to stop a live workflow."
@@ -548,7 +560,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     async def _list(self, store: WorkflowRunStore, context: ToolExecutionContext) -> str:
         identity = context.execution_identity
-        runs = await asyncio.to_thread(
+        list_runs = partial(
             store.list_runs,
             agent_name=context.agent_name,
             owner_user_id=context.requester_id,
@@ -557,13 +569,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             top_level_only=True,
             limit=20,
         )
+        runs = await run_blocking_until_complete(list_runs)
         if isinstance(context, DetachedToolRuntime):
             host = context.authority.workflow_host
             assert host is not None
             runs = await host.recover(context, store, runs)
         saved = await _saved(context)
         statuses = {
-            run.run_id: display_run_status(run, await asyncio.to_thread(store.nodes, run.run_id, light=True))
+            run.run_id: display_run_status(
+                run,
+                await run_blocking_until_complete(partial(store.nodes, run.run_id, light=True)),
+            )
             for run in runs
             if run.state in (WorkflowRunState.STARTING, WorkflowRunState.WAITING)
         }
@@ -1072,14 +1088,20 @@ def _headless_context() -> DetachedToolRuntime | None:
     )
 
 
-def _detached_store(context: DetachedToolRuntime) -> closing[WorkflowRunStore]:
-    return closing(open_workflow_run_store(context.runtime_paths, config=context.config))
+@asynccontextmanager
+async def _detached_store(context: DetachedToolRuntime) -> AsyncIterator[WorkflowRunStore]:
+    open_store = partial(open_workflow_run_store, context.runtime_paths, config=context.config)
+    store = await run_blocking_or_compensate(open_store, lambda opened: opened.close())
+    try:
+        yield store
+    finally:
+        await run_blocking_until_complete(store.close)
 
 
-@contextmanager
-def _storage() -> Iterator[tuple[WorkflowRunStore, ToolExecutionContext]]:
+@asynccontextmanager
+async def _storage() -> AsyncIterator[tuple[WorkflowRunStore, ToolExecutionContext]]:
     if (detached := _headless_context()) is not None:
-        with _detached_store(detached) as store:
+        async with _detached_store(detached) as store:
             yield store, detached
     else:
         engine, context = _runtime()

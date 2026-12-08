@@ -322,9 +322,12 @@ class WorkflowEngine:
         """Return whether *run_id* is currently shutting down its live nodes."""
         return (state := self._runs.get(run_id)) is not None and state.stopping
 
-    def run_ended(self, run_id: str) -> bool:
+    async def run_ended(self, run_id: str) -> bool:
         """Return whether *run_id* is stopping or already terminal."""
-        return self.is_stopping(run_id) or self.store.get_run(run_id).state in TERMINAL_RUN_STATES
+        if self.is_stopping(run_id):
+            return True
+        run = await run_blocking_until_complete(self.store.get_run, run_id)
+        return self.is_stopping(run_id) or run.state in TERMINAL_RUN_STATES
 
     def worker_resources(self, run_id: str) -> ExecutionResources:
         """Return the per-run worker resource holder for *run_id*, creating it lazily."""
@@ -417,9 +420,9 @@ class WorkflowEngine:
                 return await dispatch(node)
             except BaseException:
                 # A call whose node names its work by now keeps its place, for the wait that settles it.
-                saved = self.store.get_node(run.run_id, node.key)
-                if saved is None or saved.generation != node.generation or saved.handle is None:
-                    self.drop_slot(run.run_id, node.key, epoch=run.epoch)
+                await run_coroutine_until_complete(
+                    self._drop_unclaimed_slot(run.run_id, node.key, run.epoch, generation=node.generation),
+                )
                 raise
         put = partial(self.store.put_node, replace(node, state=WorkflowNodeState.QUEUED), run.epoch)
         queued = await asyncio.to_thread(put, dirty_after=dirty_after)
@@ -445,11 +448,17 @@ class WorkflowEngine:
             self.spawn(run_id, self.start_queued(run_id, queued, start, places.epoch))
         return places if held else None
 
+    async def _drop_unclaimed_slot(self, run_id: str, key: str, epoch: int, *, generation: int | None = None) -> None:
+        """Release the reservation after a failed dispatch unless its node now owns live work."""
+        node = await asyncio.to_thread(self.store.get_node, run_id, key)
+        if node is None or node.handle is None or generation not in (None, node.generation):
+            self.drop_slot(run_id, key, epoch=epoch)
+
     async def release_slot(self, run_id: str, key: str, epoch: int) -> None:
         """Release *key* in its own attempt, check budget before pumping queued work, and notify waiters."""
         async with (cond := self.condition(run_id)):
             try:
-                run = self.store.get_run(run_id)
+                run = await run_blocking_until_complete(self.store.get_run, run_id)
             except WorkflowRunNotFoundError:
                 return
             if run.epoch != epoch:
@@ -468,21 +477,24 @@ class WorkflowEngine:
         if places is None:
             return
 
-        def active() -> bool:
+        def owns_pool() -> bool:
             state = self._runs.get(run_id)
-            return state is not None and state.places is places and not self.closed and not self.run_ended(run_id)
+            return not self.closed and state is not None and state.places is places
+
+        async def active() -> bool:
+            return owns_pool() and not await self.run_ended(run_id) and owns_pool()
 
         async with (cond := self.condition(run_id)):
-            if not active():
+            if not await active():
                 return
             if key in places.working or len(places.working) < places.limit:
                 places.working.add(key)
                 return
             places.waking += 1
             try:
-                while len(places.working) >= places.limit and active():
+                while len(places.working) >= places.limit and await active():
                     await self.wait_for_change(cond)
-                if active():
+                if await active():
                     places.working.add(key)
             finally:
                 places.waking -= 1
@@ -522,8 +534,11 @@ class WorkflowEngine:
                         state = self._runs.get(run_id)
                         if state is None or state.stopping or (places := state.places) is None or places.epoch != epoch:
                             return
+                        run = await run_blocking_until_complete(self.store.get_run, run_id)
+                        if self.closed or state.places is not places:
+                            return
                         places.working.discard(key)
-                        if await self.check_budget(self.store.get_run(run_id)):
+                        if await self.check_budget(run):
                             return
                         places.working.add(key)
                         if isinstance(result := await start(), NodeReceipt):
@@ -536,9 +551,7 @@ class WorkflowEngine:
             # The run moved on: what it left queued is the next attempt's to run.
             self.drop_slot(run_id, key, epoch=epoch)
         except BaseException:
-            node = self.store.get_node(run_id, key)
-            if node is None or node.handle is None:
-                self.drop_slot(run_id, key, epoch=epoch)
+            await run_coroutine_until_complete(self._drop_unclaimed_slot(run_id, key, epoch))
             raise
         await self.notify(run_id)
 
@@ -743,7 +756,8 @@ class WorkflowEngine:
             refused = replace(node, state=state, error=error, ended_at=utc_timestamp())
             await asyncio.to_thread(self.store.put_node, refused, epoch, dirty_after=True)
         self.drop_slot(node.run_id, node.key, epoch=epoch)
-        return receipt(cast("WorkflowNode", self.store.get_node(node.run_id, node.key)))
+        saved = await run_blocking_until_complete(self.store.get_node, node.run_id, node.key)
+        return receipt(cast("WorkflowNode", saved))
 
     async def _fenced(self, op: Callable[..., bool], n: WorkflowNode, epoch: int, ignore: bool, **kw: object) -> bool:
         try:
