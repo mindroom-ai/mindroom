@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -96,24 +97,22 @@ def test_yfinance_actions_toggles_and_schema_narrowing(monkeypatch: pytest.Monke
     }
 
 
-def test_openbb_real_sdk_isolation_and_provider_auth_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Real installed openbb app strips ambient credentials, allows yfinance even with PAT, and fails closed on paid providers."""
-    import mindroom.tools.openbb as openbb_module  # noqa: PLC0415
-
+def test_openbb_real_runner_isolation_and_provider_auth_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real runner strips ambient credentials and fails closed on paid providers."""
     monkeypatch.setenv("OPENBB_PAT", "ambient-pat")
     monkeypatch.setenv("FMP_API_KEY", "ambient-fmp-key")
     monkeypatch.setenv("BENZINGA_API_KEY", "ambient-benzinga-key")
     openbb_cls = cast("Any", builtin_tool_registry().factory("openbb")())
 
-    # Isolated real SDK app strips every ambient env / ~/.openbb_platform credential.
-    isolated_app = openbb_module._load_openbb_app()
-    non_empty_creds = {k: v for k, v in isolated_app.user.credentials.model_dump().items() if v is not None}
-    assert non_empty_creds == {}
-
-    # With default provider="yfinance", configuring openbb_pat warns instead of failing on OpenBB 4.7.2 (no account.login).
+    # The quote provider still works with an unsupported account configuration.
     yf_with_pat = openbb_cls(openbb_pat="scoped-pat", provider="yfinance")
+    monkeypatch.setattr(yf.Ticker, "get_info", lambda _ticker: {"symbol": "AAPL", "currentPrice": 123.0})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        quote = json.loads(pool.submit(yf_with_pat.openbb_get, "stock_price", symbol="AAPL").result())
+    assert quote[0]["last_price"] == 123.0
     client = yf_with_pat._client()
-    assert {k: v for k, v in client.user.credentials.model_dump().items() if v is not None} == {}
+    assert "/equity/search" in client.command_map.map
+    assert {k: v for k, v in client.user_settings.credentials.model_dump().items() if v is not None} == {}
 
     # Credentialed providers fail closed (both with and without openbb_pat) even when ambient keys exist in process env.
     for kwargs in ({"provider": "fmp"}, {"provider": "fmp", "openbb_pat": "scoped-pat"}):
@@ -128,7 +127,7 @@ def test_openbb_actions_and_pat_fallback_on_yfinance(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("OPENBB_PAT", "ambient-pat")
     openbb_cls = cast("Any", builtin_tool_registry().factory("openbb")())
 
-    # Match the real installed OpenBB 4.7.x SDK shape (no `account` attribute).
+    # An injected SDK-shaped client may also lack an account interface.
     real_shape_obb = SimpleNamespace(
         equity=SimpleNamespace(
             price=SimpleNamespace(
@@ -161,7 +160,7 @@ def test_openbb_actions_and_pat_fallback_on_yfinance(monkeypatch: pytest.MonkeyP
     assert json.loads(no_pat.openbb_get("company_profile", symbol="AAPL"))[0]["provider"] == "yfinance"
     assert json.loads(no_pat.openbb_get("price_targets", symbol="AAPL"))[0]["target"] == 200
 
-    # Configuring openbb_pat with provider="yfinance" still succeeds on OpenBB 4.7.x without obb.account.login.
+    # The quote action still works without a client login method.
     with_pat = openbb_cls(obb=real_shape_obb, openbb_pat="scoped-pat", provider="yfinance")
     assert json.loads(with_pat.openbb_get("stock_price", symbol="MSFT"))[0]["symbol"] == "MSFT"
 

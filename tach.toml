@@ -18413,7 +18413,6 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tools.native_helpers",
-    "mindroom.file_locks",
     "mindroom.logging_config",
 ]
 

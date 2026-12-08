@@ -2,18 +2,9 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import json
-import subprocess
-import sys
-from copy import copy
-from functools import cache
-from importlib.metadata import version
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
@@ -34,6 +25,8 @@ from mindroom.tools.native_helpers import (
 )
 
 if TYPE_CHECKING:
+    from openbb_core.app.command_runner import CommandRunner
+
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = ["openbb_tools"]
@@ -51,8 +44,8 @@ _OPENBB_ACTION_FIELDS: dict[str, str] = {
 }
 
 
-def _build_isolated_openbb_app(obb: Any) -> Any:  # noqa: ANN401 - OpenBB app object
-    """Return a fresh OpenBB App with empty credentials so host env and ~/.openbb_platform never leak."""
+def _load_openbb_runner() -> CommandRunner:
+    """Use OpenBB's command runner without building its generated Python SDK on disk."""
     from openbb_core.app.command_runner import CommandRunner
     from openbb_core.app.model.credentials import Credentials
     from openbb_core.app.model.defaults import Defaults
@@ -62,79 +55,14 @@ def _build_isolated_openbb_app(obb: Any) -> Any:  # noqa: ANN401 - OpenBB app ob
     empty_credentials = Credentials.model_construct()
     for field_name in set(empty_credentials.__dict__) | set(Credentials.model_fields):
         object.__setattr__(empty_credentials, field_name, None)
+    if empty_credentials.model_extra:
+        empty_credentials.model_extra.clear()
     isolated_settings = UserSettings.model_construct(
         credentials=empty_credentials,
         preferences=Preferences(),
         defaults=Defaults(),
     )
-    return type(obb)(command_runner=CommandRunner(user_settings=isolated_settings))
-
-
-@cache
-def _install_openbb_route_adapter() -> None:
-    """Give OpenBB 4's SDK builder flattened routes without changing MindRoom's FastAPI routing."""
-    # OpenBB Core 2 understands nested include_router entries, but many of the supported provider extensions
-    # still require Core 1.x. Only replace the router constructor used by the older SDK.
-    if not version("openbb-core").startswith("1."):
-        return
-
-    from fastapi import APIRouter
-    from fastapi.routing import APIRoute, iter_route_contexts
-    from openbb_core.app import router as sdk_routing
-    from starlette.routing import compile_path
-
-    class SDKRouter(APIRouter):
-        def include_router(self, router: APIRouter, **kwargs: Any) -> None:  # noqa: ANN401 - FastAPI router options
-            super().include_router(router, **kwargs)
-            routes = []
-            for context in iter_route_contexts(self.routes[-1:]):
-                if not isinstance(context.original_route, APIRoute):
-                    continue
-                assert context.path is not None
-                route = copy(context.original_route)
-                route.path = context.path
-                route.path_regex, route.path_format, route.param_convertors = compile_path(route.path)
-                route.app = context.app
-                route.dependant = context.dependant
-                route.dependencies = context.dependencies
-                route.tags = context.tags
-                route.responses = context.responses
-                routes.append(route)
-            self.routes[-1:] = routes
-
-    sdk_routing.APIRouter = SDKRouter  # ty: ignore[invalid-assignment] - replace the SDK module's imported class
-
-
-def _import_openbb_singleton() -> Any:  # noqa: ANN401 - openbb.obb is dynamically generated on first import
-    """Import ``openbb.obb`` under an install-local lock so concurrent first-import builds wait safely."""
-    spec = importlib.util.find_spec("openbb")
-    if spec is None or spec.origin is None:
-        msg = "No module named 'openbb'"
-        raise ModuleNotFoundError(msg, name="openbb")
-    with advisory_file_lock(Path(spec.origin).parent / ".mindroom-build.lock"):
-        _install_openbb_route_adapter()
-        try:
-            from openbb import obb
-        except ValueError:
-            # OpenBB's build installs a signal handler, which only the main thread may do,
-            # so a build needed off the main thread runs in a child process before retrying.
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "from mindroom.tools.openbb import _install_openbb_route_adapter; "
-                    "_install_openbb_route_adapter(); import openbb",
-                ],
-                check=True,
-            )
-            importlib.invalidate_caches()
-            from openbb import obb
-    return obb
-
-
-def _load_openbb_app() -> Any:  # noqa: ANN401 - openbb.obb is dynamically generated on first import
-    """Import ``openbb.obb`` safely and return a credential-isolated App instance."""
-    return _build_isolated_openbb_app(_import_openbb_singleton())
+    return CommandRunner(user_settings=isolated_settings)
 
 
 class _OpenBBTools(Toolkit):
@@ -179,15 +107,10 @@ class _OpenBBTools(Toolkit):
             return function
         return restrict_actions(function, self._enabled_actions, action_fields=_OPENBB_ACTION_FIELDS)
 
-    @property
-    def obb(self) -> Any:  # noqa: ANN401 - OpenBB app object
-        """Return the isolated OpenBB app, loading and building it lazily on first access."""
+    def _client(self) -> Any:  # noqa: ANN401 - CommandRunner or caller-supplied OpenBB client
         if self._obb is None:
-            self._obb = _load_openbb_app()
-        return self._obb
-
-    def _client(self) -> Any:  # noqa: ANN401 - OpenBB app object
-        obb = self.obb
+            self._obb = _load_openbb_runner()
+        obb = self._obb
         if self.openbb_pat and not self._logged_in and not self._pat_attempted:
             self._pat_attempted = True
             account = getattr(obb, "account", None)
@@ -209,7 +132,8 @@ class _OpenBBTools(Toolkit):
                         error=str(exc).replace(self.openbb_pat, "[REDACTED]"),
                     )
         if not self._logged_in and self.provider != "yfinance":
-            credentials = getattr(getattr(obb, "user", None), "credentials", None)
+            settings = getattr(obb, "user", None) if self._injected_obb else obb.user_settings
+            credentials = getattr(settings, "credentials", None)
             origins = getattr(credentials, "origins", None)
             required = origins.get(self.provider) if isinstance(origins, dict) else None
             missing_creds = required is None or any(not getattr(credentials, key, None) for key in required)
@@ -219,7 +143,29 @@ class _OpenBBTools(Toolkit):
                     "refusing to fall back to host environment or ~/.openbb_platform/user_settings.json."
                 )
                 raise RuntimeError(msg)
-        return self._obb
+        return obb
+
+    def _run_command(
+        self,
+        route: str,
+        *,
+        provider: _OpenBBProvider | None = None,
+        **params: object,
+    ) -> Any:  # noqa: ANN401 - OpenBB result
+        client = self._client()
+        if self._injected_obb:
+            # Keep accepting SDK-shaped clients supplied by callers.
+            for segment in route.removeprefix("/").split("/"):
+                client = getattr(client, segment)
+            if provider is None:
+                return client(**params)
+            return client(provider=provider, **params)
+        return client.sync_run(
+            route,
+            provider_choices={"provider": provider or "sec"},  # Symbol search uses SEC, not the quotes provider.
+            standard_params=params,
+            extra_params={},
+        )
 
     def _dispatch(
         self,
@@ -229,10 +175,9 @@ class _OpenBBTools(Toolkit):
         company_name: str | None,
         num_stories: int,
     ) -> str:
-        obb = self._client()
         if action == "stock_price":
             target = require_non_empty(symbol, "symbol")
-            rows = obb.equity.price.quote(symbol=target, provider=self.provider).to_polars().to_dicts()
+            quotes = self._run_command("/equity/price/quote", symbol=target, provider=self.provider)
             cleaned = [
                 {
                     key: row.get(key)
@@ -251,27 +196,27 @@ class _OpenBBTools(Toolkit):
                         "ma_200d",
                     )
                 }
-                for row in rows
+                for row in quotes.to_polars().to_dicts()
             ]
             return json.dumps(cleaned, indent=2, default=str)
         if action == "search_symbol":
             query = require_non_empty(company_name, "company_name")
-            result = obb.equity.search(query).to_polars()
+            result = self._run_command("/equity/search", query=query).to_polars()
             cleaned = [{"symbol": row.get("symbol"), "name": row.get("name")} for row in result.to_dicts()]
             return json.dumps(cleaned, indent=2, default=str)
         if action == "company_news":
             target = require_non_empty(symbol, "symbol")
             limit = max(1, num_stories)
-            result = obb.news.company(symbol=target, provider=self.provider, limit=limit).to_polars()
+            result = self._run_command("/news/company", symbol=target, provider=self.provider, limit=limit).to_polars()
             cleaned = [{k: v for k, v in row.items() if k != "images"} for row in result.to_dicts()]
             return json.dumps(cleaned[:limit], indent=2, default=str)
         if action == "company_profile":
             target = require_non_empty(symbol, "symbol")
-            result = obb.equity.profile(symbol=target, provider=self.provider).to_polars()
+            result = self._run_command("/equity/profile", symbol=target, provider=self.provider).to_polars()
             return json.dumps(result.to_dicts(), indent=2, default=str)
         if action == "price_targets":
             target = require_non_empty(symbol, "symbol")
-            result = obb.equity.estimates.consensus(symbol=target, provider=self.provider).to_polars()
+            result = self._run_command("/equity/estimates/consensus", symbol=target, provider=self.provider).to_polars()
             return json.dumps(result.to_dicts(), indent=2, default=str)
         return f"Unsupported action: {action}"
 
@@ -335,12 +280,11 @@ class _OpenBBTools(Toolkit):
         bool_config_field("enable_get_price_targets", "Enable Get Price Targets", default=False),
         bool_config_field("all", "All", default=False),
     ],
-    dependencies=["openbb", "polars", "pyarrow"],
+    dependencies=["openbb-core", "openbb-equity", "openbb-news", "openbb-sec", "openbb-yfinance", "polars", "pyarrow"],
     docs_url="https://docs.mindroom.chat/tools/data-and-databases/#openbb",
     function_names=("openbb_get",),
     action_scoped_grants=("openbb_get",),
 )
-def openbb_tools() -> type[Toolkit]:
-    """Return OpenBB tools, coordinating OpenBB's first-import package build across processes."""
-    _import_openbb_singleton()
+def openbb_tools() -> type[_OpenBBTools]:
+    """Return the OpenBB toolkit class; load providers only when a command runs."""
     return _OpenBBTools

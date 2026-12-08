@@ -63,6 +63,13 @@ jobs:
         run: |
           uv sync --all-extras
 
+      - name: Smoke-test the published OpenBB extra
+        if: matrix.shard == '1/6'
+        # The dependency smoke uses the release metadata but doesn't need the bundled dashboard.
+        env:
+          HATCH_BUILD_NO_HOOKS: "true"
+        run: uv run --no-sync python -m scripts.testing.tool_auto_install_smoke --mode extra-install --tool openbb
+
       - name: Install just for recipe regression tests
         if: matrix.python-version == '3.13'
         uses: taiki-e/install-action@v2

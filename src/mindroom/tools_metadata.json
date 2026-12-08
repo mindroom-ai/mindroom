@@ -9289,7 +9289,11 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": [
-        "openbb",
+        "openbb-core",
+        "openbb-equity",
+        "openbb-news",
+        "openbb-sec",
+        "openbb-yfinance",
         "polars",
         "pyarrow"
       ],

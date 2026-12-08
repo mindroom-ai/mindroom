@@ -360,7 +360,13 @@ openai = [
   "openai",
 ]
 openbb = [
-  "openbb",
+  # OpenBB 5's SDK lives in Core. Install the routers and providers the tool uses,
+  # rather than the umbrella package, which omits equity and yfinance by default.
+  "openbb-core[pandas]>=2.0.1",
+  "openbb-equity>=2.0.0",
+  "openbb-news>=2.0.0",
+  "openbb-sec>=2.0.0",
+  "openbb-yfinance>=2.1.0",
   "polars",
   "pyarrow",
 ]
@@ -581,8 +587,6 @@ version_scheme = "no-guess-dev"
 
 [tool.uv]
 override-dependencies = [
-  # OpenBB Core 1.6.13 pins FastAPI 0.136.3; the OpenBB tool adapts its SDK route inspection.
-  "fastapi>=0.165.2",
   # composio-core 0.7.21 declares Pillow<11,>=10.2.0.
   # The locked Pillow 10.4.0 has no cp314 Linux wheels.
   # On Python 3.14 it source-builds against zlib, so use Pillow 11.x there.
