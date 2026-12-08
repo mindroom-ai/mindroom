@@ -24,12 +24,44 @@ from mindroom.workflow_runs.models import WorkflowNodeState
 from mindroom.workflow_runs.postgres_backend import PostgresConnection, _dict_connection
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
 from tests.support.postgres import postgres_schema_target
+from tests.test_postgres_utils import trace_protocol
 from tests.test_workflow_run_store import _node, _run
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.workflow_runs.store import WorkflowConnection
+
+
+def test_autocommit_reads_use_one_round_trip(tmp_path: Path, postgres_journal_url: str) -> None:
+    """Ordinary workflow reads use one query; snapshots, streaming and failures still work."""
+    from psycopg.errors import DivisionByZero  # noqa: PLC0415 - optional postgres extra
+
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_wire")
+    database = target.store_database(pool=PostgresPoolSettings(max_size=1, prepared_statements=False))
+    with closing(WorkflowRunStore.from_database(database, sqlite_path=tmp_path / "unused.sqlite3")) as store:
+        run, _ = store.reserve_run(_run())
+        with store.read_connection() as conn:
+            assert isinstance(conn, PostgresConnection)
+            raw = conn.connection
+            assert raw.autocommit
+        for read in (lambda: store.get_run(run.run_id), store.list_runs, lambda: store.nodes(run.run_id)):
+            path = tmp_path / "wire"
+            with trace_protocol(raw, path):
+                read()
+            assert path.read_bytes().count(b"ReadyForQuery") == 1
+
+        with store._read_snapshot() as conn:
+            assert conn.execute("SHOW transaction_isolation").fetchone() == {"transaction_isolation": "repeatable read"}
+            assert conn.execute("SHOW transaction_read_only").fetchone() == {"transaction_read_only": "on"}
+        with peers.peek_unread(store, run.run_id, peers.NodeRef("@0", 1, "reader"), ("reader",)) as unread:
+            assert list(unread) == []
+        with pytest.raises(DivisionByZero), store.read_connection() as conn:
+            conn.execute("SELECT 1 / 0")
+        with store.read_connection() as conn:
+            assert isinstance(conn, PostgresConnection)
+            assert conn.connection is raw
+            assert conn.execute("SELECT 1 AS ok").fetchone() == {"ok": 1}
 
 
 def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, postgres_journal_url: str) -> None:

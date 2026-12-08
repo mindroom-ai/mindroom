@@ -1204,10 +1204,10 @@ class WorkflowRunStore:
             yield connection
 
     @contextmanager
-    def read_connection(self) -> Iterator[WorkflowConnection]:
+    def read_connection(self, *, snapshot: bool = False) -> Iterator[WorkflowConnection]:
         """Borrow a connection for a read or stream."""
         if (postgres := self._postgres) is not None:
-            with self._using_store(), postgres.transaction() as connection:
+            with self._using_store(), postgres.read_connection(snapshot=snapshot) as connection:
                 yield connection
         else:
             with self._sqlite_connection() as connection:
@@ -1215,9 +1215,8 @@ class WorkflowRunStore:
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[WorkflowConnection]:
-        with self.read_connection() as connection:
+        with self.read_connection(snapshot=True) as connection:
             if isinstance(connection, PostgresConnection):
-                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 yield connection
             else:
                 with connection:

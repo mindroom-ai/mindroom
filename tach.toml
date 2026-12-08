@@ -21001,6 +21001,7 @@ expose = [
     "acquire_postgres_pool",
     "advisory_lock_key",
     "close_all_postgres_pools",
+    "default_keepalive_kwargs",
     "describe_postgres_connection",
     "ensure_postgres_schema",
     "qualify_identifier",

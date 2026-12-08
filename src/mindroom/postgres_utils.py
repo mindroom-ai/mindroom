@@ -7,6 +7,7 @@ import hashlib
 import math
 import random
 import re
+import select
 import threading
 import time
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ __all__ = [
     "acquire_postgres_pool",
     "advisory_lock_key",
     "close_all_postgres_pools",
+    "default_keepalive_kwargs",
     "describe_postgres_connection",
     "ensure_postgres_schema",
     "qualify_identifier",
@@ -54,6 +56,16 @@ _UNPARSEABLE_CONNECTION = "postgres (a connection URL that could not be parsed)"
 _MISSING_POSTGRES_EXTRA = "PostgreSQL support requires installing mindroom[postgres]"
 _RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})
 _MAX_RETRY_DELAY_SECONDS = 1.0
+_IDLE_CHECK_SECONDS = 30.0  # Match the default keepalives_idle.
+
+
+def default_keepalive_kwargs(dsn: str) -> dict[str, Any]:
+    """Supply TCP defaults without overriding the operator's connection string."""
+    from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415 - optional postgres extra
+
+    parsed = conninfo_to_dict(dsn)
+    keepalives = parsed.get("keepalives") != "0"
+    return {k: v for k, v in CLIENT_KEEPALIVES.items() if k not in parsed and (keepalives or k == "tcp_user_timeout")}
 
 
 def _url_connection_fields(dsn: str) -> dict[str, str | None]:
@@ -199,40 +211,90 @@ class PostgresPoolSettings:
     prepared_statements: bool = True
 
 
+def _socket_readable(fd: int) -> bool:
+    from psycopg import OperationalError  # noqa: PLC0415 - optional postgres extra
+
+    if hasattr(select, "poll"):
+        errors = select.POLLERR | select.POLLHUP | select.POLLNVAL | getattr(select, "POLLRDHUP", 0)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | errors)
+        events = poller.poll(0)
+        if events:
+            flags = events[0][1]
+            if flags & errors:
+                msg = "PostgreSQL connection socket is no longer usable"
+                raise OperationalError(msg)
+            return bool(flags & select.POLLIN)
+        return False
+    readable, _, exceptional = select.select([fd], [], [fd], 0)
+    if exceptional:
+        msg = "PostgreSQL connection socket is no longer usable"
+        raise OperationalError(msg)
+    return bool(readable)
+
+
 def _open_pool(dsn: str, settings: PostgresPoolSettings) -> ConnectionPool:
     try:
-        from psycopg import Error  # noqa: PLC0415 - optional postgres extra
-        from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
+        from psycopg import Connection, Error, OperationalError  # noqa: PLC0415 - optional postgres extra
+        from psycopg.pq import ConnStatus, TransactionStatus  # noqa: PLC0415
         from psycopg_pool import ConnectionPool  # noqa: PLC0415
     except ImportError:
         raise RuntimeError(_MISSING_POSTGRES_EXTRA) from None
 
     try:
-        conninfo_to_dict(dsn)
+        keepalives = default_keepalive_kwargs(dsn)
     except (Error, UnicodeError):
         # Pool workers log connection failures, and libpq parse errors can quote parts of the DSN.
         msg = "Invalid PostgreSQL connection string"
         raise ValueError(msg) from None
 
-    def configure(conn: Connection) -> None:
+    class _PooledConnection(Connection):
+        _last_checked_at: float = 0.0
+
+    def configure(conn: _PooledConnection) -> None:
         if not settings.prepared_statements:
             conn.prepare_threshold = None
         if settings.statement_timeout_ms > 0:
             conn.execute("SELECT set_config('statement_timeout', %s, false)", (str(settings.statement_timeout_ms),))
             conn.commit()
+        conn._last_checked_at = time.monotonic()
 
-    return ConnectionPool(
+    def _check_connection(conn: _PooledConnection) -> None:
+        if (
+            conn.closed
+            or conn.broken
+            or conn.pgconn.status != ConnStatus.OK
+            or conn.info.transaction_status != TransactionStatus.IDLE
+            or (fd := conn.pgconn.socket) < 0
+        ):
+            conn.close()
+            msg = "PostgreSQL pooled connection is not idle and usable"
+            raise OperationalError(msg)
+        try:
+            now = time.monotonic()
+            # Readability can be FATAL even when consume_input() would report OK.
+            if _socket_readable(fd) or now - conn._last_checked_at >= _IDLE_CHECK_SECONDS:
+                ConnectionPool.check_connection(conn)
+            conn._last_checked_at = now
+        except BaseException:
+            conn.close()
+            raise
+
+    pool = ConnectionPool(
         conninfo=dsn,
-        kwargs={**CLIENT_KEEPALIVES, "connect_timeout": math.ceil(settings.connect_timeout_seconds)},
+        connection_class=_PooledConnection,
+        kwargs={**keepalives, "connect_timeout": math.ceil(settings.connect_timeout_seconds)},
         min_size=settings.min_size,
         max_size=settings.max_size,
         timeout=settings.acquire_timeout_seconds,
         max_idle=settings.max_idle_seconds,
         max_lifetime=settings.max_lifetime_seconds,
         configure=configure,
-        check=ConnectionPool.check_connection,
+        check=_check_connection,
         open=True,
     )
+    # Only this factory uses the subclass; borrowers use the ordinary Connection API.
+    return cast("ConnectionPool", pool)
 
 
 @dataclass(slots=True)

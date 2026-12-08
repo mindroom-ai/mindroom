@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 import psycopg
 from psycopg.rows import dict_row
 
-from mindroom.postgres_utils import CLIENT_KEEPALIVES
+from mindroom.postgres_utils import default_keepalive_kwargs
 
 from .offloading import ThreadOffload, settled
 from .schema import POSTGRES_DIALECT, SchemaDialect, render
@@ -165,7 +165,7 @@ class PostgresBackend:
         # The row factory is chosen per cursor rather than per connection: it
         # is the only place both psycopg and the type checker agree on the
         # resulting row type.
-        return psycopg.connect(self.database_url, autocommit=False, **CLIENT_KEEPALIVES)
+        return psycopg.connect(self.database_url, autocommit=False, **default_keepalive_kwargs(self.database_url))
 
     def _create_schema(self) -> None:
         with self._writer.cursor(row_factory=dict_row) as cursor:
@@ -286,7 +286,7 @@ class PostgresBackend:
         key = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big", signed=True)
 
         def take() -> psycopg.Connection[tuple[Any, ...]] | None:
-            session = psycopg.connect(self.database_url, autocommit=True, **CLIENT_KEEPALIVES)
+            session = psycopg.connect(self.database_url, autocommit=True, **default_keepalive_kwargs(self.database_url))
             try:
                 for statement in _HOLD_SERVER_KEEPALIVES:
                     session.execute(statement)
