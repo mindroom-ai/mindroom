@@ -6,11 +6,9 @@ import asyncio
 import hashlib
 import posixpath
 import re
-import shlex
-from contextlib import suppress
 from functools import partial
 from operator import attrgetter
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.logging_config import get_logger
@@ -26,6 +24,7 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.worker_routing import normal_worker_key, worker_key_agent_name
+from mindroom.tools._boxd_io import CommandResult, read_stream_chunks, standalone_cd
 from mindroom.tools.native_helpers import status_error_json, validate_action_params
 from mindroom.tools.string_mapping import parse_string_mapping
 
@@ -44,7 +43,6 @@ logger = get_logger(__name__)
 _BoxdRunAction = Literal["code", "shell"]
 _BoxdInspectAction = Literal["read_file", "list_files"]
 _BoxdFilesAction = Literal["create_file", "delete_file", "change_directory"]
-_BoxdSize = Literal["1x4", "2x8", "4x16", "8x32"]
 # Pinned so an ambient BOXD_BASE_URL or BOXD_API_URL can never send the API key to another endpoint.
 _BASE_URL = "https://boxd.sh:9443"
 _HOME = "/home/boxd"
@@ -56,8 +54,6 @@ _LANGUAGES = {"python": "python3", "javascript": "node"}
 _SIZES: dict[str, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
 _NOT_READY_STATUSES = frozenset({"pending", "starting", "migrating"})
-# shlex.split does not recognize shell operators or expansions. Only intercept one literal path word.
-_LITERAL_CD = re.compile(r"""cd[ \t]+(?:[^\s'"\\;&|<>()$`*?\[~{}#!]|\\[^\n]|'[^']*'|"(?:[^"$`\\]|\\["\\])*")+""")
 _RUN_PARAMS = {"code": ("code",), "shell": ("command",)}
 _INSPECT_PARAMS = {"read_file": ("path",), "list_files": ("path",)}
 _READ_PATH = {"read_file": "path"}
@@ -83,29 +79,6 @@ def _optional_text(value: str | None) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-class _CommandResult(NamedTuple):
-    stdout: str
-    stderr: str
-    exit_code: int
-
-    def display(self) -> str:
-        if not self.stderr and self.exit_code == 0:
-            return self.stdout
-        err = f"STDERR:\n{self.stderr}" if self.stderr else ""
-        return "\n".join(filter(None, (self.stdout, err, f"Exit code: {self.exit_code}")))
-
-
-def _standalone_cd(command: str) -> str | None:
-    if _LITERAL_CD.fullmatch(command):
-        try:
-            args = shlex.split(command)
-        except ValueError:
-            return None
-        if len(args) == 2 and args[0] == "cd" and args[1] and not args[1].startswith("-"):
-            return args[1]
-    return None
-
-
 class _BoxdTools(Toolkit):
     """Execute code, shell commands, and file operations on a boxd cloud machine."""
 
@@ -118,7 +91,7 @@ class _BoxdTools(Toolkit):
         region: str | None = None,
         machine_id: str | None = None,
         from_snapshot: str | None = None,
-        size: _BoxdSize | None = None,
+        size: str | None = None,
         auto_suspend_timeout: int | None = None,
         machine_env_vars: dict[str, str] | str | None = None,
         machine_labels: dict[str, str] | str | None = None,
@@ -154,7 +127,8 @@ class _BoxdTools(Toolkit):
         self._reuse_key = normal_worker_key(worker_target) if worker_target is not None else None
 
         self._client: AsyncBoxd | None = None
-        self._ready_machine_id: str | None = None
+        self._machine_id: str | None = None
+        self._probed_machine_id: str | None = None
         self._working_directory = _HOME
 
         resolved_instructions = (
@@ -176,7 +150,7 @@ class _BoxdTools(Toolkit):
     async def close(self) -> None:  # ty: ignore[incompatible-method-override] - the toolkit lifecycle awaits async close
         """Close the run's client, leaving the persistent machine and working directory intact."""
         client, self._client = self._client, None
-        self._ready_machine_id = None
+        self._machine_id = self._probed_machine_id = None
         if client is not None:
             await client.close()
 
@@ -216,20 +190,17 @@ class _BoxdTools(Toolkit):
 
         vcpu, memory = _SIZES[self.size] if self.size else (None, None)
         name = self._machine_name(labels)
-
-        async def create(machine_name: str) -> Machine:
-            return await machines.create(
-                machine_name,
-                org=self.org,
-                from_snapshot=self.from_snapshot,
-                isolated=True,
-                labels=labels,
-                vcpu=vcpu,
-                memory=memory,
-                auto_suspend_timeout=self.auto_suspend_timeout,
-                region=self.region,
-            )
-
+        create = partial(
+            machines.create,
+            org=self.org,
+            from_snapshot=self.from_snapshot,
+            isolated=True,
+            labels=labels,
+            vcpu=vcpu,
+            memory=memory,
+            auto_suspend_timeout=self.auto_suspend_timeout,
+            region=self.region,
+        )
         try:
             created = await create(name)
         except ConflictError as exc:
@@ -246,25 +217,44 @@ class _BoxdTools(Toolkit):
         return machine
 
     async def _get_machine_id(self) -> str:
-        """Resolve the machine once per run, allowing sleeping machines to wake on demand."""
-        if self._ready_machine_id is not None:
-            return self._ready_machine_id
+        """Reuse the machine's identity but check its current status before each operation."""
+        from boxd.errors import NotFoundError
+
         labels = {} if self.machine_id else self._labels()
         machines = self._get_client().machines
-        machine = await machines.get(self.machine_id) if self.machine_id else await self._find_machine(machines, labels)
+        machine = None
+        if machine_id := self._machine_id or self.machine_id:
+            try:
+                machine = await machines.get(machine_id)
+            except NotFoundError:
+                if self.machine_id is not None:
+                    raise
+            # A deleted VM can return either a terminal status or NotFoundError.
+            if self.machine_id is None and (machine is None or machine.status in _UNUSABLE_STATUSES):
+                self._machine_id = self._probed_machine_id = None
+                machine = None
+        machine = machine or await self._find_machine(machines, labels)
         created = machine is None
-        if machine is None:
-            machine = await self._create_machine(machines, labels)
-        stopped = machine.status == "stopped"
-        if stopped:
+        machine = machine or await self._create_machine(machines, labels)
+        status = machine.status
+        if status != "running":
+            self._probed_machine_id = None
+        if status in _UNUSABLE_STATUSES:
+            msg = f"machine {machine.id} is {status!r}"
+            raise RuntimeError(msg)
+        if was_stopped := status == "stopped":
             await machines.start(machine.id)
-        if created or stopped or machine.status in _NOT_READY_STATUSES:
-            await self._wait_until_ready(machines, machine, allow_stopped=stopped)
-        self._ready_machine_id = machine.id
+        needs_probe = created or was_stopped or status in _NOT_READY_STATUSES
+        if status not in {"suspended", "hibernated"} and (
+            needs_probe or (status == "running" and self._probed_machine_id != machine.id)
+        ):
+            await self._wait_until_ready(machines, machine, allow_stopped=was_stopped)
+            self._probed_machine_id = machine.id
+        self._machine_id = machine.id
         return machine.id
 
     async def _wait_until_ready(self, machines: AsyncMachines, machine: Machine, *, allow_stopped: bool) -> None:
-        from boxd.errors import BoxdError
+        from boxd.errors import AuthenticationError, BoxdError, NotFoundError, PermissionDeniedError
 
         while machine.status != "running":
             if machine.status in _UNUSABLE_STATUSES or (machine.status == "stopped" and not allow_stopped):
@@ -274,14 +264,13 @@ class _BoxdTools(Toolkit):
             machine = await machines.get(machine.id)
         probe = "exit 0" if machine.os == "windows" else "true"
         while True:
-            with suppress(BoxdError):
+            try:
                 async with machines.stream_exec(machine.id, command=probe, close_stdin=True) as stream:
-                    total = 0
-                    async for chunk in stream.iter_chunks():
-                        total += len(chunk.data)
-                        if total > MAX_READ_BYTES:
-                            msg = f"readiness probe output exceeds {MAX_READ_BYTES >> 20} MiB"
-                            raise ValueError(msg)
+                    await read_stream_chunks(stream, collect=False)
+            except BoxdError as exc:
+                if isinstance(exc, (AuthenticationError, PermissionDeniedError, NotFoundError)):
+                    raise
+            else:
                 if stream.exit_code == 0:
                     return
             await asyncio.sleep(0.5)
@@ -293,9 +282,8 @@ class _BoxdTools(Toolkit):
         cwd: str | None = None,
         source: str | None = None,
         include_env: bool = True,
-    ) -> _CommandResult:
+    ) -> CommandResult:
         machine_id = await self._get_machine_id()
-        stdout, stderr = bytearray(), bytearray()
         # The stream cancels the remote process group when we leave early, including on output overflow.
         async with self._get_client().machines.stream_exec(
             machine_id,
@@ -308,16 +296,11 @@ class _BoxdTools(Toolkit):
                 for offset in range(0, len(source), _STDIN_CHUNK_CHARS):
                     await stream.write(source[offset : offset + _STDIN_CHUNK_CHARS])
                 await stream.write_eof()
-            async for chunk in stream.iter_chunks():
-                if len(stdout) + len(stderr) + len(chunk.data) > MAX_READ_BYTES:
-                    msg = f"command output exceeds {MAX_READ_BYTES >> 20} MiB"
-                    raise ValueError(msg)
-                (stderr if chunk.is_stderr else stdout).extend(chunk.data)
+            out, err = await read_stream_chunks(stream, collect=True)
         if (exit_code := stream.exit_code) is None:
             msg = "command stream ended without an exit code"
             raise RuntimeError(msg)
-        out, err = (data.decode("utf-8", errors="replace") for data in (stdout, stderr))
-        return _CommandResult(out, err, exit_code)
+        return CommandResult(out, err, exit_code)
 
     def _resolve_path(self, raw_path: str) -> str:
         return posixpath.join(self._working_directory, raw_path)
@@ -351,7 +334,7 @@ class _BoxdTools(Toolkit):
                     # Stdin resolves imports from cwd without leaving a script behind on cancellation.
                     return (await self._exec([_LANGUAGES[self.language], "-"], source=code)).display()
                 assert command is not None
-                if target := _standalone_cd(command.strip()):
+                if target := standalone_cd(command.strip()):
                     return await self._change_dir(target)
                 return (await self._exec(["bash", "-c", command])).display()
         except Exception as exc:

@@ -17677,6 +17677,11 @@ depends_on = [
 # Built-in tools. Keep tools/__init__.py undeclared: its registration imports would merge unrelated cycles.
 
 [[modules]]
+path = "mindroom.tools._boxd_io"
+depends_on = ["mindroom.path_confinement"]
+visibility = ["mindroom.tools.boxd"]
+
+[[modules]]
 path = "mindroom.tools._sql_cursor"
 depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
 visibility = ["mindroom.tools.postgres", "mindroom.tools.redshift"]
@@ -17772,6 +17777,7 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.worker_routing",
+    "mindroom.tools._boxd_io",
     "mindroom.tools.native_helpers",
     "mindroom.tools.string_mapping",
     "mindroom.logging_config",

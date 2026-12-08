@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from boxd import OutputChunk
-from boxd.errors import BoxdError, ConflictError
+from boxd.errors import AuthenticationError, BoxdError, ConflictError, NotFoundError, PermissionDeniedError
 from boxd.resources.machines import AsyncMachines
 
 from mindroom.config.main import Config
@@ -287,21 +287,59 @@ def test_boxd_rejects_reserved_machine_labels(key: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_boxd_skips_unusable_machines_and_starts_stopped_ones() -> None:
-    """Destroyed or failed machines are never reused, and a stopped one is started and awaited."""
+async def test_boxd_skips_unusable_machines_and_restarts_a_cached_machine() -> None:
+    """A cached VM that stops between calls must be started and probed again before dispatch."""
     client = _FakeBoxd()
-    labels = _tool(client, "key")._labels()
+    tool = _tool(client, "key")
+    labels = tool._labels()
+    current = _Machine(id="current", name="c", status="running", labels=labels)
     client.machines.machines = [
         _Machine(id="gone", name="a", status="destroyed", labels=labels),
         _Machine(id="broken", name="b", status="failed", labels=labels),
-        _Machine(id="stopped", name="c", status="stopped", labels=labels),
+        current,
     ]
-    client.machines.get_statuses = ["stopped", "running"]
-    assert await _tool(client, "key").boxd_run("shell", command="true") == "ok\n"
+    assert await tool.boxd_run("shell", command="echo first") == "ok\n"
+    current.status = "stopped"
+    client.machines.get_statuses = ["stopped", "stopped", "running"]
+    assert await tool.boxd_run("shell", command="echo second") == "ok\n"
     assert client.machines.created == []
-    assert client.machines.started == ["stopped"]
-    assert [probe[0] for probe in client.machines.probes] == ["stopped"]
-    assert client.machines.execs[-1]["machine_id"] == "stopped"
+    assert client.machines.started == ["current"]
+    assert client.machines.probes == [("current", "true"), ("current", "true")]
+    assert [(call["machine_id"], call["command"][-1]) for call in client.machines.execs] == [
+        ("current", "echo first"),
+        ("current", "echo second"),
+    ]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("not_found", [False, True])
+@pytest.mark.asyncio
+async def test_boxd_detects_a_destroyed_cached_machine(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    explicit: bool,
+    not_found: bool,
+) -> None:
+    """Replace a destroyed auto-managed VM, but never fall back from an explicit VM ID."""
+    client = _FakeBoxd()
+    tool = _tool(client, machine_id="gone" if explicit else None)
+    machine = _Machine("gone", "gone", "running", tool._labels())
+    client.machines.machines = [machine]
+    assert await tool.boxd_run("shell", command="echo first") == "ok\n"
+    machine.status = "destroyed"
+    expected = "machine gone is 'destroyed'"
+    if not_found:
+        expected = "boxd cannot find machine gone"
+        monkeypatch.setattr(client.machines, "get", AsyncMock(side_effect=NotFoundError(expected)))
+    result = await tool.boxd_run("shell", command="echo second")
+    if explicit:
+        assert expected in json.loads(result)["message"]
+        assert client.machines.created == []
+        assert len(client.machines.execs) == 1
+    else:
+        assert result == "ok\n"
+        assert len(client.machines.created) == 1
+        assert client.machines.execs[-1]["machine_id"] == "m-1"
 
 
 @pytest.mark.asyncio
@@ -314,22 +352,36 @@ async def test_boxd_waits_for_a_migrating_machine() -> None:
     assert client.machines.started == []
 
 
+@pytest.mark.parametrize("error_type", [BoxdError, AuthenticationError, PermissionDeniedError, NotFoundError])
 @pytest.mark.asyncio
-async def test_boxd_retries_readiness_after_a_boxd_error() -> None:
-    """A transient probe failure is retried before executing the user's command."""
+async def test_boxd_probes_existing_running_machine_before_dispatch(error_type: type[BoxdError]) -> None:
+    """A running VM may not be exec-ready; retry transient, but not terminal, probe errors."""
 
-    async def unavailable() -> AsyncIterator[OutputChunk]:
+    async def probe(*, fail: bool) -> AsyncIterator[OutputChunk]:
+        assert client.machines.execs == []
         yield OutputChunk(b"", False)
-        msg = "machine agent unavailable"
-        raise BoxdError(msg)
+        if fail:
+            msg = "probe rejected"
+            raise error_type(msg)
 
-    first, retry = _ExecStream(unavailable()), _ExecStream(chunks=())
+    first, retry = _ExecStream(probe(fail=True)), _ExecStream(probe(fail=False))
     client = _FakeBoxd(_FakeMachines(probe_streams=[first, retry]))
-    assert await _tool(client).boxd_run("shell", command="pwd") == "ok\n"
-    assert client.machines.probes == [("m-1", "true"), ("m-1", "true")]
+    tool = _tool(client)
+    client.machines.machines = [_Machine("existing", "existing", "running", tool._labels())]
+    result = await tool.boxd_run("shell", command="pwd")
     assert first.closed
-    assert retry.closed
-    assert client.machines.execs[0]["command"] == ["bash", "-c", "pwd"]
+    assert client.machines.created == []
+    if error_type is BoxdError:
+        assert result == "ok\n"
+        assert retry.closed
+        assert client.machines.probes == [("existing", "true"), ("existing", "true")]
+        assert client.machines.execs[0]["command"] == ["bash", "-c", "pwd"]
+        assert await tool.boxd_run("shell", command="pwd") == "ok\n"
+        assert len(client.machines.probes) == 2
+    else:
+        assert "probe rejected" in json.loads(result)["message"]
+        assert client.machines.probes == [("existing", "true")]
+        assert client.machines.execs == []
 
 
 @pytest.mark.parametrize("phase", ["discovery", "readiness"])
@@ -472,14 +524,19 @@ async def test_boxd_without_a_worker_target_fails_closed(monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_boxd_uses_a_configured_machine_id_without_creating_one() -> None:
-    """A configured machine_id is used as is, and the machine is resolved once per toolkit instance."""
+async def test_boxd_leaves_a_standby_machine_to_wake_on_demand(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each call checks the configured VM's status and lets the SDK wake it without an extra probe."""
     client = _FakeBoxd()
     client.machines.machines = [_Machine(id="mine", name="mine", status="suspended")]
+    get = AsyncMock(wraps=client.machines.get)
+    monkeypatch.setattr(client.machines, "get", get)
     tool = _tool(client, machine_id="mine")
-    await tool.boxd_run("shell", command="true")
-    await tool.boxd_run("shell", command="true")
+    assert await tool.boxd_run("shell", command="true") == "ok\n"
+    assert await tool.boxd_run("shell", command="true") == "ok\n"
+    assert get.await_count == 2
     assert client.machines.created == []
+    assert client.machines.started == []
+    assert client.machines.probes == []
     assert [call["machine_id"] for call in client.machines.execs] == ["mine", "mine"]
 
 
@@ -501,6 +558,8 @@ async def test_boxd_run_lifecycle_closes_only_a_used_client(monkeypatch: pytest.
     await close()
     await tool.close()
     assert tool._client is None
+    assert tool._machine_id is None
+    assert tool._probed_machine_id is None
     assert len(opened) == client.closed == int(used)
     assert len(client.machines.machines) == int(used)
 
@@ -516,7 +575,7 @@ async def test_boxd_cancellation_during_stream_setup_never_opens_exec(
     setting_up, interrupted = asyncio.Event(), asyncio.Event()
     bidi = AsyncMock()
     async_machines = AsyncMachines(SimpleNamespace(bidi=bidi))
-    machine = _Machine("mine", "mine", "running")
+    machine = _Machine("mine", "mine", "suspended")
     client = _FakeBoxd(_FakeMachines(machines=[machine]))
 
     async def get_os(_machine_id: str, *, region: str | None = None) -> _Machine:
@@ -548,7 +607,7 @@ async def test_boxd_cancellation_during_stream_setup_never_opens_exec(
         await tool.close()
     assert client.closed == 1
     assert tool._client is None
-    assert tool._ready_machine_id is None
+    assert tool._machine_id is None
 
 
 @pytest.mark.asyncio
@@ -834,12 +893,12 @@ async def test_boxd_live_machine_round_trip() -> None:
             "/home/boxd/e2e/note.txt",
         )
         assert await tool.boxd_inspect("read_file", path="e2e/note.txt") == "kept\n"
-        machine_id = tool._ready_machine_id
+        machine_id = tool._machine_id
     finally:
         await tool.close()
     next_reply = tool_cls(**settings)
     try:
         assert await next_reply.boxd_run("shell", command="cat e2e/note.txt") == "kept\n"
-        assert next_reply._ready_machine_id == machine_id
+        assert next_reply._machine_id == machine_id
     finally:
         await next_reply.close()
