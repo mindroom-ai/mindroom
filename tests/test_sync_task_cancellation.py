@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sqlite3
+import threading
 import time
 from contextlib import suppress
 from contextvars import ContextVar
@@ -2709,8 +2710,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
     setup_can_finish = asyncio.Event()
     router_sync_started = asyncio.Event()
     runtime_ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
     reload_started = asyncio.Event()
-    reload_can_finish = asyncio.Event()
+    reload_can_finish = threading.Event()
 
     async def blocked_setup(_: list[object]) -> None:
         setup_started.set()
@@ -2720,9 +2722,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         if any(bot.agent_name == ROUTER_AGENT_NAME for bot in bots):
             router_sync_started.set()
 
-    async def blocked_config_load(*_args: object, **_kwargs: object) -> ConfigLoad:
-        reload_started.set()
-        await reload_can_finish.wait()
+    def blocked_config_load() -> ConfigLoad:
+        loop.call_soon_threadsafe(reload_started.set)
+        assert reload_can_finish.wait(timeout=SETTLE_TIMEOUT_SECONDS)
         return published_config_load(orchestrator.config)
 
     with (
@@ -2736,7 +2738,7 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
         patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(orchestrator.fleet, "start_sync", side_effect=start_sync),
-        patch("mindroom.orchestration.config_lifecycle.asyncio.to_thread", side_effect=blocked_config_load),
+        patch.object(orchestrator.config_reload, "load_config", new=blocked_config_load),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=runtime_ready.set),
     ):
         runtime_task = asyncio.create_task(orchestrator._start_runtime())
