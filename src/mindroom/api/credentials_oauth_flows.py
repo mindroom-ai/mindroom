@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 __all__ = [
     "consume_pending_oauth_request",
     "issue_pending_oauth_state",
-    "pending_oauth_opener_origin",
+    "pending_oauth_opener_notice",
     "pending_oauth_state_browser_auth_source",
 ]
 
@@ -61,6 +61,7 @@ def issue_pending_oauth_state(
     token_url: str | None = None,
     browser_user_required: bool = True,
     opener_origin: str | None = None,
+    flow_id: str | None = None,
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
     include_optional_scopes: bool = False,
@@ -68,7 +69,8 @@ def issue_pending_oauth_state(
     """Create opaque OAuth state bound to a browser user or conversation capability.
 
     `opener_origin` is the already validated origin of the page that started the flow, which the popup's last page
-    tells how the flow ended. `credential_service` is the name the callback stores the connection under instead of the
+    tells how the flow ended. `flow_id` correlates that notice with one UI popup, without exposing its OAuth state.
+    `credential_service` is the name the callback stores the connection under instead of the
     provider's own, for an Agent Keys service's own account. `group_members` is each member's credential target for a
     consent group sign-in.
     """
@@ -97,6 +99,7 @@ def issue_pending_oauth_state(
             "code_verifier": code_verifier or "",
             "token_url": token_url or "",
             "opener_origin": opener_origin or "",
+            "flow_id": flow_id or "",
             "credential_service": credential_service or "",
             "include_optional_scopes": include_optional_scopes,
             # Only a consent group sign-in records members.
@@ -126,16 +129,20 @@ def pending_oauth_state_browser_auth_source(request: Request, service: str, stat
     return auth_source if isinstance(auth_source, str) else ""
 
 
-def pending_oauth_opener_origin(request: Request, service: str, state: str | None) -> str | None:
-    """Return the opener origin a pending OAuth state recorded, without consuming it; None for any unusable state."""
+def pending_oauth_opener_notice(request: Request, service: str, state: str | None) -> tuple[str | None, str | None]:
+    """Read the recorded opener origin and UI flow ID without consuming the state or failing for unusable state."""
     if not state:
-        return None
+        return None, None
     try:
         data = _read_pending_oauth_request(request, service, state)
     except HTTPException:
-        return None
+        return None, None
     origin = data.get("opener_origin")
-    return origin if isinstance(origin, str) and origin else None
+    flow_id = data.get("flow_id")
+    return (
+        origin if isinstance(origin, str) and origin else None,
+        flow_id if isinstance(flow_id, str) and flow_id else None,
+    )
 
 
 def _string_mapping(value: object) -> dict[str, str] | None:

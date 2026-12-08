@@ -25,6 +25,7 @@ import {
   pressInDialog,
   rowAction,
 } from "@/test/egressServiceTestKit";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import { confirmLeavingUnsavedDrafts } from "@/hooks/useUnsavedDraft";
 import { EgressBroker } from "./EgressBroker";
 
@@ -215,6 +216,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("whether the panel shows", () => {
@@ -944,6 +946,28 @@ describe("egress broker connected accounts", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("octocat")).toBeInTheDocument();
     expect(listings()).toHaveLength(2);
+  });
+
+  it("reloads the selected agent's services after a late OAuth completion broadcast", async () => {
+    const broadcast = mockOAuthBroadcast();
+    sharedCoder();
+    const { unmount } = render(<EgressBroker />);
+    expect(
+      await screen.findByRole("button", {
+        name: "Connect GitHub for Agent Keys for GitHub",
+      }),
+    ).toBeEnabled();
+    expect(listings()).toHaveLength(1);
+
+    services = [connectedGithub, openai];
+    act(() => broadcast.send("github", "connected", "github-flow"));
+
+    expect(await screen.findByText("octocat")).toBeInTheDocument();
+    expect(listings().map((url) => url.searchParams.get("agent_name"))).toEqual(
+      ["coder", "coder"],
+    );
+    unmount();
+    expect(broadcast.close).toHaveBeenCalledOnce();
   });
 
   it("lets the selected agent's commands use its connected account after confirming", async () => {
