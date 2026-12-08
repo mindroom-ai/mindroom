@@ -28,6 +28,8 @@ __all__ = [
     "EXPLICIT_CONFIRMATION_APPROVAL_TYPE",
     "OUTPUT_PATH_ARGUMENT",
     "POLICY_CONFIRMATION_APPROVAL_TYPE",
+    "SERVICE_ARGUMENT",
+    "SERVICE_REQUIRES_MANAGED_CALL",
     "AdaptedToolkit",
     "BoundToolRun",
     "ToolFunction",
@@ -42,6 +44,7 @@ __all__ = [
     "connect_toolkits",
     "media_reference",
     "normalize_output_path_argument",
+    "read_service",
     "read_tool_value",
     "tool_outcome",
     "turn_restrictions_refusal",
@@ -52,6 +55,24 @@ type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
 type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
+SERVICE_ARGUMENT = "service"
+SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
+
+
+def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None) -> bool:
+    """Read reserved service intent for the managed shell, not an application argument with the same name."""
+    if arguments is None or SERVICE_ARGUMENT not in arguments:
+        return False
+    if not function.offer_service:
+        if (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command"):
+            msg = "service is not supported for run_unsandboxed_shell_command"
+            raise ValueError(msg)
+        return False
+    value = arguments[SERVICE_ARGUMENT]
+    if value is not None and not isinstance(value, bool):
+        msg = "service must be a boolean or null"
+        raise ValueError(msg)
+    return value is True
 
 
 def normalize_output_path_argument(raw_path: object) -> object | None:
@@ -144,6 +165,8 @@ class ToolFunction:
     reviews_in_job: bool = False
     owner_run_option: str | None = None
     offer_background_after: bool = True
+    # Only the managed shell advertises and reserves the service argument.
+    offer_service: bool = False
     offer_output_path: bool = True
     allow_output_files: bool = True
     # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.

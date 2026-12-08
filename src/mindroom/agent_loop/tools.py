@@ -23,7 +23,13 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import display_progress, tool_progress_reporter, track_tool_output_writes
 from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
-from mindroom.tool_system.tool_function import check_turn_restrictions, turn_restrictions_refusal
+from mindroom.tool_system.tool_function import (
+    SERVICE_ARGUMENT,
+    SERVICE_REQUIRES_MANAGED_CALL,
+    check_turn_restrictions,
+    read_service,
+    turn_restrictions_refusal,
+)
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
@@ -278,6 +284,24 @@ def failing_tool_stop_text(name: str, tool: FailingTool) -> str:
     return _FAILING_TOOL_STOP_TEXT.format(name=name, failures=tool.failures, error=tool.last_error or "unknown")
 
 
+def _service_refusal(
+    function: ToolFunction,
+    arguments: dict[str, Any] | None,
+    definitions: Sequence[ToolSpec],
+) -> str | None:
+    """Refuse unsupported service calls before planning a paused approval, which runs before call middleware."""
+    try:
+        service = read_service(function, arguments)
+    except ValueError as error:
+        return str(error)
+    if service and not any(
+        definition.name == function.name and SERVICE_ARGUMENT in definition.parameters.get("properties", {})
+        for definition in definitions
+    ):
+        return SERVICE_REQUIRES_MANAGED_CALL
+    return None
+
+
 def plan_tool_batch(
     tool_calls: Sequence[Mapping[str, Any]],
     functions: Mapping[str, ToolFunction],
@@ -286,6 +310,7 @@ def plan_tool_batch(
     max_tool_calls_per_turn: int | None,
     entity: str | None,
     failing_tools: Mapping[str, FailingTool],
+    definitions: Sequence[ToolSpec] = (),
 ) -> ToolBatch:
     """Resolve an assistant message's tool calls in order, apply the limits, and classify the admitted ones.
 
@@ -315,6 +340,9 @@ def plan_tool_batch(
         if isinstance(arguments, ToolArgumentError):
             logger.warning("invalid_tool_arguments", entity=entity, tool_name=name, reason=arguments.reason)
             calls.append(_refused(call_id, function.name, arguments.error_text, None, counts=False))
+            continue
+        if service_error := _service_refusal(function, arguments, definitions):
+            calls.append(_refused(call_id, function.name, service_error, arguments, counts=False))
             continue
         count += 1
         # A tool refused for failing is refused so past the call limit too, so calling it again still ends the run.

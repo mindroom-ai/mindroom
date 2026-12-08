@@ -739,6 +739,7 @@ async def _run_tool_batch(
             max_tool_calls_per_turn=state.max_tool_calls_per_turn,
             entity=_entity(record),
             failing_tools=record.failing_tools,
+            definitions=request.tools,
         )
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)

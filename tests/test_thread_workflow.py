@@ -142,6 +142,32 @@ def test_room_thread_facts_reads_tags_tasks_and_jobs(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("statuses", "replying", "expected"),
+    [
+        ([("running", True)], False, {"workflow": "needs_you", "why": "your_turn"}),
+        ([("running", True), ("running", False)], False, {"workflow": "working"}),
+        ([("awaiting_approval", True)], False, {"workflow": "needs_you", "why": "approval"}),
+        ([("running", True)], True, {"workflow": "working"}),
+        ([("running", False)], False, {"workflow": "working"}),
+    ],
+)
+def test_service_jobs_in_raw_room_state(
+    tmp_path: Path,
+    statuses: list[tuple[str, bool]],
+    *,
+    replying: bool,
+    expected: dict[str, str],
+) -> None:
+    """Only approvals and ordinary work affect thread facts; streaming is independent of services."""
+    rows = [
+        _job(f"job{i}", "$thread", status) | ({"service": True} if service else {})
+        for i, (status, service) in enumerate(statuses)
+    ]
+    facts = _facts(tmp_path, [_member(SCHEDULE_WRITER_ID), _jobs(rows)]).get("$thread", {})
+    assert thread_workflow(facts, now=_NOW, replying=replying) == expected
+
+
 @pytest.mark.parametrize(("pinned", "expected"), [(["$t"], {}), ([], {"$t": {"is_resolved": True}})])
 def test_room_thread_facts_treats_a_pinned_root_as_open(
     tmp_path: Path,

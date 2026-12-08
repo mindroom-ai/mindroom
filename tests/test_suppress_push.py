@@ -196,6 +196,7 @@ async def _start_ended(
     *,
     source_event_id: str | None = "$msg",
     source_kind: str = "message",
+    adapter: dict[str, Any] | None = None,
 ) -> None:
     async def finish() -> BackgroundOutcome:
         return outcome
@@ -205,7 +206,7 @@ async def _start_ended(
         job_id,
         tool_name="work",
         depth=0,
-        adapter={},
+        adapter=adapter or {},
         owner=owner,
         operation=finish,
         source_event_id=source_event_id,
@@ -706,6 +707,28 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         await runtime.shutdown()
 
 
+async def _start_service_for_push_scenario(
+    runtime: ToolJobRuntime,
+    owner: ToolExecutionIdentity,
+    scenario: str,
+) -> None:
+    key = _conversation_key(owner)
+    adapter = {"service": True}
+    if scenario == "service_awaiting_approval":
+        await _start_awaiting_approval(runtime, "service", owner, adapter=adapter)
+        assert (await runtime.conversation_working_state(key)).awaiting_approval
+    elif scenario == "ended_service":
+        await _start_ended(runtime, "service", BackgroundOutcome("completed", "exited"), owner, adapter=adapter)
+        assert not (await runtime.conversation_working_state(key)).ended_jobs
+    else:
+        await _start_forever(runtime, "service", owner, adapter=adapter)
+        assert not (await runtime.conversation_working_state(key)).has_active
+        if scenario == "service_with_running_job":
+            await _start_forever(runtime, "work", owner)
+        elif scenario == "service_with_ended_job":
+            await _start_ended(runtime, "work", BackgroundOutcome("completed", "done"), owner)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [True, False])
 @pytest.mark.parametrize(
@@ -714,6 +737,11 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         ("running_job", True),
         ("no_jobs", False),
         ("awaiting_approval", False),
+        ("running_service", False),
+        ("ended_service", False),
+        ("service_with_running_job", True),
+        ("service_with_ended_job", True),
+        ("service_awaiting_approval", False),
         ("interactive_with_running_job", False),
         ("error_with_running_job", False),
     ],
@@ -761,6 +789,8 @@ async def test_final_delivery_suppress_push(
             await _start_forever(runtime, "bg_running", owner)
         elif scenario == "awaiting_approval":
             await _start_awaiting_approval(runtime, "bg_approval", owner)
+        elif "service" in scenario:
+            await _start_service_for_push_scenario(runtime, owner, scenario)
 
         event_id = "$human-1"
         await _admit_human_event(bot, key, event_id)

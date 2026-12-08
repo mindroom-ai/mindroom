@@ -294,6 +294,11 @@ class BackgroundJob:
         if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
             object.__setattr__(self, "silent", True)
 
+    @property
+    def is_service(self) -> bool:
+        """Whether the running process, not its eventual result, was the deliverable."""
+        return self.adapter.get("service") is True
+
 
 def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
     """Read the denials a job passes on to its continuations."""
@@ -519,6 +524,8 @@ def job_summary(job: BackgroundJob) -> dict[str, Any]:
         "summary": job.result,
         "summary_truncated": job.summary_truncated,
     }
+    if job.is_service:
+        summary["service"] = True
     if job.kind == "delegation":
         summary["subagent_id"] = job.adapter["child"]["subagent_id"]
         state = parent_channel(job)
@@ -562,7 +569,7 @@ def _stopped_outcome(*, cancelled: bool, cause: Literal["restart", "shutdown"]) 
 
 _ACCESS_PENDING_NOTE = (
     "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
-    'uncollected results are reported here or you can retrieve a saved result with job(action="wait").'
+    'you can retrieve a saved result with job(action="wait").'
 )
 
 
@@ -571,6 +578,13 @@ def format_job_handle(job: BackgroundJob, *, access_pending: bool = False) -> st
     summary = job_summary(job)
     if access_pending:
         summary.update(access="pending", note=_ACCESS_PENDING_NOTE)
+    elif job.is_service and job.status == "running":
+        summary["note"] = (
+            "Running service: the job was accepted, but readiness is not yet verified. "
+            "It will not automatically report back on exit. "
+            f'Check with job(action="wait", job_id="{job.job_id}", wait_timeout=0) '
+            f'or stop with job(action="cancel", job_id="{job.job_id}").'
+        )
     return json.dumps(summary)
 
 
@@ -680,6 +694,7 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | Non
         or job.status not in TERMINAL_STATUSES
         or job.depth != 0
         or job.consumed
+        or job.is_service
         or is_workflow_node_job(job)
     ):
         return None
@@ -2198,7 +2213,7 @@ class ToolJobRuntime:
 
         Any matching job waiting on approval (including a workflow-node child) marks
         ``awaiting_approval=True`` immediately so the conversation surfaces in Needs You.
-        Only non-workflow-node depth-0 jobs count toward active work or follow-ups.
+        Only non-service, non-workflow-node depth-0 jobs count toward active work or follow-ups.
         """
         async with self._lock:
             if self._closed:
@@ -2211,7 +2226,7 @@ class ToolJobRuntime:
                 status = entry.job.status
                 if status == "awaiting_approval":
                     return _ConversationWorkingState(awaiting_approval=True)
-                if entry.job.depth != 0 or is_workflow_node_job(entry.job):
+                if entry.job.depth != 0 or entry.job.is_service or is_workflow_node_job(entry.job):
                     continue
                 if status not in TERMINAL_STATUSES:
                     has_active = True

@@ -1,4 +1,4 @@
-"""The reserved `background_after` argument of managed calls, kept apart from the application's own arguments."""
+"""Reserved managed-call arguments, kept apart from the application's own arguments."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ __all__ = [
     "application_arguments",
     "background_after_schema",
     "read_background_after",
+    "service_schema",
     "validate_wait_seconds",
 ]
 
@@ -33,6 +34,14 @@ def background_after_schema(default_wait: float | None) -> dict[str, Any]:
     return schema
 
 
+def service_schema() -> dict[str, Any]:
+    """Return the managed shell's optional service mode parameter."""
+    return {
+        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+        "description": "Default false. True only when keeping the process running is the deliverable.",
+    }
+
+
 def validate_wait_seconds(value: object, *, argument: str) -> float | None:
     """Return a finite clock-representable number of seconds to wait, or None to wait without a limit."""
     if value is None:
@@ -52,6 +61,14 @@ def read_background_after(arguments: dict[str, Any] | None, *, owned_execution: 
     return value
 
 
-def application_arguments(arguments: dict[str, Any] | None) -> dict[str, Any]:
+def application_arguments(
+    arguments: dict[str, Any] | None,
+    *,
+    offer_service: bool = False,
+    strip_background_after: bool = True,
+) -> dict[str, Any]:
     """Remove reserved metadata without mutating exact persisted call evidence."""
-    return {key: value for key, value in (arguments or {}).items() if key != BACKGROUND_AFTER}
+    reserved = {BACKGROUND_AFTER} if strip_background_after else set()
+    if offer_service:
+        reserved.add("service")
+    return {key: value for key, value in (arguments or {}).items() if key not in reserved}

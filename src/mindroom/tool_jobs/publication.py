@@ -61,6 +61,8 @@ def _job_state(job: BackgroundJob, *, waiting_on: JobWaitingOn | None = None) ->
     }
     if job.status == "awaiting_approval" and waiting_on is not None:
         state["waiting_on"] = waiting_on
+    if job.is_service:
+        state["service"] = True
     if job.kind == "delegation":
         child = job.adapter["child"]
         join_keys = {"subagent": child.get("subagent_id"), "run": child.get("delegation_id")}
@@ -108,7 +110,10 @@ def _jobs_state_content(
         if size > _MAX_LISTED_BYTES:
             break
         listed.append(state)
-    return {"jobs": listed[::-1], "total": len(live)}
+    content: dict[str, object] = {"jobs": listed[::-1], "total": len(live)}
+    if passive_total := sum(job.is_service and job.status != "awaiting_approval" for job in live):
+        content["passive_total"] = passive_total
+    return content
 
 
 @dataclass

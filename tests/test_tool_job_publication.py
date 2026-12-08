@@ -80,6 +80,27 @@ def test_content_lists_live_jobs_without_arguments() -> None:
     assert "waiting_on" not in jobs[1]
 
 
+def test_passive_total_counts_services_before_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live services stay listed, but approval takes precedence and the total still includes all work."""
+    running = replace(_job("job_1"), adapter={"service": True})
+    approval = replace(_job("job_2", status="awaiting_approval"), adapter={"service": True})
+    ended = replace(running, status="completed")
+    ordinary = _job("job_3")
+    content = _jobs_state_content([running, approval, ended, ordinary])
+    assert (content["total"], content["passive_total"]) == (3, 1)
+    rows = content["jobs"]
+    assert isinstance(rows, list)
+    assert [row.get("service") for row in rows] == [True, True, None]
+    assert "passive_total" not in _jobs_state_content([approval, ended, ordinary])
+    assert _jobs_state_content([ended]) == {"jobs": [], "total": 0}
+    monkeypatch.setattr(publication, "_MAX_LISTED_BYTES", len(json.dumps(rows[-1], separators=(",", ":"))) + 1)
+    assert _jobs_state_content([running, approval, ended, ordinary]) == {
+        "jobs": rows[-1:],
+        "total": 3,
+        "passive_total": 1,
+    }
+
+
 @pytest.mark.parametrize("status", ["running", "cancel_requested", "awaiting_approval"])
 def test_waiting_on_is_only_published_for_an_awaiting_job(status: str) -> None:
     """A reason only describes an active human wait, not a running or stopping job."""

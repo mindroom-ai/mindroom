@@ -70,6 +70,7 @@ from mindroom.tool_system.tool_function import (
     ToolFunction,
     ToolGate,
 )
+from mindroom.tools.shell import shell_tools
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
@@ -564,6 +565,31 @@ async def test_reply_goes_on_while_its_call_waits_for_approval(tmp_path: Path, m
                 run.decide("approved")
                 await wait_for_status(run.runtime, handle["job_id"], "completed")
         assert run.effects == ["q3"]
+
+
+@pytest.mark.asyncio
+async def test_service_job_keeps_its_approval_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accepting a service immediately does not run it or hide the card it must ask for."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+        toolkit = shell_tools()(runtime_paths=run.paths)
+        [tool] = toolkit_job_tools(toolkit, authored_name="shell").values()
+        body = AsyncMock(return_value="finished")
+        function = replace(tool.function, gate=ToolGate.JOB, entrypoint=body)
+        actor = job_actor(replace(tool, function=function))
+        model = ScriptedModel([calls(tool_call(function.name, "serve", args="true", service=True)), answer("done")])
+        async with execution_resources():
+            with tool_runtime_context(run.context):
+                response = await asyncio.wait_for(run_job_turn(actor, model), JOB_TEST_TIMEOUT)
+                handle = json.loads(_tool_result(response))
+                assert handle["service"] is True
+                await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
+                await wait_for_status(run.runtime, handle["job_id"], "awaiting_approval")
+                [(_, tool_name, arguments)] = run.cards.requested
+                assert (tool_name, arguments) == (function.name, {"args": "true"})
+                body.assert_not_awaited()
+                run.decide("approved")
+                await wait_for_status(run.runtime, handle["job_id"], "completed")
+        body.assert_awaited_once_with(args="true")
 
 
 @pytest.mark.asyncio

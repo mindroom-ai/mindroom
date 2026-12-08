@@ -55,9 +55,18 @@ async def _start(
     *,
     agent: str = "agent_a",
     thread: str | None = "$thread",
+    service: bool = False,
 ) -> None:
     owner = replace(job_owner(), agent_name=agent, resolved_thread_id=thread, thread_id=thread)
-    await start_job(runtime, job_id, tool_name="run_tests", depth=0, adapter={}, owner=owner, operation=_forever)
+    await start_job(
+        runtime,
+        job_id,
+        tool_name="run_tests",
+        depth=0,
+        adapter={"service": True} if service else {},
+        owner=owner,
+        operation=_forever,
+    )
 
 
 def _status(runtime: ToolJobRuntime, job_id: str) -> str:
@@ -132,10 +141,12 @@ async def test_cancel_all_stops_only_this_threads_jobs(tmp_path: Path) -> None:
     runtime = await _command_runtime(tmp_path)
     try:
         await _start(runtime, "here", thread="$root")
+        await _start(runtime, "service", thread="$root", service=True)
         await _start(runtime, "elsewhere", thread="$other")
         await _start(runtime, "main", thread=None)
         await _cancel_event(tmp_path, {"all": True, "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}})
         await wait_for_status(runtime, "here", "cancelled")
+        await wait_for_status(runtime, "service", "cancelled")
         assert (_status(runtime, "elsewhere"), _status(runtime, "main")) == ("running", "running")
     finally:
         await runtime.shutdown()
@@ -289,10 +300,10 @@ async def test_jobs_lists_short_ids_that_cancel_job_accepts(tmp_path: Path) -> N
     """`!jobs` shows each job by a short ID, and `!cancel_job` takes any prefix that names one job."""
     runtime = await _command_runtime(tmp_path)
     try:
-        await _start(runtime, "a1b2c3d4e5f60718")
+        await _start(runtime, "a1b2c3d4e5f60718", service=True)
         await _start(runtime, "a1ffffffffffffff")
         listing = await _command(tmp_path, "!jobs")
-        assert "`a1b2c3d4`" in listing
+        assert "`a1b2c3d4` (run_tests) running [service]" in listing
         assert "a1b2c3d4e5f60718" not in listing
         assert "several" in await _command(tmp_path, "!cancel_job a1")
         assert _status(runtime, "a1b2c3d4e5f60718") == "running"

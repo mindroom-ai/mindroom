@@ -37,6 +37,7 @@ from mindroom.tool_jobs.background_after import (
     application_arguments,
     background_after_schema,
     read_background_after,
+    service_schema,
 )
 from mindroom.tool_jobs.consumption import consume_tool_job, job_outcome, session_state_delta
 from mindroom.tool_jobs.control import counted_tool_call, job_checkpoint, job_owns_execution
@@ -61,12 +62,19 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    SERVICE_ARGUMENT,
+    SERVICE_REQUIRES_MANAGED_CALL,
+    ToolGate,
+    ToolOutcome,
+    ToolValue,
+    read_service,
+)
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
@@ -226,34 +234,43 @@ def _project_definitions(
     managed: Mapping[str, float | None],
     *,
     managed_descriptions: Mapping[str, str] | None = None,
+    service_tools: Collection[str] = (),
 ) -> tuple[ToolSpec, ...]:
     """Add the optional ``background_after`` parameter to the definition of each function named in ``managed``.
 
     ``managed`` maps each such function to how long a call of it that sets no budget waits, None for no limit.
     A function that declares its own ``background_after`` keeps its authored schema; the collision fails only that
     call's execution. A strict definition requires the parameter, since a strict schema requires every property.
-    An alternate description applies only when the parameter is projected.
+    An alternate description and the service parameter (for ``service_tools``) apply only with a managed budget.
     """
     descriptions = managed_descriptions or {}
     return tuple(
-        _with_background_after(definition, managed[definition.name], descriptions.get(definition.name))
+        _with_managed_arguments(
+            definition,
+            managed[definition.name],
+            descriptions.get(definition.name),
+            service=definition.name in service_tools,
+        )
         if definition.name in managed and not _declares_background_after(definition.parameters)
         else definition
         for definition in definitions
     )
 
 
-def _with_background_after(definition: ToolSpec, default_wait: float | None, description: str | None) -> ToolSpec:
+def _with_managed_arguments(
+    definition: ToolSpec,
+    default_wait: float | None,
+    description: str | None,
+    *,
+    service: bool,
+) -> ToolSpec:
     parameters = deepcopy(dict(definition.parameters))
-    parameters["properties"] = {
-        **parameters.get("properties", {}),
-        BACKGROUND_AFTER: background_after_schema(default_wait),
-    }
+    projected = {BACKGROUND_AFTER: background_after_schema(default_wait)}
+    if service:
+        projected[SERVICE_ARGUMENT] = service_schema()
+    parameters["properties"] = {**parameters.get("properties", {}), **projected}
     if definition.strict:
-        required = list(parameters.get("required", []))
-        if BACKGROUND_AFTER not in required:
-            required.append(BACKGROUND_AFTER)
-        parameters["required"] = required
+        parameters["required"] = list(dict.fromkeys((*parameters.get("required", []), *projected)))
     return replace(
         definition,
         parameters=parameters,
@@ -295,7 +312,8 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
         for name in managed
         if (description := actor.tools[name].function.managed_description) is not None
     }
-    return partial(_project_definitions, managed=managed, managed_descriptions=descriptions)
+    services = {name for name in managed if actor.tools[name].function.offer_service}
+    return partial(_project_definitions, managed=managed, managed_descriptions=descriptions, service_tools=services)
 
 
 def _default_wait(function: ToolFunction, *, job_kind: str | None = None) -> float | None:
@@ -360,15 +378,20 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     job_call = (
         None if tool is None else JobCall(tool=tool, arguments=call.arguments, context=call.context, team=actor.team)
     )
+    service = read_service(call.function, call.arguments)
     # A call that asks for its approval as its job never runs without becoming one.
     job_approval = call.function.gate is ToolGate.JOB
     if scope is None or job_call is None:
+        if service:
+            raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
         if job_approval:
             raise ValueError(_UNASKABLE)
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
     mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
+    if service and mode != "managed":
+        raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
@@ -379,7 +402,11 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         check_current_execution_authority()
         if mode != "managed":
             # A native call keeps its arguments, so a stray wait budget fails instead of running silently.
-            arguments = call.arguments if mode == "native" else application_arguments(call.arguments)
+            arguments = application_arguments(
+                call.arguments,
+                offer_service=call.function.offer_service,
+                strip_background_after=mode != "native",
+            )
             return await _run_here(call_next, arguments, unassembled=False)
     return await _run_managed_call(
         inner,
@@ -388,7 +415,8 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         scope,
         owner,
         depth=actor.depth,
-        background_after=background_after,
+        background_after=0.0 if service and background_after is None else background_after,
+        service=service,
     )
 
 
@@ -441,7 +469,8 @@ def _detached(call: JobCall) -> JobCall:
         metadata=deepcopy(call.context.metadata),
         compaction_requests=None,
     )
-    return replace(call, arguments=application_arguments(deepcopy(dict(call.arguments))), context=context)
+    arguments = application_arguments(deepcopy(dict(call.arguments)), offer_service=call.tool.function.offer_service)
+    return replace(call, arguments=arguments, context=context)
 
 
 async def _call_job(
@@ -514,6 +543,7 @@ async def _run_managed_call(
     *,
     depth: int,
     background_after: float | None,
+    service: bool,
 ) -> object:
     """Accept one call as a managed job, wait for it within the caller's budget, and return what it returned.
 
@@ -545,6 +575,8 @@ async def _run_managed_call(
                 owner,
                 job_id=job_id,
             )
+            if service:
+                job.adapter[SERVICE_ARGUMENT] = True
             reference = scope.resources.acquire()
             span = current_span()
             # A workflow run's job is tied to no reply, so a later Stop of the reply that started it ends no run.
