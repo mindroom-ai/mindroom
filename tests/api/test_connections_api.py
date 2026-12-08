@@ -36,6 +36,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
 )
 from tests.api.test_oauth_api import (
+    _expect_opener_notice,
     _fail_connection_status,
     _fake_provider,
     _runtime_paths,
@@ -1363,10 +1364,6 @@ def _finish_group_connect(portal: dict[str, Any], user: str, *, agent: str = "pe
     return _oauth_callback(portal, user, _auth_query(response)["state"][0], response.json()["provider"])
 
 
-# The script with which a popup's last page closes itself after telling its opener.
-_POPUP_SELF_CLOSE = "window.setTimeout(() => window.close(), 1500);"
-
-
 def _connect_one(portal: dict[str, Any], user: str, provider: str) -> None:
     """Connect one member with its own Connect button."""
     response = portal["client"].post(
@@ -1415,8 +1412,12 @@ def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]
     assert page.status_code == 200, page.text
     assert "<title>Google connected</title>" in page.text
     assert "Connected Test Drive, Test Sheets. You can close this window." in page.text
-    assert '"status": "connected", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="connected",
+        opener_origin="https://portal.example.org",
+    )
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is True
         assert _connected(google_group_portal, "bob", "personal", provider) is False
@@ -1435,9 +1436,13 @@ def test_group_connect_names_a_service_the_user_did_not_grant(
         "Connected Test Drive. Not connected: Test Sheets (access was not granted). You can close this window."
         in page.text
     )
-    # The opener still hears that the flow connected, but the page leaves closing to the user.
-    assert '"status": "connected", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE not in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="connected",
+        opener_origin="https://portal.example.org",
+        auto_close=False,
+    )
     assert _connected(google_group_portal, "alice", "personal", "google_drive") is True
     assert _connected(google_group_portal, "alice", "personal", "google_sheets") is False
 
@@ -1453,8 +1458,13 @@ def test_group_connect_that_connects_nothing_is_an_error_page(
     assert page.status_code == 400, page.text
     assert "<title>Google not connected</title>" in page.text
     assert "Nothing was connected: Test Drive, Test Sheets (this account is not allowed)." in page.text
-    assert '"status": "error", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE not in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="error",
+        opener_origin="https://portal.example.org",
+        auto_close=False,
+    )
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is False
 

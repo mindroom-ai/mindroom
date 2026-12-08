@@ -9,7 +9,7 @@ import {
   SiGoogletasks,
   SiHomeassistant,
 } from "react-icons/si";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { builtInProviderCards, oauthIntegrationProvider } from "./index";
 
 const fetchMock = vi.fn();
@@ -55,6 +55,7 @@ describe("Generic OAuth integration provider", () => {
     vi.clearAllMocks();
     fetchMock.mockReset();
   });
+  afterEach(() => vi.restoreAllMocks());
 
   it("lists the built-in provider cards in display order", () => {
     expect(builtInProviderCards).toEqual([
@@ -163,7 +164,7 @@ describe("Generic OAuth integration provider", () => {
     await connectPromise;
     postOutcome(popup, "connected");
 
-    expect(popup.close).toHaveBeenCalledOnce();
+    expect(popup.close).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith(
       "message",
@@ -200,12 +201,46 @@ describe("Generic OAuth integration provider", () => {
 
     await connectPromise;
 
-    expect(popup.close).toHaveBeenCalled();
+    expect(popup.close).not.toHaveBeenCalled();
+  });
+
+  it("confirms a COOP-severed split-origin popup in its agent scope on focus return", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const popup = openPopup({
+      auth_url: "https://accounts.example.test/auth",
+      completion_origin: "https://backend.example.test",
+    });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ connected: true }),
+    });
+    const connected = drive.connect({
+      agentName: "mind",
+      executionScope: "user",
+    });
+    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+
+    popup.closed = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    window.dispatchEvent(new Event("focus"));
+
+    await expect(connected).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/oauth/google_drive/status?agent_name=mind&execution_scope=user",
+    );
+    expect(popup.close).not.toHaveBeenCalled();
   });
 
   it("ignores OAuth completion messages from other origins", async () => {
     vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const popup = openPopup();
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ connected: false }),
+    });
 
     const connectPromise = drive.connect();
 

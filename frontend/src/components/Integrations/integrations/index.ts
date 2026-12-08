@@ -76,6 +76,7 @@ export function oauthIntegrationProvider(
   const openAuthWindow = (
     authUrl: string,
     expectedCompletionOrigin: string,
+    scope?: IntegrationScope,
   ): Promise<void> => {
     const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
     if (!authWindow) {
@@ -87,19 +88,21 @@ export function oauthIntegrationProvider(
         expectedOrigin: () => expectedCompletionOrigin,
         pollIntervalMs: 1000,
         cancellationMessage: `${displayName} authorization was cancelled`,
-        onSettled: (error) => {
+        confirmConnected: async () =>
+          (await integration.loadStatus(scope)).status === "connected",
+        onSettled: (error, popupClosesItself) => {
+          if (!authWindow.closed && !popupClosesItself) authWindow.close();
           if (error) {
             reject(error);
             return;
           }
-          if (!authWindow.closed) authWindow.close();
           resolve();
         },
       });
     });
   };
 
-  return {
+  const integration = {
     async loadStatus(scope?: IntegrationScope) {
       const fallback = `Failed to load ${displayName} OAuth status.`;
       try {
@@ -155,6 +158,7 @@ export function oauthIntegrationProvider(
       await openAuthWindow(
         data.auth_url,
         oauthCompletionOrigin(data.completion_origin),
+        scope,
       );
     },
 
@@ -162,6 +166,7 @@ export function oauthIntegrationProvider(
       await post("disconnect", scope);
     },
   } satisfies IntegrationProvider;
+  return integration;
 }
 
 /** A provider card whose OAuth provider shares its ID. */

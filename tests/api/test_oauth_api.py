@@ -2490,15 +2490,30 @@ def _expect_opener_notice(
     """
     message = json.dumps({"type": "mindroom-oauth", "status": status, "provider": provider_id})
     assert f"const mindroomTarget = {json.dumps(opener_origin)} || window.location.origin;" in response.text
-    assert f"mindroomOpener.postMessage({message}, mindroomTarget);" in response.text
+    assert f"const mindroomMessage = {message};" in response.text
+    assert f"const mindroomRecordedOrigin = {json.dumps(opener_origin)};" in response.text
+    assert "mindroomOpener.postMessage(mindroomMessage, mindroomTarget);" in response.text
     assert (
         "(mindroomTarget !== window.location.origin || window.opener.location.origin === window.location.origin)"
     ) in response.text
-    assert ("window.setTimeout(() => window.close(), 1500);" in response.text) is auto_close
+    assert (
+        'if (mindroomRecordedOrigin === window.location.origin && typeof BroadcastChannel === "function") {\n'
+        "        try {\n"
+        '          const mindroomChannel = new BroadcastChannel("mindroom-oauth");\n'
+        "          mindroomChannel.postMessage(mindroomMessage);\n"
+        "          mindroomChannel.close();"
+    ) in response.text
+    assert (
+        "if (mindroomOpener || mindroomRecordedOrigin) {\n"
+        "        window.setTimeout(() => window.close(), 1500);\n"
+        "      }" in response.text
+    ) is auto_close
+    assert response.text.count("window.setTimeout(() => window.close(),") == int(auto_close)
     assert '"*"' not in response.text
 
 
 _SPLIT_ORIGIN = "https://dashboard.example.test"
+_LOCAL_ORIGIN = "http://localhost:8765"
 
 
 def _split_origin_app(tmp_path: Path) -> FastAPI:
@@ -2541,17 +2556,19 @@ def test_callback_pages_post_to_the_validated_origin_that_started_the_flow(
     assert "evil.example" not in cancelled.text
 
 
-def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_path: Path) -> None:
-    """The callback's redirect names the recorded origin, and the success page posts there only if it is allowed."""
+@pytest.mark.parametrize("opener_origin", [_LOCAL_ORIGIN, _SPLIT_ORIGIN], ids=["same-origin", "split-origin"])
+def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_path: Path, opener_origin: str) -> None:
+    """Both UI popups self-close without an opener, but only the same-origin popup can broadcast."""
     api_app = _split_origin_app(tmp_path)
     provider = _fake_provider()
 
     with patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}):
-        with TestClient(api_app, headers=_DASHBOARD_BEARER) as client:
+        with TestClient(api_app, base_url=_LOCAL_ORIGIN, headers=_DASHBOARD_BEARER) as client:
             connected = client.post(
                 f"/api/oauth/{provider.id}/connect?agent_name=general",
-                headers={"Origin": _SPLIT_ORIGIN},
+                headers={"Origin": opener_origin},
             )
+            assert connected.json()["completion_origin"] == _LOCAL_ORIGIN
             state = _state_from_auth_url(connected.json()["auth_url"])
             with patch(
                 "mindroom.api.oauth._complete_oauth_callback",
@@ -2566,8 +2583,8 @@ def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_pa
             forged = client.get(f"/api/oauth/{provider.id}/success?opener_origin=https://evil.example")
 
     assert redirected.status_code == 307
-    assert parse_qs(location.query) == {"opener_origin": [_SPLIT_ORIGIN]}
-    _expect_opener_notice(success, provider_id=provider.id, status="connected", opener_origin=_SPLIT_ORIGIN)
+    assert parse_qs(location.query) == {"opener_origin": [opener_origin]}
+    _expect_opener_notice(success, provider_id=provider.id, status="connected", opener_origin=opener_origin)
     _expect_opener_notice(forged, provider_id=provider.id, status="connected")
     assert "evil.example" not in forged.text
 
@@ -3097,8 +3114,10 @@ def test_browser_reset_get_is_non_mutating_and_post_resets_then_authorizes(tmp_p
             )
             confirmation = client.get(reset_url, follow_redirects=False)
             before_confirmation = _stored_oauth_credentials(provider, runtime_paths)
-            confirmed = client.post(reset_url, follow_redirects=False)
+            confirmed = client.post(reset_url, headers={"Origin": _LOCAL_ORIGIN}, follow_redirects=False)
             retried = client.post(reset_url, follow_redirects=False)
+            state = _state_from_auth_url(confirmed.headers["location"])
+            callback_page = client.get(f"/api/oauth/{provider.id}/callback?error=access_denied&state={state}")
 
     assert unauthenticated_confirmation.status_code == 307
     assert unauthenticated_confirmation.headers["location"].startswith("/login")
@@ -3120,6 +3139,7 @@ def test_browser_reset_get_is_non_mutating_and_post_resets_then_authorizes(tmp_p
     assert before_confirmation["refresh_token"] == "old-refresh-token"
     assert confirmed.status_code == 303
     assert urlparse(confirmed.headers["location"]).netloc == "auth.example.test"
+    _expect_opener_notice(callback_page, provider_id=provider.id, status="cancelled")
     assert retried.status_code == 303
     assert urlparse(retried.headers["location"]).netloc == "auth.example.test"
     assert _stored_oauth_credentials(provider, runtime_paths) is None
@@ -4152,7 +4172,11 @@ def test_agent_users_connect_their_own_accounts_from_a_chat_link(
 
     with patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}):
         with TestClient(api_app) as client:
-            authorize_response = client.get(authorize_path, headers=trusted_upstream_headers(), follow_redirects=False)
+            authorize_response = client.get(
+                authorize_path,
+                headers={**trusted_upstream_headers(), "Origin": _LOCAL_ORIGIN},
+                follow_redirects=False,
+            )
             assert authorize_response.status_code == expected_status
             if expected_status != 307:
                 return
@@ -4164,6 +4188,7 @@ def test_agent_users_connect_their_own_accounts_from_a_chat_link(
             )
 
     assert callback_response.status_code == 200
+    _expect_opener_notice(callback_response, provider_id=provider.id, status="connected")
 
 
 def test_bridge_alias_reset_link_authorizes_and_callback_stores_canonical_scope(tmp_path: Path) -> None:

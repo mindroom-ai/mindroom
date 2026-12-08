@@ -337,6 +337,7 @@ async def _issue_authorization_url(
     connect_target: OAuthConnectTarget | None = None,
     credential_service: str | None = None,
     include_optional_scopes: bool = False,
+    record_opener_origin: bool = False,
 ) -> OAuthConnectResponse:
     conversation_context = None
     if connect_target is not None:
@@ -364,6 +365,7 @@ async def _issue_authorization_url(
             browser_user_required=connect_target is None or connect_target.binding.worker_scope != "shared",
             credential_service=credential_service,
             include_optional_scopes=include_optional_scopes,
+            record_opener_origin=record_opener_origin,
         )
 
 
@@ -425,10 +427,16 @@ async def _authorization_response(
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
     include_optional_scopes: bool = False,
+    record_opener_origin: bool = False,
 ) -> OAuthConnectResponse:
     """Issue the pending state of one authorization request and return the provider URL that carries it."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
     code_verifier = provider.issue_pkce_code_verifier()
+    opener_origin = (
+        _validated_opener_origin(request.headers.get("origin"), provider, runtime_paths)
+        if record_opener_origin
+        else None
+    )
     state = issue_pending_oauth_state(
         request,
         provider.id,
@@ -437,8 +445,7 @@ async def _authorization_response(
         code_verifier=code_verifier,
         token_url=endpoints.token_url,
         browser_user_required=browser_user_required,
-        # The page that started the flow, so the popup's last page can tell it how the flow ended.
-        opener_origin=_validated_opener_origin(request.headers.get("origin"), provider, runtime_paths),
+        opener_origin=opener_origin,
         credential_service=credential_service,
         group_members=group_members,
         include_optional_scopes=include_optional_scopes,
@@ -781,18 +788,25 @@ def _opener_notice_script(
     *,
     auto_close: bool = True,
 ) -> str:
-    """Return page script that tells the popup's opener how the flow ended, then closes the popup after a moment.
+    """Notify the opener at its recorded origin, or a same-origin opener if none was recorded, never `*`.
 
-    The message goes to the opener origin the flow recorded, else to the page's own origin, never to `*`, so only a
-    MindRoom page that opened the popup (the Connections page or the dashboard) can read it. On its own origin the
-    page posts only to a same-origin opener: one opened from a chat link, or from no page, stays open so its text can
-    be read. A recorded origin of another MindRoom host cannot be checked that way, as the opener is cross-origin.
-    Without `auto_close`, the popup stays open after telling its opener, for a page whose text the opener cannot show.
+    When COOP severs the opener, a same-origin UI flow can still notify its page by broadcast. A recorded UI origin
+    also allows the popup to attempt to close without an opener. A chat link without an opener, or a result with
+    details the opener cannot show (`auto_close=False`), stays open so the text can be read.
     """
     message = {"type": _OAUTH_OPENER_MESSAGE_TYPE, "status": status, "provider": notice.provider_id}
-    close = f"\n        window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});" if auto_close else ""
+    close = (
+        f"""
+      if (mindroomOpener || mindroomRecordedOrigin) {{
+        window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});
+      }}"""
+        if auto_close
+        else ""
+    )
     return f"""
       const mindroomTarget = {_script_json(notice.opener_origin)} || window.location.origin;
+      const mindroomMessage = {_script_json(message)};
+      const mindroomRecordedOrigin = {_script_json(notice.opener_origin)};
       let mindroomOpener = null;
       try {{
         if (
@@ -806,8 +820,15 @@ def _opener_notice_script(
         // Another site opened this window; it can neither read the message nor show the outcome.
       }}
       if (mindroomOpener) {{
-        mindroomOpener.postMessage({_script_json(message)}, mindroomTarget);{close}
-      }}"""
+        mindroomOpener.postMessage(mindroomMessage, mindroomTarget);
+      }}
+      if (mindroomRecordedOrigin === window.location.origin && typeof BroadcastChannel === "function") {{
+        try {{
+          const mindroomChannel = new BroadcastChannel("mindroom-oauth");
+          mindroomChannel.postMessage(mindroomMessage);
+          mindroomChannel.close();
+        }} catch (error) {{}}
+      }}{close}"""
 
 
 def _oauth_browser_error_response(
@@ -944,6 +965,7 @@ async def start_connect(
         agent_name=agent_name,
         credential_service=credential_service,
         include_optional_scopes=include_optional_scopes,
+        record_opener_origin=True,
     )
 
 
@@ -969,6 +991,7 @@ async def start_group_connect(
             agent_name=agent_name,
             payload=None,
             group_members=group_members,
+            record_opener_origin=True,
         )
 
 

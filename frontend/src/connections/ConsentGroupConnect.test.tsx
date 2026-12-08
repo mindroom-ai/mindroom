@@ -255,6 +255,7 @@ describe("Connect all", () => {
   });
 
   it("treats a popup that closed after connecting as a connection", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const window_ = popup();
     vi.spyOn(window, "open").mockReturnValue(window_ as unknown as Window);
     fetchMock.mockImplementation(async (input) => {
