@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from mindroom.api import main
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.secrets import SecretMissing
+from mindroom.oauth import credential_store
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.oauth.service import oauth_connection_required
@@ -31,12 +32,14 @@ from tests.api.conftest import (
 from tests.api.test_connections_api import _enable_egress_broker
 from tests.api.test_egress_credentials_api import _account_action, _allow_reuse, _broker_reads
 from tests.api.test_oauth_api import (
+    _oauth_credential_context,
     _publish_stored_oauth_credentials,
     _runtime_paths,
     _stored_oauth_credentials,
 )
 from tests.atlassian_test_support import (
     ALICE,
+    CONFLUENCE_SCOPES,
     GATEWAY,
     JIRA_SCOPES,
     OTHER_CLOUD_ID,
@@ -48,6 +51,7 @@ from tests.atlassian_test_support import (
     save_client_config,
     site,
 )
+from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.support.plugins import publish_test_plugins
 
@@ -548,22 +552,32 @@ def test_broker_link_ignores_the_atlassian_pin_that_toolkit_links_enforce(
 
 
 @pytest.mark.parametrize(
-    ("resources", "callback_code", "issue"),
+    ("confluence_enabled", "resources", "callback_code", "issue"),
     [
-        ([], 400, "destination_mismatch"),
-        ([site(scopes=JIRA_SCOPES)], 307, None),
-        ([site(), site(OTHER_CLOUD_ID, OTHER_SITE_URL)], 307, "destination_mismatch"),
+        (True, [], 400, "destination_mismatch"),
+        (True, [site(scopes=JIRA_SCOPES)], 307, None),
+        (True, [site(), site(OTHER_CLOUD_ID, OTHER_SITE_URL)], 307, "destination_mismatch"),
+        (
+            False,
+            [site(scopes=JIRA_SCOPES), site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=CONFLUENCE_SCOPES)],
+            307,
+            None,
+        ),
     ],
 )
 def test_unpinned_atlassian_callback_and_live_status(
     atlassian_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     *,
+    confluence_enabled: bool,
     resources: list[dict[str, object]],
     callback_code: int,
     issue: str | None,
 ) -> None:
-    """Allow a multi-site sign-in, but ask the manager to pin a site before use."""
+    """Allow multi-site sign-in, but require a pin if several sites serve enabled products."""
+    if not confluence_enabled:
+        atlassian_portal["payload"]["agents"]["personal"]["tools"] = [{"atlassian": {"confluence_spaces": []}}]
+        publish_api_payload(main.app, atlassian_portal["payload"])
     provider = atlassian_portal["providers"]["atlassian"]
     paths = atlassian_portal["paths"]
     _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
@@ -598,6 +612,66 @@ def test_atlassian_checks_only_enabled_products(atlassian_portal: dict[str, Any]
     manager.for_primary_runtime_scope(ALICE, "personal").save_credentials("atlassian", {"cloud_id": "not-a-uuid"})
     assert _status(portal, provider.id)["issue"] == "destination_mismatch"
     assert len(portal["gateway"].requests) == 2  # An invalid pin needs no upstream request.
+
+
+@pytest.fixture
+def retired_atlassian_settings(atlassian_portal: dict[str, Any]) -> dict[str, Any]:
+    """Persist a tool filter from before the Jira verbs were consolidated."""
+    manager = get_runtime_credentials_manager(atlassian_portal["paths"])
+    manager.for_primary_runtime_scope(ALICE, "personal").save_credentials(
+        "atlassian",
+        {"exclude_tools": ["jira_search_issues"]},
+    )
+    return atlassian_portal
+
+
+@pytest.mark.parametrize("grant_state", ["missing", "saved", "unreadable"])
+def test_atlassian_status_with_retired_settings(retired_atlassian_settings: dict[str, Any], grant_state: str) -> None:
+    """Invalid tool settings do not block clearing a saved or unreadable grant."""
+    portal = retired_atlassian_settings
+    provider, paths = portal["providers"]["atlassian"], portal["paths"]
+    if grant_state != "missing":
+        _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    if grant_state == "unreadable":
+        context = _oauth_credential_context(provider, paths, agent_name="personal")
+        corrupt_oauth_credential_payload(credential_store._oauth_credential_database_path(context), b"unreadable")
+
+    status = _status(portal, provider.id)
+
+    assert status["connected"] is False
+    assert status["reset_required"] is (grant_state == "unreadable")
+    assert status["has_saved_grant"] is (grant_state == "saved")
+    assert status["issue"] == ("destination_mismatch" if grant_state == "saved" else None)
+    assert status["issue_detail"] == ("The Atlassian tool settings are invalid." if grant_state == "saved" else None)
+    assert not portal["gateway"].requests
+
+    if grant_state != "missing":
+        disconnect = portal["client"].post(
+            f"/api/connections/agents/personal/{provider.id}/disconnect",
+            headers=portal["headers"]["alice"],
+            json={},
+        )
+        assert disconnect.status_code == 200, disconnect.text
+        status = _status(portal, provider.id)
+        assert status["reset_required"] is False
+        assert status["has_saved_grant"] is False
+        assert status["issue"] is None
+
+
+def test_atlassian_callback_reports_retired_settings(
+    retired_atlassian_settings: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return a user-facing configuration error instead of storing an unverifiable grant."""
+    portal = retired_atlassian_settings
+    provider = portal["providers"]["atlassian"]
+    _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+
+    callback = _connect(portal, provider.id)
+
+    assert callback.status_code == 400, callback.text
+    assert "The Atlassian tool settings are invalid." in callback.text
+    assert _stored_oauth_credentials(provider, portal["paths"], agent_name="personal") is None
 
 
 @pytest.mark.parametrize(

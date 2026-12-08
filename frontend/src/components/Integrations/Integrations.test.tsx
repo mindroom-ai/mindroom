@@ -634,6 +634,29 @@ describe("Integrations", () => {
     expect(mockOAuthLoadStatus).toHaveBeenCalledWith("acme", sharedScope);
   });
 
+  it("shows dependent tools need setup when their shared provider fails live verification", async () => {
+    oauthStatus("acme", {
+      status: "not_connected",
+      oauth_issue: "destination_mismatch",
+      oauth_has_saved_grant: true,
+    });
+    listTools([
+      { ...acmeTool("acme_files", "Acme Files"), status: "available" },
+      { ...acmeTool("acme_mail", "Acme Mail"), status: "available" },
+    ]);
+
+    render(<Integrations />);
+
+    const provider = within(await findCard("Acme"));
+    expect(provider.getByText("Needs attention")).toBeInTheDocument();
+    for (const toolName of ["Acme Files", "Acme Mail"]) {
+      const card = within(await findCard(toolName));
+      expect(card.queryAllByText("Connected")).toHaveLength(0);
+      expect(card.getByText("Requires Acme")).toBeInTheDocument();
+      expect(card.getByRole("button", { name: "Setup" })).toBeEnabled();
+    }
+  });
+
   it("takes a discovered card's settings from the tool named after its provider", async () => {
     oauthStatus("acme", { status: "connected" });
     listTools([

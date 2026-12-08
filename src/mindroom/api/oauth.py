@@ -109,7 +109,7 @@ from mindroom.oauth.service import (
 from mindroom.origins import dashboard_origin
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.settings import resolve_tool_settings
+from mindroom.tool_system.settings import ToolConfigOverrideError, ToolInitOverrideError, resolve_tool_settings
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -149,6 +149,7 @@ _OAUTH_OPENER_MESSAGE_TYPE = "mindroom-oauth"
 _OAUTH_POPUP_CLOSE_DELAY_MS = 1500
 _OAUTH_FLOW_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _OAUTH_CANCELLED_MESSAGE = "You cancelled. Nothing was connected."
+_INVALID_ATLASSIAN_TOOL_SETTINGS = "The Atlassian tool settings are invalid."
 _OAUTH_STALE_CONNECTION_MESSAGE = (
     "This OAuth connection changed before the request completed. Start the connection again from the dashboard "
     "or request a fresh connection link from the conversation."
@@ -1414,11 +1415,14 @@ async def _store_callback_credentials(
     async def verify_and_store() -> dict[str, object]:
         if not conversation_flow:
             await _verify_pending_target_binding(pending.payload, context)
-        tool_settings = (
-            None
-            if pending.egress_flow
-            else await _atlassian_verification_tool_settings(request, context, pending.agent_name)
-        )
+        try:
+            tool_settings = (
+                None
+                if pending.egress_flow
+                else await _atlassian_verification_tool_settings(request, context, pending.agent_name)
+            )
+        except (ToolConfigOverrideError, ToolInitOverrideError) as exc:
+            raise OAuthUserFacingError(_INVALID_ATLASSIAN_TOOL_SETTINGS) from exc
         return await exchange_and_store_oauth_credentials(
             context,
             code,
@@ -1722,7 +1726,6 @@ async def connection_status(
     `offer_client_setup` lets Agent Keys offer Connect when the provider can attempt to provision a client.
     Only Connect provisions it in that flow; `has_client_config` stays false until a client is stored.
     """
-    tool_settings = await _atlassian_verification_tool_settings(request, context, agent_name) if refresh else None
     provider, runtime_paths = context.provider, context.runtime_paths
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
     credentials = credential_status.credentials or {}
@@ -1751,7 +1754,12 @@ async def connection_status(
         credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
         if verification.status == "ok" and credentials_usable and provider.access_verifier is not None:
             # Refresh has committed and released the write lock; verification cannot roll back token rotation.
-            verification = await verify_oauth_access(provider, credentials, tool_settings)
+            try:
+                tool_settings = await _atlassian_verification_tool_settings(request, context, agent_name)
+            except (ToolConfigOverrideError, ToolInitOverrideError):
+                verification = OAuthAccessVerificationResult("destination_mismatch", _INVALID_ATLASSIAN_TOOL_SETTINGS)
+            else:
+                verification = await verify_oauth_access(provider, credentials, tool_settings)
     connected = has_service_account_config or (
         not credential_status.reset_required and verification.status == "ok" and credentials_usable
     )

@@ -438,6 +438,10 @@ export function Integrations() {
           }),
       );
 
+      const loadedProviderById = new Map(
+        loadedIntegrations.map((integration) => [integration.id, integration]),
+      );
+
       // Tool cards for every tool no provider card stands for
       const backendIntegrations = backendTools
         .filter(
@@ -452,14 +456,19 @@ export function Integrations() {
         )
         .map((tool): Integration => {
           const mapped = mapToolToIntegration(tool);
+          const authProvider = tool.auth_provider
+            ? loadedProviderById.get(tool.auth_provider)
+            : undefined;
           return {
             ...mapped,
             icon: getIconForTool(tool.icon, tool.icon_color),
-            // Tools with auth_provider show as connected if their status is 'available'
+            // A loaded provider's live status takes precedence over offline tool availability.
             status:
-              tool.auth_provider && tool.status === "available"
-                ? "connected"
-                : mapped.status,
+              authProvider && authProvider.status !== "connected"
+                ? "not_connected"
+                : tool.auth_provider && tool.status === "available"
+                  ? "connected"
+                  : mapped.status,
             auth_provider: tool.auth_provider ?? undefined,
             config_service: tool.name,
           };
@@ -842,10 +851,10 @@ export function Integrations() {
       const authProvider = integrations.find(
         (i) => i.id === integration.auth_provider,
       );
-      if (
-        integration.status !== "connected" &&
-        authProvider?.status !== "connected"
-      ) {
+      const providerConnected = authProvider
+        ? authProvider.status === "connected"
+        : integration.status === "connected";
+      if (!providerConnected) {
         return (
           <div className="flex items-center gap-2">
             <Badge variant="outline" className="text-muted-foreground">
