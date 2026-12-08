@@ -75,6 +75,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
     display_run_status,
+    nested_owner_parent,
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state
@@ -673,20 +674,20 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
 
 def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str | None) -> bool:
-    """Tell whether the caller's workflow already includes the resumed run's usage in its tree."""
+    """Tell whether setting *run*'s owner to `nested:` attributes its usage to *outer_run_id*'s invocation."""
     if outer_run_id is None:
         return False
     seen = {run.run_id}
     parent_id = run.parent_run_id
     while parent_id is not None and parent_id not in seen:
+        if parent_id == outer_run_id:
+            return True
         try:
             parent = store.get_run(parent_id)
         except WorkflowRunNotFoundError:
             return False
-        if parent_id == outer_run_id:
-            return True
         seen.add(parent_id)
-        parent_id = parent.parent_run_id
+        parent_id = nested_owner_parent(parent.owner, parent.parent_run_id)
     return False
 
 

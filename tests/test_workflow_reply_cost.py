@@ -239,6 +239,71 @@ async def test_script_resume_charges_new_spend_to_the_calling_workflow(
     assert stack.store.prune("9999-01-01T00:00:00Z", held=set()) == 2
 
 
+async def test_script_resume_does_not_bill_an_independently_resumed_ancestor(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A script resumes a grandchild after the grandchild's parent became a separate invocation."""
+    root = await _started(stack)
+    root_id = root["run_id"]
+    start = tool_args("workflow", "workflow_write", action="start", source=_SCRIPT)
+    middle_call = await stack.submit("@0", "tool", start)
+    middle_id = (await _nested(stack, root_id)).run_id
+    stack.run_id = middle_id
+    leaf_call = await stack.submit("@0", "tool", start)
+    leaf_id = (await _nested(stack, middle_id)).run_id
+    prompt = {"prompt": "Get a report."}
+    _script_turn(stack, monkeypatch, answer("Original leaf report"))
+    stack.run_id = leaf_id
+    await stack.result("@0", "agent", prompt)
+    await _report(stack, leaf_id, "Original leaf")
+    stack.run_id = middle_id
+    assert (await stack.settled(leaf_call)).state == "completed"
+    await _report(stack, middle_id, "Original middle")
+    stack.run_id = root_id
+    assert (await stack.settled(middle_call)).state == "completed"
+    await stack.finish_attempt("Original root")
+    await wait_for_status(stack.jobs, root["job_id"], "completed")
+
+    async def resume_job(run_id: str, **options: object) -> str:
+        await stack.call("workflow_write", action="resume", run_id=run_id, **options)
+        await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
+        stack.run_id = run_id
+        job_id = stack.store.get_run(run_id).job_id
+        assert job_id is not None
+        return job_id
+
+    async def read_job(job_id: str) -> dict[str, Any]:
+        await wait_for_status(stack.jobs, job_id, "completed")
+        read = tool_call("job", "read", action="wait", job_id=job_id)
+        _script_turn(stack, monkeypatch, calls(read), answer("Read report"))
+        return await _reply(stack, f"reads-{job_id}")
+
+    middle_job_id = await resume_job(middle_id)
+    _charge(stack, 0.125)
+    await stack.finish_attempt("Independent middle")
+    assert (await read_job(middle_job_id))["cost"] == {"workflows_usd": "0.125"}
+
+    source = (
+        "from mindroom.workflow import tool\n"
+        "def main(args):\n"
+        f"    return tool('workflow', 'workflow_write', action='resume', run_id={leaf_id!r}, rerun=['n1'])\n"
+    )
+    root_job_id = await resume_job(root_id, source=source)
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=leaf_id, rerun=["n1"])
+    node = await stack.submit("@0", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(leaf_id).state is WorkflowRunState.RUNNING)
+    _script_turn(stack, monkeypatch, answer("New leaf report", usage(125_000, 0)))
+    stack.run_id = leaf_id
+    assert await stack.result("@0", "agent", prompt) == "New leaf report"
+    await _report(stack, leaf_id, "Resumed leaf")
+    stack.run_id = root_id
+    assert (await stack.settled(node)).state == "completed"
+    await stack.finish_attempt("Resumed root")
+    assert (await read_job(root_job_id)).get("cost") == {"workflows_usd": "0.25"}
+    assert stack.store.invocation_cost(middle_id, middle_job_id) == InvocationCost(0.125, False)
+
+
 async def test_a_subagents_inline_workflow_rolls_into_the_child_cost(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
