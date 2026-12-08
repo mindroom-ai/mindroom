@@ -407,19 +407,25 @@ async def test_silent_stream_is_retried_once_then_fails_as_stalled() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("family", "hosted_progress"),
-    [("openai_responses", False), ("openai_chat", False), ("openai_responses", True)],
-    ids=["named-sse-keepalive", "empty-chat-chunk", "hosted-tool-progress"],
+    ("family", "chat_delta", "hosted_progress"),
+    [
+        ("openai_responses", None, False),
+        ("openai_chat", {}, False),
+        ("openai_chat", {"reasoning_content": ""}, False),
+        ("openai_responses", None, True),
+    ],
+    ids=["named-sse-keepalive", "empty-chat-chunk", "empty-chat-reasoning", "hosted-tool-progress"],
 )
 async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
     tmp_path: Path,
     family: str,
+    chat_delta: dict[str, str] | None,
     hosted_progress: bool,
 ) -> None:
     """A periodic frame outlasts the limit only if the wire treats it as model activity."""
     spec = FAMILIES[family]
-    if family == "openai_chat":
-        frame = sse_response([chat_chunk({})]).content
+    if chat_delta is not None:
+        frame = sse_response([chat_chunk(chat_delta)]).content
     elif hosted_progress:
         progress = {
             "type": "response.web_search_call.searching",

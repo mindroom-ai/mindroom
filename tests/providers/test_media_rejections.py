@@ -236,12 +236,15 @@ async def test_chat_refusing_the_file_part_type_retries_without_every_file(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_chat_timing_out_on_a_quoted_image_url_retries_without_only_that_image(tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", ["map.png", "auth/map.png"])
+async def test_chat_timing_out_on_a_quoted_image_url_retries_without_only_that_image(tmp_path: Path, path: str) -> None:
     """A download failure that quotes its URL names that image alone, so the other image stays."""
-    fetched = Image(id="att_map", url="https://media.test/map.png")
+    url = f"https://media.test/{path}"
+    fetched = Image(id="att_map", url=url)
     message = Message(role="user", content=_PROMPT, images=[_PHOTO, fetched])
+    rejection = _rejected({**_CHAT_IMAGE_URL_TIMEOUT, "message": f"Timeout while downloading {url}."})
 
-    _first, retry = await _sent_after("openai_chat", tmp_path, _rejected(_CHAT_IMAGE_URL_TIMEOUT), message)
+    _first, retry = await _sent_after("openai_chat", tmp_path, rejection, message)
 
     assert prompt_text(retry) == _named("image (att_map)")
     assert [part["type"] for part in user_parts(retry)] == ["text", "image_url"]

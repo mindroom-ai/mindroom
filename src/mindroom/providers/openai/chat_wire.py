@@ -743,7 +743,7 @@ def is_empty_keepalive_chunk(chunk: ChatCompletionChunk) -> bool:
             delta.content
             or delta.refusal
             or delta.tool_calls
-            or _reasoning_field(fields) is not None  # An explicit empty string matters for thinking replay.
+            or _reasoning_field(fields)
             or fields.get("reasoning_details")
             or fields.get("executed_tools")
         ):
@@ -781,11 +781,6 @@ class ChatStream:
     # finished it, so its reasoning carries this as the thought's start; other routes stream reasoning as it is written.
     _output_at: float = field(default_factory=time.monotonic)
 
-    def record_empty_chunk_metadata(self, chunk: ChatCompletionChunk) -> None:
-        """Keep the reply envelope sent with explicit empty content, without reporting progress."""
-        if chunk.choices and (delta := chunk.choices[0].delta) is not None and delta.content is not None:
-            self.parts.provider_data.update(_reply_metadata(chunk))
-
     def add(self, chunk: ChatCompletionChunk) -> list[StreamEvent]:
         """Fold one chunk and return the events it carried: a partial report of usage it carried, then its deltas.
 
@@ -820,14 +815,15 @@ class ChatStream:
         if content is None:
             return []
         self.parts.provider_data.update(_reply_metadata(chunk))
+        if not content:
+            # OpenRouter's reasoning chunks carry empty content, which is no output.
+            return []
         if isinstance(content, list):
             # Mistral's GLM models send content as typed parts: ``text`` and ``thinking`` (whose text is a part list).
             return [event for part in content for event in self._add_content_part(part)]
-        if content:
-            # OpenRouter's reasoning chunks carry an empty content, which is no output.
-            self._output_at = time.monotonic()
+        self._output_at = time.monotonic()
         events = self._add_text(self._think.add(content))
-        return events or ([StreamProgress(produced_work=True)] if content else [])
+        return events or [StreamProgress(produced_work=True)]
 
     def _add_content_part(self, part: object) -> list[StreamEvent]:
         """Fold one typed content part: a ``text`` part is reply text, a ``thinking`` part is reasoning."""
@@ -852,7 +848,8 @@ class ChatStream:
         reasoning = _reasoning_field(fields)
         if not isinstance(reasoning, str):
             return []
-        self._reasoning.append(reasoning)
+        if reasoning or not self._reasoning:
+            self._reasoning.append(reasoning)
         started_at = self._output_at if self.wire.route == "openrouter" else None
         return [ReasoningDelta(reasoning, started_at=started_at)] if reasoning else []
 

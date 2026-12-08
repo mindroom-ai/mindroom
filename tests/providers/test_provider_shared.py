@@ -238,6 +238,23 @@ def test_a_proxy_budget_denial_is_quota_exhaustion(
 
 
 @pytest.mark.parametrize(
+    ("code", "error_type"),
+    [("TOKEN_BUDGET_EXCEEDED", None), (None, "proxy_thinking_budget_exceeded")],
+)
+def test_a_generation_budget_name_outranks_generic_budget_wording(code: str | None, error_type: str | None) -> None:
+    """A per-request generation budget does not mean the account is out of credit."""
+    error = classify_provider_error(
+        "Budget has been exceeded",
+        provider="Test",
+        status_code=400,
+        code=code,
+        error_type=error_type,
+    )
+
+    assert (type(error), error.retryable, error.code, error.provider_code) == (InvalidRequest, False, None, code)
+
+
+@pytest.mark.parametrize(
     ("message", "status", "code", "error_type"),
     [
         # OpenRouter's account or API key without credit, whose code is the status, on an HTTP error and on an error

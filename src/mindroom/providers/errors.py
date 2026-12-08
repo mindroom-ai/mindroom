@@ -70,12 +70,13 @@ GEMINI_FILTERED_FINISH_REASONS = frozenset(
 
 _RATE_LIMIT_STATUS = 429
 _UNAUTHORIZED_STATUS = 401
+_BAD_REQUEST_STATUS = 400
 # Payment Required, which OpenRouter and DeepSeek send for an account or key without credit, Gemini for used-up prepaid
 # credit, and Anthropic for a billing or payment problem: no retry passes until the account's billing changes. OpenRouter
 # also sends one with a ``Retry-After`` header when the requests it is still settling fill a low balance's in-flight
 # spending budget, which a wait can let through; that one is final too.
 _PAYMENT_REQUIRED_STATUS = 402
-_INVALID_REQUEST_STATUSES = frozenset({400, 404, 413, 422})
+_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 422})
 _HTTP_CLIENT_ERROR_RANGE = range(400, 500)
 # The names providers give a throttled request: Anthropic's error type and the Responses code.
 _RATE_LIMIT_NAMES = frozenset({"rate_limit_error", "rate_limit_exceeded"})
@@ -127,14 +128,16 @@ _QUOTA_EXHAUSTED_WORDING = (
     "key limit exceeded",
     "the usage limit has been reached",
 )
-# Proxy billing denials, not generation budgets or Z.ai's limited extra usage on a resetting allowance.
-_BILLING_DENIAL = re.compile(
+_GENERATION_BUDGET_SUFFIXES = ("token_budget_exceeded", "thinking_budget_exceeded")
+# Proxy budget denials, not per-request generation budgets.
+_BUDGET_DENIAL = re.compile(
     r"\bexceed(?:s|ed)? (?:the |its |your )?"
     r"(?:(?:trial|account|org(?:anization)?|project)['\u2019]s )?"
     r"(?:monthly |daily )?(?:agent |trial |account |org(?:anization)? |project |spending )?budget\b"
-    r"|(?<!\btoken[ -])(?<!\bthinking[ -])\bbudget (?:has been )?exceeded\b"
-    r"|\binsufficient (?:credits|balance)\b(?! for extra usage\b)",
+    r"|(?<!\btoken[ -])(?<!\bthinking[ -])\bbudget (?:has been )?exceeded\b",
 )
+# Z.ai's extra usage is a resetting allowance, not depleted credit.
+_CREDIT_DENIAL = re.compile(r"\binsufficient (?:credits|balance)\b(?! for extra usage\b)")
 # The name Anthropic gives rejected credentials, with or without its 401 status.
 _AUTHENTICATION_ERROR_TYPE = "authentication_error"
 # Anthropic reports an overloaded model with this error type, with or without a 529 status.
@@ -234,16 +237,20 @@ def _is_context_window_error(lowered: str, *, code: str | None) -> bool:
 
 
 def _is_quota_exhausted(names: set[str], lowered: str) -> bool:
-    """Match permanent billing or budget denials, not throttling or per-request token budgets."""
+    """Match billing denials, letting structured generation-budget names outrank generic budget wording."""
     return (
         bool(names & _QUOTA_EXHAUSTED_NAMES)
         or any(
             name.endswith(("budget_exceeded", "quota_exceeded", "spend_limit_exceeded"))
-            and not name.endswith(("token_budget_exceeded", "thinking_budget_exceeded"))
+            and not name.endswith(_GENERATION_BUDGET_SUFFIXES)
             for name in names
         )
         or any(wording in lowered for wording in _QUOTA_EXHAUSTED_WORDING)
-        or _BILLING_DENIAL.search(lowered) is not None
+        or _CREDIT_DENIAL.search(lowered) is not None
+        or (
+            _BUDGET_DENIAL.search(lowered) is not None
+            and not any(name.endswith(_GENERATION_BUDGET_SUFFIXES) for name in names)
+        )
     )
 
 
@@ -276,8 +283,8 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     5. A transient name, or wording that reports overload or an upstream timeout, is ``ProviderUnavailable``, unless
        the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
        names every status but 400 and 404 ``api_error``.
-    6. Wording that names the credentials, on a client error or an event without a status, is
-       ``AuthenticationFailed``.
+    6. Credential wording on a client error or an event without a status is ``AuthenticationFailed``, except
+       that a 400 with ``invalid_image_url`` rejects the image, not the credentials.
     7. An invalid-request status is ``InvalidRequest``.
     8. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
@@ -317,7 +324,11 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
         names & _TRANSIENT_NAMES or any(wording in lowered for wording in _TRANSIENT_WORDING)
     ) and status not in _HTTP_CLIENT_ERROR_RANGE:
         return typed(ProviderUnavailable)
-    if client_side and _CREDENTIAL_WORDING.search(lowered):
+    if (
+        client_side
+        and not (status == _BAD_REQUEST_STATUS and "invalid_image_url" in names)
+        and _CREDENTIAL_WORDING.search(lowered)
+    ):
         return typed(AuthenticationFailed)
     if status in _INVALID_REQUEST_STATUSES:
         return typed(InvalidRequest)

@@ -594,7 +594,7 @@ def _openrouter_choice_chunk(
         (_chunk({"refusal": "Cannot comply"}), False),
         (_chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}), False),
         (_chunk({"reasoning": "Plan."}), False),
-        (_chunk({"reasoning_content": ""}), False),
+        (_chunk({"reasoning_content": ""}), True),
         (_chunk({"reasoning_details": [{"type": "reasoning.text", "text": "Plan."}]}), False),
         (_chunk(choices=[{"index": 0, "delta": {}}, {"index": 1, "delta": {"content": "Plan."}}]), False),
         (_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}), False),
