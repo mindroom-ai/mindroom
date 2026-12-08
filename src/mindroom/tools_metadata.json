@@ -2830,7 +2830,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Create a fallback sandbox after a sandbox-management error",
+          "description": "Allow creating a sandbox only when no explicit or established sandbox is selected",
           "env": [],
           "label": "Auto Create Sandbox",
           "name": "auto_create_sandbox",

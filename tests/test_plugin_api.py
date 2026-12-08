@@ -485,7 +485,7 @@ _SIGNATURES = {
         "requires_conversation, icon, icon_color, config_fields, agent_override_fields, authored_override_validator, "
         "dependencies, auth_provider, oauth_fallback_fields, docs_url, helper_text, function_names, workspace_writers, "
         "approval_aliases, action_scoped_grants, retired_functions, worker_inert_agent_functions, "
-        "managed_init_args, supports_toolkit_filters)"
+        "managed_init_args, supports_toolkit_filters, checkpoints_run_state)"
     ),
     "report_tool_progress": "(text)",
     "resolve_accessible_room_id": "(context, room_id, *, contact_room_ok)",
@@ -837,7 +837,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 59), "82176afe633a63f337166eae4802fd3418ac067facd8232e13234cc6d9408519")
+_PINNED_VERSION = ((1, 60), "0a80896d8ed51f3b5b72b6282319cd2e0dd2951b8c0006b08732495205bf4f0d")
 
 
 def _is_enum(obj: object) -> bool:

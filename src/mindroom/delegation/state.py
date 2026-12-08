@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName
 
@@ -522,6 +523,7 @@ class ChildResponseRunner(Protocol):
         prior_usage: Mapping[str, RunMetrics] | None = None,
         model_calls: int = 0,
         include_folded_tool_outputs: bool = True,
+        initial_toolkit_state: InitialToolkitState | None = None,
     ) -> str:
         """Execute a child response in its retained scope, reporting exact run IDs.
 

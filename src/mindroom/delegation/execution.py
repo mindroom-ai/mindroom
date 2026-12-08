@@ -101,6 +101,7 @@ from mindroom.tool_system.tool_function import (
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     normalize_output_path_argument,
 )
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState, snapshot_toolkit_states
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workers.placements import placement_for_session
@@ -500,6 +501,7 @@ async def _execute_child(
                 return _ChildOutcome(response, toolkit_owners)
             note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
+            checkpoints = build.spec.toolkit_checkpoints
             return await _start_child_envelope(
                 child,
                 observation,
@@ -512,6 +514,9 @@ async def _execute_child(
                 prior_usage=prior_usage_by_run(response.metadata) | spent,
                 model_calls=model_calls,
                 include_folded_tool_outputs=False,
+                initial_toolkit_state=InitialToolkitState(snapshot_toolkit_states(checkpoints))
+                if checkpoints
+                else None,
             )
     return _ChildOutcome(response, toolkit_owners)
 
@@ -528,6 +533,7 @@ async def _start_child_envelope(
     prior_usage: Mapping[str, RunMetrics] | None = None,
     model_calls: int = 0,
     include_folded_tool_outputs: bool = True,
+    initial_toolkit_state: InitialToolkitState | None = None,
 ) -> _ChildOutcome:
     """Run the normal response loop in the child's retained conversation scope.
 
@@ -547,6 +553,7 @@ async def _start_child_envelope(
             prior_usage=prior_usage,
             model_calls=model_calls,
             include_folded_tool_outputs=include_folded_tool_outputs,
+            **({"initial_toolkit_state": initial_toolkit_state} if initial_toolkit_state is not None else {}),
         )
     except ResponsePausedForApproval as suspension:
         # The paused attempt published its run id and model when it started, through ``run_child``.

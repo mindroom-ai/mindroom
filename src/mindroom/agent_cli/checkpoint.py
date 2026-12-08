@@ -158,7 +158,7 @@ class BatchCheckpoint:
             raise RuntimeError(msg)
         runtime_paths = self.catalog.runtime_paths
         identity = {"session_id": run.session_id, "run_id": run.run_id}
-        if self.catalog.has_stateful_toolkits:
+        if self.catalog.has_stateful_toolkits and not self._approval_handed_off:
             await run_blocking_until_complete(
                 partial(
                     save_toolkit_run_state,

@@ -1419,6 +1419,53 @@ async def _checkpointed_batch(
 
 
 @pytest.mark.asyncio
+async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sibling's late batch refresh persists its tool result, but not its changed toolkit state."""
+    FakeDaytona(monkeypatch)
+    runtime = _helper_runtime(tmp_path, tools=["shell", {"daytona": {"defer": True}}])
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    identity = {"session_id": session.session_id, "run_id": run.run_id, "agent_id": "helper"}
+    record = RunRecord(**identity)
+    with tool_runtime_context(runtime):
+        catalog = await prepare_minimal_catalog(
+            _minimal_build(runtime),
+            run=run,
+            storage=RunStorage(store, session, None),
+            delegation_depth=0,
+        )
+        checkpoint = BatchCheckpoint(catalog)
+        [bash] = minimal_bash_toolkit().functions
+        batch = [
+            PlannedCall(function=bash, execution=bash.planned_execution(call_id, {"command": "bash"}))
+            for call_id in ("parent", "sibling")
+        ]
+        await checkpoint.capture(checkpoint_loop_state([], run, record), batch)
+        cd = await catalog.bind(ToolKey("daytona", "daytona_run"))
+        _ = [event async for event in execute_agent_tool_call(cd, "cd", {"action": "shell", "command": "cd project"})]
+        await checkpoint.persist_approval("parent")
+        saved = load_toolkit_run_state(runtime.runtime_paths, **identity)
+        assert saved is not None
+        assert saved["daytona"]["working_directory"] == "/home/daytona/project"
+        checkpoint.handoff_approval()
+        _ = [event async for event in execute_agent_tool_call(cd, "cd2", {"action": "shell", "command": "cd /home/daytona"})]
+        assert catalog.snapshot_run_state() != saved
+        checkpoint.complete("sibling", ToolOutcome(content="Finished"))
+        await checkpoint.persist("sibling", refresh=True)
+        await catalog.close()
+
+    persisted = store.get_run(run.run_id)
+    assert isinstance(persisted, RunRecord)
+    assert any(tool.tool_call_id == "sibling" and tool.result == "Finished" for tool in persisted.tools or ())
+    assert load_toolkit_run_state(runtime.runtime_paths, **identity) == saved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mismatched_owner", [False, True])
 async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a_cli_checkpoint(
     tmp_path: Path,

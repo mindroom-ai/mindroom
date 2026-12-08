@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import posixpath
 import shlex
+import threading
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
@@ -111,6 +112,7 @@ class _DaytonaTools(Toolkit):
         self.verify_ssl = verify_ssl is not False
         self.persistent = resolve_bool_toggle(persistent, default=True)
 
+        self._sandbox_lock = threading.Lock()
         self._client: Any | None = None
         self._working_directory = _DEFAULT_WORKING_DIRECTORY
         self._established_sandbox_id: str | None = None
@@ -290,37 +292,38 @@ class _DaytonaTools(Toolkit):
         return client.create(params, timeout=self.timeout)
 
     def _get_or_create_sandbox(self) -> Any:  # noqa: ANN401 - optional daytona.Sandbox
-        if self._restore_error is not None:
-            raise RuntimeError(self._restore_error)
-        target_id = self._established_sandbox_id or self.sandbox_id
-        if target_id is None and not self.auto_create_sandbox:
-            msg = "No Daytona sandbox is configured and auto_create_sandbox is disabled."
-            raise RuntimeError(msg)
-
-        client = self._get_client()
-        if target_id is None:
-            sandbox = self._create_sandbox()
-        else:
-            msg = f"Cannot reconnect to Daytona sandbox {target_id!r}; no replacement sandbox was created."
-            try:
-                sandbox = client.get(target_id)
-            except Exception as exc:
-                raise RuntimeError(msg) from exc
-            if sandbox is None:
+        with self._sandbox_lock:
+            if self._restore_error is not None:
+                raise RuntimeError(self._restore_error)
+            target_id = self._established_sandbox_id or self.sandbox_id
+            if target_id is None and not self.auto_create_sandbox:
+                msg = "No Daytona sandbox is configured and auto_create_sandbox is disabled."
                 raise RuntimeError(msg)
 
-        if self.persistent or self.sandbox_id is not None:
-            actual_id = getattr(sandbox, "id", None)
-            if not _valid_sandbox_id(actual_id):
-                msg = "Daytona returned a sandbox without a valid ID."
-                raise RuntimeError(msg)
-            if self._established_sandbox_id is not None and actual_id != self._established_sandbox_id:
-                msg = "Daytona returned a different sandbox than the one selected for this run."
-                raise RuntimeError(msg)
-            self._established_sandbox_id = actual_id
-        if getattr(sandbox, "state", None) != "started":
-            client.start(sandbox, timeout=self.timeout)
-        return sandbox
+            client = self._get_client()
+            if target_id is None:
+                sandbox = self._create_sandbox()
+            else:
+                msg = f"Cannot reconnect to Daytona sandbox {target_id!r}; no replacement sandbox was created."
+                try:
+                    sandbox = client.get(target_id)
+                except Exception as exc:
+                    raise RuntimeError(msg) from exc
+                if sandbox is None:
+                    raise RuntimeError(msg)
+
+            if self.persistent or self.sandbox_id is not None:
+                actual_id = getattr(sandbox, "id", None)
+                if not _valid_sandbox_id(actual_id):
+                    msg = "Daytona returned a sandbox without a valid ID."
+                    raise RuntimeError(msg)
+                if self._established_sandbox_id is not None and actual_id != self._established_sandbox_id:
+                    msg = "Daytona returned a different sandbox than the one selected for this run."
+                    raise RuntimeError(msg)
+                self._established_sandbox_id = actual_id
+            if getattr(sandbox, "state", None) != "started":
+                client.start(sandbox, timeout=self.timeout)
+            return sandbox
 
     def _resolve_sandbox_path(self, raw_path: str) -> str:
         if raw_path.startswith("/"):

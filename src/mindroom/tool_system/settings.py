@@ -945,6 +945,7 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
         tool_dict.pop("managed_init_args", None)
         tool_dict.pop("workspace_writers", None)
         tool_dict.pop("supports_toolkit_filters", None)
+        tool_dict.pop("checkpoints_run_state", None)
         tool_dict.pop("factory", None)
         tool_dict.pop("mcp_server_id", None)
         tool_dict.pop("dependency_extra", None)

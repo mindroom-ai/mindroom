@@ -1379,6 +1379,7 @@ async def run_delegated_child_response(
     include_folded_tool_outputs: bool = True,
     correlation_id: str | None = None,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
+    initial_toolkit_state: InitialToolkitState | None = None,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
 
@@ -1436,6 +1437,7 @@ async def run_delegated_child_response(
         thread_id=identity.resolved_thread_id,
         requester_id=identity.requester_id,
         matrix_run_metadata=None,
+        initial_toolkit_state=initial_toolkit_state,
         active_model_name=child.model_name,
         transient_enrichment_items=(
             () if knowledge is None else tuple(append_knowledge_availability_enrichment((), knowledge.unavailable))

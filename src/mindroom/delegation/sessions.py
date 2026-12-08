@@ -316,7 +316,11 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                     if previous.session_id != child.session_id:
                         msg = "Delegation child session no longer matches its retained session"
                         raise RuntimeError(msg)
-                    # Pre-upgrade handles omit the binding; an explicit null belongs to a parentless turn.
+                    # LEGACY_COMPAT: retained subagent handles without a parent binding.
+                    # Legacy format: subagent_sessions/<handle>.json omitted parent_run_id.
+                    # Last legacy release: v2026.12.301 at this branch's base; the new writer always includes the field.
+                    # Handling: accept the absent binding; explicit null is a parentless turn, not a legacy handle.
+                    # Coverage: tests/test_legacy_delegation_snapshots.py.
                     if (
                         parent_run_id is not None
                         and "parent_run_id" in payload

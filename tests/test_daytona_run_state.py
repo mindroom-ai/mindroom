@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
@@ -37,6 +39,33 @@ def _checkpoint(**config: object) -> dict[str, Any]:
     state = original.snapshot_run_state()
     assert state is not None
     return state
+
+
+def test_parallel_first_calls_share_one_persistent_sandbox() -> None:
+    """An overlapping first acquisition cannot create a second sandbox before the ID is pinned."""
+    sandbox = _sandbox()
+    both_ready = Barrier(2)
+    duplicate_create = Event()
+
+    def create(*args: object, **kwargs: object) -> SimpleNamespace:  # noqa: ARG001
+        if client.create.call_count > 1:
+            duplicate_create.set()
+        else:
+            duplicate_create.wait(timeout=0.3)
+        return sandbox
+
+    client = Mock(create=Mock(side_effect=create), get=Mock(return_value=sandbox))
+    toolkit = _tool(client, persistent=True)
+
+    def acquire() -> SimpleNamespace:
+        both_ready.wait(timeout=5)
+        return toolkit._get_or_create_sandbox()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(acquire) for _ in range(2))
+        assert first.result(timeout=5) is second.result(timeout=5) is sandbox
+    client.create.assert_called_once()
+    client.get.assert_called_once_with(sandbox.id)
 
 
 @pytest.mark.parametrize("sandbox_id", [None, "named-sandbox"])

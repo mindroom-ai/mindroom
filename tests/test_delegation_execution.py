@@ -2612,9 +2612,11 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The replacement child attempt uses the new model without reopening folded disk output."""
+    """The replacement model uses the original sandbox without reopening folded disk output."""
     paths = _runtime_paths(tmp_path)
-    config = _config(paths, child_tools=("report", "thread_model"))
+    config = _config(paths, child_tools=("report", "thread_model", "daytona"))
+    sdk = FakeDaytona(monkeypatch)
+    get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "fixture-key"})
     config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
     leader = ScriptedModel(
         [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
@@ -2628,10 +2630,12 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
     )
     code = ScriptedModel(
         [
+            calls(tool_call("daytona_run", "cd", action="shell", command="cd project")),
             calls(tool_call("write_report", "same-call")),
             calls(tool_call("read_tool_output", "read-before", tool_call_id="on-disk")),
             calls(switch),
             calls(tool_call("read_tool_output", "read-after", tool_call_id="on-disk")),
+            calls(tool_call("daytona_files", "file", action="create_file", path="model.txt", content="continued")),
             answer("child result"),
         ],
     )
@@ -2655,9 +2659,11 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
         result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
 
     assert isinstance(result, CompletedApprovalRun)
-    assert len(code.requests) == 5
+    assert len(code.requests) == 7
+    [sandbox_id] = sdk.created
+    assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/model.txt": "continued"}
     assert agents.built_models[-1] == "alternate"
-    assert _lookup_result(code.requests[2], "read-before").startswith("No retained tool output")
+    assert _lookup_result(code.requests[3], "read-before").startswith("No retained tool output")
     assert _lookup_result(code.requests[-1], "read-after").startswith("No retained tool output")
 
 
