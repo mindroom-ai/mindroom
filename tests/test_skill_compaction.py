@@ -19,9 +19,11 @@ from mindroom.atomic_file import atomic_write_file_at
 from mindroom.cli.main import app
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.database_runtime import get_pinned_database_settings
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     TLS_CERTIFICATE_ERROR,
@@ -49,7 +51,7 @@ from mindroom.skill_learning.validation import SkillEditError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
-from tests.conftest import install_model_providers, seed_session_row
+from tests.conftest import install_model_providers, postgres_schema_target, seed_session_row
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 
 if TYPE_CHECKING:
@@ -787,6 +789,48 @@ def test_compact_cli(library: _Library, monkeypatch: pytest.MonkeyPatch) -> None
     assert "Backup:" in applied.output
     assert "+++" not in applied.output
     assert (skill / "SKILL.md").read_text() == _markdown()
+
+
+def test_compact_cli_records_usage_in_configured_postgres(
+    library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_journal_url: str,
+) -> None:
+    """The CLI's paid preview reaches the admin ledger without an orchestrator pin."""
+    target = postgres_schema_target(postgres_journal_url, prefix="skill_compaction")
+    library.paths.config_path.write_text(
+        "agents:\n  helper:\n    display_name: Helper\nmodels:\n  default:\n    provider: openai\n    id: test-model\n"
+        "session_storage:\n  backend: postgres\n  database_url_env: TEST_DATABASE_URL\n"
+        f"  postgres_schema: {target.schema}\n",
+    )
+    monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(library.paths.storage_root))
+    monkeypatch.setenv("TEST_DATABASE_URL", target.database_url)
+    _skill(library.root)
+    model = ScriptedModel([answer(_plan().model_dump_json(), usage(100, 10))])
+    install_model_providers(monkeypatch, {"default": model})
+
+    preview = CliRunner().invoke(
+        app,
+        ["skills", "compact", "--agent", "helper", "--config", str(library.paths.config_path)],
+    )
+
+    assert preview.exit_code == 0, preview.output
+    assert "dry_run" in preview.output
+    paths = resolve_runtime_paths(
+        config_path=library.paths.config_path,
+        storage_path=library.paths.storage_root,
+        process_env={"TEST_DATABASE_URL": target.database_url},
+    )
+    assert get_pinned_database_settings(paths) is None
+    library.config.session_storage = StoreDatabaseConfig(
+        backend="postgres",
+        database_url_env="TEST_DATABASE_URL",
+        postgres_schema=target.schema,
+    )
+    report = collect_admin_usage(config=library.config, runtime_paths=paths, include_requests=True)
+    [row] = report.request_breakdown
+    assert (row.entity, row.kind, row.totals.input_tokens) == (SYSTEM_USAGE_ENTITY, "skill_learning", 100)
+    assert not list(paths.storage_root.rglob("*.db"))
 
 
 @pytest.mark.parametrize("routing", [{}, {"CUSTOMER_ID": "customer-test", "ACCOUNT_ID": "account-test"}])

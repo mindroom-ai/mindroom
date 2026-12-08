@@ -744,8 +744,9 @@ class _RunTeamOptions(_RuntimeOptions, total=False):
 class HeadlessSession:
     """An async context manager for sequential, steerable turns in one headless conversation.
 
-    Omit storage for an invocation-owned temporary directory. An optional approval callback decides only the
-    foreground call it receives; it cannot pause a run for approval in another process.
+    Omit storage for invocation-local SQLite history in a temporary directory. A configured PostgreSQL conversation
+    store is used only with an explicit storage path. An optional approval callback decides only the foreground call it
+    receives; it cannot pause a run for approval in another process.
     """
 
     def __init__(

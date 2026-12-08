@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from mindroom._headless_workflow import workflow_problems
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime_tools
 from mindroom.config.tool_aliases import canonical_tool_name
@@ -380,6 +381,9 @@ def validated_config(
         tolerate_plugin_load_errors=True,
         tool_registry_overlay=overlay if any(local.toolkits.values()) else None,
     )
+    if temporary_storage and validated.session_storage.backend == "postgres":
+        # Closing the invocation can delete its SQLite files, not rows in a shared database.
+        validated = validated.model_copy(update={"session_storage": StoreDatabaseConfig()})
     local = scoped_extensions(validated)
     raise_if_required_plugin_skipped(validated, skipped)
     if problems := [

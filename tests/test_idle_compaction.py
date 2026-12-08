@@ -25,6 +25,7 @@ from mindroom.bot import AgentBot
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.models import (
     CompactionConfig,
@@ -124,6 +125,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Coroutine, Iterator
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.provider import ModelProvider
@@ -618,6 +620,51 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
         assert not case.xml.requests
     finally:
         await case.service.stop()
+
+
+@pytest.mark.asyncio
+async def test_idle_worker_compacts_a_frame_from_reply_preparation(
+    idle_compaction_env: _Environment,
+    conversation_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker finds the frame that reply preparation cached for the active backend."""
+    case = idle_compaction_env
+    if conversation_database.backend == "postgres":
+        assert conversation_database.database_url is not None
+        case.paths = case.bot.paths = case.service.runtime_paths = replace(
+            case.paths,
+            process_env={"TEST_DATABASE_URL": conversation_database.database_url},
+        )
+        case.config.session_storage = StoreDatabaseConfig(
+            backend="postgres",
+            database_url_env="TEST_DATABASE_URL",
+            postgres_schema=conversation_database.postgres_schema,
+        )
+    monkeypatch.setattr("mindroom.session_storage.store.time", lambda: _T0)
+    await prepare_history_for_run_for_test(
+        agent_name="agent",
+        full_prompt=_LARGE,
+        session_id=_SESSION,
+        runtime_paths=case.paths,
+        config=case.config,
+        execution_identity=None,
+        model=case.model,
+    )
+    context = load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None)
+    run = _run("warm", at=_T0)
+    run.model, run.model_provider = case.model.identity.id, case.model.identity.provider
+    run.messages[-1].metrics = usage(input_tokens=2500, output_tokens=10)
+    stamp_request_identity(run.messages[-1], case.model, ModelRequest(messages=tuple(run.messages[:1])))
+    assert context.storage.save_run(context.first_session(), run, record_usage=False) == "written"
+
+    case.note()
+    case.now += 204
+    await case.due()
+
+    assert len(case.model.requests) == 1
+    assert _stored(context.storage).summary is not None
+    assert not case.xml.requests
 
 
 @pytest.mark.asyncio

@@ -20415,6 +20415,7 @@ path = "mindroom._headless_config"
 depends_on = [
     "mindroom._headless_workflow",
     "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.config.database",
     "mindroom.config.resolution",
     "mindroom.config.runtime",
     "mindroom.config.tool_aliases",

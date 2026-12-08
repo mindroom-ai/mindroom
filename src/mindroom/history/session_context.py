@@ -42,6 +42,7 @@ __all__ = [
     "probe_scope_postgres_storage",
     "resolve_bound_team_scope",
     "scope_session_database_path",
+    "scope_session_storage_identity",
 ]
 
 _TEAM_STATE_ROOT_DIRNAME = "teams"
@@ -228,6 +229,30 @@ def scope_session_database_path(
         return agent_session_database_path(scope.scope_id, config, runtime_paths, execution_identity)
     names = TableNames.of_team(scope)
     return names.database_path(_team_session_state_root(names.storage_name, runtime_paths))
+
+
+def scope_session_storage_identity(
+    *,
+    scope: HistoryScope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> Path | str | None:
+    """Resolve the store's cache identity without creating a database or catalog entry."""
+    if session_database_settings(runtime_paths, config).backend == "postgres":
+        store = probe_scope_postgres_storage(
+            scope=scope,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=execution_identity,
+        )
+        return store.identity_key if store is not None else None
+    return scope_session_database_path(
+        scope=scope,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+    ).resolve()
 
 
 def _team_session_state_root(storage_name: str, runtime_paths: RuntimePaths) -> Path:
