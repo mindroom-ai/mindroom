@@ -19,7 +19,12 @@ from mindroom.delegation.personas import (
     resolve_persona_request,
 )
 from mindroom.delegation.recovery import load_settled_subagent
-from mindroom.delegation.sessions import SUBAGENT_PREFIX_PATTERN, SubagentSessionError, resolve_subagent_id
+from mindroom.delegation.sessions import (
+    SUBAGENT_PREFIX_PATTERN,
+    SubagentSessionError,
+    load_subagent,
+    resolve_subagent_id,
+)
 from mindroom.delegation.state import CONTINUE_SUBAGENT, display_title
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
@@ -111,12 +116,14 @@ async def resolve_delegation_target(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    settle: bool = True,
 ) -> DelegationTarget | str:
     """Resolve a delegation call the native driver runs, as ``caller_identity`` makes it, or return a refusal.
 
     ``retained`` is the child a resumed call already started, which keeps what it was started with. A fresh child's
     profile and skills come from the caller's workspace, and the persona of the authored child making the call, which
-    its tool context carries, caps the copies it authors.
+    its tool context carries, caps the copies it authors. ``settle=False`` keeps follow-up lookup read-only until
+    the caller has checked authorization and any approval.
     """
     args = tool.tool_args or {}
     context = get_tool_runtime_context()
@@ -128,6 +135,7 @@ async def resolve_delegation_target(
             config=config,
             runtime_paths=runtime_paths,
             depth=depth,
+            settle=settle,
         )
     else:
 
@@ -163,6 +171,7 @@ async def lookup_follow_up_target(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    settle: bool = True,
 ) -> _FollowUpLookup:
     """Resolve a follow-up child while distinguishing unavailable session files from permission/sandbox refusals."""
     subagent_id, task = args.get("subagent_id"), args.get("message")
@@ -178,7 +187,8 @@ async def lookup_follow_up_target(
     else:
         try:
             resolved_id = await resolve_subagent_id(subagent_id, owner=owner, runtime_paths=runtime_paths, depth=depth)
-            previous_child = await load_settled_subagent(
+            load = load_settled_subagent if settle else load_subagent
+            previous_child = await load(
                 resolved_id,
                 owner=owner,
                 config=config,
@@ -224,6 +234,7 @@ async def resolve_follow_up_target(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    settle: bool = True,
 ) -> DelegationTarget | str:
     """Resolve a follow-up to the child ``owner`` continues, which keeps its model, mode, persona, and sandbox."""
     lookup = await lookup_follow_up_target(
@@ -233,6 +244,7 @@ async def resolve_follow_up_target(
         config=config,
         runtime_paths=runtime_paths,
         depth=depth,
+        settle=settle,
     )
     if lookup.target is not None:
         return lookup.target

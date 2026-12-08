@@ -43,8 +43,9 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
-from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
+from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, load_settled_subagent, read_child_run
 from mindroom.delegation.sessions import (
+    SubagentSessionError,
     load_owned_subagent_turn,
     matches_subagent_owner,
     subagent_liveness,
@@ -667,14 +668,14 @@ def _pending_child(
         state.pending_tool_sources[card_id] = deepcopy(source)
 
 
-async def _approved_descendant_tool(
+async def _approved_child_tool(
     child: DelegationChild,
     source: DelegationPendingTool,
     card_id: str,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-) -> DelegationChild | None:
+) -> DelegationPendingTool | None:
     """Resolve the card's owned path before any of its ancestors resume on a new attempt."""
     seen: set[str] = set()
     while child.delegation_id not in seen:
@@ -683,7 +684,10 @@ async def _approved_descendant_tool(
         if call_id == card_id:
             return None
         if (source.child.subagent_id, source.child.delegation_id) == (child.subagent_id, child.delegation_id):
-            return child if (call_id, source.child.run_id) == (source.tool_call_id, child.run_id) else None
+            if (call_id, source.child.run_id) == (source.tool_call_id, child.run_id):
+                # Resume can advance the handle to another run; keep the run this card actually checked.
+                return replace(source, child=replace(child))
+            break
         response = await read_child_run(child, config, runtime_paths)
         if response is None:
             return None
@@ -712,12 +716,9 @@ async def _approved_descendant_tool(
 
 async def _complete_approved_child_tools(
     pending_tools: Sequence[dict[str, object]],
-    tool_sources: Mapping[str, DelegationPendingTool],
+    verified_tools: Mapping[str, DelegationPendingTool],
     on_event: ResumeEvents,
     *,
-    child: DelegationChild,
-    outcome: _ChildOutcome,
-    descendants: Mapping[str, DelegationChild],
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> None:
@@ -725,21 +726,10 @@ async def _complete_approved_child_tools(
     for pending_tool in pending_tools:
         pending_exec = ToolExecution.from_dict(pending_tool)
         call_id = pending_exec.tool_call_id
-        source = tool_sources.get(call_id)
-        target = descendants.get(call_id)
-        if (
-            source is not None
-            and (source.child.subagent_id, source.child.delegation_id) == (child.subagent_id, child.delegation_id)
-            and call_id == child_card_id(child.delegation_id, source.tool_call_id)
-            and (
-                source.child.run_id == child.run_id
-                or source.child.run_id in prior_usage_by_run(outcome.response.metadata)
-            )
-        ):
-            target = replace(child, run_id=source.child.run_id)
-        if source is None or target is None:
+        source = verified_tools.get(call_id)
+        if source is None:
             continue
-        response = await read_child_run(target, config, runtime_paths)
+        response = await read_child_run(source.child, config, runtime_paths)
         if response is None:
             continue
         # Provider call IDs can recur; use the latest completion of this exact pause or decided confirmation.
@@ -1273,6 +1263,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         config=config,
         runtime_paths=runtime_paths,
         depth=delegation_depth,
+        settle=False,
     )
     if isinstance(target, str):
         return resolve_result(target, failed=True)
@@ -1367,6 +1358,19 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # The approved gate card shows the projected call; the child starts from this separate requirement.
         msg = "Saved delegation approval no longer matches its pending arguments; retry the request"
         raise RuntimeError(msg)
+    previous_child = target.previous_child
+    if retained is None and previous_child is not None:
+        # Settling a handle can write to it; only an authorized, exactly approved call may do so.
+        try:
+            previous_child = await load_settled_subagent(
+                previous_child.subagent_id,
+                owner=caller_identity,
+                config=config,
+                runtime_paths=runtime_paths,
+                depth=delegation_depth,
+            )
+        except SubagentSessionError as error:
+            return resolve_result(str(error), failed=True)
     # Hook records live in storage worker code can write, so only a started child may reuse its stored gate.
     if retained is None or pause_id not in state.hooks:
         state.hooks[pause_id] = await before_delegation(
@@ -1403,7 +1407,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             budget_monitor=current_budget_monitor(),
             model=target.model,
             agent_mode=target.agent_mode,
-            previous=target.previous_child,
+            previous=previous_child,
             parent_tool_call_id=tool.tool_call_id,
             parent_requirement_id=pause_id,
             title=target.title,
@@ -1449,13 +1453,12 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     await persist(state)
                 else:
                     await reserve()
-                descendants = (
+                verified_tools = (
                     {
                         call_id: verified
                         for call_id, source in previous.pending_tool_sources.items()
-                        if source.child.delegation_id != child.delegation_id
-                        and (
-                            verified := await _approved_descendant_tool(
+                        if (
+                            verified := await _approved_child_tool(
                                 child,
                                 source,
                                 call_id,
@@ -1481,11 +1484,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 if child_calls is not None and on_event is not None:
                     await _complete_approved_child_tools(
                         previous.pending_tools,
-                        previous.pending_tool_sources,
+                        verified_tools,
                         on_event,
-                        child=child,
-                        outcome=child_outcome,
-                        descendants=descendants,
                         config=config,
                         runtime_paths=runtime_paths,
                     )

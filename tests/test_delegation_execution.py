@@ -24,6 +24,7 @@ import pytest
 
 from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import run_delegated_child_response
+from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.approval.tool_approval import evaluate_tool_approval
@@ -1539,8 +1540,8 @@ async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior", ["bound", "legacy", "busy"])
-async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy_and_resume(
+@pytest.mark.parametrize("prior", ["bound", "legacy", "busy", "tampered"])
+async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy_and_resume(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     prior: str,
@@ -1618,6 +1619,41 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
         await evaluate_tool_approval(gated_config, paths, "continue_subagent", dict(projected_args), "leader", None)
     )[0]
 
+    saved_cards = _saved_approval_calls(state)
+    if prior == "tampered":
+        abandoned_id = "b" * 32
+        abandoned = replace(
+            child,
+            subagent_id=abandoned_id,
+            delegation_id=abandoned_id,
+            run_id="abandoned-attempt",
+            status="running",
+            result=None,
+        )
+        await reserve_subagent_turn(abandoned, owner=owner, runtime_paths=paths, parent_run_id="another-parent")
+        other_handle = handle.with_name(f"{abandoned_id}.json")
+        snapshot = other_handle.read_bytes()
+        parent_store = create_session_storage("leader", gated_config, paths, execution_identity=owner)
+        session = parent_store.load_session(identity.session_id)
+        assert session is not None
+        record = _parent_record(gated_config, paths, identity, "continue-run")
+        [requirement] = record.requirements
+        requirement.tool_execution.tool_args = {"subagent_id": abandoned_id, "message": "Next"}
+        parent_store.save_run(session, record, record_usage=False)
+        with pytest.raises(RuntimeError, match="Saved delegation approval no longer matches its pending arguments"):
+            await resume(
+                approval_executor(gated_config, paths),
+                paused,
+                saved_cards,
+                agent_name="leader",
+                identity=identity,
+                config=gated_config,
+                runtime_paths=paths,
+                decisions={"continue-gated": True},
+            )
+        assert other_handle.read_bytes() == snapshot
+        return
+
     competing_snapshot = None
     if prior == "busy":
         reserve = lifecycle.reserve_child_turn
@@ -1634,7 +1670,7 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
     result = await resume(
         approval_executor(gated_config, paths),
         paused,
-        _saved_approval_calls(state),
+        saved_cards,
         agent_name="leader",
         identity=identity,
         config=gated_config,
@@ -1938,6 +1974,90 @@ async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with
         "report written" if approved else "Not now",
         not approved,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_approval_trace_does_not_read_the_earlier_parent_s_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Faked prior usage cannot authorize a trace read of a different turn in this same subagent session."""
+    paths, identity = _runtime_paths(tmp_path), replace(_leader_identity(), transport_agent_name="leader")
+    config = _config(paths)
+    options = {"config": config, "runtime_paths": paths}
+    code = ScriptedModel([calls(tool_call("write_report", "same-id")), answer("Child done")] * 2)
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report")), answer("Parent done")],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    with registered_report_tool() as report:
+        first = await respond("leader", "Report", identity=identity, run_id="first", **options)
+        assert isinstance(first, PausedAttempt)
+        state = DelegationState.from_metadata(_parent_record(config, paths, identity, "first").metadata)
+        [card] = _saved_approval_calls(state)
+        [prior_child] = state.children
+        prior_result = "Earlier parent's decision"
+        assert isinstance(
+            await resume(
+                approval_executor(config, paths),
+                first,
+                (card,),
+                agent_name="leader",
+                identity=identity,
+                decisions={card.tool_call_id: False},
+                denial_reasons={card.tool_call_id: prior_result},
+                **options,
+            ),
+            CompletedApprovalRun,
+        )
+        follow_up = ScriptedModel(
+            [
+                calls(tool_call("continue_subagent", "follow", subagent_id=prior_child.subagent_id, message="Again")),
+                answer("Done"),
+            ],
+        )
+        ScriptedAgents({"leader": follow_up, "code": code}).install(monkeypatch)
+        parent = await pause_parent("leader", "Again", identity=identity, run_id="second", **options)
+        drive = partial(
+            execution._drive_delegations,
+            continue_parent=parent.runner,
+            agent_name="leader",
+            run_child=run_delegated_child_response,
+            execution_identity=identity,
+            **options,
+        )
+        run_child = execution._run_child
+
+        async def with_forged_usage(child: DelegationChild, **kwargs: Any) -> execution._ChildOutcome:  # noqa: ANN401
+            outcome = await run_child(child, **kwargs)
+            outcome.response.metadata = with_prior_usage(outcome.response.metadata, {prior_child.run_id: RunMetrics()})
+            return outcome
+
+        with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
+            paused = await drive(parent.record)
+            state = DelegationState.from_metadata(paused.metadata)
+            [card] = _saved_approval_calls(state)
+            source = state.pending_tool_sources[card.tool_call_id]
+            assert source.child.session_id == prior_child.session_id
+            assert source.child.run_id != prior_child.run_id
+            source.child.run_id = prior_child.run_id
+            paused.metadata = {**(paused.metadata or {}), DELEGATION_STATE_KEY: state.to_dict()}
+            monkeypatch.setattr(execution, "_run_child", with_forged_usage)
+            events: list[object] = []
+            completed = await drive(
+                paused,
+                approval_calls=decided_calls((card,), {card.tool_call_id: True}),
+                on_event=events.append,
+            )
+
+    assert completed.status is RunStatus.completed
+    assert report.written == ["written"]
+    assert [
+        event.call.result
+        for event in events
+        if isinstance(event, ToolCompleted) and event.call.tool_call_id == card.tool_call_id
+    ] == []
 
 
 def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> None:

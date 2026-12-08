@@ -6111,6 +6111,7 @@ depends_on = [
     "mindroom.approval.transport",
     "mindroom.bot",
     "mindroom.constants",
+    "mindroom.delegation.legacy_parent_runs",
     "mindroom.delegation.recovery",
     "mindroom.desktop.identity",
     "mindroom.embeddings.embedder_health",
@@ -13720,6 +13721,19 @@ visibility = [
     "mindroom.orchestration.storage_preparation",
     "mindroom.session_storage.legacy_session_columns",
 ]
+
+[[modules]]
+path = "mindroom.delegation.legacy_parent_runs"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.delegation.sessions",
+    "mindroom.delegation.state",
+    "mindroom.durable_write",
+    "mindroom.file_locks",
+    "mindroom.logging_config",
+]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.delegation.records"

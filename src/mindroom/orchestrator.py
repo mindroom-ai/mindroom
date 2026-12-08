@@ -41,6 +41,7 @@ from mindroom.background_tasks import (
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
+from mindroom.delegation.legacy_parent_runs import backfill_legacy_subagent_parent_runs
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.egress_broker.env import egress_broker_enabled
@@ -1707,6 +1708,7 @@ class _MultiAgentOrchestrator:
             msg = "PostgreSQL workflow schema belongs to another event journal; use a separate workflow schema."
             raise PermanentStartupError(msg)
         await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
+        await backfill_legacy_subagent_parent_runs(store, self.runtime_paths)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
