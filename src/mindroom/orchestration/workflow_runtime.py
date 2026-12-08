@@ -12,7 +12,7 @@ from mindroom.constants import runtime_matrix_homeserver
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_jobs.runtime import undelivered_workflow_jobs, workflow_job_admission, workflow_job_standing
+from mindroom.tool_jobs.runtime import held_workflow_jobs, workflow_job_admission, workflow_job_standing
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.recovery import recover_runs
@@ -68,9 +68,8 @@ class WorkflowRuntimeLifecycle:
                 standing, admission = partial(workflow_job_standing, paths), partial(workflow_job_admission, paths)
                 await recover_runs(self.engine, standing, admission, reply_open=self.reply_open)
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
-                # A report that a job has not saved as its own end is kept, also while nobody can say which those are.
-                undelivered = undelivered_workflow_jobs(paths)
-                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), undelivered)
+                # Keep the ledger until the job saved its result and a caller consumed its receipt.
+                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), held_workflow_jobs(paths))
         except Exception:
             logger.exception("workflow_maintenance_pass_failed")
 

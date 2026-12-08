@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -470,7 +470,8 @@ async def price_child(
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     if interrupted:
-        await asyncio.to_thread(recover_workflow_costs, received)
+        with suppress(Exception):
+            await asyncio.to_thread(recover_workflow_costs, received)
     costs = (child.subagents_cost_usd, received.usd)
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)
     known = [usd for usd in (own_usd, child.subagents_cost_usd) if usd is not None]

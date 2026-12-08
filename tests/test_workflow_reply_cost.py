@@ -20,7 +20,7 @@ from mindroom.delegation.state import DelegationChild
 from mindroom.script_runs import manager
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
-from mindroom.tool_jobs.runtime import BackgroundOutcome, _admitted_operation, saved_jobs
+from mindroom.tool_jobs.runtime import BackgroundOutcome, _admitted_operation, held_workflow_jobs, saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import InvocationCost, WorkflowRunStoreError
@@ -233,6 +233,48 @@ async def test_collecting_a_stopped_workflow_and_its_resume_charges_each_invocat
     assert (await _reply(stack, "second-reply"))["cost"] == {"workflows_usd": "0.125"}
     assert stack.store.invocation_cost(stack.run_id, original.job_id) == InvocationCost(0.25, False)
     assert stack.store.usage_summary(stack.run_id).totals["cost_usd"] == 0.375
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["current-job", "earlier-job"])
+async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    resumed: bool,
+) -> None:
+    """The first wait still charges the full receipt after restart and workflow retention passes."""
+    first = await _started(stack)
+    job_id, run_id = first["job_id"], first["run_id"]
+    _charge(stack, 0.375)
+    await stack.finish_attempt("First report")
+    await wait_for_status(stack.jobs, job_id, "completed")
+    if resumed:
+        await stack.call("workflow_write", action="resume", run_id=run_id)
+        await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
+        later_job = stack.store.get_run(run_id).job_id
+        assert later_job is not None
+        assert later_job != job_id
+        await stack.finish_attempt("Later report")
+        await wait_for_status(stack.jobs, later_job, "completed")
+        _script_turn(
+            stack,
+            monkeypatch,
+            calls(tool_call("job", "wait", action="wait", job_id=later_job)),
+            answer("Read"),
+        )
+        await _reply(stack, "reads-later-job")
+    await stack.restart()
+    cutoff = "9999-01-01T00:00:00Z"
+    held = held_workflow_jobs(stack.context.runtime_paths)
+    assert held == {job_id}
+    assert stack.store.prune(cutoff, held) == 0
+
+    _script_turn(stack, monkeypatch, calls(tool_call("job", "wait", action="wait", job_id=job_id)), answer("Read"))
+    reply = await _reply(stack, "reads-first-job")
+    assert reply["cost"] == {"workflows_usd": "0.375"}
+    assert "cost_unknown" not in reply
+    held = held_workflow_jobs(stack.context.runtime_paths)
+    assert not held
+    assert stack.store.prune(cutoff, held) == 1
 
 
 async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(

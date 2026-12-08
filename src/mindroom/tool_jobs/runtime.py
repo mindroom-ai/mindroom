@@ -99,6 +99,7 @@ __all__ = [
     "call_job_id",
     "describe_job",
     "format_job_handle",
+    "held_workflow_jobs",
     "is_workflow_node_job",
     "job_summary",
     "job_turn_restrictions",
@@ -106,7 +107,6 @@ __all__ = [
     "parent_channel",
     "register_background_runtime",
     "saved_jobs",
-    "undelivered_workflow_jobs",
     "validate_source_turn",
     "waited_for_approval",
     "waited_for_user",
@@ -760,10 +760,10 @@ def workflow_job_admission(runtime_paths: RuntimePaths, job_id: str) -> asyncio.
     return runtime.admission(job_id)
 
 
-def undelivered_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | None:
-    """Return job IDs whose terminal outcome is unsaved, or None while no runtime exists."""
+def held_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | None:
+    """Return workflow jobs that still need their ledger, or None without a job runtime."""
     runtime = get_background_runtime(runtime_paths)
-    return None if runtime is None else runtime._undelivered_jobs()
+    return None if runtime is None else runtime._held_workflow_jobs()
 
 
 def register_background_runtime(runtime_paths: RuntimePaths, runtime: ToolJobRuntime) -> None:
@@ -1404,9 +1404,14 @@ class ToolJobRuntime:
             return "stopped" if job.status in ("cancelled", "denied") else "ended"
         return "held"
 
-    def _undelivered_jobs(self) -> frozenset[str]:
-        """Return the job IDs whose terminal outcome has not been saved yet."""
-        return frozenset(job.job_id for job in self.retained_jobs() if not self._job_delivered(job))
+    def _held_workflow_jobs(self) -> frozenset[str]:
+        """Hold the ledger for unsaved outcomes and for receipts nobody has consumed."""
+        # Workflow jobs are never cold, and recovery loads all hot rows before registering the runtime.
+        return frozenset(
+            job.job_id
+            for job in self.retained_jobs()
+            if job.kind == "workflow" and (not job.consumed or not self._job_delivered(job))
+        )
 
     async def start_spec(
         self,

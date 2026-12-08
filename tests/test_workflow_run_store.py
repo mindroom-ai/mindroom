@@ -1165,6 +1165,48 @@ def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenSt
     assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
 
 
+def _write_rollback_usage(path: Path, run_id: str, *, attempt: int = 1) -> None:
+    # a2032626's add_usage writes only the usage row; the new tables survive the rollback untouched.
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, "@1", 1, "1", attempt, json.dumps({"cost_usd": 0.5})),
+        )
+
+
+def test_rollback_writer_adds_usage_to_an_unchanged_invocation(open_store: OpenStore, tmp_path: Path) -> None:
+    """Both a writable and a read-only upgrade recover spend the rollback wrote without ownership links."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.375})
+    store.close()
+    _write_rollback_usage(path, _RUN_A)
+
+    with closing(WorkflowRunStore(path, read_only=True)) as reader:
+        assert reader.invocation_cost(_RUN_A, "first") == InvocationCost(0.875, False)
+    assert open_store(path).invocation_cost(_RUN_A, "first") == InvocationCost(0.875, False)
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+
+
+def test_rollback_writer_with_multiple_invocations_reports_a_lower_bound(open_store: OpenStore, tmp_path: Path) -> None:
+    """A rollback write can report spend for an older attempt; don't guess which invocation owns it."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.375})
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, attempt=1)
+    set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="resume")
+    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
+    store.close()
+    _write_rollback_usage(path, _RUN_A, attempt=1)
+
+    upgraded = open_store(path)
+    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, True)
+    assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, True)
+    assert upgraded.usage_summary(_RUN_A).totals["cost_usd"] == 1.0
+
+
 def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:
     """Opening a database that someone else is still creating waits for them, as every other statement does."""
     path = tmp_path / "w.sqlite3"
@@ -1432,6 +1474,15 @@ def test_prune_keeps_the_run_of_a_job_that_has_not_saved_its_report(open_store: 
     assert store.prune("2026-11-05T00:00:00Z", None) == 1
     assert store.prune("2026-11-05T00:00:00Z", {"job-a"}) == 1
     assert [run.run_id for run in store.list_runs()] == [_RUN_A]
+    assert store.prune("2026-11-05T00:00:00Z", set()) == 1
+
+
+def test_prune_keeps_a_run_named_by_a_held_invocations_owner(open_store: OpenStore, tmp_path: Path) -> None:
+    """The invocation is retained even if the run's current job ID points elsewhere."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="earlier-job", job_id="later-job"))
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.prune("2026-11-05T00:00:00Z", {"earlier-job"}) == 0
     assert store.prune("2026-11-05T00:00:00Z", set()) == 1
 
 

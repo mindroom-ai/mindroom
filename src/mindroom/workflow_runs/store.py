@@ -24,7 +24,7 @@ from mindroom.turn_restrictions import (
     decode_stored_turn_restrictions,
     encode_stored_turn_restrictions,
 )
-from mindroom.workflow_runs.legacy_usage import legacy_invocation_usage
+from mindroom.workflow_runs.legacy_usage import count_unowned_usage, legacy_invocation_usage
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,
@@ -661,8 +661,8 @@ class WorkflowRunStore:
         # A pre-upgrade job may have no admission marker; an acknowledgement must not hide its unowned usage.
         with self.write_transaction() as connection:
             connection.execute(
-                "INSERT INTO workflow_invocations (run_id, owner, acknowledged_by_run, legacy) "
-                "SELECT run_id, ?, ?, 1 FROM workflow_runs WHERE run_id = ? "
+                "INSERT INTO workflow_invocations (run_id, owner, acknowledged_by_run) "
+                "SELECT run_id, ?, ? FROM workflow_runs WHERE run_id = ? "
                 "ON CONFLICT(run_id, owner) DO UPDATE SET acknowledged_by_run = excluded.acknowledged_by_run "
                 "WHERE workflow_invocations.acknowledged_by_run IS NULL",
                 (owner, caller_run_id, run_id),
@@ -856,20 +856,38 @@ class WorkflowRunStore:
     def prune(self, finished_before: str, held: Collection[str] | None = ()) -> int:
         """Delete finished runs that ended before *finished_before*, with all they own; return how many.
 
-        A run of one of the jobs *held* stays: that job has not saved the run's report as its own end yet.
-        So does every run of a job while nobody can say which those are (None). A run inside a run stays for as
-        long as the run around it: what it spent is part of that run's totals, and its report is its call's.
+        A run stays while a *held* job still needs its report or usage, even if another invocation took it.
+        When there's no job runtime (*held* is None), keep runs of jobs and runs with previous owners that may
+        have been jobs. A run inside a run stays for as long as the run around it.
         The timestamps are compared as instants, because their text leaves out a zero fraction of a second.
         """
         cutoff = datetime.fromisoformat(finished_before)
+        held_set = set(held or ())
         with self.write_transaction() as connection:
             rows = connection.execute(
-                f"SELECT run_id, job_id, finished_at FROM workflow_runs "  # noqa: S608
+                f"SELECT run_id, job_id, finished_at, claims_json FROM workflow_runs "  # noqa: S608
                 f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL",
                 _TERMINAL_STATE_VALUES,
             ).fetchall()
-            rows = [row for row in rows if row["job_id"] is None or (held is not None and row["job_id"] not in held)]
-            expired = {row["run_id"] for row in rows if datetime.fromisoformat(row["finished_at"]) < cutoff}
+            expired = {
+                row["run_id"]
+                for row in rows
+                if datetime.fromisoformat(row["finished_at"]) < cutoff
+                and (
+                    # Claims also cover older jobs that preceded the invocation ledger.
+                    (row["job_id"] is None and not json.loads(row["claims_json"]))
+                    if held is None
+                    else row["job_id"] not in held_set and held_set.isdisjoint(json.loads(row["claims_json"]))
+                )
+            }
+            if expired and held_set:
+                expired.difference_update(
+                    run_id
+                    for (run_id,) in connection.execute(
+                        "SELECT run_id FROM workflow_invocations WHERE owner IN (SELECT value FROM json_each(?))",
+                        (_dumps(tuple(held_set)),),
+                    )
+                )
             if not expired:
                 return 0
             kept = {row["run_id"] for row in connection.execute("SELECT run_id FROM workflow_runs")} - expired
@@ -1043,11 +1061,12 @@ def _mark_invocation(
     enclosing_run_id: str | None = None,
 ) -> None:
     connection.execute(
-        "INSERT INTO workflow_invocations (run_id, owner, caller_run_id, enclosing_run_id) VALUES (?, ?, ?, ?) "
+        "INSERT INTO workflow_invocations (run_id, owner, caller_run_id, enclosing_run_id, unowned_at_admission) "
+        "VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(run_id, owner) DO UPDATE SET "
         "caller_run_id = COALESCE(workflow_invocations.caller_run_id, excluded.caller_run_id), "
         "enclosing_run_id = COALESCE(workflow_invocations.enclosing_run_id, excluded.enclosing_run_id)",
-        (run_id, owner, caller_run_id, enclosing_run_id),
+        (run_id, owner, caller_run_id, enclosing_run_id, count_unowned_usage(connection, run_id)),
     )
 
 
@@ -1099,15 +1118,18 @@ def _invocation_usage_entries(
             (run_id, owner),
         )
     ]
-    if (
-        connection.execute(
-            "SELECT 1 FROM workflow_invocations WHERE run_id = ? AND owner = ? AND legacy = 0",
-            (run_id, owner),
-        ).fetchone()
-        is not None
-    ):
-        return entries, False
-    return legacy_invocation_usage(connection, run_id, owner, entries, has_invocations=True)
+    marked = connection.execute(
+        "SELECT unowned_at_admission FROM workflow_invocations WHERE run_id = ? AND owner = ?",
+        (run_id, owner),
+    ).fetchone()
+    return legacy_invocation_usage(
+        connection,
+        run_id,
+        owner,
+        entries,
+        has_invocations=True,
+        unowned_at_admission=None if marked is None else marked[0],
+    )
 
 
 def _copy_decoded_json[T](value: T) -> T:
@@ -1381,7 +1403,7 @@ _SCHEMA_STATEMENTS = (
         caller_run_id TEXT,
         enclosing_run_id TEXT,
         acknowledged_by_run TEXT,
-        legacy INTEGER NOT NULL DEFAULT 0,
+        unowned_at_admission INTEGER,
         PRIMARY KEY (run_id, owner)
     )
     """,

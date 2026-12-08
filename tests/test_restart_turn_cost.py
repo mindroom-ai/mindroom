@@ -71,6 +71,7 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.workflow_runs.models import WorkflowRunState, new_workflow_run_id
+from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
@@ -1508,19 +1509,26 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ledger_only", [False, True], ids=["saved-receipts", "ledger-only-workflows"])
+@pytest.mark.parametrize("ledger", ["empty", "with-receipts", "unavailable"])
 async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost_to_parent_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    ledger_only: bool,
+    ledger: str,
 ) -> None:
     """When a subagent job hits the restart continuation cap and ends interrupted, its spent cost still reaches the parent."""
     attempts = 0
 
-    async def write_ledger_without_receipts(bot: AgentBot, runtime: ToolJobRuntime) -> None:
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        msg = "Workflow database is unavailable."
+        raise WorkflowRunStoreError(msg)
+
+    async def prepare_ledger(bot: AgentBot, runtime: ToolJobRuntime) -> None:
         nonlocal attempts
         attempts += 1
         if attempts != 3:
+            return
+        if ledger == "unavailable":
+            monkeypatch.setattr(WorkflowRunStore, "open_existing", unavailable)
             return
         child = delegation_child(*runtime.retained_jobs())
         storage = create_session_storage("worker", bot.config, bot.runtime_paths, execution_identity=None)
@@ -1547,8 +1555,9 @@ async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost
         expected_status="interrupted",
         start_source="$start-cap-subagent",
         collect_source="$collect-cap-subagent",
-        while_stalled=write_ledger_without_receipts if ledger_only else None,
+        while_stalled=prepare_ledger if ledger != "empty" else None,
     )
+    ledger_only = ledger == "with-receipts"
     child = delegation_child(stopped)
     assert child.cost_usd == pytest.approx(7.175 if ledger_only else 6.8)
     assert child.subagents_cost_unknown is ledger_only
