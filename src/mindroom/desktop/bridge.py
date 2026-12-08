@@ -1836,11 +1836,7 @@ class DesktopBridge:
         if isinstance(result, DesktopResponse):
             return result
         payload = result.payload
-        # An offline extension's empty placeholder says nothing about Chrome's tabs.
-        empty_inventory = payload.get("tabs") == [] and (
-            payload.get("running") is True or payload.get("provider") != "local_playwright_extension"
-        )
-        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or empty_inventory):
+        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or result.authoritative_empty_tabs):
             with self._interruption_boundary():
                 if not self._clear_interruption(controller_key, "browser"):
                     return self._user_interrupted_response(command)
@@ -2049,17 +2045,23 @@ class DesktopBridge:
             return self._user_interrupted_response(command)
         progress = _ActionProgress()
         result: dict[str, object]
-        execute_control = (
-            execute_semantic_control if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
-        )
         with self._active_control_scope(controller_key):
             try:
-                await execute_control(
-                    provider,
-                    command,
-                    destination=destination,
-                    is_interrupted=self._user_interrupted_event.is_set,
-                )
+                if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
+                    await execute_semantic_control(
+                        provider,
+                        command,
+                        destination=destination,
+                        is_interrupted=self._user_interrupted_event.is_set,
+                    )
+                else:
+                    await execute_fallback_control(
+                        provider,
+                        command,
+                        destination=destination,
+                        is_interrupted=self._user_interrupted_event.is_set,
+                        deadline_monotonic=self._poll_deadline_monotonic(command, mode=prepared.mode),
+                    )
             except UserInterruptedError as exc:
                 progress.record_error(exc)
                 return self._action_interrupted_response(command, progress, app_id=app_id)

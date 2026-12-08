@@ -77,7 +77,7 @@ from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
-from tests.agent_tool_helpers import detached_policy
+from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -368,7 +368,7 @@ async def _allow(key, arguments) -> None:
 
 @pytest.mark.asyncio
 async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tail(tmp_path: Path) -> None:
-    secret = "top-secret-token-" + "a" * 400
+    secret = "top-secret-token-" + "a" * 10_000
     lead = "old output\n" + "x" * 300 + "\nAuthorization: Bearer "
     latest = "\nlatest output"
     release = asyncio.Event()
@@ -394,6 +394,38 @@ async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tai
 
     assert receipt["status"] == "running"
     assert receipt["progress"] == (lead + REDACTED + latest)[-256:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["completed", "failed"])
+async def test_cancelling_cli_final_progress_keeps_the_observed_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failed: bool,
+) -> None:
+    """Cancelling a draining receipt does not change its observed terminal status or deliver stale progress."""
+
+    async def finish() -> ToolOutcome:
+        report_tool_progress("last update")
+        return ToolOutcome(content="finished", is_error=failed)
+
+    owner = await _native_owner(tmp_path, [finish], _allow)
+    with pause_final_progress(monkeypatch) as wait_for_drain:
+
+        async def outer_shell() -> dict[str, object]:
+            queued = await _start_call(owner, "calls", "finish")
+            await wait_for_drain()
+            return await owner.cancel_call(str(queued["call_id"]), window=cli_window())
+
+        try:
+            receipt = await owner.run_native_shell(outer_shell)
+        finally:
+            await owner.close()
+
+    assert receipt["status"] == ("failed" if failed else "completed")
+    assert receipt["outcome"] == "finished"
+    assert receipt["progress_revision"] == 0
 
 
 @pytest.mark.asyncio

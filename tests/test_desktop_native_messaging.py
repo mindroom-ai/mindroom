@@ -143,7 +143,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.4"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.5"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -823,8 +823,8 @@ def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_
     assert not list(tmp_path.glob(".extension.backup-*"))
 
 
-def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the competing install and remove the losing sync's staging and backup directories."""
+def test_extension_sync_preserves_backup_when_target_reappears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve the competing install and the old entry when rollback is obstructed."""
     dest = tmp_path / "extension"
     dest.mkdir()
     rename = Path.rename
@@ -840,7 +840,8 @@ def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, mo
         _sync_browser_extension_dir(dest)
 
     assert list(dest.iterdir()) == [dest / "winner"]
-    assert list(tmp_path.iterdir()) == [dest]
+    [backup] = tmp_path.glob(".extension.backup-*")
+    assert sorted(tmp_path.iterdir()) == [backup, dest]
 
 
 @pytest.mark.asyncio

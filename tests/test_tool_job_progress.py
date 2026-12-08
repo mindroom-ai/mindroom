@@ -5,12 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import threading
+from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.runtime import BackgroundOutcome, format_job_handle, job_summary
+from mindroom.tool_system import progress as progress_module
 from mindroom.tool_system.events import _format_tool_result_preview
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from tests.tool_job_helpers import job_owner, tool_job_runtime, wait_for_status
@@ -33,8 +39,14 @@ async def _until_progress(runtime: ToolJobRuntime, owner: ToolExecutionIdentity,
 
 
 @pytest.mark.asyncio
-async def test_a_running_job_shows_the_latest_progress_its_tool_reported(tmp_path: Path) -> None:
-    """Progress reported on the loop or from a worker thread replaces the last one while the job runs."""
+@pytest.mark.parametrize("save_outcome", [True, False], ids=["saved", "unsaved"])
+async def test_a_running_job_shows_the_latest_progress_its_tool_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    save_outcome: bool,
+) -> None:
+    """Progress from the loop or a thread replaces the last report, and settlement discards it even if not saved."""
     runtime = await tool_job_runtime(tmp_path)
     owner = job_owner()
     finish = asyncio.Event()
@@ -50,8 +62,13 @@ async def test_a_running_job_shows_the_latest_progress_its_tool_reported(tmp_pat
         summary = await _until_progress(runtime, owner, "compiling 2/2")
         assert summary["status"] == "running"
 
-        finish.set()
-        await wait_for_status(runtime, "job-1", "completed")
+        with monkeypatch.context() as patch:
+            if not save_outcome:
+                patch.setattr(type(runtime._store), "save", AsyncMock(side_effect=OSError("cannot save outcome")))
+            finish.set()
+            await asyncio.wait_for(wait_for_status(runtime, "job-1", "completed"), timeout=5)
+        assert runtime._entries["job-1"].saved is save_outcome
+        assert runtime._entries["job-1"].progress is None
         ended = job_summary((await runtime.list_jobs(owner=owner, depth=0))[0])
         assert "progress" not in ended
         assert ended["summary"] == "built"
@@ -87,46 +104,94 @@ async def test_a_job_also_reports_its_progress_to_the_call_that_started_it(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_a_wait_that_times_out_returns_the_running_jobs_progress(tmp_path: Path) -> None:
-    """The handle a timed-out wait returns carries the latest progress, so the agent can check on the job."""
+async def test_flooded_job_progress_is_only_redacted_for_listed_jobs_or_a_wait_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ingestion does no redaction; the returned page and timed-out wait mask the latest reports off the loop."""
     runtime = await tool_job_runtime(tmp_path)
     owner = job_owner()
+    start = asyncio.Event()
     finish = asyncio.Event()
+    reported = asyncio.Event()
+    ready: set[str] = set()
+    scans: list[tuple[str, int]] = []
+    prefix = "password=" + "x" * 10_000 + "\n"
 
-    async def operation() -> BackgroundOutcome:
-        report_tool_progress("step 3 of 9")
+    def record_scan(text: str) -> str:
+        scans.append((text, threading.get_ident()))
+        return redact_sensitive_text(text)
+
+    async def operation(job_id: str) -> BackgroundOutcome:
+        await start.wait()
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as schedule:
+            for index in range(100):
+                report_tool_progress(f"{prefix}{job_id}: step {index}")
+        schedule.assert_not_called()
+        ready.add(job_id)
+        if len(ready) == 2:
+            reported.set()
         await finish.wait()
         return BackgroundOutcome("completed", "done")
 
     try:
-        await runtime.start("job-1", tool_name="make", depth=0, adapter={}, owner=owner, operation=operation)
-        await _until_progress(runtime, owner, "step 3 of 9")
-        waited = await runtime.wait("job-1", owner=owner, depth=0, timeout=0.01)
+        monkeypatch.setattr(progress_module, "redact_sensitive_text", record_scan)
+        for job_id in ("job-1", "job-2"):
+            await runtime.start(
+                job_id,
+                tool_name="make",
+                depth=0,
+                adapter={},
+                owner=owner,
+                operation=partial(operation, job_id),
+            )
+        start.set()
+        await asyncio.wait_for(reported.wait(), timeout=5)
+        assert ready == {"job-1", "job-2"}
+        assert not scans
 
+        [job] = await runtime.list_jobs(owner=owner, depth=0, limit=1)
+        expected = f"password={REDACTED}\n{job.job_id}: step 99"
+        assert job.progress == expected
+        assert len(scans) == 1
+        waited = await runtime.wait(job.job_id, owner=owner, depth=0, timeout=0)
         assert waited.claim is None
-        assert job_summary(waited.job)["progress"] == "step 3 of 9"
+        assert waited.job.progress == expected
+        assert [raw for raw, _ in scans] == [f"{prefix}{job.job_id}: step 99"] * 2
+        assert all(thread != threading.get_ident() for _, thread in scans)
     finally:
+        start.set()
         finish.set()
         await runtime.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_progress_keeps_only_its_latest_characters(tmp_path: Path) -> None:
-    """Progress is capped to its last characters wherever it comes from."""
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("x" * 2000 + "tail", "x" * 1996 + "tail", id="job-tail"),
+        pytest.param("x" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1), REDACTION_FAILED, id="above-redaction-limit"),
+    ],
+)
+async def test_running_job_keeps_only_a_safe_progress_tail(tmp_path: Path, text: str, expected: str) -> None:
+    """A running job must not display uninspectable text or a credential detached from its label."""
     runtime = await tool_job_runtime(tmp_path)
     owner = job_owner()
     finish = asyncio.Event()
-    text = "x" * 2000 + "tail"
+    reported = asyncio.Event()
 
     async def operation() -> BackgroundOutcome:
         report_tool_progress(text)
+        reported.set()
         await finish.wait()
         return BackgroundOutcome("completed", "done")
 
     try:
         await runtime.start("job-1", tool_name="make", depth=0, adapter={}, owner=owner, operation=operation)
-        summary = await _until_progress(runtime, owner, text[-2000:])
-        assert str(summary["progress"]).endswith("tail")
+        await asyncio.wait_for(reported.wait(), timeout=5)
+        [job] = await runtime.list_jobs(owner=owner, depth=0)
+        assert job.progress == job_summary(job)["progress"] == expected
     finally:
         finish.set()
         await runtime.shutdown()
@@ -158,7 +223,7 @@ async def test_running_job_masks_a_broker_proxy_url_before_capping_progress(tmp_
 
     async def operation() -> BackgroundOutcome:
         report_tool_progress(text)
-        asyncio.get_running_loop().call_soon(reported.set)
+        reported.set()
         await finish.wait()
         return BackgroundOutcome("completed", "done")
 

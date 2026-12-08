@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -27,13 +27,14 @@ from mindroom.durable_write import write_json_file_durable
 from mindroom.history import session_runs
 from mindroom.hooks.enrichment import render_enrichment_block
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.knowledge import refresh_scheduler
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
 from mindroom.memory import auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
-from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory
+from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -48,7 +49,6 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.fakes.knowledge import install_recording_refresh_scheduler
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.history_helpers import unreadable_conversations
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
@@ -63,8 +63,10 @@ if TYPE_CHECKING:
 
     import httpx
 
+    from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.history.session_runs import DueConversation, RedactedEventIds
+    from mindroom.memory.shared import MemoryResult
     from mindroom.session_storage.store import ConversationStore
 
 T0 = 1_760_000_000
@@ -1342,16 +1344,21 @@ async def test_a_note_warms_the_semantic_index(
     """A written note schedules a background refresh of the agent's semantic file-memory index."""
     config = _config(tmp_path)
     config.memory.search.mode = "semantic"
-    scheduler = install_recording_refresh_scheduler(monkeypatch)
+    scheduler = refresh_scheduler.KnowledgeRefreshScheduler()
+    refresh = AsyncMock()
+    monkeypatch.setattr(refresh_scheduler, "_runtime_scheduler", scheduler)
+    monkeypatch.setattr(refresh_scheduler.KnowledgeRefreshScheduler, "_run_refresh", refresh)
     worker = await _started(config)
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)])
 
     await worker._run_cycle(config)
 
-    [scheduled] = scheduler.scheduled
+    refresh.assert_awaited_once()
+    assert refresh.await_args is not None
+    target, scheduled = refresh.await_args.args
     workspace = agent_workspace_root_path(tmp_path, "general")
-    assert scheduled.config.knowledge_bases[scheduled.base_id].path == str(workspace.resolve())
+    assert scheduled.config.knowledge_bases[target.base_id].path == str(workspace.resolve())
     assert extractor.calls
 
 
@@ -1383,6 +1390,95 @@ async def test_existing_memories_reach_the_extractor(tmp_path: Path, extractor: 
     context = cast("str", call["existing_context"])
     assert "Alice-authored shared memory" in context
     assert "Shared daily memory" in context
+
+
+@pytest.mark.asyncio
+async def test_each_cycle_lazily_reuses_memories_per_scope_and_appends_off_loop(
+    tmp_path: Path,
+    extractor: _Extractor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each private instance reads once when needed, sees its own new notes, and reloads on the next pass."""
+    config = _private_config(tmp_path)
+    alice, bob = _requester(config, ALICE), _requester(config, BOB)
+    load = AsyncMock(wraps=list_all_agent_memories)
+    monkeypatch.setattr(auto_flush, "list_all_agent_memories", load)
+    append_threads: list[int] = []
+
+    def append_note(
+        content: str,
+        agent_name: str,
+        config: Config,
+        runtime_paths: RuntimePaths,
+        execution_identity: ToolExecutionIdentity | None = None,
+    ) -> MemoryResult:
+        append_threads.append(threading.get_ident())
+        return append_agent_daily_memory(content, agent_name, config, runtime_paths, execution_identity)
+
+    monkeypatch.setattr(auto_flush, "append_agent_daily_memory", append_note)
+    worker = await _started(config)
+    old = _thread("old")
+    _seed(config, old, [_run("old", old, T0 - 10)], agent="mind", identity=alice, updated_at=T0 + 5)
+    await worker._run_cycle(config)
+    load.assert_not_awaited()
+
+    for index, (name, identity) in enumerate((("a1", alice), ("a2", alice), ("b1", bob)), start=1):
+        session = _thread(name)
+        _seed(config, session, [_run(name, session, T0 + 10 + index)], agent="mind", identity=identity)
+    await worker._run_cycle(config)
+
+    assert sorted(call.kwargs["execution_identity"].requester_id for call in load.await_args_list) == [ALICE, BOB]
+    contexts = {call["session_id"]: cast("str", call["existing_context"]) for call in extractor.calls}
+    assert contexts[_thread("a1")] == contexts[_thread("b1")] == ""
+    first_seq = _entry(tmp_path, _thread("a1"))["seq"]
+    assert f"[auto_flush:{_thread('a1')}@{first_seq}] important decision" in contexts[_thread("a2")]
+    assert len(append_threads) == 3
+    assert threading.get_ident() not in append_threads
+
+    append_agent_daily_memory("Externally added note", "mind", config, runtime_paths_for(config), alice)
+    session = _thread("a3")
+    _seed(config, session, [_run("a3", session, T0 + 20)], agent="mind", identity=alice)
+    await worker._run_cycle(config)
+
+    assert load.await_count == 3
+    assert "Externally added note" in cast("str", extractor.calls[-1]["existing_context"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_file", [False, True], ids=["unstructured-tail", "later-structured-file"])
+async def test_new_note_reaches_same_cycle_context_in_file_order(
+    tmp_path: Path,
+    extractor: _Extractor,
+    later_file: bool,
+) -> None:
+    """The next extraction sees today's new note at the default 40-result context cutoff."""
+    config = _config(tmp_path)
+    append_agent_daily_memory("Earlier note from today", "general", config, runtime_paths_for(config))
+    daily = agent_workspace_root_path(tmp_path, "general") / "memory"
+    (daily / "2000-01-01.md").write_text(
+        "Handwritten note\n" + "".join(f"- [id=entry-{i}] Stored entry {i}\n" for i in range(38)),
+        encoding="utf-8",
+    )
+    if later_file:
+        (daily / "9999-12-31.md").write_text("- [id=later] Note from a later file\n", encoding="utf-8")
+    extractor.summary = "important   decision"
+    worker = await _started(config)
+    first, second = _thread("first"), _thread("second")
+    _seed(config, first, [_run("r1", first, T0 + 10)])
+    _seed(config, second, [_run("r2", second, T0 + 11)])
+
+    await worker._run_cycle(config)
+
+    first_call, second_call = extractor.calls
+    assert (first_call["session_id"], second_call["session_id"]) == (first, second)
+    first_seq = _entry(tmp_path, first)["seq"]
+    assert cast("str", second_call["existing_context"]).splitlines() == [
+        "- Stored entry 35",
+        "- Stored entry 36",
+        "- Stored entry 37",
+        "- Earlier note from today",
+        f"- [auto_flush:{first}@{first_seq}] important decision",
+    ]
 
 
 @pytest.mark.asyncio

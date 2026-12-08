@@ -28,8 +28,9 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
-    from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.browser_contract import NativeBrowserProvider
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+    from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.native_config import NativeDesktopConfig
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
     from mindroom.desktop.shell import DesktopApprovalInterlock
@@ -88,7 +89,7 @@ class DesktopBridgeSession:
     """One started Desktop run; its caller supervises `workers`, and `close` stops and releases the run."""
 
     bridge: DesktopBridge
-    browser: BrowserProvider | None
+    browser: NativeBrowserProvider | None
     workers: tuple[asyncio.Task[None], ...]
     _resources: AsyncExitStack = field(repr=False)
     _deps: DesktopBridgeSessionDeps = field(default_factory=DesktopBridgeSessionDeps, repr=False)
@@ -141,6 +142,7 @@ async def start_desktop_bridge_session(
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
     extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
@@ -168,6 +170,7 @@ async def start_desktop_bridge_session(
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
             extension_hub=extension_hub,
+            cdp_instances=cdp_instances,
             approval_interlock=approval_interlock,
         )
         if shell_auto_approve_seconds is not None:
@@ -219,8 +222,9 @@ async def _build_bridge(
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
     extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
-) -> tuple[DesktopBridge, BrowserProvider | None]:
+) -> tuple[DesktopBridge, NativeBrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
     Only selected apps construct the GUI provider, so folder and shell runs need no GUI runtime; browser control needs it.
@@ -232,7 +236,7 @@ async def _build_bridge(
     if config.files.roots:
         filesystem = DesktopFilesystem(config.files.roots)
         resources.callback(filesystem.close)
-    browser: BrowserProvider | None = None
+    browser: NativeBrowserProvider | None = None
     if config.browser.enabled:
         from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
 
@@ -266,6 +270,7 @@ async def _build_bridge(
             extension_hub=resolved_hub,
             scoped_extension_cleanup=extension_hub is not None,
             filesystem=filesystem,
+            cdp_instances=cdp_instances,
         )
         resources.push_async_callback(browser.close)
     allowed_app_ids = frozenset(app_id for app_id in config.allowed_app_ids if not is_protected_system_app(app_id))

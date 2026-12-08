@@ -37,6 +37,7 @@ from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
+from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.command_journal import DesktopCommandJournal, DesktopCommandJournalError, controller_journal_key
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
@@ -98,6 +99,7 @@ from tests.desktop_helpers import empty_selected_root as empty_selected_root  # 
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_bridge import _wait_until_gone
+from tests.test_desktop_local_browser import _FakeBrowser, _FakeContext, _FakePage, _FakePlaywrightManager
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
@@ -1354,6 +1356,110 @@ async def test_runtime_starts_folder_and_shell_access_without_gui_provider(
     await runtime.stop()
     assert offline_runtime_session.owner.closes == 1
     assert runtime.status()["gui_mode"] == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_local_cdp_disconnect_does_not_reconnect_for_remote_observation(
+    bridge_transport: AsyncMock,
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native Disconnect is not an agent Stop; only native Connect lifts it."""
+    config = _folder_config(empty_selected_root).with_browser_config(
+        {"enabled": True, "mode": "cdp", "cdp_url": "ws://127.0.0.1:9222"},
+    )
+    page = _FakePage(url="https://example.org/user")
+    context = _FakeContext([page])
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    runtime = offline_runtime_session.runtime(runtime_paths(tmp_path), config)
+    await runtime.start()
+
+    async def observe(action: str, sequence: int, **params: object) -> DesktopResponse:
+        request_id = f"cdp-read-{sequence}"
+        await offline_runtime_session.bridge().on_to_device_event(
+            _bridge_event(
+                "browser_observe",
+                {"browser_action": action, "browser_parameters": params},
+                request_id=request_id,
+                sequence=sequence,
+            ),
+        )
+        return await _reply(bridge_transport, request_id)
+
+    try:
+        await runtime.connect_browser()
+        [tab] = (await observe("tabs", 1)).result["tabs"]
+        await runtime.disconnect_browser()
+        manager.cdp_browser = _FakeBrowser([context])
+        offline = await observe("tabs", 2)
+        assert offline.ok
+        assert offline.result["running"] is False
+        assert offline.result["tabs"] == []
+        assert not (await observe("snapshot", 3, targetId=tab["targetId"])).ok
+        assert len(manager.cdp_calls) == 1
+        assert not page.is_closed()
+        await runtime.connect_browser()
+        [tab] = (await observe("tabs", 4)).result["tabs"]
+        assert (await observe("snapshot", 5, targetId=tab["targetId"])).ok
+        assert len(manager.cdp_calls) == 2
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_access_restart_keeps_local_cdp_refusal(
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing the native provider cannot make a surviving quarantined Chrome tab readable."""
+    config = _folder_config(empty_selected_root).with_browser_config(
+        {"enabled": True, "mode": "cdp", "cdp_url": "ws://127.0.0.1:9222/devtools/browser/stable"},
+    )
+    _seed_config(tmp_path, config.to_payload())
+    page = _FakePage(url="https://example.org/user")
+    context = _FakeContext([page])
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    monkeypatch.setattr(
+        "mindroom.desktop.native_host._NativeBridgeRuntime",
+        partial(_NativeBridgeRuntime, deps=offline_runtime_session.deps),
+    )
+    host = _host(tmp_path)
+
+    async def commit_without_blanking(url: str, **_kwargs: object) -> None:
+        if url == "about:blank":
+            msg = "Could not blank the tab"
+            raise RuntimeError(msg)
+        page.url = "http://127.0.0.1/refused"
+
+    monkeypatch.setattr(page, "goto", commit_without_blanking)
+    try:
+        await host.handle(_request("start"))
+        await host.handle(_request("browser_connect"))
+        browser = cast("_LocalPlaywrightDesktopBrowser", offline_runtime_session.bridge().browser_provider)
+        [entry] = (await browser.execute("tabs", {})).payload["tabs"]
+        with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
+            await browser.execute(
+                "navigate",
+                {"targetId": entry["targetId"], "targetUrl": "https://93.184.216.34/redirect", "settleMs": 0},
+            )
+        await host.handle(_request("stop"))
+        manager.cdp_browser = _FakeBrowser([context])
+        await host.handle(_request("start"))
+        await host.handle(_request("browser_connect"))
+        replacement = cast("_LocalPlaywrightDesktopBrowser", offline_runtime_session.bridge().browser_provider)
+        assert replacement is not browser
+        inventory = await replacement.execute("tabs", {})
+        assert inventory.payload["tabs"] == []
+        assert not inventory.authoritative_empty_tabs
+        assert not page.is_closed()
+    finally:
+        await host.handle(_request("stop"))
 
 
 @pytest.mark.asyncio

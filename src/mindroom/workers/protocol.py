@@ -62,9 +62,10 @@ __all__ = [
 # 15: shell execution requests use `kill_after` instead of `timeout` in tool kwargs.
 # 16: ExecuteRequest config_snapshot may carry ai_policy for worker-side AI-service tool enforcement.
 # 17: agent CLI tools list accepts toolkit filtering and tools describe supports multi-function toolkits.
+# 18: /execute progress lines carry intact unclipped reports within the redaction budget, never a raw tail.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 17
+WORKER_PROTOCOL_VERSION = 18
 
 FailureKind = Literal["tool", "worker"]
 

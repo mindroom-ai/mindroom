@@ -83,6 +83,21 @@ _YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
 _YAML_BLOCK_SCALAR_INDICATOR = re.compile(
     rf"[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*+(?=#|[{_YAML_LINE_BREAKS}]|\Z)",
 )
+# These patterns are matched at the known value position, never searched for within a value.
+_YAML_QUOTED_SCALAR = re.compile(
+    rf"(?:'[^'{_YAML_LINE_BREAKS}]*+'|\"(?:[^\"\\{_YAML_LINE_BREAKS}]|\\[^{_YAML_LINE_BREAKS}])*+\")"
+    r"(?=[ \t]*+(?:[\r\n,\]}]|\Z|(?<=[ \t])#))",
+)
+_YAML_ANCHOR = re.compile(r"&[A-Za-z0-9_.-]++")
+# In particular, '&' in a shorthand tag is part of the token, not a shell/query separator.
+_YAML_TAG = re.compile(r"!(?:[A-Za-z0-9_.-]*+!)?(?:[A-Za-z0-9_./:+?=$@~&;()*-]|%[0-9A-Fa-f]{2})++")
+_YAML_PROPERTY_GAP = re.compile(r"[ \t]*+")
+# Backticks cannot start a YAML scalar; tildes can. Trust only YAML 1.2 line breaks for boundaries.
+_YAML_BLOCK_BOUNDARY = re.compile(
+    r"(?P<fence>`{3,}+)[ \t]*+(?=[\r\n]|\Z)"
+    rf"|(?P<indent> *+)(?:[A-Za-z0-9_.-]++|'[^'{_YAML_LINE_BREAKS}]*+'|\"[^\"\\{_YAML_LINE_BREAKS}]*+\")"
+    r":(?=[ \t\r\n]|\Z)",
+)
 # A quoted value runs to its closing quote on its line; a backslash escapes the next character, a line break included.
 _QUOTED_VALUE_PATTERNS = {
     quote: re.compile(rf"{quote}(?P<body>(?:[^{quote}\\\r\n]|\\(?:\r\n|[\s\S]))*+)(?P<close>{quote})?")
@@ -442,29 +457,74 @@ def _forward_match_start(pattern: re.Pattern[str], value: str) -> Callable[[int]
     return lookup
 
 
-def _starts_yaml_multiline_secret(value: str, start: int, *, next_ws: Callable[[int], int]) -> bool:
-    """Recognize YAML syntax that may put the sensitive value on a later line."""
-    pos = start
-    for _ in range(2):  # YAML permits one anchor and one tag.
-        if pos >= len(value):
-            break
-        marker = value[pos]
-        if marker not in "&!":
-            break
-        end = next_ws(pos)
-        if end < len(value) and value[end] in " \t":
-            pos = end + 1
-            while pos < len(value) and value[pos] in " \t":
-                pos += 1
-            if pos >= len(value) or value[pos] not in _YAML_LINE_BREAKS:
-                continue
-            end = pos
-        if end < len(value) and value[end] in _YAML_LINE_BREAKS:
-            # An anchor would otherwise be skipped as a delimiter; a tag-like password can be redacted on its own.
-            next_line = end + (2 if value.startswith("\r\n", end) else 1)
-            return marker == "&" or (next_line < len(value) and value[next_line] in " \t")
-        break
-    return pos < len(value) and (value[pos] == "#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, pos) is not None)
+def _block_key_indent(value: str, key_start: int) -> int | None:
+    """Return the indentation of a key preceded only by spaces on its line, or None."""
+    start = key_start
+    while start and value[start - 1] == " ":
+        start -= 1
+    if start and value[start - 1] not in "\r\n":
+        return None
+    return key_start - start
+
+
+def _ends_yaml_tag_on_next_line(value: str, scalar: int, key_start: int) -> bool:
+    """Accept a bare tag only before an immediate, unambiguous boundary."""
+    if scalar == len(value) or value[scalar] not in "\r\n":
+        return False
+    next_line = scalar + (2 if value.startswith("\r\n", scalar) else 1)
+    if next_line == len(value):
+        return True
+    if (match := _YAML_BLOCK_BOUNDARY.match(value, next_line)) is None:
+        return False
+    if match["fence"]:
+        return True
+    key_indent = _block_key_indent(value, key_start)
+    return key_indent is not None and len(match["indent"]) <= key_indent
+
+
+def _yaml_decorated_span(
+    value: str,
+    start: int,
+    key_start: int,
+    *,
+    quoted_key: bool,
+) -> tuple[int, int | None, int]:
+    """Mask a decorated scalar with a known end, or withhold it through EOF rather than guessing."""
+    unknown = (start, None, len(value))
+    marker = value[start]
+    if marker not in "&!":
+        return unknown
+    property_pattern, other_pattern = (_YAML_TAG, _YAML_ANCHOR) if marker == "!" else (_YAML_ANCHOR, _YAML_TAG)
+    prop = property_pattern.match(value, start)
+    if prop is None:
+        return unknown
+    end = prop.end()
+    scalar = cast("re.Match[str]", _YAML_PROPERTY_GAP.match(value, end)).end()
+    other = other_pattern.match(value, scalar) if scalar > end else None
+    if scalar > end:
+        if other is not None:
+            scalar = cast("re.Match[str]", _YAML_PROPERTY_GAP.match(value, other.end())).end()
+            if scalar == other.end():
+                return unknown
+        if quoted := _YAML_QUOTED_SCALAR.match(value, scalar):
+            end = quoted.end()
+            return start, end, end
+    if (
+        marker == "!"
+        and other is None
+        and (
+            end == len(value)
+            or (
+                quoted_key
+                and scalar < len(value)
+                and value[scalar] in "]}"
+                and (scalar + 1 == len(value) or value[scalar + 1] in " \t,]}\r\n")
+            )
+            or _ends_yaml_tag_on_next_line(value, scalar, key_start)
+        )
+    ):
+        return start, end, end
+    return unknown
 
 
 def _rest_of_text_span(value: str, start: int) -> tuple[int, None, int] | None:
@@ -537,7 +597,6 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
     incomplete = False
     literal_terminator = _forward_match_start(_ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
     next_assignment = _forward_match_start(_NEXT_ASSIGNMENT_PATTERN, value)
-    next_ws = _forward_match_start(_WHITESPACE_PATTERN, value)
 
     def unquoted_value_end(value_start: int) -> int:
         return min(literal_terminator(value_start), next_assignment(value_start))
@@ -548,39 +607,43 @@ def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool
         classification = _classify_key(prefix_match.group("key"))
         if not classification.is_secret:
             continue
+        key_quote, key_close = prefix_match.group("open", "close")
         if (
             document
             and prefix_match.group("sep") == ":"
-            and 0 < search_start < len(value)
-            and value[search_start - 1] in " \t"
-            and _starts_yaml_multiline_secret(value, search_start, next_ws=next_ws)
+            and search_start < len(value)
+            and (value[search_start - 1] in " \t" or key_close)
+            and (value[search_start] in "&!#" or _YAML_BLOCK_SCALAR_INDICATOR.match(value, search_start))
         ):
-            # The value may sit in a YAML fragment or a code fence; don't guess where its body ends.
-            spans.append((search_start, len(value)))
-            incomplete = True
-            break
-
-        value_span = _assignment_value_span(
-            value,
-            search_start,
-            key_quote="" if prefix_match.group("close") else prefix_match.group("open"),
-            unquoted_value_end=unquoted_value_end,
-        )
-        if value_span is None:
-            continue
-        value_start, end, search_start = value_span
-        value_end = len(value) if end is None else end
-        if (
-            classification.normalized == "authorization"
-            and value_end - value_start <= len(f"bearer {REDACTED}")
-            and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
-        ) or (
-            classification.normalized == "id_token"
-            and _ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
-        ):
-            # A value that is not a credential may still hold later assignments, as the rest of a text does.
-            search_start = value_start
-            continue
+            value_start, end, search_start = _yaml_decorated_span(
+                value,
+                search_start,
+                prefix_match.start(),
+                quoted_key=bool(key_quote) and key_quote == key_close,
+            )
+            value_end = len(value) if end is None else end
+        else:
+            value_span = _assignment_value_span(
+                value,
+                search_start,
+                key_quote="" if key_close else key_quote,
+                unquoted_value_end=unquoted_value_end,
+            )
+            if value_span is None:
+                continue
+            value_start, end, search_start = value_span
+            value_end = len(value) if end is None else end
+            if (
+                classification.normalized == "authorization"
+                and value_end - value_start <= len(f"bearer {REDACTED}")
+                and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
+            ) or (
+                classification.normalized == "id_token"
+                and _ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
+            ):
+                # A value that is not a credential may still hold later assignments, as the rest of a text does.
+                search_start = value_start
+                continue
         spans.append((value_start, value_end))
         incomplete |= end is None
 
