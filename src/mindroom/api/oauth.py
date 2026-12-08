@@ -372,6 +372,7 @@ async def _issue_authorization_url(
     credential_service: str | None = None,
     include_optional_scopes: bool = False,
     record_opener_origin: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectResponse:
     conversation_context = None
     if connect_target is not None:
@@ -400,6 +401,7 @@ async def _issue_authorization_url(
             credential_service=credential_service,
             include_optional_scopes=include_optional_scopes,
             record_opener_origin=record_opener_origin,
+            egress_flow=egress_flow,
         )
 
 
@@ -462,6 +464,7 @@ async def _authorization_response(
     group_members: Sequence[Mapping[str, str]] = (),
     include_optional_scopes: bool = False,
     record_opener_origin: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectResponse:
     """Issue the pending state of one authorization request and return the provider URL that carries it."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
@@ -485,6 +488,7 @@ async def _authorization_response(
         credential_service=credential_service,
         group_members=group_members,
         include_optional_scopes=include_optional_scopes,
+        egress_flow=egress_flow,
     )
     auth_url = await provider.authorization_uri_async(
         runtime_paths,
@@ -1001,10 +1005,12 @@ async def start_connect(
     agent_name: str | None,
     credential_service: str | None = None,
     include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectResponse:
     """Start the flow of the provider's connection for an authorized request, bound to its login.
 
     The connection is stored under `credential_service` when given (Agent Keys).
+    An `egress_flow` does not apply toolkit settings even when it stores the grant under the provider's own name.
     """
     provider, runtime_paths = _load_provider(request, provider_id, credential_service)
     return await _issue_authorization_url(
@@ -1015,6 +1021,7 @@ async def start_connect(
         credential_service=credential_service,
         include_optional_scopes=include_optional_scopes,
         record_opener_origin=True,
+        egress_flow=egress_flow,
     )
 
 
@@ -1410,6 +1417,9 @@ async def _store_callback_credentials(
     async def verify_and_store() -> dict[str, object]:
         if target is not None:
             await _verify_pending_target_binding(provider, pending.payload, target)
+        tool_settings = None
+        if not pending.egress_flow:
+            tool_settings = await atlassian_verification_tool_settings(request, context, agent_name)
         return await exchange_and_store_oauth_credentials(
             context,
             code,
@@ -1417,7 +1427,7 @@ async def _store_callback_credentials(
             token_url=token_url,
             expected_connection_generation=_pending_connection_generation(pending.payload),
             include_optional_scopes=pending.include_optional_scopes,
-            tool_settings=await atlassian_verification_tool_settings(request, context, agent_name),
+            tool_settings=tool_settings,
         )
 
     published = await run_coroutine_until_complete(verify_and_store())
@@ -1609,17 +1619,14 @@ async def atlassian_verification_tool_settings(
     overrides = None
     shared_services = None
     if agent_name is not None:
-        entry = (
-            next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == "atlassian"), None)
-            if config is not None
-            else None
-        )
-        if config is None or entry is None:
-            return None  # Without the toolkit, verify the grant without a destination pin.
+        if config is None or agent_name not in config.agents:
+            return None
+        entry = next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == "atlassian"), None)
         # The token follows the requester across agents. Only its identity is relevant to tool settings.
         identity = context.worker_target.execution_identity if context.worker_target is not None else None
         worker_target = resolve_agent_execution(agent_name, config, context.runtime_paths, identity).worker_target
-        overrides = entry.tool_config_overrides
+        # Dashboard Tools can save settings before the toolkit has an authored entry.
+        overrides = entry.tool_config_overrides if entry is not None else None
         if worker_target.worker_scope is not None:
             shared_services = config.get_worker_grantable_credentials()
     settings = await asyncio.to_thread(

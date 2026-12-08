@@ -347,7 +347,7 @@ async def connect_service_account(
     broker never uses a requester's own account unless the service opts in.
     """
     *_scope, provider = _config_service_provider(request, name, agent_name, connecting=True)
-    return await oauth.start_connect(request, provider.id, agent_name=agent_name)
+    return await oauth.start_connect(request, provider.id, agent_name=agent_name, egress_flow=True)
 
 
 @router.post("/services/{name}/disconnect")

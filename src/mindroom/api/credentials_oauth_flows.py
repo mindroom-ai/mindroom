@@ -49,6 +49,7 @@ class _PendingOAuthState:
     credential_service: str | None = None
     group_members: tuple[dict[str, str], ...] = ()
     include_optional_scopes: bool = False
+    egress_flow: bool = False
 
 
 def issue_pending_oauth_state(
@@ -65,6 +66,7 @@ def issue_pending_oauth_state(
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
     include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> str:
     """Create opaque OAuth state bound to a browser user or conversation capability.
 
@@ -72,7 +74,7 @@ def issue_pending_oauth_state(
     tells how the flow ended. `flow_id` correlates that notice with one UI popup, without exposing its OAuth state.
     `credential_service` is the name the callback stores the connection under instead of the
     provider's own, for an Agent Keys service's own account. `group_members` is each member's credential target for a
-    consent group sign-in.
+    consent group sign-in. An `egress_flow` verifies access without toolkit-specific settings.
     """
     if browser_user_required:
         auth_user = require_request_auth_user(request)
@@ -102,6 +104,7 @@ def issue_pending_oauth_state(
             "flow_id": flow_id or "",
             "credential_service": credential_service or "",
             "include_optional_scopes": include_optional_scopes,
+            "egress_flow": egress_flow,
             # Only a consent group sign-in records members.
             **({"group_members": [dict(member) for member in group_members]} if group_members else {}),
         },
@@ -192,4 +195,5 @@ def consume_pending_oauth_request(request: Request, service: str, state: str) ->
         credential_service=credential_service if isinstance(credential_service, str) and credential_service else None,
         group_members=_group_members(data.get("group_members")),
         include_optional_scopes=data.get("include_optional_scopes") is True,
+        egress_flow=data.get("egress_flow") is True,
     )

@@ -786,6 +786,7 @@ async def connect_egress_account(
             provider.id,
             agent_name=agent_name,
             credential_service=_account_credential_service(egress_service, provider),
+            egress_flow=True,
         ),
         "Could not start account connection",
     )

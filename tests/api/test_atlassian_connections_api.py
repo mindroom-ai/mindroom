@@ -148,6 +148,23 @@ def atlassian_portal(
     }
 
 
+@pytest.fixture
+def pinned_dashboard_agent(atlassian_portal: dict[str, Any]) -> dict[str, Any]:
+    """Save a destination from Dashboard Tools before assigning the toolkit."""
+    portal = atlassian_portal
+    portal["payload"]["administrators"].append(ALICE)
+    portal["payload"]["agents"]["personal"]["tools"] = ["shell"]
+    publish_api_payload(main.app, portal["payload"])
+    saved = portal["client"].post(
+        "/api/credentials/atlassian",
+        params={"agent_name": "personal"},
+        headers=portal["headers"]["alice"],
+        json={"credentials": {"site_url": OTHER_SITE_URL}},
+    )
+    assert saved.status_code == 200, saved.text
+    return portal
+
+
 def test_connections_catalog_lists_each_atlassian_connection(atlassian_portal: dict[str, Any]) -> None:
     """Each connection is its own labeled service backed by its own tool."""
     response = atlassian_portal["client"].get("/api/connections", headers=atlassian_portal["headers"]["alice"])
@@ -297,11 +314,14 @@ def _connect(portal: dict[str, Any], provider_id: str, *, conversation: bool = F
         connect = client.post(f"/api/connections/agents/personal/{provider_id}/connect", headers=headers, json={})
         assert connect.status_code == 200, connect.text
         auth_url = connect.json()["auth_url"]
-    state = parse_qs(urlparse(auth_url).query)["state"][0]
-    return client.get(
+    return _callback(portal, provider_id, auth_url)
+
+
+def _callback(portal: dict[str, Any], provider_id: str, auth_url: str) -> httpx.Response:
+    return portal["client"].get(
         f"/api/oauth/{provider_id}/callback",
-        params={"code": "test-code", "state": state},
-        headers=headers,
+        params={"code": "test-code", "state": parse_qs(urlparse(auth_url).query)["state"][0]},
+        headers=portal["headers"]["alice"],
         follow_redirects=False,
     )
 
@@ -313,6 +333,51 @@ def _status(portal: dict[str, Any], provider_id: str) -> dict[str, Any]:
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def test_dashboard_status_uses_atlassian_pin_before_tool_assignment(pinned_dashboard_agent: dict[str, Any]) -> None:
+    """A grant covering two sites is usable when one matches the saved destination."""
+    portal = pinned_dashboard_agent
+    provider = portal["providers"]["atlassian"]
+    portal["gateway"].sites_by_token["prior-access"] = [site(), site(OTHER_CLOUD_ID, OTHER_SITE_URL)]
+    _publish_stored_oauth_credentials(provider, portal["paths"], grant("prior-access", provider), agent_name="personal")
+
+    status = portal["client"].get(
+        "/api/oauth/atlassian/status",
+        params={"agent_name": "personal"},
+        headers=portal["headers"]["alice"],
+    )
+
+    assert status.status_code == 200, status.text
+    assert status.json()["connected"] is True, status.text
+    assert status.json()["issue"] is None
+
+
+def test_dashboard_callback_enforces_atlassian_pin_before_tool_assignment(
+    pinned_dashboard_agent: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wrong-site grant cannot replace the prior grant even before the toolkit is assigned."""
+    portal = pinned_dashboard_agent
+    provider, paths = portal["providers"]["atlassian"], portal["paths"]
+    portal["gateway"].sites_by_token["wrong-access"] = [site()]
+    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    prior = _stored_oauth_credentials(provider, paths, agent_name="personal")
+    assert prior is not None
+    _mock_token_endpoint(monkeypatch, provider, issued="wrong-access")
+
+    connect = portal["client"].post(
+        "/api/oauth/atlassian/connect",
+        params={"agent_name": "personal"},
+        headers=portal["headers"]["alice"],
+    )
+    assert connect.status_code == 200, connect.text
+    callback = _callback(portal, provider.id, connect.json()["auth_url"])
+
+    assert callback.status_code == 400, callback.text
+    assert "cannot access the configured destination" in callback.text
+    assert f'"flow_id": "{connect.json()["flow_id"]}"' in callback.text
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") == prior
 
 
 @pytest.mark.parametrize(
@@ -387,13 +452,25 @@ def test_atlassian_forbidden_callback_preserves_prior_grant(
     assert _status(portal, provider.id)["connected"] is True
 
 
+@pytest.mark.parametrize(
+    ("tool_enabled", "dashboard_egress"),
+    [(False, False), (True, False), (True, True)],
+    ids=["without-toolkit", "with-toolkit", "dashboard-egress"],
+)
 def test_agent_keys_ignores_unused_atlassian_tool_pin(
     atlassian_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    tool_enabled: bool,
+    dashboard_egress: bool,
 ) -> None:
-    """A broker grant for an agent without the Atlassian toolkit does not inherit a leftover tool pin."""
+    """Egress verifies the grant without inheriting a toolkit pin, even when reusing the tool's account."""
     portal = atlassian_portal
-    portal["payload"]["agents"]["personal"]["tools"] = ["shell", "egress_credentials"]
+    agent = portal["payload"]["agents"]["personal"]
+    if dashboard_egress:
+        portal["payload"]["administrators"].append(ALICE)
+        del agent["private"]  # The Dashboard egress panel cannot manage private scopes.
+    agent["tools"] = ["shell", "egress_credentials"] + (["atlassian"] if tool_enabled else [])
     portal["payload"]["egress_broker"] = {
         "services": {
             "jira": {
@@ -406,23 +483,22 @@ def test_agent_keys_ignores_unused_atlassian_tool_pin(
     _enable_egress_broker(portal)
     provider = portal["providers"]["atlassian"]
     paths = portal["paths"]
-    get_runtime_credentials_manager(paths).for_primary_runtime_scope(ALICE, "personal").save_credentials(
-        "atlassian",
-        {"site_url": OTHER_SITE_URL},
-    )
+    manager = get_runtime_credentials_manager(paths)
+    if not dashboard_egress:
+        manager = manager.for_primary_runtime_scope(ALICE, "personal")
+    manager.save_credentials("atlassian", {"site_url": OTHER_SITE_URL})
     portal["gateway"].sites_by_token["broker-access"] = [site(scopes=JIRA_SCOPES)]
     _mock_token_endpoint(monkeypatch, provider, issued="broker-access")
 
     client, headers = portal["client"], portal["headers"]["alice"]
-    connect = client.post("/api/connections/egress/agents/personal/jira/connect", headers=headers, json={})
-    assert connect.status_code == 200, connect.text
-    state = parse_qs(urlparse(connect.json()["auth_url"]).query)["state"][0]
-    callback = client.get(
-        "/api/oauth/atlassian/callback",
-        params={"code": "test-code", "state": state},
-        headers=headers,
-        follow_redirects=False,
+    url = (
+        "/api/egress-broker/services/jira/connect?agent_name=personal"
+        if dashboard_egress
+        else "/api/connections/egress/agents/personal/jira/connect"
     )
+    connect = client.post(url, headers=headers, json={})
+    assert connect.status_code == 200, connect.text
+    callback = _callback(portal, provider.id, connect.json()["auth_url"])
 
     assert callback.status_code == 307, callback.text
     assert len(portal["gateway"].requests) == 1
