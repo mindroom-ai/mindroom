@@ -366,10 +366,10 @@ openbb = [
   # OpenBB 5's SDK lives in Core. Install the routers and providers the tool uses,
   # rather than the umbrella package, which omits equity and yfinance by default.
   "openbb-core[pandas]>=2.0.1",
-  "openbb-equity>=2.0.0",
-  "openbb-news>=2.0.0",
-  "openbb-sec>=2.0.0",
-  "openbb-yfinance>=2.1.0",
+  "openbb-equity>=2",
+  "openbb-news>=2",
+  "openbb-sec>=2",
+  "openbb-yfinance>=2.1",
   "polars",
   "pyarrow",
 ]
