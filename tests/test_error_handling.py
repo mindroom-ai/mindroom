@@ -342,6 +342,13 @@ def test_minimal_subagent_failure_suggests_a_standard_subagent() -> None:
             id="openrouter-key-limit",
         ),
         pytest.param(
+            403,
+            None,
+            "Key limit exceeded (monthly limit).",
+            " Manage API key: https://openrouter.ai/settings/keys",
+            id="openrouter-key-limit-redacted-url",
+        ),
+        pytest.param(
             402,
             None,
             "Refill your credits:",

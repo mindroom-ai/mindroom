@@ -52,15 +52,16 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+_USER_REDACTED = "[redacted]"
 _STALL_DURATION_RE = re.compile(r"\bfor\s+(\d+(?:\.\d+)?)s\b")
 _QUOTA_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
-_QUOTA_URL_RE = re.compile(r"""https?://[^\s<>"'`]*""", re.IGNORECASE)
+# Credential redaction can mask the scheme while leaving the destination after ://.
+_QUOTA_URL_RE = re.compile(rf"""(?:https?|{re.escape(_USER_REDACTED)})://[^\s<>"'`]*""", re.IGNORECASE)
 # Bound exception-derived fields in ``io.mindroom.ai_run.error`` so oversized provider errors
 # cannot push Matrix edit payloads (duplicated into top-level and ``m.new_content``) over the 64 KiB limit.
 _MAX_ERROR_SUMMARY_CHARS = 1_000
 _MAX_ERROR_DETAIL_CHARS = 2_000
 _MAX_ERROR_CODE_CHARS = 200
-_USER_REDACTED = "[redacted]"
 
 type _ReplyErrorKind = Literal[
     "safeguard_refusal",
