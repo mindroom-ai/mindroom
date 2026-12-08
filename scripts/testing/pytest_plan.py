@@ -51,7 +51,10 @@ _PATH_RULES = {
         tests/api/test_egress_credentials_api.py
     """,
     "macos/*": "tests/test_desktop_native_packaging.py tests/test_release_metadata_push.py tests/test_release_workflow.py",
-    "saas-platform/*": "tests/test_mindroom_dockerfiles.py tests/test_release_workflow.py tests/test_update_api_keys_script.py",
+    "saas-platform/*": """
+        tests/test_mindroom_dockerfiles.py tests/test_release_workflow.py tests/test_update_api_keys_script.py
+        tests/test_ci_workflow_permissions.py
+    """,
     ".github/workflows/*": "tests/test_ci_*.py tests/test_release_*.py tests/test_desktop_native_packaging.py",
     "skills/mindroom-docs/*": """
         tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
@@ -148,6 +151,13 @@ def _module(path: str) -> str:
     return path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
 
 
+def _module_prefixes(name: str, modules: dict[str, str], *, exclude: str = "") -> Iterator[tuple[str, str]]:
+    while name:  # Importing a submodule also imports its parent packages.
+        if (path := modules.get(name)) is not None and path != exclude:
+            yield name, path
+        name = name.rpartition(".")[0]
+
+
 def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iterator[tuple[ast.AST, bool]]:
     pending = [(tree, True)]
     while pending:
@@ -178,6 +188,14 @@ def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iter
 
 
 _ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
+
+
+def _attribute_chain(expr: ast.expr) -> tuple[ast.expr, list[str]]:
+    attrs = []
+    while isinstance(expr, ast.Attribute):
+        attrs.append(expr.attr)
+        expr = expr.value
+    return expr, attrs
 
 
 def _record_module_access(
@@ -249,10 +267,7 @@ def _module_reads(
                 pending.extend((child, scope) for child in ast.iter_child_nodes(node))
                 continue
 
-        attrs = []
-        while isinstance(expr, ast.Attribute):
-            attrs.append(expr.attr)
-            expr = expr.value
+        expr, attrs = _attribute_chain(expr)
         if not isinstance(expr, ast.Name):
             pending.append((expr, scope))
         elif isinstance(expr.ctx, ast.Load) and (bound := scope.get(expr.id)):
@@ -284,21 +299,41 @@ def _import_names(
         yield target, alias.asname or alias.name, target
 
 
-def _local_call_init(tree: ast.Module, calls: set[str]) -> tuple[set[str], set[ast.AST]]:
+def _local_call_init(tree: ast.Module, calls: list[ast.expr]) -> tuple[set[str], set[ast.AST]]:
     """Follow module-local helpers that can run while the module is importing."""
     functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     names, imports = set(), set()
-    while calls:
-        if (function := functions.pop(calls.pop(), None)) is not None:
+    for target in calls:  # Append newly reachable calls; each local helper is scanned at most once.
+        if isinstance(target, ast.Name) and (function := functions.pop(target.id, None)) is not None:
             for node, _ in _runtime_nodes(function, track_function_scopes=False):
                 match node:
                     case ast.Name(id=name, ctx=ast.Load()):
                         names.add(name)
-                    case ast.Call(func=ast.Name(id=name)):
-                        calls.add(name)
+                    case ast.Call(func=func):
+                        calls.append(func)
                     case ast.Import() | ast.ImportFrom():
                         imports.add(node)
     return names, imports
+
+
+def _called_modules(
+    calls: list[ast.expr],
+    imports: list[tuple[str, str, str, bool]],
+    modules: dict[str, str],
+) -> set[str]:
+    bindings: dict[str, set[str]] = defaultdict(set)
+    for _, local, bound, top in imports:
+        if top:
+            bindings[local].add(bound)
+    called = set()
+    for func in calls:
+        root, attrs = _attribute_chain(func)
+        if isinstance(root, ast.Name):
+            for bound in bindings.get(root.id, ()):
+                name = ".".join((bound, *reversed(attrs)))
+                if module := next(_module_prefixes(name, modules), None):
+                    called.add(module[1])
+    return called
 
 
 def _imports(
@@ -306,18 +341,18 @@ def _imports(
     package: str,
     modules: dict[str, str],
     requested: dict[str, set[str]],
-) -> tuple[list[tuple[str, str, str, bool]], set[str], set[str]]:
+) -> tuple[list[tuple[str, str, str, bool]], set[str], set[str], set[str]]:
     import_nodes = []
     used = set()
-    top_calls: set[str] = set()
+    top_calls: list[ast.expr] = []
     for node, top in _runtime_nodes(tree):
         match node:
             case ast.Import() | ast.ImportFrom():
                 import_nodes.append((node, top))
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
-            case ast.Call(func=ast.Name(id=name)) if top:
-                top_calls.add(name)
+            case ast.Call(func=func) if top:
+                top_calls.append(func)
             case (
                 ast.Assign(targets=[ast.Name(id="__all__")], value=value)
                 | ast.AugAssign(target=ast.Name(id="__all__"), value=value)
@@ -338,7 +373,8 @@ def _imports(
                 bindings[local].add(bound)
                 if not top:
                     local_imports.add(local)
-    return imports, used, _module_reads(tree, bindings, modules, requested, local_imports) if bindings else set()
+    opaque = _module_reads(tree, bindings, modules, requested, local_imports) if bindings else set()
+    return imports, used, opaque, _called_modules(top_calls, imports, modules)
 
 
 def _propagate_module_readers(
@@ -362,11 +398,12 @@ def _propagate_module_readers(
                 pending.add(dependency)
 
 
-def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
     existing = _files(root, "src", "*.py") | _files(root, "tests", "*.py")
     modules = {_module(path): path for path in (*sorted(paths), *sorted(existing))}
     requested: dict[str, set[str]] = defaultdict(set)
     runtime: dict[str, set[str]] = defaultdict(set)
+    top_callers: dict[str, set[str]] = defaultdict(set)
     dynamic: dict[str, set[str]] = defaultdict(set)
     bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
@@ -379,20 +416,19 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
         except (SyntaxError, ValueError) as exc:
             msg = f"Cannot parse Python file {path!r}"
             raise ValueError(msg) from exc
-        imports, used, opaque = _imports(tree, parent, modules, requested)
+        imports, used, opaque, callees = _imports(tree, parent, modules, requested)
+        for dependency in callees - {path}:
+            top_callers[dependency].add(path)
         for dependency in opaque:
             dynamic[dependency].add(path)
         for imported, local, bound, top in imports:
-            target = imported
-            while target:  # Importing a submodule also imports its parent packages.
-                if (dependency := modules.get(target)) is not None and dependency != path:
-                    runtime[dependency].add(path)
-                    if top:
-                        # Defer implicit re-exports until all import requests are known.
-                        exposed[dependency].add((path, local, package or local == "*" or local in used))
-                        if local != "*" and target in (imported, bound):
-                            bindings[path].append((local, dependency))
-                target = target.rpartition(".")[0]
+            for target, dependency in _module_prefixes(imported, modules, exclude=path):
+                runtime[dependency].add(path)
+                if top:
+                    # Defer implicit re-exports until all import requests are known.
+                    exposed[dependency].add((path, local, package or local == "*" or local in used))
+                    if local != "*" and target in (imported, bound):
+                        bindings[path].append((local, dependency))
     _propagate_module_readers(bindings, requested, dynamic)
     module_level = {}
     for target, edges in exposed.items():
@@ -403,23 +439,28 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
         readers = {reader for path, _, _ in edges for reader in dynamic.get(path, ())}
         runtime[target].update(readers)
         module_level[target] = exported | readers
-    return runtime, module_level
+    return runtime, module_level, top_callers
 
 
 def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[str, set[str]]) -> dict[str, set[str]]:
-    """Propagate exposed values transitively, then expand runtime consumers by one hop."""
-    runtime, module_level = _importers(root, paths)
+    """Follow module values and initializer calls, expanding ordinary runtime consumers by one hop."""
+    runtime, module_level, top_callers = _importers(root, paths)
     matched = {}
     for path in paths:
-        pending, seen, consumers = [path], {path}, set()
+        pending, seen, consumers = [(path, False)], set(), set()
         while pending:
-            module = pending.pop()
+            edge = pending.pop()
+            if edge in seen:
+                continue
+            seen.add(edge)
+            module, via_call = edge
             consumers.update(reverse.get(module, ()))
             importers = runtime.get(module, set())
             consumers.update(importers & tests, *(reverse.get(p, ()) for p in importers))
-            new = module_level.get(module, set()) - seen
-            seen.update(new)
-            pending.extend(new)
+            pending.extend((p, via_call) for p in module_level.get(module, ()))
+            # Cross a runtime edge only to seed an initializer call, not another runtime import.
+            for callee in (module,) if via_call else importers - tests:
+                pending.extend((caller, True) for caller in top_callers.get(callee, ()))
         matched[path] = consumers
     return matched
 

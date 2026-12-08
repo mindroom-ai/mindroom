@@ -549,6 +549,7 @@ def test_314_runs_for_a_targeted_tool_test(tmp_path: Path) -> None:
         ("frontend/src/components/Usage/__fixtures__/providerUsageContract.json", "tests/test_provider_limits.py"),
         ("macos/appcast.xml", "tests/test_desktop_native_packaging.py"),
         ("saas-platform/Dockerfile.platform-backend", "tests/test_mindroom_dockerfiles.py"),
+        ("saas-platform/platform-backend/uv.lock", "tests/test_ci_workflow_permissions.py"),
         (".github/workflows/dashboard-tests.yml", "tests/test_ci_workflow_permissions.py"),
         ("skills/mindroom-docs/references/llms.txt", "tests/test_skills.py"),
         ("tests/fixtures/unclassified.json", None),
@@ -640,6 +641,18 @@ def _probe_env(output: Path) -> dict[str, str]:
     }
 
 
+def _probe_serial(root: Path, *args: str) -> dict:
+    output = root / "probe"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "xdist.plugin", "-n", "0", "-p", "scripts.testing.pytest_probe", *args],
+        cwd=root,
+        env=_probe_env(output),
+        check=True,
+        timeout=20,
+    )
+    return json.loads((output / "master.json").read_text())
+
+
 def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> list[str]:
     command = [sys.executable, "-S", "-m", "scripts.testing.pytest_probe", "merge"]
     return [
@@ -685,33 +698,51 @@ def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm_helpe
         files["tests/test_other.py"] = "from settings import DEFAULT\ndef test_other(): assert DEFAULT > 0\n"
         files[consumer] = "from settings import DEFAULT\ndef test_timeout(): assert DEFAULT == 5\n"
     _write_sources(tmp_path, files)
-    output = tmp_path / "probe"
     order = ["tests/test_defaults.py", "tests/test_other.py", consumer]
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "xdist.plugin",
-            "-n",
-            "0",
-            "-p",
-            "scripts.testing.pytest_probe",
-            "--collect-only",
-            *order,
-        ],
-        cwd=tmp_path,
-        env=_probe_env(output),
-        check=True,
-        timeout=20,
-    )
-    report = json.loads((output / "master.json").read_text())
+    report = _probe_serial(tmp_path, "--collect-only", *order)
     selected, _ = pytest_plan._select(tmp_path, {defaults}, set(order), report)
     assert consumer in selected
     assert (settings in report[consumer]["executed"]) is not warm
     assert defaults not in report[consumer]["executed"]  # The first collector already imported defaults.
     assert ("tests/test_other.py" in selected) is warm
+
+
+@pytest.mark.parametrize(
+    "initializer",
+    [
+        pytest.param("from pkg.settings import get_timeout\nDEFAULT = get_timeout()\n", id="direct"),
+        pytest.param("from pkg import settings\nDEFAULT = settings.get_timeout()\n", id="qualified"),
+        pytest.param("import pkg.settings\nDEFAULT = pkg.settings.get_timeout()\n", id="dotted-module"),
+        pytest.param(
+            "def _init():\n    from pkg.settings import get_timeout\n    return get_timeout()\nDEFAULT = _init()\n",
+            id="local-helper",
+        ),
+    ],
+)
+def test_imported_initializer_calls_reach_warm_consumers(tmp_path: Path, initializer: str) -> None:
+    """Only the first test sees the initializer execute, but both depend on its result."""
+    defaults, settings, policy = "src/defaults.py", "src/pkg/settings.py", "src/policy.py"
+    first, second, unrelated = "tests/test_first.py", "tests/test_second.py", "tests/test_unrelated.py"
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            defaults: "TIMEOUT = 5\n",
+            settings: "from defaults import TIMEOUT\ndef get_timeout(): return TIMEOUT\n",
+            policy: initializer,
+            first: "from policy import DEFAULT\ndef test_positive(): assert DEFAULT > 0\n",
+            second: "from policy import DEFAULT\ndef test_exact(): assert DEFAULT == 5\n",
+            unrelated: "def test_unrelated(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, first, second, unrelated)
+    cold_only = {defaults, settings, policy}
+    assert cold_only <= set(report[first]["executed"])
+    assert cold_only.isdisjoint(report[second]["executed"])
+
+    _write(tmp_path, defaults, "TIMEOUT = 6\n")
+    selected, _ = pytest_plan._select(tmp_path, {defaults}, {first, second, unrelated}, report)
+    assert selected == {first, second}
 
 
 def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path: Path) -> None:
