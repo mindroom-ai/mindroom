@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, call
 
@@ -685,29 +685,42 @@ def test_add_attendees_validates_arguments_before_google_requests(
 
 
 @pytest.mark.parametrize(
-    ("occurrence_start", "original", "different_original"),
+    ("occurrence_start", "original", "different_original", "query_start"),
     [
-        ("2026-06-12T16:00:00Z", {"dateTime": "2026-06-12T09:00:00-07:00"}, {"dateTime": "2026-06-12T09:00:00Z"}),
-        ("2026-06-12T09:00:00", {"dateTime": "2026-06-12T16:00:00Z"}, {"date": "2026-06-12"}),
-        ("2026-06-12", {"date": "2026-06-12"}, {"dateTime": "2026-06-12T00:00:00Z"}),
+        (
+            "2026-06-12T16:00:00Z",
+            {"dateTime": "2026-06-12T09:00:00-07:00"},
+            {"dateTime": "2026-06-12T09:00:00Z"},
+            "2026-06-12T16:00:00+00:00",
+        ),
+        (
+            "2026-06-12T09:00:00",
+            {"dateTime": "2026-06-12T16:00:00Z"},
+            {"date": "2026-06-12"},
+            "2026-06-12T16:00:00+00:00",
+        ),
+        ("2026-06-12", {"date": "2026-06-12"}, {"dateTime": "2026-06-12T00:00:00Z"}, "2026-06-12"),
     ],
 )
-def test_add_attendees_resolves_original_start_across_pages_and_reads_canonical_instance(
+def test_add_attendees_resolves_moved_occurrence_across_pages_and_reads_canonical_instance(
     calendar_events: tuple[GoogleCalendarTools, MagicMock],
     occurrence_start: str,
     original: dict[str, str],
     different_original: dict[str, str],
+    query_start: str,
 ) -> None:
     tool, events = calendar_events
-    master = {"recurrence": ["RRULE:FREQ=DAILY"], "start": {"timeZone": "America/Los_Angeles"}}
+    master = {"recurrence": ["RRULE:FREQ=WEEKLY"], "start": {**original, "timeZone": "America/Los_Angeles"}}
     existing = {"email": "canonical@example.com", "responseStatus": "tentative"}
     events.get.return_value.execute.side_effect = [master, {"etag": '"instance-etag"', "attendees": [existing]}]
+    # Moved from Friday to Monday, outside a one-day window around the original start.
+    moved_start = {field: value.replace("2026-06-12", "2026-06-15") for field, value in original.items()}
     events.instances.return_value.execute.side_effect = [
         {
             "items": [{"id": "wrong", "start": original, "originalStartTime": different_original}],
             "nextPageToken": "next",
         },
-        {"items": [{"id": "instance", "start": different_original, "originalStartTime": original}]},
+        {"items": [{"id": "instance", "start": moved_start, "originalStartTime": original}]},
     ]
     events.patch.return_value.execute.return_value = {"id": "instance"}
 
@@ -717,15 +730,8 @@ def test_add_attendees_resolves_original_start_across_pages_and_reads_canonical_
     assert events.get.call_args_list == [
         call(calendarId="primary", eventId=event_id) for event_id in ("series", "instance")
     ]
-    first, second = [invocation.kwargs for invocation in events.instances.call_args_list]
-    assert first["eventId"] == "series"
-    assert first["calendarId"] == "primary"
-    assert first["showDeleted"] is True
-    assert second == {**first, "pageToken": "next"}
-    lower, upper = (datetime.fromisoformat(first[field]) for field in ("timeMin", "timeMax"))
-    requested = datetime(2026, 6, 12, 16 if "dateTime" in original else 0, tzinfo=UTC)
-    assert lower < requested < upper
-    assert (upper - lower).total_seconds() <= 3 * 86400
+    filters = {"calendarId": "primary", "eventId": "series", "originalStart": query_start, "showDeleted": True}
+    assert events.instances.call_args_list == [call(**filters), call(**filters, pageToken="next")]
     events.patch.assert_called_once_with(
         calendarId="primary",
         eventId="instance",

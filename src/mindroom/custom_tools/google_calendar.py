@@ -913,22 +913,14 @@ class GoogleCalendarTools(GoogleApiToolkit):
 
         timezone = master.get("start", {}).get("timeZone")
         if isinstance(occurrence, datetime.datetime):
-            occurrence = center = _occurrence_instant(occurrence, timezone)
-        else:
-            center = datetime.datetime.combine(occurrence, datetime.time.min, tzinfo=datetime.UTC)
-        # Pad the window to cover all-day starts in any time zone. Match the original, not the current start.
-        padding = datetime.timedelta(days=1)
-        try:
-            params: dict[str, object] = {
-                "calendarId": self.calendar_id,
-                "eventId": event_id,
-                "timeMin": (center - padding).isoformat(timespec="seconds"),
-                "timeMax": (center + padding).isoformat(timespec="seconds"),
-                "showDeleted": True,
-            }
-        except OverflowError as exc:
-            msg = "occurrence_start is outside the supported range."
-            raise ValueError(msg) from exc
+            occurrence = _occurrence_instant(occurrence, timezone)
+        # Filtering by current start/end would exclude occurrences moved outside that window.
+        params: dict[str, object] = {
+            "calendarId": self.calendar_id,
+            "eventId": event_id,
+            "originalStart": occurrence.isoformat(),
+            "showDeleted": True,
+        }
         matches: list[dict[str, Any]] = []
         while True:
             page = events.instances(**params).execute()
