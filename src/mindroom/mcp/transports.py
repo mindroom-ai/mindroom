@@ -31,7 +31,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPServerConfig, MCPTransport
 
-    _RemoteTransportClient = Callable[..., AbstractAsyncContextManager[_TransportStreams]]
     _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 __all__ = ["build_transport_handle"]
@@ -170,6 +169,8 @@ async def _streamable_http_client(
     headers: dict[str, str],
     timeout: float,  # noqa: ASYNC109 - Signature must match sse_client.
     sse_read_timeout: float,
+    close_timeout_seconds: float,
+    close_request: asyncio.Future[float] | None,
     httpx_client_factory: Callable[..., httpx2.AsyncClient],
 ) -> AsyncIterator[_TransportStreams]:
     """Open streamable HTTP on a factory-built client, matching `sse_client`'s client construction."""
@@ -178,7 +179,15 @@ async def _streamable_http_client(
         # Tool results may exceed the SDK's default 1 MiB per-event cap, which 1.x did not have.
         streamable_http_client(url, http_client=http_client, max_sse_event_size=None) as streams,
     ):
-        yield streams
+        try:
+            yield streams
+        finally:
+            # The SDK sends its session-termination DELETE as the context exits.
+            remaining = close_timeout_seconds
+            if close_request is not None and close_request.done() and not close_request.cancelled():
+                remaining = close_request.result() - asyncio.get_running_loop().time()
+            budget = max(0.001, remaining)
+            http_client.timeout = httpx2.Timeout(min(timeout, budget), read=min(sse_read_timeout, budget))
 
 
 @contextmanager
@@ -213,13 +222,13 @@ async def _open_remote_transport(
     server_config: MCPServerConfig,
     runtime_paths: RuntimePaths,
     *,
-    transport: MCPTransport,
-    client: _RemoteTransportClient,
     httpx_client_factory: Callable[..., httpx2.AsyncClient],
     allow_loopback: bool,
     private_networks: tuple[_IPNetwork, ...],
     extra_headers: Mapping[str, str] | None = None,
+    close_request: asyncio.Future[float] | None = None,
 ) -> AsyncIterator[_TransportStreams]:
+    transport = server_config.transport
     if server_config.url is None:
         msg = f"{transport} MCP servers require url"
         raise ValueError(msg)
@@ -233,6 +242,15 @@ async def _open_remote_transport(
         **_interpolate_mcp_headers(server_config.headers, runtime_paths),
         **(dict(extra_headers) if extra_headers is not None else {}),
     }
+    client = (
+        sse_client
+        if transport == "sse"
+        else functools.partial(
+            _streamable_http_client,
+            close_timeout_seconds=server_config.close_timeout_seconds,
+            close_request=close_request,
+        )
+    )
     async with AsyncExitStack() as sessions:
         # Limit the override to the SDK's open, not code that runs in the caller while the transport is in use.
         with _unbounded_sse_events() if transport == "sse" else nullcontext():
@@ -268,15 +286,13 @@ def build_transport_handle(
         )
     private_networks = _PRIVATE_NETWORKS if server_config.allow_private_network else ()
     allow_loopback = server_config.allow_loopback
-    if server_config.transport == "sse":
+    if server_config.transport in ("sse", "streamable-http"):
         authorization_tracker = _MCPHTTPAuthorizationTracker()
         return _MCPTransportHandle(
-            transport="sse",
+            transport=server_config.transport,
             opener=lambda: _open_remote_transport(
                 server_config,
                 runtime_paths,
-                transport="sse",
-                client=sse_client,
                 httpx_client_factory=_tracked_mcp_http_client_factory(
                     authorization_tracker,
                     private_networks,
@@ -285,26 +301,7 @@ def build_transport_handle(
                 allow_loopback=allow_loopback,
                 private_networks=private_networks,
                 extra_headers=extra_headers,
-            ),
-            authorization_rejected=authorization_tracker.is_rejected,
-        )
-    if server_config.transport == "streamable-http":
-        authorization_tracker = _MCPHTTPAuthorizationTracker()
-        return _MCPTransportHandle(
-            transport="streamable-http",
-            opener=lambda: _open_remote_transport(
-                server_config,
-                runtime_paths,
-                transport="streamable-http",
-                client=_streamable_http_client,
-                httpx_client_factory=_tracked_mcp_http_client_factory(
-                    authorization_tracker,
-                    private_networks,
-                    allow_loopback=allow_loopback,
-                ),
-                allow_loopback=allow_loopback,
-                private_networks=private_networks,
-                extra_headers=extra_headers,
+                close_request=close_request,
             ),
             authorization_rejected=authorization_tracker.is_rejected,
         )
