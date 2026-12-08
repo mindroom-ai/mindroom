@@ -75,7 +75,7 @@ class IngestionConsumerStore(Protocol):
 class OwnedMatrixSession:
     """One authenticated client and its separately owned ingestion session."""
 
-    client: nio.AsyncClient
+    client: MindRoomAsyncClient
     session: DurableSync
     consumer: IngestionConsumer
 

@@ -1117,7 +1117,8 @@ async def login_agent_owned_session(
     )
     try:
         await _sync_profile_display_name(opened.client, agent_user)
-        await ensure_agent_cross_signing(opened.client, agent_user)
+        signed = await ensure_agent_cross_signing(opened.client, agent_user)
+        opened.client.cross_signed_device_id = opened.client.device_id if signed else None
     except BaseException:
         await _close_failed_owned_agent_login(opened)
         raise

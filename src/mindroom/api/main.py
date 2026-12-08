@@ -19,16 +19,14 @@ from mindroom.agent_policy import PolicyInputs, build_agent_policy_seeds, resolv
 from mindroom.api import config_lifecycle
 from mindroom.api.agent_cli import bind_agent_cli_registry
 from mindroom.api.agent_cli import router as agent_cli_router
-from mindroom.api.agent_profiles import router as agent_profiles_router
-from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import EmbeddedRuntime, ExternalTriggerRuntime, ensure_app_state
 from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import dashboard_cors_origins, verify_user
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.budgets import router as budgets_router
+from mindroom.api.client_api import create_client_api_app, install_client_api_routes
 from mindroom.api.client_sessions import router as client_sessions_router
-from mindroom.api.composer import router as composer_router
 from mindroom.api.computers import active_computer_worker_keys, withdraw_computer_runtime
 from mindroom.api.computers import router as computers_router
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
@@ -45,7 +43,6 @@ from mindroom.api.credentials import router as credentials_router
 from mindroom.api.desktop_ownership import OWNED_AGENTS_PATH
 from mindroom.api.desktop_ownership import router as desktop_ownership_router
 from mindroom.api.dictation import close_dictation_http_client
-from mindroom.api.dictation import router as dictation_router
 from mindroom.api.egress_broker import router as egress_broker_router
 from mindroom.api.egress_credentials import router as egress_credentials_router
 from mindroom.api.external_triggers import event_sources_router
@@ -64,8 +61,6 @@ from mindroom.api.provider_setup import router as provider_setup_router
 from mindroom.api.report_publishing import public_router as report_publishing_public_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.response_activity import router as response_activity_router
-from mindroom.api.room_triggers import client_router as client_triggers_router
-from mindroom.api.room_triggers import router as room_triggers_router
 from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
@@ -80,8 +75,6 @@ from mindroom.api.workers import maintain_leased_workers
 from mindroom.api.workers import router as workers_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_gateway_router
-from mindroom.api.workspace_files import router as workspace_files_router
-from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.personal_agents import personal_agent_data
 from mindroom.embeddings.health_state import get_embedder_failure
@@ -96,7 +89,6 @@ from mindroom.origins import allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
-from mindroom.voice_calls import router as voice_calls_router
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
     lease_configured_primary_worker_manager,
@@ -120,6 +112,7 @@ __all__ = [
     "app",
     "bind_embedded_runtime",
     "bind_external_trigger_runtime",
+    "client_api_app",
     "get_agent_policies",
     "get_personal_agents",
     "get_raw_config_source",
@@ -579,16 +572,8 @@ for integration_router in integration_routers():
     app.include_router(integration_router)  # Each integration authenticates its own requests.
 app.include_router(computers_router)
 app.include_router(desktop_ownership_router)  # Authenticates with a standard Matrix OpenID token.
-app.include_router(agent_terminals_router)  # Authenticates client sessions.
 app.include_router(client_sessions_router)  # Authenticates with a Matrix OpenID token, not verify_user.
-app.include_router(call_transcripts_router)  # Authenticates client sessions; 404 while call transcripts are off.
-app.include_router(voice_calls_router)  # Authenticates client sessions.
-app.include_router(dictation_router)  # Authenticates client sessions; 404 while dictation is off.
-app.include_router(composer_router)  # Authenticates client sessions.
-app.include_router(workspace_files_router)  # Authenticates client sessions.
-app.include_router(agent_profiles_router)  # Authenticates client sessions.
-app.include_router(room_triggers_router)  # Authenticates client sessions.
-app.include_router(client_triggers_router)  # Authenticates client sessions.
+install_client_api_routes(app, include_websockets=True)
 app.include_router(secret_requests_router)  # Authenticates client sessions.
 app.include_router(github_requests_router)  # Authenticates client sessions.
 app.include_router(script_gateway_router)
@@ -759,3 +744,4 @@ async def get_personal_agents(
 # Before the frontend catch-all, which would otherwise answer GET and HEAD under /api/plugins.
 mount_plugin_routes(app)  # Each plugin route authenticates its own requests.
 app.include_router(frontend_router)
+client_api_app = create_client_api_app(app)

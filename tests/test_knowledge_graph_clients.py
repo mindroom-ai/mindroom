@@ -12,18 +12,22 @@ import pytest
 from graphiti_core.prompts.models import Message as GraphitiMessage
 from pydantic import BaseModel
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge_graph import clients
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, UnusedCrossEncoder
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.pipeline import retry
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.support.turn_mocks import install_model_providers
 
@@ -119,6 +123,36 @@ async def test_llm_client_reports_the_providers_error(tmp_path: Path, monkeypatc
             [GraphitiMessage(role="user", content="x")],
             _Entities,
         )
+
+
+@pytest.mark.asyncio
+async def test_extraction_retry_rechecks_live_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Revoking the memory grant during an outage keeps the retry from reaching the adapter."""
+    config = _config()
+    config.models["luna"].tags = ["local"]
+    config.ai_policy = AIPolicyConfig(default=["local"])
+    revoked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"], purposes={"memory": []})})
+    live = config
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+
+    async def outage() -> None:
+        nonlocal live
+        live = revoked
+        msg = "Transient outage"
+        raise ProviderUnavailable(msg, provider="openai")
+
+    adapter = ScriptedModel([[Await(outage)], answer('{"names": []}')])
+    monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
+    with (
+        patch.object(provider_registry, "_build_adapter", return_value=adapter),
+        pytest.raises(AIPolicyError, match=r"models\.luna is blocked for memory"),
+    ):
+        await MindRoomLLMClient(lambda: live, paths, asyncio.get_running_loop())._generate_response(
+            [GraphitiMessage(role="user", content="x")],
+            _Entities,
+        )
+
+    assert len(adapter.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -299,6 +333,41 @@ async def test_embedder_bounds_concurrent_requests_without_batch_support() -> No
     texts = ["x" * (index % 5 + 1) for index in range(60)]
     assert await MindRoomEmbedder(_Counting()).create_batch(texts) == [[float(len(text))] for text in texts]
     assert peak == clients._EMBED_CONCURRENCY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sends_batches", [False, True], ids=["per-text", "batch-fallback"])
+async def test_queued_embeddings_recheck_policy_before_sending(sends_batches: bool) -> None:
+    """Only the requests already in flight may finish after revocation."""
+    capacity = clients._EMBED_CONCURRENCY
+    full = asyncio.Event()
+    release = asyncio.Event()
+    sent: list[str] = []
+
+    async def embed(texts: list[str], *, purpose: str) -> list[list[float]]:
+        assert purpose == "query"
+        if len(texts) > 1:
+            msg = "Wrong number of vectors"
+            raise EmbedderRequestError(msg, kind="cardinality")
+        sent.extend(texts)
+        if len(sent) == capacity:
+            full.set()
+        await release.wait()
+        return [[1.0]]
+
+    def check_policy() -> None:
+        if release.is_set():
+            msg = "Embedding grant revoked"
+            raise PermissionError(msg)
+
+    embedder = MindRoomEmbedder(SimpleNamespace(sends_batches=sends_batches, aembed=embed), check_policy=check_policy)
+    texts = [str(index) for index in range(capacity + 2)]
+    batch = asyncio.create_task(embedder.create_batch(texts))
+    await asyncio.wait_for(full.wait(), timeout=5)
+    release.set()
+    with pytest.raises(PermissionError, match="grant revoked"):
+        await asyncio.wait_for(batch, timeout=5)
+    assert sent == texts[:capacity]
 
 
 @pytest.mark.asyncio

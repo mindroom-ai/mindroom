@@ -103,6 +103,7 @@ from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
+from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -117,6 +118,8 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
+from mindroom.providers import registry as provider_registry
+from mindroom.providers.pipeline import retry
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -5826,6 +5829,41 @@ async def test_agent_turn_finds_its_rooms_redactions_in_the_journal(tmp_path: Pa
         await coordinator.generate_response(_plain_request(_target()))
 
     assert found == [{"$older": None}]
+
+
+@pytest.mark.asyncio
+async def test_ad_hoc_team_mode_keeps_provisional_mode_when_member_revokes_routing_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live member revocation keeps the provisional mode without retrying the routing prompt."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    config = runner.deps.runtime.config
+    config.models["default"].tags = ["local"]
+    config.agents["general"].allow_ai_tags = ["local"]
+    config.agents["reviewer"] = AgentConfig(display_name="Reviewer", allow_ai_tags=["local"])
+    target = _target()
+    request = _plain_request(target)
+    team = response_runner._TeamResponseRequest(member_names=("general", "reviewer"), team_mode="coordinate")
+    preparation = replace(_preparation(target, request.response_envelope), action_kind="team", select_team_mode=True)
+
+    async def revoke_during_outage() -> None:
+        live = config.model_copy(deep=True)
+        live.agents["reviewer"].allow_ai_tags = []
+        bot.orchestrator.config = live
+        msg = "Transient routing outage"
+        raise ProviderUnavailable(msg, provider="openai")
+
+    adapter = ScriptedModel([[Await(revoke_during_outage)], answer('{"mode":"collaborate","reasoning":"Shared task"}')])
+    monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
+    monkeypatch.setattr(provider_registry, "_build_adapter", Mock(return_value=adapter))
+
+    selected = await runner._select_model_path(replace(request, payload_preparation=preparation), team)
+
+    assert selected is not None
+    assert selected.team_mode == "coordinate"
+    assert len(adapter.requests) == 1
 
 
 @pytest.mark.asyncio

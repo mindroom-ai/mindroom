@@ -1946,11 +1946,13 @@ class TestAgentLogin:
         assert MatrixState.load(runtime_paths=runtime_paths).accounts == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("signed", [True, False])
     async def test_login_agent_owned_session_gets_credentials_before_factory(
         self,
         tmp_path: Path,
+        signed: bool,
     ) -> None:
-        """Password HTTP closes before the sole owned-client factory begins."""
+        """Own the store after password HTTP closes and keep the active device's signing result."""
         agent_user = AgentMatrixUser(
             agent_name="calculator",
             user_id="@mindroom_calculator:localhost",
@@ -2002,7 +2004,7 @@ class TestAgentLogin:
             patch("mindroom.matrix.users._persist_authenticated_agent_session") as persist,
             patch(
                 "mindroom.matrix.users.ensure_agent_cross_signing",
-                new=AsyncMock(),
+                new=AsyncMock(return_value=signed),
             ) as cross_signing,
         ):
             result = await matrix_users.login_agent_owned_session(
@@ -2034,6 +2036,7 @@ class TestAgentLogin:
         )
         persist.assert_called_once()
         cross_signing.assert_awaited_once_with(owned_client, agent_user)
+        assert owned_client.cross_signed_device_id == (owned_client.device_id if signed else None)
         owned_client.set_displayname.assert_not_awaited()
 
     @pytest.mark.asyncio

@@ -572,7 +572,7 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
     context = replace(
         base_ctx,
         requester_id=_ALICE,
-        orchestrator=SimpleNamespace(budgets=monitor),
+        orchestrator=SimpleNamespace(budgets=monitor, config=config),
         active_model_name="opus",
     )
     # Build the reusable voice agent while Alice is still under budget (spend = 0 < 10).

@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
     AuthenticationFailed,
@@ -222,14 +223,9 @@ def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_ta
     return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
 
 
-def _in_turn(
-    primary: ChainModel,
-    chain: Sequence[ChainModel],
-    *,
-    allow_fallback: Callable[[str], bool] | None,
-) -> list[ChainModel]:
-    """Return ``primary`` and eligible ``chain`` members in order, those cooling down after the rest."""
-    members = [primary, *(member for member in chain if allow_fallback is None or allow_fallback(member.name))]
+def _in_turn(primary: ChainModel, chain: Sequence[ChainModel]) -> list[ChainModel]:
+    """Return ``primary`` and ``chain`` members in order, those cooling down after the rest."""
+    members = [primary, *chain]
     now = time.monotonic()
     cooling = [member for member in members if _COOLDOWN_UNTIL.get(member.cooldown_key, 0.0) > now]
     if cooling:
@@ -237,7 +233,7 @@ def _in_turn(
     return [member for member in members if member not in cooling] + cooling
 
 
-async def fallback_stream(  # noqa: C901 - one linear loop over attempts and their stream events
+async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events
     inner: ModelProvider,
     request: ModelRequest,
     *,
@@ -257,7 +253,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
     """
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
-    members = [primary] if pinned else _in_turn(primary, chain, allow_fallback=allow_fallback)
+    members = [primary] if pinned else _in_turn(primary, chain)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
@@ -265,6 +261,8 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
     excluded_by_size = False
     for member in members:
         is_fallback = member is not primary
+        if is_fallback and allow_fallback is not None and not allow_fallback(member.name):
+            continue
         target = (
             await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
             if is_fallback
@@ -304,6 +302,10 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                         member.name,
                         omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
                     )
+        except AIPolicyError:
+            # Eligibility can change again while this fallback prepares or retries its request.
+            if not is_fallback or committed:
+                raise
         except ProviderError as error:
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)

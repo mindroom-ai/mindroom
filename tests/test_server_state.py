@@ -357,3 +357,43 @@ async def test_a_reload_that_changes_the_role_publishes_it_where_the_entity_is(
         call(helper_client, "!b:localhost", {"role": ROLE}),
     ]
     assert publish.await_args_list == (expected if published else [])
+
+
+@pytest.mark.parametrize("public_origin", [True, False])
+def test_p1_server_state_advertises_matrix_http_independently_of_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    public_origin: bool,
+) -> None:
+    """The two frozen hints use only the bot's active device, and only when the API runs."""
+    env = (
+        {"MINDROOM_PUBLIC_URL": "https://mindroom.example.org"}
+        if public_origin
+        else {"MINDROOM_PORT": "tcp://10.0.0.1:8765"}
+    )
+    paths = _paths(tmp_path, **env)
+    monkeypatch.setattr(server_state, "worker_computer_provider", lambda *_args: object())
+    config = Config(agents={"helper": AgentConfig(display_name="Helper", role=" Helper ")})
+    expected = {"role": "Helper", "matrix_http": {"v": 1, "device_id": "DEV1234567"}}
+    if public_origin:
+        expected |= {"api_origin": "https://mindroom.example.org", "computer": True}
+    assert (
+        server_state_content("helper", config, paths, api_enabled=True, matrix_http_device_id="DEV1234567") == expected
+    )
+    assert server_state_content("helper", config, paths, api_enabled=False, matrix_http_device_id="DEV1234567") == {
+        "role": "Helper",
+    }
+
+
+@pytest.mark.parametrize(
+    ("olm", "device", "advertised"),
+    [(None, "DEV1234567", False), (object(), "", False), (object(), "DEV1234567", True)],
+)
+def test_browser_hint_requires_a_live_olm_device(tmp_path: Path, olm: object, device: str, advertised: bool) -> None:
+    """A device ID alone does not prove the bot can use Olm."""
+    bot = _agent_bot(tmp_path)
+    client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
+    client.olm = olm
+    client.device_id = device
+    bot.client = client
+    assert ("matrix_http" in bot._server_state_content(bot.config)) is advertised
