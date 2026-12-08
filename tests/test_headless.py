@@ -35,6 +35,7 @@ from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.providers import model_http_client
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
+from tests.budget_helpers import COUNT_SCHEMA, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
@@ -1290,16 +1291,12 @@ async def test_headers_not_sent_to_other_hosts(tmp_path: Path, monkeypatch: pyte
     headers.assert_called_once_with()
 
 
-def _priced_model(name: str = "scripted") -> dict[str, Any]:
-    return {"provider": "openai", "id": name, "pricing": {"input": 1, "output": 1}}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("output", ["valid", "invalid", "partial"])
 async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
     """An accepted final answer still needs validation; a tool-batch cutoff is not a final answer."""
     config = _config()
-    config["models"]["default"] = _priced_model()
+    config["models"]["default"] = priced_model()
     text = '{"count":2}' if output == "valid" else '{"count":"draft"}'
     metrics = usage(100_000, 0)
     turn = (
@@ -1309,9 +1306,7 @@ async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch,
     )
     model = ScriptedModel([turn], identity=ModelIdentity(id="scripted", provider="OpenAI"))
     install_model_providers(monkeypatch, {"default": model})
-    schema = {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}
-
-    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=schema)
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=COUNT_SCHEMA)
 
     assert result.text == text
     assert result.model_calls == 1
@@ -1329,7 +1324,7 @@ async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch,
 async def test_structured_reply_at_cost_cap_ignores_earlier_draft(monkeypatch: pytest.MonkeyPatch) -> None:
     """At the cost cap, parse the final answer without losing the earlier streamed text."""
     config = _config()
-    config["models"]["default"] = _priced_model()
+    config["models"]["default"] = priced_model()
     draft = '```json\n{"count": 1}\n```'
     final = '{"count": 2}'
     metrics = usage(50_000, 0)
@@ -1341,9 +1336,7 @@ async def test_structured_reply_at_cost_cap_ignores_earlier_draft(monkeypatch: p
         identity=ModelIdentity(id="scripted", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": model})
-    schema = {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}
-
-    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=schema)
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=COUNT_SCHEMA)
 
     assert (result.stop_reason, result.model_calls, result.tool_calls) == ("max_cost_usd", 2, 1)
     assert result.parsed == {"count": 2}
@@ -1357,7 +1350,7 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
 ) -> None:
     """Concurrent siblings get tool-free wrap-ups; a follow-up cannot run after spending their pool."""
     config = _config(delegate_to=["a", "b"])
-    config["models"] = {"default": _priced_model(), "a": _priced_model("a"), "b": _priced_model("b")}
+    config["models"] = {"default": priced_model(), "a": priced_model("a"), "b": priced_model("b")}
     config["agents"].update({name: {"display_name": name, "model": name, "tools": ["shell"]} for name in ("a", "b")})
     marker = tmp_path / "wrap-up-tool-ran"
     meet = asyncio.Barrier(2)
@@ -1441,7 +1434,7 @@ async def test_child_request_is_charged_before_grandchild_admission(
 ) -> None:
     """A completed request cannot spend the pool and then start another agent from its tool batch."""
     config = _config(delegate_to=["child"])
-    config["models"] = {name: _priced_model(name) for name in ("default", "child", "grandchild")}
+    config["models"] = {name: priced_model(name) for name in ("default", "child", "grandchild")}
     config["agents"].update(
         child={"display_name": "Child", "model": "child", "delegate_to": ["grandchild"]},
         grandchild={"display_name": "Grandchild", "model": "grandchild"},
@@ -1502,7 +1495,7 @@ async def test_session_and_per_send_cost_limits_both_apply(monkeypatch: pytest.M
         identity=ModelIdentity(id="scripted", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": model})
-    async with HeadlessSession.from_agent(model=_priced_model(), max_cost_usd=0.5) as session:
+    async with HeadlessSession.from_agent(model=priced_model(), max_cost_usd=0.5) as session:
         first = await session.send("First", max_cost_usd=0.1)
         second = await session.send("Second", max_cost_usd=1)
         stopped = await session.send("Do not start")
@@ -1527,7 +1520,7 @@ async def test_send_fraction_applies_under_the_session_cap(
 ) -> None:
     """A send can tighten the child reserve, but neither a larger cap nor a larger fraction loosens it."""
     config = _config(delegate_to=["coder"])
-    config["models"]["default"] = _priced_model()
+    config["models"]["default"] = priced_model()
     model = ScriptedModel(
         [
             calls(tool_call("run_subagent", "child", task="Look")),
@@ -1568,7 +1561,7 @@ async def test_unpriced_model_warns_and_reports_unknown_spend(
 async def test_budget_hard_stops_child_without_spending_a_wrap_up(monkeypatch: pytest.MonkeyPatch) -> None:
     """The lead's tool-request charge counts before delegation; at 90% there is no wrap-up."""
     config = _config(delegate_to=["coder"])
-    config["models"]["default"] = _priced_model()
+    config["models"]["default"] = priced_model()
     model = ScriptedModel(
         [
             calls(tool_call("run_subagent", "child", task="Look", max_cost_usd=0.01), metrics=usage(890_000, 0)),

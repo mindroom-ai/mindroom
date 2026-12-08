@@ -57,8 +57,14 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.budgets.monitor import is_priced_model
 from mindroom.budgets.pricing import model_prices, price_run_usage
-from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope, validate_child_budget_fraction
+from mindroom.budgets.run_budget import (
+    DEFAULT_CHILD_BUDGET_FRACTION,
+    RunCostBudget,
+    run_cost_budget_scope,
+    validate_child_budget_fraction,
+)
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
@@ -77,7 +83,6 @@ from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
-from mindroom.providers.identity import model_identity
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
@@ -529,11 +534,8 @@ def _validate_model_call_limit(limit: int | None) -> None:
 
 
 def _warn_if_unpriced(config: Config, model_name: str, budget: RunCostBudget) -> None:
-    model = config.models.get(model_name)
-    if model is not None:
-        identity = model_identity(model)
-        if (identity.provider, identity.id) in model_prices(config):
-            return
+    if is_priced_model(config, model_name):
+        return
     logger.warning("headless_cost_budget_unpriced_model", model=model_name, max_cost_usd=budget.max_cost_usd)
     budget.record_spend("", None, is_child=False, unknown=True)
 
@@ -820,7 +822,7 @@ class HeadlessSession:
         goal: bool = False,
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
-        child_budget_fraction: float = 0.75,
+        child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
         session_id: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
@@ -877,7 +879,7 @@ class HeadlessSession:
         goal: bool = False,
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
-        child_budget_fraction: float = 0.75,
+        child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
     ) -> Self:
@@ -1031,13 +1033,14 @@ class HeadlessSession:
             msg = "HeadlessSession already has an active send"
             raise RuntimeError(msg)
         structured = _StructuredOutput.prepare(schema, prompt)
-        fraction = self._child_budget_fraction if child_budget_fraction is None else child_budget_fraction
-        validate_child_budget_fraction(fraction)
-        cost_budget = self._cost_budget
-        if cost_budget is not None and (max_cost_usd is not None or child_budget_fraction is not None):
-            cost_budget = cost_budget.for_send(max_cost_usd, fraction)
-        elif max_cost_usd is not None:
-            cost_budget = RunCostBudget(max_cost_usd, fraction)
+        cost_budget = None
+        if max_cost_usd is not None or child_budget_fraction is not None:
+            fraction = self._child_budget_fraction if child_budget_fraction is None else child_budget_fraction
+            validate_child_budget_fraction(fraction)
+            if self._cost_budget is not None:
+                cost_budget = self._cost_budget.for_send(max_cost_usd, fraction)
+            elif max_cost_usd is not None:
+                cost_budget = RunCostBudget(max_cost_usd, fraction)
         return await self._send(
             opened,
             prompt,
@@ -1241,7 +1244,7 @@ async def run_turn(
     goal: bool = False,
     max_model_calls: int | None = None,
     max_cost_usd: float | None = None,
-    child_budget_fraction: float = 0.75,
+    child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
@@ -1332,7 +1335,7 @@ async def run_agent(
     goal: bool = False,
     max_model_calls: int | None = None,
     max_cost_usd: float | None = None,
-    child_budget_fraction: float = 0.75,
+    child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,

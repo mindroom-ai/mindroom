@@ -36,7 +36,7 @@ from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
-from mindroom.workflow_runs.limits import limit_reached
+from mindroom.workflow_runs.limits import remaining_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -64,7 +64,7 @@ _RESTART_CONTINUATION_LIMIT = 2
 _MAX_TASK_CHARACTERS = 8_000
 
 
-async def continued_subagent_job(
+async def continued_subagent_job(  # noqa: C901 - one restart decision from recovery through job creation
     job: BackgroundJob,
     runtime: ToolJobRuntime,
     *,
@@ -114,13 +114,13 @@ async def continued_subagent_job(
     if isinstance(authorized, str):
         return authorized
     carried_cost = await _continued_cost(job, child, run, config, runtime)
-    cap = None if paused else _remaining_restart_cap(job, child, carried_cost)
-    if cap == 0:
-        return "its child already reached max_cost_usd before the restart"
-    follow_up = (
-        child
-        if paused
-        else prepare_child_turn(
+    if paused is not None:
+        follow_up = child
+    else:
+        cap = _remaining_restart_cap(job, child, carried_cost)
+        if cap == 0:
+            return "its child already reached max_cost_usd before the restart"
+        follow_up = prepare_child_turn(
             owner.agent_name,
             child.child_agent_name,
             child.task,
@@ -136,13 +136,10 @@ async def continued_subagent_job(
             parent_tool_call_id=child.parent_tool_call_id,
             max_cost_usd=cap,
         )
-    )
-    # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
-    follow_up.workflow_run_id, follow_up.workflow_node_key, follow_up.workflow_generation = (
-        child.workflow_run_id,
-        child.workflow_node_key,
-        child.workflow_generation,
-    )
+        # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
+        follow_up.workflow_run_id = child.workflow_run_id
+        follow_up.workflow_node_key = child.workflow_node_key
+        follow_up.workflow_generation = child.workflow_generation
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
         follow_up.subagents_cost_unknown = carried_cost.unknown
@@ -193,7 +190,7 @@ def _remaining_restart_cap(
     previous = _retained_restart_cost(job).usd or 0.0
     recovered = carried_cost.usd if carried_cost is not None else None
     spent = max(0.0, max(child.cost_usd or 0.0, recovered or 0.0) - previous)
-    return 0.0 if limit_reached(spent, cap) else cap - spent
+    return remaining_cost_usd(spent, cap)
 
 
 def _authorize_continuation(

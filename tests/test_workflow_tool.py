@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation import lifecycle
@@ -2380,14 +2380,12 @@ def test_workflow_offers_resource_profile_only_for_supported_workers(
     *,
     with_models: bool,
 ) -> None:
-    """Capability gating is independent of model catalogs and always keeps the schema closed."""
+    """Only supported workers advertise profiles, with or without a model catalog."""
     process = {} if backend is None else {"MINDROOM_WORKER_BACKEND": backend}
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=process)
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
-        config = stack.context.config
-        if not with_models:
-            config.models = {}
-        function = toolkit_offers(WorkflowTools(config, "watcher", runtime_paths=paths), "workflow_write")
+    models = {"default": ModelConfig(provider="openai", id="test-model")} if with_models else {}
+    config = Config(defaults=DefaultsConfig(allow_shell_without_worker=True), models=models)
+    function = toolkit_offers(WorkflowTools(config, runtime_paths=paths), "workflow_write")
     assert ("resource_profile" in function.parameters["properties"]) == (backend == "kubernetes")
     assert ("resource_profile" in (function.description or "")) == (backend == "kubernetes")
     assert function.parameters["required"] == ["action"]

@@ -30,6 +30,7 @@ __all__ = [
     "duration_seconds",
     "fits_ceiling",
     "limit_reached",
+    "remaining_cost_usd",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
@@ -368,6 +369,11 @@ def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:
 def limit_reached(spent: float, limit: float) -> bool:
     """Return whether *spent* has reached *limit*, tolerating binary float drift on summed turn costs."""
     return spent >= limit or math.isclose(spent, limit, rel_tol=1e-9, abs_tol=0.0)
+
+
+def remaining_cost_usd(spent: float, limit: float) -> float:
+    """Return headroom, treating spend within the limit's float tolerance as exhausted."""
+    return 0.0 if limit_reached(spent, limit) else limit - spent
 
 
 def usd(amount: float) -> str:

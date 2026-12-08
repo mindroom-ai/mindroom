@@ -4236,6 +4236,7 @@ expose = [
     "duration_seconds",
     "fits_ceiling",
     "limit_reached",
+    "remaining_cost_usd",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
@@ -4469,10 +4470,8 @@ depends_on = [
     "mindroom.workflow_runs.start",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.instances",
-    "mindroom.script_runs.manager",
     "mindroom.budgets.run_budget",
     "mindroom.tool_system.tool_schema",
-    "mindroom.delegation.workers",
 ]
 
 [[modules]]
@@ -15768,7 +15767,7 @@ expose = ["clear_stale_singleton_locks"]
 
 [[modules]]
 path = "mindroom.budgets"
-depends_on = []
+depends_on = ["mindroom.budgets.run_budget"]
 
 [[modules]]
 path = "mindroom.budgets.run_budget"
@@ -15777,6 +15776,7 @@ depends_on = ["mindroom.workflow_runs.limits"]
 [[interfaces]]
 from = ["mindroom.budgets.run_budget"]
 expose = [
+    "DEFAULT_CHILD_BUDGET_FRACTION",
     "RunCostBudget",
     "current_run_cost_budget",
     "lookup_workflow_budget",
@@ -20442,7 +20442,7 @@ depends_on = [
     "mindroom.budgets.pricing",
     "mindroom.logging_config",
     "mindroom.budgets.run_budget",
-    "mindroom.providers.identity",
+    "mindroom.budgets.monitor",
 ]
 
 [[modules]]
@@ -21113,7 +21113,6 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.delegation.personas",
     "mindroom.turn_restrictions",
-    "mindroom.budgets.run_budget",
     "mindroom.delegation.workers",
 ]
 visibility = [

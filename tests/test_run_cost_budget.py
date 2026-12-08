@@ -49,13 +49,13 @@ def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> N
     budget.record_spend("left", 0.15, is_child=True)
     budget.record_spend("grandchild", 0.24, is_child=True)
     assert not budget.children_exhausted
-    assert budget.child_limit_decision("grandchild", request_index=1, explicit_cap_usd=None) == "wrap_up"
-    assert budget.child_limit_decision("grandchild", request_index=2, explicit_cap_usd=None) == "stop"
-    assert budget.child_limit_decision("left", request_index=1, explicit_cap_usd=None) == "wrap_up"
-    assert budget.child_limit_decision("right", request_index=0, explicit_cap_usd=None) == "allow"
+    assert budget.child_limit_decision("grandchild", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("grandchild", request_index=2) == "stop"
+    assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("right", request_index=0) == "allow"
     budget.unregister_child("left")
     budget.record_spend("right", 0.35, is_child=True)
-    assert budget.child_limit_decision("right", request_index=1, explicit_cap_usd=None) == "allow"
+    assert budget.child_limit_decision("right", request_index=1) == "allow"
 
 
 def test_explicit_cap_limits_only_its_own_subtree() -> None:
@@ -69,8 +69,8 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.remaining_for_child("leaf") == pytest.approx(0.02)
     budget.record_spend("leaf", 0.03, is_child=True)
     assert budget.remaining_for_child("capped") == 0
-    assert budget.child_limit_decision("leaf", request_index=1, explicit_cap_usd=None) == "wrap_up"
-    assert budget.child_limit_decision("branch", request_index=1, explicit_cap_usd=None) == "allow"
+    assert budget.child_limit_decision("leaf", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("branch", request_index=1) == "allow"
 
 
 def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
@@ -106,7 +106,7 @@ def test_explicit_cap_wraps_only_after_work_and_with_root_headroom(
     budget.register_child("child", None, 0.25)
     budget.record_spend("root", root_spend, is_child=False)
     budget.record_spend("child", 0.25, is_child=True)
-    assert budget.child_limit_decision("child", request_index=request_index, explicit_cap_usd=0.25) == expected
+    assert budget.child_limit_decision("child", request_index=request_index) == expected
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
-from mindroom.budgets.run_budget import lookup_workflow_budget
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
@@ -48,6 +47,7 @@ __all__ = [
     "validate_max_concurrent",
     "workflow_jobs_enabled",
     "workflow_limits",
+    "workflow_resource_profiles_available",
 ]
 
 
@@ -122,6 +122,11 @@ def require_workflow_placement(config: Config, paths: RuntimePaths) -> None:
         raise WorkflowRunStoreError(placement)
 
 
+def workflow_resource_profiles_available(config: Config, paths: RuntimePaths) -> bool:
+    """Return whether workflows run on a worker that can enforce resource profiles."""
+    return workflow_placement(config, paths) == "worker" and resource_profiles_available(paths)
+
+
 async def reserve_workflow(
     limits: WorkflowLimits,
     engine: WorkflowEngine,
@@ -146,15 +151,16 @@ async def reserve_workflow(
         msg = "max_concurrent is too large for the workflow store."
         raise WorkflowRunStoreError(msg)
     require_workflow_placement(context.config, context.runtime_paths)
-    if arguments.get("resource_profile") is not None and not (
-        workflow_placement(context.config, context.runtime_paths) == "worker"
-        and resource_profiles_available(context.runtime_paths)
+    if arguments.get("resource_profile") is not None and not workflow_resource_profiles_available(
+        context.config,
+        context.runtime_paths,
     ):
         msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
         raise WorkflowRunStoreError(msg)
-    budget, remaining = budget_for_child_admission(context.config)
-    if budget is None and outer is not None and (budget := lookup_workflow_budget(outer[0])) is not None:
-        remaining = budget.remaining_child_usd
+    budget, remaining = budget_for_child_admission(
+        context.config,
+        parent_workflow_id=outer[0] if outer is not None else None,
+    )
     if budget is not None:
         if remaining <= 0:
             raise WorkflowRunStoreError(budget.child_refusal())

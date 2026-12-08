@@ -19,6 +19,7 @@ from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
+from tests.budget_helpers import priced_model
 from tests.delegation_helpers import (
     ScriptedAgents,
     _deferred_call,
@@ -505,7 +506,7 @@ async def test_approved_child_counts_prior_descendant_spend_once(
         agents["child"] = AgentConfig(display_name="Child", delegate_to=[approving_agent])
     config = native_delegation_config(
         agents=agents,
-        models={"default": {"provider": "openai", "id": "priced", "pricing": {"input": 1, "output": 1}}},
+        models={"default": priced_model("priced")},
         tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
     )
     entity_ids(config, paths)

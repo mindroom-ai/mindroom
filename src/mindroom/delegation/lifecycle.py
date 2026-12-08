@@ -23,6 +23,7 @@ from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     RunCostBudget,
     current_run_cost_budget,
+    lookup_workflow_budget,
     mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
@@ -544,14 +545,18 @@ def budget_for_child_admission(
     config: Config,
     *,
     record: AnyRunRecord | None = None,
+    parent_workflow_id: str | None = None,
 ) -> tuple[RunCostBudget | None, float]:
     """Charge the caller's completed request before checking whether it may start more child work.
 
     Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
     answering; inline tools use the live record, whose usage the loop already updated before dispatch.
+    A nested workflow RPC without a bound budget looks up its parent's budget by run ID.
     """
     budget = current_run_cost_budget()
     if budget is None:
+        if parent_workflow_id is not None and (found := lookup_workflow_budget(parent_workflow_id)) is not None:
+            return found, found.remaining_child_usd
         return None, inf
     observation = running_child_run()
     if observation is None:
@@ -582,11 +587,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         if budget is None:
             return SendRequest()
         _record_child_spend(budget, child, record, config)
-        decision = budget.child_limit_decision(
-            child.delegation_id,
-            request_index=state.request_index,
-            explicit_cap_usd=child.max_cost_usd,
-        )
+        decision = budget.child_limit_decision(child.delegation_id, request_index=state.request_index)
         if decision == "allow":
             return SendRequest()
         child.budget_stopped = True

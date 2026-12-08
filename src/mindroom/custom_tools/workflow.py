@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
-    lookup_workflow_budget,
     workflow_budget_reporting,
     workflow_budget_stopped,
 )
@@ -23,10 +22,8 @@ from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool c
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
-from mindroom.delegation.workers import resource_profiles_available
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
-from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
@@ -84,6 +81,7 @@ from mindroom.workflow_runs.start import (
     start_workflow_hooks,
     workflow_jobs_enabled,
     workflow_limits,
+    workflow_resource_profiles_available,
 )
 from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
@@ -241,8 +239,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         self._resource_profiles = (
             runtime_config is not None
             and runtime_paths is not None
-            and workflow_placement(runtime_config, runtime_paths) == "worker"
-            and resource_profiles_available(runtime_paths)
+            and workflow_resource_profiles_available(runtime_config, runtime_paths)
         )
         super().__init__(name="workflow")
 
@@ -673,13 +670,7 @@ async def _resume_cost_limit(
     requested: float | None,
     config: Config,
 ) -> float | None:
-    budget, remaining = budget_for_child_admission(config)
-    if (
-        budget is None
-        and run.parent_run_id is not None
-        and (budget := lookup_workflow_budget(run.parent_run_id)) is not None
-    ):
-        remaining = budget.remaining_child_usd
+    budget, remaining = budget_for_child_admission(config, parent_workflow_id=run.parent_run_id)
     if budget is None:
         return requested
     already = (await asyncio.to_thread(run_usage, engine.store, run.run_id))["cost_usd"]

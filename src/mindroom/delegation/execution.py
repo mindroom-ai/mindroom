@@ -357,7 +357,7 @@ async def _execute_child(
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
     prompt: str | None,
-    carried_cost: SubagentCost | None = None,
+    carried_cost: SubagentCost | None,
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
@@ -832,6 +832,7 @@ async def _run_job_child(  # noqa: C901
         run_child=run_child,
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
+        carried_cost=carried_cost,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
@@ -882,7 +883,6 @@ async def _run_job_child(  # noqa: C901
                 approval_calls=None,
                 fresh=True,
                 prompt=prompt,
-                carried_cost=carried_cost,
                 steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
@@ -903,7 +903,6 @@ async def _run_job_child(  # noqa: C901
                     config=live_delegation_config(config),
                     approval_calls=calls,
                     fresh=False,
-                    carried_cost=carried_cost,
                     steering=steering,
                 )
         except asyncio.CancelledError:

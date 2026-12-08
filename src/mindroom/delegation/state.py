@@ -315,7 +315,7 @@ class DelegationChild:
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:
         """Read a snapshot written by ``dataclasses.asdict``; ``legacy_snapshots`` rewrites older ones at startup.
 
-        The worker fields are defaulted on the model instead (see their ``LEGACY_COMPAT`` marker).
+        The worker fields (see ``LEGACY_COMPAT``) and the cost-limit fields default on the model when absent.
         """
         fields: dict[str, Any] = dict(data)
         persona = fields.pop("persona")

@@ -984,12 +984,20 @@ def _never_started(tool: ToolExecution) -> bool:
     return tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON
 
 
-def _answer_outcome(node: WorkflowNode, text: str, *, last: bool, made: bool, stopping: bool) -> Outcome | str:
+def _answer_outcome(
+    node: WorkflowNode,
+    text: str,
+    *,
+    last: bool,
+    made: bool,
+    stopping: bool,
+    budget_stopped: bool,
+) -> Outcome | str:
     """Return how an agent's call ends on its answer, or what a further turn tells an agent that missed its schema.
 
     The answer is the call's result, or with a schema the value in it when that matches. A run that is ending
-    starts no further turn, and after the *last* turn the call fails with kind `schema`: neither is run again
-    unasked when a turn *made* a tool call.
+    starts no further turn, and after the *last* turn or a budget stop the call fails with kind `schema`.
+    None is run again unasked when a turn *made* a tool call.
     """
     if "schema" not in node.request:
         return WorkflowNodeState.COMPLETED, text, None
@@ -1010,9 +1018,12 @@ def _answer_outcome(node: WorkflowNode, text: str, *, last: bool, made: bool, st
     if stopping:
         ended: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": RUN_ENDED}
         return unless_proven(node, made, ended)
-    if not last:
+    if last:
+        said = _NO_MATCH.format(name=node.name or node.label, turns=SCHEMA_TURNS, error=wrong)
+    elif budget_stopped:
+        said = "The cost-limited agent's final answer did not match the requested schema."
+    else:
         return _CORRECTION.format(error=wrong)
-    said = _NO_MATCH.format(name=node.name or node.label, turns=SCHEMA_TURNS, error=wrong)
     return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": said}), said)
 
 
@@ -1031,11 +1042,14 @@ def _turn_outcome(
     """
     kind, text = outcome.kind, outcome.text
     if kind == "completed":
-        answer = _answer_outcome(node, text, last=last, made=made, stopping=stopping)
-        if isinstance(answer, str) and outcome.budget_stopped:
-            msg = "The cost-limited agent's final answer did not match the requested schema."
-            return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": msg}), msg)
-        return answer
+        return _answer_outcome(
+            node,
+            text,
+            last=last,
+            made=made,
+            stopping=stopping,
+            budget_stopped=outcome.budget_stopped,
+        )
     if kind == "indeterminate" or node.links.get("made"):
         if kind == "interrupted":
             # Only the correction turn didn't start a tool call; the earlier turn may already have written.

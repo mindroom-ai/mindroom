@@ -59,7 +59,7 @@ from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState,
 from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
-from tests.budget_helpers import budget_monitor_with_spend
+from tests.budget_helpers import COUNT_SCHEMA, budget_monitor_with_spend, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
@@ -1522,12 +1522,11 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
         assert (await session.send("Continue")).text == "Still here"
 
 
-_BUDGET_SCHEMA_SOURCE = """\
+_BUDGET_SCHEMA_SOURCE = f"""\
 from mindroom.workflow import agent
 
 def main(args):
-    return agent("Find a count", model="worker", schema={"type": "object", "required": ["count"],
-                "properties": {"count": {"type": "integer"}}, "additionalProperties": False})
+    return agent("Find a count", model="worker", schema={dict(COUNT_SCHEMA, additionalProperties=False)!r})
 """
 
 
@@ -1538,7 +1537,7 @@ async def test_inline_workflow_budget_crosses_rpc_without_changing_validated_out
 ) -> None:
     """A node with no inherited scope still wraps up via the registry and returns clean JSON."""
     config = _config("workflow", "shell")
-    config["models"]["worker"] = {"provider": "openai", "id": "worker", "pricing": {"input": 1, "output": 1}}
+    config["models"]["worker"] = priced_model("worker")
     lead = ScriptedModel(
         [
             calls(tool_call("workflow_write", "start", action="start", source=_BUDGET_SCHEMA_SOURCE, max_cost_usd=10)),
@@ -1582,22 +1581,27 @@ async def test_schema_corrections_share_one_workflow_branch_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two invalid answers cost $0.42 together, exceeding the $0.375 share while a sibling is active."""
+    done = tmp_path / "count-done"
     source = """\
+from pathlib import Path
+
 from mindroom.workflow import WorkflowError, agent, parallel
 
-def count():
+def count(done):
     try:
         return agent("Count items", model="count", schema={"type": "integer"})
     except WorkflowError:
         return "count stopped"
+    finally:
+        Path(done).touch()
 
 def main(args):
-    return parallel(count, lambda: agent("Look for context", model="sibling"))
+    return parallel(lambda: count(args["done"]), lambda: agent("Look for context", model="sibling"))
 """
     config = _config("workflow", "shell")
     for name in ("count", "sibling"):
-        config["models"][name] = {"provider": "openai", "id": name, "pricing": {"input": 1, "output": 1}}
-    sibling_active, correction_decided = asyncio.Event(), asyncio.Event()
+        config["models"][name] = priced_model(name)
+    sibling_active = asyncio.Event()
 
     async def wait_for_sibling() -> None:
         async with asyncio.timeout(10):
@@ -1605,31 +1609,28 @@ def main(args):
 
     async def hold_sibling() -> None:
         sibling_active.set()
-        async with asyncio.timeout(10):
-            await correction_decided.wait()
+        await _wait_for_file(done)
 
-    async def release_sibling() -> None:
-        correction_decided.set()
-
-    launch_child = agent_nodes.launch_child
-
-    async def release_on_refusal(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        try:
-            return await launch_child(*args, **kwargs)
-        except agent_nodes.AgentNodeError:
-            if kwargs.get("turn") == 3:
-                correction_decided.set()
-            raise
-
-    monkeypatch.setattr(agent_nodes, "launch_child", release_on_refusal)
     lead = ScriptedModel(
-        [calls(tool_call("workflow_write", "start", action="start", source=source, max_concurrent=2)), answer("Done")],
+        [
+            calls(
+                tool_call(
+                    "workflow_write",
+                    "start",
+                    action="start",
+                    source=source,
+                    args={"done": str(done)},
+                    max_concurrent=2,
+                ),
+            ),
+            answer("Done"),
+        ],
     )
     count = ScriptedModel(
         [
             [Await(wait_for_sibling), *answer("invalid", usage(210_000, 0))],
             answer("still invalid", usage(210_000, 0)),
-            [Await(release_sibling), *answer("2", usage(210_000, 0))],
+            answer("2", usage(210_000, 0)),
         ],
         identity=ModelIdentity(id="count", provider="OpenAI"),
     )
@@ -1668,7 +1669,7 @@ def main(args):
     return tool("delegate", "run_subagent", task="Find a count", model="worker", max_cost_usd=0.1)
 """
     config = _config("workflow", "shell", delegate_to=["coder"])
-    config["models"]["worker"] = {"provider": "openai", "id": "worker", "pricing": {"input": 1, "output": 1}}
+    config["models"]["worker"] = priced_model("worker")
     lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
     worker = ScriptedModel(
         [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(110_000, 0)), answer("Two")],
