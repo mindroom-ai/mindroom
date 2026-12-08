@@ -19,7 +19,8 @@ import {
   withAgentExecutionScope,
 } from "@/lib/api";
 import { watchOAuthCompletion } from "@/lib/oauthCompletion";
-import {
+import type {
+  IntegrationConnectOptions,
   IntegrationProvider,
   IntegrationScope,
   IntegrationStatus,
@@ -84,6 +85,7 @@ export function oauthIntegrationProvider(
     flowId: string | null,
     scope?: IntegrationScope,
     signal?: AbortSignal,
+    options?: IntegrationConnectOptions,
   ): Promise<void> => {
     if (signal?.aborted) throw new Error(cancellationMessage);
     const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
@@ -99,8 +101,10 @@ export function oauthIntegrationProvider(
         signal,
         timeoutMessage: `${displayName} authorization timed out. Try connecting again.`,
         cancellationMessage,
-        confirmConnected: async () =>
-          (await integration.loadStatus(scope)).status === "connected",
+        confirmConnected: options?.reauthorize
+          ? undefined
+          : async () =>
+              (await integration.loadStatus(scope)).status === "connected",
         onSettled: (error) => {
           if (error) reject(error);
           else resolve();
@@ -157,7 +161,11 @@ export function oauthIntegrationProvider(
       }
     },
 
-    async connect(scope?: IntegrationScope, signal?: AbortSignal) {
+    async connect(
+      scope?: IntegrationScope,
+      signal?: AbortSignal,
+      options?: IntegrationConnectOptions,
+    ) {
       if (signal?.aborted) throw new Error(cancellationMessage);
       const data = await (await post("connect", scope, signal)).json();
       if (typeof data.auth_url !== "string" || data.auth_url.length === 0) {
@@ -169,6 +177,7 @@ export function oauthIntegrationProvider(
         typeof data.flow_id === "string" ? data.flow_id : null,
         scope,
         signal,
+        options,
       );
     },
 

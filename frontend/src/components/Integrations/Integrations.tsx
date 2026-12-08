@@ -608,7 +608,9 @@ export function Integrations() {
         connectRef.current = controller;
         setLoading(true);
         try {
-          await provider.connect(scope, controller.signal);
+          await provider.connect(scope, controller.signal, {
+            reauthorize: integration.status === "connected",
+          });
           if (!controller.signal.aborted) await loadIntegrations();
         } catch (error) {
           if (!controller.signal.aborted) {
