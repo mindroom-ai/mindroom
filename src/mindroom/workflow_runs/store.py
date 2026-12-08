@@ -856,13 +856,14 @@ class WorkflowRunStore:
     def prune(self, finished_before: str, held: Collection[str] | None = ()) -> int:
         """Delete finished runs that ended before *finished_before*, with all they own; return how many.
 
-        A run stays while a *held* job still needs its report or usage, even if another invocation took it.
-        When there's no job runtime (*held* is None), keep runs of jobs and runs with previous owners that may
-        have been jobs. A run inside a run stays for as long as the run around it.
+        A run stays while any of its jobs is *held*, even if another invocation took it. When there's no job
+        runtime (*held* is None), keep runs whose job may still be retained. A run inside a run stays for as long
+        as the run around it.
         The timestamps are compared as instants, because their text leaves out a zero fraction of a second.
         """
         cutoff = datetime.fromisoformat(finished_before)
         held_set = set(held or ())
+        owner_is_held = _could_be_job_id if held is None else held_set.__contains__
         with self.write_transaction() as connection:
             rows = connection.execute(
                 f"SELECT run_id, job_id, finished_at, claims_json FROM workflow_runs "  # noqa: S608
@@ -873,20 +874,18 @@ class WorkflowRunStore:
                 row["run_id"]
                 for row in rows
                 if datetime.fromisoformat(row["finished_at"]) < cutoff
-                and (
-                    # Claims also cover older jobs that preceded the invocation ledger.
-                    (row["job_id"] is None and not json.loads(row["claims_json"]))
-                    if held is None
-                    else row["job_id"] not in held_set and held_set.isdisjoint(json.loads(row["claims_json"]))
-                )
+                and (row["job_id"] is None if held is None else row["job_id"] not in held_set)
+                # Claims also cover older jobs that preceded the invocation ledger.
+                and not any(owner_is_held(owner) for owner in json.loads(row["claims_json"]))
             }
-            if expired and held_set:
+            if expired and (held is None or held_set):
                 expired.difference_update(
                     run_id
-                    for (run_id,) in connection.execute(
-                        "SELECT run_id FROM workflow_invocations WHERE owner IN (SELECT value FROM json_each(?))",
-                        (_dumps(tuple(held_set)),),
+                    for run_id, owner in connection.execute(
+                        "SELECT run_id, owner FROM workflow_invocations WHERE run_id IN (SELECT value FROM json_each(?))",
+                        (_dumps(tuple(expired)),),
                     )
+                    if owner_is_held(owner)
                 )
             if not expired:
                 return 0
@@ -1051,6 +1050,12 @@ def _row_chars(row: sqlite3.Row) -> int:
 
 def _dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
+
+
+def _could_be_job_id(owner: str) -> bool:
+    """Distinguish possible job IDs from inline (including headless), nested and direct reply owners."""
+    # A missing previous owner becomes the JSON claims key "null".
+    return owner != "null" and not owner.startswith(("inline:", "nested:", "turn:"))
 
 
 def _mark_invocation(

@@ -244,6 +244,7 @@ async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
     """The first wait still charges the full receipt after restart and workflow retention passes."""
     first = await _started(stack)
     job_id, run_id = first["job_id"], first["run_id"]
+    job_ids = {job_id}
     _charge(stack, 0.375)
     await stack.finish_attempt("First report")
     await wait_for_status(stack.jobs, job_id, "completed")
@@ -253,6 +254,7 @@ async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
         later_job = stack.store.get_run(run_id).job_id
         assert later_job is not None
         assert later_job != job_id
+        job_ids.add(later_job)
         await stack.finish_attempt("Later report")
         await wait_for_status(stack.jobs, later_job, "completed")
         _script_turn(
@@ -265,7 +267,7 @@ async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
     await stack.restart()
     cutoff = "9999-01-01T00:00:00Z"
     held = held_workflow_jobs(stack.context.runtime_paths)
-    assert held == {job_id}
+    assert held == job_ids
     assert stack.store.prune(cutoff, held) == 0
 
     _script_turn(stack, monkeypatch, calls(tool_call("job", "wait", action="wait", job_id=job_id)), answer("Read"))
@@ -273,8 +275,8 @@ async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
     assert reply["cost"] == {"workflows_usd": "0.375"}
     assert "cost_unknown" not in reply
     held = held_workflow_jobs(stack.context.runtime_paths)
-    assert not held
-    assert stack.store.prune(cutoff, held) == 1
+    assert held == job_ids
+    assert stack.store.prune(cutoff, held) == 0
 
 
 async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
@@ -398,16 +400,16 @@ async def test_recovery_carries_only_acknowledged_workflow_cost_and_can_reattach
     admission = stack.jobs.retained_job(job_id)
     assert admission is not None
     adapter = dict(admission.adapter)
-    _charge(stack, 0.25, unknown=True)
+    _charge(stack, 0.375, unknown=True)
     await stack.finish_attempt("Saved report")
     await wait_for_status(stack.jobs, job_id, "completed")
     receipt = f"{WORKFLOW_RECEIPT_PREFIX}{job_id}"
-    cost = SubagentCost({receipt: 0.25}, unknown=True, received={receipt})
+    cost = SubagentCost({receipt: 0.375}, unknown=True, received={receipt})
     ran = {"reads-report": cost.to_metadata()}
     assert await carried_job_cost(ran, stack.jobs.receipt_jobs, workflow_store=stack.store) == SubagentCost()
 
     _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
-    assert (await _reply(stack, "reads-report"))["cost"] == {"workflows_usd": "0.25"}
+    assert (await _reply(stack, "reads-report"))["cost"] == {"workflows_usd": "0.375"}
     (acknowledged,) = await stack.jobs.receipt_jobs([receipt])
     assert acknowledged.consumed
     assert acknowledged.adapter == adapter
@@ -415,6 +417,8 @@ async def test_recovery_carries_only_acknowledged_workflow_cost_and_can_reattach
     assert stack.store.invocation_acknowledger(run_id, job_id) == "reads-report"
     assert await carried_job_cost(ran, stack.jobs.receipt_jobs, workflow_store=stack.store) == cost
 
+    # The caller's checkpoint still needs the acknowledger even after the job was consumed.
+    stack.store.prune("9999-01-01T00:00:00Z", held_workflow_jobs(stack.context.runtime_paths))
     await stack.restart()
 
     async def saved(ids: Sequence[str]) -> list[BackgroundJob]:

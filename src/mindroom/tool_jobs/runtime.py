@@ -761,7 +761,7 @@ def workflow_job_admission(runtime_paths: RuntimePaths, job_id: str) -> asyncio.
 
 
 def held_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | None:
-    """Return workflow jobs that still need their ledger, or None without a job runtime."""
+    """Return IDs of retained workflow jobs, or None without a job runtime."""
     runtime = get_background_runtime(runtime_paths)
     return None if runtime is None else runtime._held_workflow_jobs()
 
@@ -1405,13 +1405,9 @@ class ToolJobRuntime:
         return "held"
 
     def _held_workflow_jobs(self) -> frozenset[str]:
-        """Hold the ledger for unsaved outcomes and for receipts nobody has consumed."""
+        """Hold the ledger until expiry, including acknowledgements a restarted reply still needs."""
         # Workflow jobs are never cold, and recovery loads all hot rows before registering the runtime.
-        return frozenset(
-            job.job_id
-            for job in self.retained_jobs()
-            if job.kind == "workflow" and (not job.consumed or not self._job_delivered(job))
-        )
+        return frozenset(job.job_id for job in self.retained_jobs() if job.kind == "workflow")
 
     async def start_spec(
         self,

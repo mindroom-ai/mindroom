@@ -68,7 +68,7 @@ class WorkflowRuntimeLifecycle:
                 standing, admission = partial(workflow_job_standing, paths), partial(workflow_job_admission, paths)
                 await recover_runs(self.engine, standing, admission, reply_open=self.reply_open)
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
-                # Keep the ledger until the job saved its result and a caller consumed its receipt.
+                # Keep receipts and their acknowledgements for as long as the job is retained.
                 await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), held_workflow_jobs(paths))
         except Exception:
             logger.exception("workflow_maintenance_pass_failed")

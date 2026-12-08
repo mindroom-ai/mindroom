@@ -1489,11 +1489,32 @@ def test_prune_keeps_the_run_of_a_job_that_has_not_saved_its_report(open_store: 
     assert store.prune("2026-11-05T00:00:00Z", set()) == 1
 
 
-def test_prune_keeps_a_run_named_by_a_held_invocations_owner(open_store: OpenStore, tmp_path: Path) -> None:
+@pytest.mark.parametrize("first", ["inline:first", "nested:first", "turn:reply:delivery", None, "earlier-job"])
+def test_prune_without_job_runtime_keeps_only_runs_that_may_have_jobs(
+    open_store: OpenStore,
+    tmp_path: Path,
+    first: str | None,
+) -> None:
+    """An inline resume is retained only if a previous owner could have been a job."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner=first, origin_job_id=first))
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED)
+    set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="inline:resume")
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.prune("2026-11-05T00:00:00Z", None) == (0 if first == "earlier-job" else 1)
+
+
+@pytest.mark.parametrize("job_id", ["later-job", None])
+def test_prune_keeps_a_run_named_by_a_held_invocations_owner(
+    open_store: OpenStore,
+    tmp_path: Path,
+    job_id: str | None,
+) -> None:
     """The invocation is retained even if the run's current job ID points elsewhere."""
     store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(owner="earlier-job", job_id="later-job"))
+    store.reserve_run(_run(owner="earlier-job", job_id=job_id))
     set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.prune("2026-11-05T00:00:00Z", None) == 0
     assert store.prune("2026-11-05T00:00:00Z", {"earlier-job"}) == 0
     assert store.prune("2026-11-05T00:00:00Z", set()) == 1
 

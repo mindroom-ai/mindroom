@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import threading
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -1625,9 +1626,9 @@ async def test_attempt_asked_for_in_the_runs_own_conversation_needs_the_owners_l
 
 
 @pytest.mark.asyncio
-async def test_pass_keeps_an_old_report_until_its_job_is_consumed(stack: WorkflowStack) -> None:
-    """A report that was stored before a long stop is older than the retention, and still the job's to deliver."""
-    handle = await _started(stack)
+async def test_pass_keeps_an_old_report_until_its_job_expires(stack: WorkflowStack) -> None:
+    """An old report stays through delivery and consumption, until its retained job expires."""
+    job_id = (await _started(stack))["job_id"]
     await nodes_module.finish(stack.engine, stack.attempt, result="the report", error=None)
     set_run(stack.store, stack.run_id, finished_at="2026-01-01T00:00:00Z")
     await stack.restart(kill=True)
@@ -1646,14 +1647,22 @@ async def test_pass_keeps_an_old_report_until_its_job_is_consumed(stack: Workflo
     await stack.continue_jobs()
     owner = stack.context.execution_identity
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        waited = await stack.jobs.wait(handle["job_id"], owner=owner, depth=0)
+        waited = await stack.jobs.wait(job_id, owner=owner, depth=0)
     assert (waited.job.status, await stack.collect(waited.job)) == ("completed", "the report")
 
     # A saved report is not consumption: the caller still needs the ledger to collect its receipt.
     await script_runtime.after_reconcile()
     assert stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED
 
-    await stack.jobs.acknowledge_wait(handle["job_id"], waited.claim)
+    await stack.jobs.acknowledge_wait(job_id, waited.claim)
+    await script_runtime.after_reconcile()
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED
+
+    async def finished(_job: BackgroundJob) -> bool:
+        return True
+
+    expired = await stack.jobs.expire_ended(now=datetime.now(UTC) + timedelta(days=365), source_finished=finished)
+    assert [job.job_id for job in expired] == [job_id]
     await script_runtime.after_reconcile()
     with pytest.raises(WorkflowRunNotFoundError):
         stack.store.get_run(stack.run_id)
