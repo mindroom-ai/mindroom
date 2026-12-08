@@ -143,6 +143,8 @@ It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(actio
 With `persistent: true`, Daytona reuses the same sandbox across calls within one reply, including after an approval pause.
 An explicit `sandbox_id` selects an existing sandbox even with `persistent: false`; without a `sandbox_id`, `persistent: false` creates a new sandbox for each call if creation is enabled.
 The working directory also survives approval pauses in the same reply, so relative paths still resolve from it. A new reply starts in `/home/daytona`.
+This checkpointing applies when a native or `mindroom-agent` CLI approval pauses the reply.
+Policy-gated calls inside durable background tool jobs instead continue within the same job after approval; they don't use this checkpoint to rebuild a reply.
 Change it with `daytona_files(action="change_directory", ...)` or a standalone `daytona_run(action="shell", command="cd <directory>")` call.
 Daytona creates a sandbox only if `auto_create_sandbox` is enabled and no explicit or previously selected sandbox ID is available.
 If a selected sandbox cannot be found or started, the tool returns an error instead of creating a replacement.

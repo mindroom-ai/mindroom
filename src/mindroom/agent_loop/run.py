@@ -38,7 +38,6 @@ from mindroom.tool_system.toolkit_run_state import (
     checkpoint_states,
     restore_toolkit_states,
     snapshot_toolkit_states,
-    without_toolkit_state,
 )
 
 if TYPE_CHECKING:
@@ -406,7 +405,8 @@ async def drive_run[R: AnyRunRecord](
     except (asyncio.CancelledError, GeneratorExit):
         # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
         # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
-        await _store_interrupted(record, messages, started, persist, error=None)
+        toolkit_state = hooks.cancelled_toolkit_state() if hooks.cancelled_toolkit_state is not None else None
+        await _store_interrupted(record, messages, started, persist, error=None, toolkit_state=toolkit_state)
         raise
     except Exception as error:
         await _store_interrupted(record, messages, started, persist, error=error)
@@ -464,6 +464,7 @@ async def _store_interrupted[R: AnyRunRecord](
     persist: Persist[R] | None,
     *,
     error: Exception | None,
+    toolkit_state: Mapping[str, Any] | None = None,
 ) -> None:
     """End a cancelled (``error`` None) or failed run and store it before its ending propagates.
 
@@ -472,7 +473,7 @@ async def _store_interrupted[R: AnyRunRecord](
     finishes even if the waiter is cancelled again, so a record the caller writes for the same run afterwards is never
     overwritten by this one.
     """
-    record.metadata = without_toolkit_state(record.metadata)
+    record.metadata = checkpoint_metadata(record.metadata, toolkit_state)
     if error is None:
         _end(record, messages, started, RunStatus.cancelled)
         for tool in record.tools or ():
@@ -482,9 +483,9 @@ async def _store_interrupted[R: AnyRunRecord](
     else:
         _end(record, messages, started, RunStatus.error)
         record.error = redact_sensitive_text(failure_text(error))
-    # A failed or cancelled approval resume stores this record over the paused run's row on purpose. Such a resume
-    # ends its approval anyway: its cards expire and the approval is finished. A row kept paused would stay a turn
-    # waiting for approval, and approving it again would rerun a call this record shows already ran.
+    # An approval resume that fails or is cancelled after settlement replaces the paused row on purpose: a row
+    # kept paused could allow reapproval of a call that already ran. A CLI handoff remains recoverable through its
+    # separate approval record, which names the exact pending call in this cancelled run.
     if persist is not None:
         await run_coroutine_until_complete(_persist_quietly(persist, record))
 

@@ -11,12 +11,12 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.tool_system.toolkit_run_state import checkpoint_metadata
+from mindroom.tool_system.toolkit_run_state import checkpoint_metadata, checkpoint_states
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -50,6 +50,8 @@ class BatchCheckpoint:
         self._batch: _Batch | None = None
         self._lock = asyncio.Lock()
         self._saved_parent: str | None = None
+        self._saved_toolkit_state: dict[str, Any] | None = None
+        self._approval_handed_off = False
 
     async def capture(self, state: LoopState, planned: Sequence[PlannedCall]) -> None:
         """Snapshot a new batch before any of its calls runs; a new batch means every earlier one finished."""
@@ -111,6 +113,14 @@ class BatchCheckpoint:
         self._batch_of(parent_call_id, "Provider Bash call has no captured real batch").approval_persisted = True
         await self.persist(parent_call_id, refresh=True)
 
+    def handoff_approval(self) -> None:
+        """The approval wait ended without a decision and recovery now owns it."""
+        self._approval_handed_off = True
+
+    def handed_off_toolkit_state(self) -> dict[str, Any] | None:
+        """Keep the saved snapshot, not a new one taken after Bash began unwinding."""
+        return self._saved_toolkit_state if self._approval_handed_off else None
+
     async def persist(self, call_id: str, *, refresh: bool = False) -> None:
         """Save the batch of ``call_id`` once, or again with ``refresh``; storage failures propagate unchanged."""
         batch = self._batch_of(call_id, "Provider Bash call has no captured real batch")
@@ -146,4 +156,5 @@ class BatchCheckpoint:
             msg = "CLI history requires persisted session storage"
             raise RuntimeError(msg)
         run.metadata = checkpoint_metadata(run.metadata, self.catalog.snapshot_run_state())
-        await save_run_checkpoint(store, self.catalog.session, run)
+        if await save_run_checkpoint(store, self.catalog.session, run) == "written":
+            self._saved_toolkit_state = checkpoint_states(run.metadata)

@@ -226,6 +226,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
 
     result = "Bash was interrupted and its saved command was not resumed."
     controls: list[ReportedCall] = []
+    carry = persisted.metadata
     await presentation.publish(progress)
     try:
         if runtime_context.turn_restrictions.no_tools:
@@ -324,6 +325,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                         await presentation.publish(progress)
             if recovery_owner is not None:
                 controls = recovery_owner.control_calls
+        if catalog is not None:
+            carry = checkpoint_metadata(None, catalog.snapshot_run_state())
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:
@@ -385,11 +388,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         prompt = (
             "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
         )
-    initial_toolkit_state = None
-    if catalog is None or switch is not None or build.surface.deferred:
-        carry = persisted.metadata if catalog is None else checkpoint_metadata(None, catalog.snapshot_run_state())
-        # An empty dict signals a missing checkpoint, not a fresh run (None).
-        initial_toolkit_state = (carry or {}).get(TOOLKIT_RUN_STATE_KEY) or {}
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return CliFollowUpTurn(
@@ -407,7 +405,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             ),
             prompt=prompt if switch is None else switch.prompt,
             reusable_build=build if switch is None else None,
-            initial_toolkit_state=initial_toolkit_state,
+            # The driver may discard even a reusable build (e.g. an active goal adds owner tools).
+            # An empty dict signals a missing checkpoint, not a fresh run (None).
+            initial_toolkit_state=(carry or {}).get(TOOLKIT_RUN_STATE_KEY) or {},
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(

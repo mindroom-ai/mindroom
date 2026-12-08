@@ -206,7 +206,7 @@ class PreparedAgentToolCatalog:
     _restore_missing: bool = field(default=False, init=False)
 
     def restore_run_state(self, states: Mapping[str, Any] | None) -> None:
-        """Restore eager toolkits and keep pending state for those not yet materialized."""
+        """Restore eager toolkits and hold deferred state until an approved call or a Bash CLI call binds it."""
         restore_toolkit_states(self._checkpoints.values(), states)
         self._pending_states = {
             key: state for key, state in (states or {}).items() if unquote(key.rpartition(":")[2]) in self._deferred

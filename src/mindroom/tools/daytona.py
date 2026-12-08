@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import json
 import posixpath
 import shlex
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -125,14 +127,11 @@ class _DaytonaTools(Toolkit):
             tools=[self.daytona_run, self.daytona_inspect, self.daytona_files],
         )
 
-    def _config_binding(self) -> dict[str, str | bool | None]:
-        return {
-            "api_url": self.api_url or _DEFAULT_API_URL,
-            "organization_id": self.organization_id,
-            "sandbox_target": self.sandbox_target,
-            "sandbox_id": self.sandbox_id,
-            "persistent": self.persistent,
-        }
+    def _config_binding(self) -> dict[str, str | bool]:
+        # The endpoint can contain userinfo. Keep only a fingerprint of the endpoint and configured identifiers;
+        # credentials and sandbox environment are not part of this binding.
+        identity = (self.api_url or _DEFAULT_API_URL, self.organization_id, self.sandbox_target, self.sandbox_id)
+        return {"identity_sha256": sha256(json.dumps(identity).encode()).hexdigest(), "persistent": self.persistent}
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Save the working directory and the actual remote sandbox ID, never credentials."""

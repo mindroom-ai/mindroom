@@ -304,6 +304,7 @@ __all__ = [
     "toolkit_function",
     "toolkit_function_names",
     "toolkit_functions",
+    "toolkit_has_local_calls",
     "toolkit_worker_stand_ins",
     "with_offered_instructions",
 ]

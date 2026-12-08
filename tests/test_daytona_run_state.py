@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from mindroom.tool_system.toolkit_run_state import checkpoint_metadata, checkpoint_states
 from mindroom.tools.daytona import _DaytonaTools
 
 
@@ -150,6 +151,20 @@ def _assert_latched(state: dict[str, Any] | None, marker: str, **config: object)
 def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[str, object]) -> None:
     """Once a resume fails configuration validation, chained pauses cannot re-enable the call."""
     _assert_latched(_checkpoint(), "config_changed", **config)
+
+
+def test_daytona_checkpoint_does_not_store_endpoint_credentials() -> None:
+    """Redact both key and URL credentials without treating different credentials as the same endpoint."""
+    url = "https://fixture-user:fixture-password@daytona.example/api?token=fixture-token"
+    original = _tool(Mock(create=Mock(return_value=_sandbox())), api_url=url)
+    assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
+    stored = json.dumps(checkpoint_metadata(None, {"daytona": original.snapshot_run_state()}))
+    for secret in ("api_key", "test-api-key", "fixture-user", "fixture-password", "fixture-token"):
+        assert secret not in stored
+    states = checkpoint_states(json.loads(stored))
+    assert states is not None
+    for endpoint in (url.replace("fixture-password", "other"), url.replace("/api", "/different-api")):
+        _assert_latched(states["daytona"], "config_changed", api_url=endpoint)
 
 
 @pytest.mark.parametrize(

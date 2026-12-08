@@ -400,5 +400,10 @@ async def minimal_attempt(
     )
     return (
         replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
-        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture),
+        replace(
+            hooks,
+            tool_middleware=(),
+            before_dispatch=owner.checkpoint.capture,
+            cancelled_toolkit_state=owner.checkpoint.handed_off_toolkit_state,
+        ),
     )

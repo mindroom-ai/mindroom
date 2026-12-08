@@ -22,6 +22,7 @@ from mindroom.agent_cli import cli_approval_recovery, response_owner
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
+from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
 from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.lifetime import current_cli_lifetime
@@ -38,6 +39,7 @@ from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import require_ordered_pause_presentation
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
@@ -46,6 +48,8 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_store import ApprovalStore
+from mindroom.final_delivery import TurnProgress
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
@@ -142,6 +146,7 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.agent_cli.lifetime import CliTurnLifetime
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
@@ -1514,6 +1519,213 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
     assert replay.metadata is not None
     assert replay.metadata["mindroom_replay_state"] == "interrupted"
     assert TOOLKIT_RUN_STATE_KEY not in replay.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize(
+    ("ending", "goal"),
+    [("expiry", True), ("shutdown", False), ("stop", False), ("settled_shutdown", False)],
+    ids=["expired-grant-active-goal", "shutdown-pending", "user-stop", "shutdown-after-claim"],
+)
+async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off(  # noqa: C901 - run through live and recovered CLI
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+    goal: bool,
+) -> None:
+    """Drain Bash with a live approval, then recover into the eager toolkit with or without a forced rebuild."""
+    remote = FakeDaytona(monkeypatch)
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell", {"daytona": {"api_url": "https://fixture-user:fixture-password@daytona.example/api"}}],
+    )
+    runtime.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="daytona_files", action="require_approval")],
+    )
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    source = runtime.reply_to_event_id
+    assert source is not None
+    identity = runtime.execution_identity
+    ctx = replace(
+        _turn_context(),
+        prompt="Read the saved state",
+        agent_mode="minimal",
+        execution_identity=identity,
+        owner_run=OwnerRun(OwnerRunOption.GOAL, source) if goal else None,
+        supports_native_tool_approval=True,
+    )
+    provider = ScriptedProvider(
+        steps=[
+            [("bash", {"command": "open project"})],
+            [("bash", {"command": "read state"}), *([("complete_goal", {})] if goal else [])],
+            "Finished",
+        ],
+    )
+    provider.install(monkeypatch)
+    after_approval = asyncio.Event()
+    cwd = "/home/daytona/project/nested"
+
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        owner = shell_cli_owner(registry)
+
+        async def call(function: str, **arguments: object) -> str:
+            queued = await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    call_id=uuid4(),
+                    toolkit="daytona",
+                    function=function,
+                    arguments=arguments,
+                ),
+            )
+            return queued["call_id"]
+
+        if args == "open project":
+            changed = await settled_receipt(owner, await call("daytona_run", action="shell", command="cd project"))
+            assert changed["outcome"] == "Changed directory to: /home/daytona/project"
+            [sandbox] = remote.sandboxes.values()
+            sandbox.directories.add(cwd)
+            sandbox.files[f"{cwd}/state.txt"] = "State in the original sandbox and directory"
+            await call("daytona_files", action="change_directory", path="nested")
+            # Bash exits, but its window still drains the pending CLI approval.
+            return "Bash exited"
+        assert args == "read state"
+        if ending == "settled_shutdown":
+            after_approval.set()
+            await asyncio.Event().wait()
+        receipt = await settled_receipt(owner, await call("daytona_inspect", action="read_file", path="state.txt"))
+        assert receipt["status"] == "completed"
+        return str(receipt["outcome"])
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
+    paused: PausedAttempt | None = None
+    current: ApprovalContinuation | None = None
+    lifetime: CliTurnLifetime | None = None
+    waiting = asyncio.Event()
+
+    async def publish(pause: PausedAttempt) -> None:
+        nonlocal paused, current, lifetime
+        paused, lifetime = pause, current_cli_lifetime()
+        current = approval_continuation(
+            state="waiting",
+            run_id=pause.run_id,
+            session_id=pause.session_id,
+            entity_name="helper",
+            room_id=runtime.room_id,
+            thread_id=runtime.resolved_thread_id,
+            requester_id=runtime.requester_id,
+            sources=ResponseSources((source,), (source,)),
+            cli_call=pause.cli_call,
+            execution_identity=identity,
+            request_body=ctx.prompt,
+        )
+
+    async def read_source(_source: str) -> ApprovalContinuation | None:
+        if current is not None and current.state == "waiting":
+            waiting.set()
+        return current
+
+    async def claim(ready: ApprovalContinuation) -> ApprovalContinuation:
+        nonlocal current
+        current = replace(ready, state="claimed")
+        return current
+
+    # The live wait, suspension side channel and run storage are real; stand in for Matrix card publication/decision.
+    journal = Mock(spec=ApprovalStore, approval_continuation_for_source=read_source)
+    waits = CliApprovalWaits(store=journal, claim=claim, advance=AsyncMock(), exit=AsyncMock(), waiters=CliWaiters())
+
+    async def respond() -> None:
+        async with waits.scope(
+            source_event_ids=(source,),
+            progress=TurnProgress(),
+            target=runtime.target,
+            publish=publish,
+            authorize=AsyncMock(return_value=True),
+            settle_terminal=True,
+        ) as pause:
+            with tool_runtime_context(replace(runtime, cli_approval_handler=pause)):
+                await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+
+    task = asyncio.create_task(respond())
+    async with asyncio.timeout(8):
+        try:
+            await waiting.wait()
+            assert not task.done()
+            assert paused is not None
+            assert current is not None
+            assert lifetime is not None
+            saved = store.get_run(paused.run_id)
+            assert isinstance(saved, RunRecord)
+            assert saved.metadata is not None
+            envelope = saved.metadata[TOOLKIT_RUN_STATE_KEY]
+            [sandbox_id] = remote.created
+            assert envelope["toolkits"]["daytona"]["working_directory"] == "/home/daytona/project"
+            assert envelope["toolkits"]["daytona"]["established_sandbox_id"] == sandbox_id
+            [requirement] = paused.requirements
+            decision = approval_calls_for_cli_pause(
+                paused,
+                "helper",
+                (RunRequirement(replace(requirement.tool_execution, confirmed=True)),),
+            )
+            if ending == "expiry":
+                lifetime.grant_expires_at_ns = 0
+                assert not waits.waiters.wake((source,))
+                with pytest.raises(ResponsePausedForApproval):
+                    await task
+            else:
+                if ending == "settled_shutdown":
+                    current = replace(current, state="ready", calls=decision)
+                    assert not waits.waiters.wake((source,))
+                    await after_approval.wait()
+                request_task_cancel(task, process_shutdown=ending != "stop")
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    assert lifetime.owner is None  # Store verification is after the stream has drained and the catalog has closed.
+    persisted = store.get_run(paused.run_id)
+    assert isinstance(persisted, RunRecord)
+    if ending in {"stop", "settled_shutdown"}:
+        assert TOOLKIT_RUN_STATE_KEY not in (persisted.metadata or {})
+        return
+    assert persisted.status is RunStatus.cancelled
+    assert (persisted.metadata or {})[TOOLKIT_RUN_STATE_KEY] == envelope
+    for secret in ("api_key", "daytona-test-key", "fixture-user", "fixture-password"):
+        assert secret not in json.dumps(envelope)
+    assert current.state == "waiting"
+    assert len(provider.requests) == 1
+    assert remote.lookups == []  # The call has not run yet.
+
+    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
+    follow_up_build = Mock(wraps=ai.create_agent)
+    monkeypatch.setattr(ai, "create_agent", follow_up_build)
+    result = await execution.continue_run(
+        replace(current, state="claimed", calls=decision),
+        paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+        tool_context=runtime,
+        tool_trace_collector=[],
+        quiet=False,
+        progress=None,
+        system_enrichment_items=(),
+    )
+    assert "Finished" in result.response_text
+    assert follow_up_build.call_count == int(goal)
+    assert offered_tools(provider.requests[1]) == ["bash", *(["complete_goal"] if goal else [])]
+    assert f"Changed directory to: {cwd}" in str(provider.requests[1].messages)
+    assert "State in the original sandbox and directory" in str(provider.requests[2].messages)
+    assert remote.created == [sandbox_id]
+    assert remote.lookups == [sandbox_id, sandbox_id]
+    for run in store.list_runs(runtime.session_id):
+        assert TOOLKIT_RUN_STATE_KEY not in (run.metadata or {})
 
 
 @pytest.mark.asyncio

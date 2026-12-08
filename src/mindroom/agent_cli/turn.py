@@ -53,7 +53,7 @@ from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_sh
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
-from mindroom.response_turn import PausedAttempt
+from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
 from mindroom.tool_jobs.resources import defer_execution_cleanup
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallEvent,
@@ -969,14 +969,21 @@ class LiveTurnTools(TurnToolBridge):
         if (reader := self.catalog.run.tool_output_reader) is not None:
             reader.disable_disk_fold_recall()
         call = self._calls.get(call_id)
-        if call is None:
-            return await handler(paused)
-        call.awaiting_approval = True
+        if call is not None:
+            call.awaiting_approval = True
         try:
             resolved = await handler(paused)
+        except ResponsePausedForApproval:
+            self.checkpoint.handoff_approval()
+            raise
+        except asyncio.CancelledError:
+            if self._is_shutdown():
+                self.checkpoint.handoff_approval()
+            raise
         finally:
-            call.awaiting_approval = False
-        if call.cancel_requested:
+            if call is not None:
+                call.awaiting_approval = False
+        if call is not None and call.cancel_requested:
             # Only a delegation, whose child may have run, has started before it waits for approval.
             msg = (
                 "Call cancelled before dispatch"
