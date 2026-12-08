@@ -25,7 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS, TOOL_TRACE_CONTENT_KEY
 from mindroom.hooks.context import (
     CustomEventContext,
     HookBindings,
@@ -52,7 +52,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
-from mindroom.redaction import REDACTED
+from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import JobControl, job_control_context
@@ -67,7 +67,12 @@ from mindroom.tool_system.context_scope import detached_requester_context, get_d
 from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
+from mindroom.tool_system.progress import (
+    report_tool_progress,
+    shown_progress,
+    tool_progress_reporter,
+    tool_progress_through,
+)
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     ToolRuntimeContext,
@@ -1781,11 +1786,11 @@ async def test_primary_shell_masks_the_exact_broker_token(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> None:
-    """Neither the primary nor forwarded listener receives a clipped piece of the bearer."""
+async def test_tool_progress_masks_a_cli_bearer_without_clipping_the_report() -> None:
+    """Both listeners receive the whole report after the tool policy masks its bearer."""
     bearer = "mrcli_" + "A" * 43
     lead = "older output\n" * 800
-    tail = "\n" + "x" * 7979  # Capping the raw report would leave 20 characters of the bearer.
+    tail = "\n" + "x" * 10_000
 
     async def noisy_tool() -> str:
         report_tool_progress(lead + bearer + tail)
@@ -1797,9 +1802,29 @@ async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> N
     with tool_progress_reporter(outer.append), tool_progress_reporter(inner.append, forward=True):
         await bridge("noisy_tool", noisy_tool, {})
 
-    expected = [(lead + REDACTED + tail)[-8000:]]
+    expected = [lead + REDACTED + tail]
     assert inner == expected
     assert outer == expected
+
+
+@pytest.mark.parametrize("overflow", [False, True], ids=["intact", "above-inner-budget"])
+def test_progress_reaches_primary_exact_secret_filter_intact(*, overflow: bool) -> None:
+    """The exact filter sees the original comma-containing secret, even if an inner listener cannot inspect it."""
+    credential = "password=demo-first,demo-second" + ("x" * REDACTION_MAX_TEXT_INPUT_CHARS if overflow else "")
+    raw = "info\n" * 1600 + credential + "\nready"
+    mask = tool_hooks._given_secret_masker({"PASSPHRASE": credential})
+    outer: list[str] = []
+    inner: list[str] = []
+    with (
+        tool_progress_reporter(lambda text: outer.append(shown_progress(text))),
+        tool_progress_through(mask),
+        tool_progress_reporter(inner.append, forward=True),
+    ):
+        report_tool_progress(raw)
+
+    assert inner == [REDACTION_FAILED if overflow else raw]
+    [shown] = outer
+    assert shown.rsplit("info\n", 1)[-1] == f"{REDACTED}\nready"
 
 
 @pytest.mark.asyncio

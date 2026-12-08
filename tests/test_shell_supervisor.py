@@ -90,13 +90,13 @@ time.sleep(1.1)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [245_000, 400_000])
+@pytest.mark.parametrize("size", [30_000, 245_000, 400_000])
 async def test_control_heavy_output_fits_supervisor_response_and_progress_frames(
     manager: _ShellSupervisorManager,
     tmp_path: Path,
     size: int,
 ) -> None:
-    """Both streams fit concurrently even at six bytes of wire escaping per raw byte."""
+    """Control-heavy progress fits the wire limit or uses counts; final output fits or spills."""
     program = f"import os, time; os.write(1, bytes({size})); os.write(2, bytes({size})); time.sleep(1.1)"
     reports: list[str] = []
     result = await run_command_via_supervisor(
@@ -111,8 +111,12 @@ async def test_control_heavy_output_fits_supervisor_response_and_progress_frames
     )
     assert result.return_code == 0, result.message
     assert reports
-    assert "Stderr:" in reports[-1]
-    if size == 245_000:
+    if size == 30_000:
+        assert "Stderr:" in reports[-1]
+        assert reports[-1].count("\0") == size * 2
+    else:
+        assert set(reports[-1].splitlines()) == {f"[stdout: {size} bytes printed]", f"[stderr: {size} bytes printed]"}
+    if size in {30_000, 245_000}:
         assert result.message.count("\0") == size * 2
     else:
         assert result.saved_output is not None

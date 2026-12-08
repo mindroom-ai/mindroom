@@ -10026,7 +10026,7 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 
 [[modules]]
 path = "mindroom.tool_system.progress"
-depends_on = ["mindroom.redaction"]
+depends_on = ["mindroom.redaction", "mindroom.constants"]
 visibility = [
     "mindroom.plugin_api",
     "mindroom.custom_tools.code_mode",
@@ -13338,6 +13338,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.activity"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.state",
     "mindroom.tool_system.events",
     "mindroom.tool_system.progress",

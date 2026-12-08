@@ -466,7 +466,8 @@ async def test_long_text_stays_under_the_cap(
     await _until(_forgotten)
 
     cut = [False, *(not later.startswith(earlier) for earlier, later in pairwise(texts))]
-    assert sum(cut) > 40
+    # The 61st delta first exceeds 6,000 characters; after trimming to 5,000, every 11th delta does so again.
+    assert [index for index, did_cut in enumerate(cut) if did_cut] == list(range(60, 500, 11))
     assert ["snapshot" in frame for frame in room.sent] == [True, *cut[1:], True]
     assert all(frame["delta"]["md"]["del"] == 0 for frame in room.sent if "delta" in frame)
     assert max(room.sent_bytes) <= _MAX_FRAME_BYTES

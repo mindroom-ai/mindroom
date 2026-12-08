@@ -20,7 +20,8 @@ import mindroom.api.sandbox_runner as sandbox_runner_module
 from mindroom import constants
 from mindroom.api import sandbox_protocol, sandbox_request_cancellation
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
-from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS, resolve_primary_runtime_paths
+from mindroom.redaction import REDACTION_FAILED
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
@@ -105,22 +106,49 @@ def test_a_call_streams_its_progress_and_keepalives_before_its_result(
     assert frames[-1] == _result("done")
 
 
-def test_progress_reaches_the_primary_unmasked_and_uncut(
+def test_execute_refuses_protocol_17_without_streaming_progress(
     runner: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The primary masks a long credential before it cuts what it shows, so the runner keeps the credential's label."""
-    report = "export API_KEY=" + "".join(f"{index:04x}" for index in range(800))
+    """The old progress contract is refused before the runner starts an execution stream."""
 
     async def entrypoint() -> str:
-        report_tool_progress(report)
-        await asyncio.sleep(0.1)
+        report_tool_progress("unexpected progress")
         return "done"
 
     _fake_tool(monkeypatch, entrypoint)
-    frames = _stream(runner)
+    response = runner.post(
+        _EXECUTE,
+        headers=_HEADERS,
+        json={"protocol": 17, "tool_name": "fake", "function_name": "call"},
+    )
 
-    assert frames[0] == {"progress": report}
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {
+        "ok": False,
+        "failure_kind": "worker",
+        "error": (
+            f"The primary speaks worker protocol 17, this worker {WORKER_PROTOCOL_VERSION}; "
+            "run the same MindRoom release on both."
+        ),
+    }
+
+
+def test_http_progress_reaches_the_primary_intact_at_the_scan_budget(
+    runner: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the primary can mask a temporary secret; the worker relays its report raw and intact."""
+    credential = "password=demo-first,demo-second"
+    report = "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(credential) - 1) + "\n" + credential
+
+    async def entrypoint() -> str:
+        report_tool_progress(report)
+        return "done"
+
+    _fake_tool(monkeypatch, entrypoint)
+    assert _stream(runner) == [{"progress": report}, _result("done")]
 
 
 def test_a_synchronous_call_runs_off_the_event_loop_so_keepalives_keep_flowing(
@@ -322,9 +350,12 @@ def test_an_unexpected_runner_error_after_the_stream_started_is_a_worker_failure
 def test_a_spawned_child_runs_a_job_request_as_part_of_that_job(monkeypatch: pytest.MonkeyPatch) -> None:
     """A per-request child binds the job its request belongs to before running the tool."""
     seen: list[bool] = []
+    report = "password=" + "x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len("password="))
 
     async def fake_execute(*_args: object, **_kwargs: object) -> ExecuteResponse:
         seen.append(job_owns_execution())
+        report_tool_progress(report)
+        report_tool_progress(report + "x")
         return ExecuteResponse(ok=True, result="done")
 
     monkeypatch.setattr(sandbox_runner_module, "_execute_prepared_request_inprocess", fake_execute)
@@ -339,7 +370,10 @@ def test_a_spawned_child_runs_a_job_request_as_part_of_that_job(monkeypatch: pyt
             runtime_paths=constants.serialize_runtime_paths(runtime_paths),
             config_yaml="agents: {}\n",
         )
-        sandbox_runner_module._run_subprocess_worker_payload(envelope, lambda _text: None)
+        reports: list[str] = []
+        code, _, _ = sandbox_runner_module._run_subprocess_worker_payload(envelope, reports.append)
+        assert code == 0
+        assert reports == [report, REDACTION_FAILED]
 
     assert seen == [False, True]
 
