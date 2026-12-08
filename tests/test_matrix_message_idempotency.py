@@ -27,9 +27,9 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
-from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.support.delivery import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.test_background_delegation import _prepared_child
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 

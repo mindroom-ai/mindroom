@@ -73,9 +73,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.personal_agents import _write_personal_agent_roster
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.authorization_helpers import make_test_bot_for_entity, make_test_command_handler_context
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import entity_ids, persist_entity_accounts
-from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

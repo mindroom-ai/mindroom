@@ -27,8 +27,8 @@ from mindroom.session_storage.schema import LOG_VERSION, TableNames, meta_versio
 from mindroom.session_storage.store import ConversationStore, connect_by_name
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.stats import collect_admin_usage
-from tests.conftest import persist_runs
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
     from pathlib import Path

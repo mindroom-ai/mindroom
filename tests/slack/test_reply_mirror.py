@@ -33,15 +33,14 @@ from mindroom.slack import reply_mirror, turns
 from mindroom.slack.app import load_slack_app
 from mindroom.slack.delivery import deliver_slack_event
 from mindroom.slack.reply_mirror import is_slack_project_turn, mirror_reply_to_slack
-from tests.conftest import (
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    message_origin,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.runtime_fakes import ready_runtime
 from tests.slack.delivery_fakes import (
     ADA,
     AUTH_TEST,
@@ -60,6 +59,7 @@ from tests.slack.delivery_fakes import (
     runtime_for,
     slack_user,
 )
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import Callable

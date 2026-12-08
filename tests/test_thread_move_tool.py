@@ -72,7 +72,9 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
@@ -80,8 +82,6 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
 from tests.tool_position_helpers import _marked
 
 if TYPE_CHECKING:

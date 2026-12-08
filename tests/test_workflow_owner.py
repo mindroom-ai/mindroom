@@ -24,7 +24,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStoreError
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import CallFailed, WorkflowStack, set_run, tool_args, workflow_stack
 

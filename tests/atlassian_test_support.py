@@ -17,8 +17,8 @@ from mindroom.custom_tools import atlassian_client
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.oauth_test_utils import publish_oauth_credentials
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Callable

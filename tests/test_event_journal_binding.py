@@ -40,7 +40,7 @@ from mindroom.event_journal.opening import (
     pending_event_journal_restart,
 )
 from mindroom.event_journal.store import EventJournalStore
-from tests.conftest import postgres_journal_schema_url
+from tests.support.postgres import postgres_journal_schema_url
 
 if TYPE_CHECKING:
     from pathlib import Path

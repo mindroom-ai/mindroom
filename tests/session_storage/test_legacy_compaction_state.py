@@ -29,9 +29,9 @@ from mindroom.session_storage.legacy_scope_metadata import (
 from mindroom.session_storage.schema import TableNames, table_names
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import create_agno_2_sessions_db
 from tests.history_helpers import StoredSummaryRow, stored_run_ids, summary_rows_of
 from tests.session_storage.agno_layout import recorded_owner, write_agno_database
+from tests.support.sessions import create_agno_2_sessions_db
 
 if TYPE_CHECKING:
     from pathlib import Path

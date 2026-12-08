@@ -46,9 +46,10 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.turn_model import TurnModel
 from mindroom.workers.models import WorkerSandboxConfig
-from tests.conftest import publish_test_plugins, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context
 from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.tool_job_helpers import (
     ResolvingMembership,
     completed_delegation_job,

@@ -38,15 +38,13 @@ from mindroom.history.types import (
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import (
-    seed_session,
-)
 from tests.history_helpers import (
     _completed_run,
     _session,
     _team_session,
     trace_store_statements,
 )
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore

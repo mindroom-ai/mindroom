@@ -27,10 +27,11 @@ from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.thread_models import set_thread_model_override
 from mindroom.thread_utils import get_last_thread_responder
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from tests.conftest import bind_runtime_paths, install_model_providers, make_visible_message, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.judgment_helpers import install_judgment_post
 from tests.room_settings_helpers import set_room_model_override
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

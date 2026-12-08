@@ -58,9 +58,9 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.workers.runtime import _build_worker_launch_config, idle_worker_cleanup_owner
-from tests.conftest import test_runtime_paths
 from tests.delegation_helpers import turn_tool_context
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugins import _publish, _write_broken_tool_plugin
 
 if TYPE_CHECKING:

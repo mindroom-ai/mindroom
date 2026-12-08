@@ -22,7 +22,7 @@ from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, Worke
 from mindroom.workers.runtime import bind_worker_launch_config_source
 from tests.agent_tool_helpers import blocking_entrypoint
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

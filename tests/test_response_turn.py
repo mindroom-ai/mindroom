@@ -58,7 +58,7 @@ from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.events import FailedReply, ToolTraceEntry
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import seed_session
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence

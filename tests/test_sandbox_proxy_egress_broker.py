@@ -31,7 +31,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, WorkerRoute
-from tests.conftest import call_proxy_sync_for_test
+from tests.support.turn_inputs import call_proxy_sync_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

@@ -79,11 +79,12 @@ from mindroom.turn_restrictions import (
 from tests.access_schema_support import joined_member_state_response, joined_members_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, thread_reply_client
 from tests.event_source_fakes import FakeEventSource
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.support.delivery import thread_reply_client
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

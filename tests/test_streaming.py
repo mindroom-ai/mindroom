@@ -66,15 +66,15 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.events import tool_traces_match as _tool_traces_match
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
-    push_stream_chunk,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
+from tests.support.delivery import push_stream_chunk
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence

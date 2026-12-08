@@ -17,7 +17,7 @@ from nio.crypto.sessions import OutboundGroupSession
 
 import mindroom.live_frames.transport as transport_module
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits, homeserver_relays_live_frames, send_live_frame
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable

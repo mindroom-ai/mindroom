@@ -69,14 +69,9 @@ from mindroom.turn_restrictions import (
 )
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import (
-    make_ingress_facts,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import raising
 from tests.streaming_helpers import FakeReplyRecords
 from tests.streaming_metadata_helpers import (
@@ -98,6 +93,8 @@ from tests.streaming_metadata_helpers import (
     streaming_metadata_config,
     visible_content,
 )
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts
 from tests.test_streaming_finalize import _delivery_gateway, _reply_span, _stream_request
 
 if TYPE_CHECKING:

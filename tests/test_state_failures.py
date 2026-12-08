@@ -21,7 +21,7 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import ProgressPermission
 from mindroom.streaming import _StreamingResponse
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -59,10 +59,10 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
-from tests.conftest import bind_runtime_paths
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

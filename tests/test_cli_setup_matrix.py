@@ -31,7 +31,7 @@ from mindroom.cli.setup_matrix import (
 )
 from mindroom.constants import OWNER_MATRIX_USER_ID_ENV, OWNER_MATRIX_USER_ID_PLACEHOLDER
 from mindroom.matrix.provisioning_env import local_pairing_required
-from tests.conftest import load_config_yaml
+from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from mindroom import constants as constants_module

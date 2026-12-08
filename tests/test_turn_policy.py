@@ -48,16 +48,16 @@ from tests.access_schema_support import membership_index, refresh_memberships, w
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
-    make_visible_message,
-    request_envelope,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
-from tests.runtime_fakes import ready_runtime
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -201,22 +201,6 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    FakeApprovalTransport,
-    install_model_providers,
-    live_turn_claim,
-    live_turn_tools_for_test,
-    make_matrix_client_mock,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    replace_response_runner_deps,
-    request_envelope,
-    seed_session,
-    turn_claim_is_live,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.matrix_state_helpers import save_matrix_state
@@ -234,7 +218,20 @@ from tests.response_runner_helpers import (
     streamed_answer,
 )
 from tests.room_settings_helpers import set_room_model_override
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scripted_agent_helpers import stored_runs
+from tests.support.approvals import FakeApprovalTransport
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import (
+    live_turn_claim,
+    live_turn_tools_for_test,
+    message_origin,
+    request_envelope,
+    turn_claim_is_live,
+)
+from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
@@ -9306,7 +9303,7 @@ async def _seed_cross_room_fork_with_attachments(
 
     from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
     from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY  # noqa: PLC0415
-    from tests.conftest import make_visible_message  # noqa: PLC0415
+    from tests.support.turn_mocks import make_visible_message  # noqa: PLC0415
     from tests.threading_helpers import seed_thread_history  # noqa: PLC0415
 
     source_room_id, target_room_id = "!source:localhost", "!room:localhost"

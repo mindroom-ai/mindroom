@@ -34,13 +34,8 @@ from mindroom.tool_system.plugins import (
     prepare_plugins,
     refresh_plugins,
 )
-from tests.conftest import (
-    _TEST_PROBE_PREFIX,
-    bind_runtime_paths,
-    cached_plugin_module,
-    publish_test_plugins,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import _TEST_PROBE_PREFIX, cached_plugin_module, publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
 
 if TYPE_CHECKING:

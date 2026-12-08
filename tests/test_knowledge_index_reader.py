@@ -21,8 +21,8 @@ from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import test_runtime_paths
 from tests.knowledge_test_support import collection_meta
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

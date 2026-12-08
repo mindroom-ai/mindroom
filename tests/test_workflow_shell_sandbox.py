@@ -35,7 +35,7 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.replay import node_digest
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_named_workers import _FakeBackend
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 

@@ -13,7 +13,7 @@ from mindroom.message_target import MessageTarget
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from pathlib import Path

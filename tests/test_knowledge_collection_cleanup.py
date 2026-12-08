@@ -18,7 +18,6 @@ from mindroom.knowledge.index_metadata import new_publication, save_publication
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.registry import get_published_index
 from mindroom.knowledge.vector_store import list_collection_names
-from tests.conftest import runtime_paths_for
 from tests.knowledge_test_support import (  # noqa: F401
     _config,
     _FakeEmbedder,
@@ -27,6 +26,7 @@ from tests.knowledge_test_support import (  # noqa: F401
     seed_collection,
     stored_rows,
 )
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

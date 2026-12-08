@@ -27,7 +27,8 @@ from mindroom.http_validation import validation_error_response
 from mindroom.plugin_check import check_plugin
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError
 from mindroom.tool_system.plugins import dispose_plugins, prepare_plugins, publish_plugins, refresh_plugins
-from tests.conftest import bind_runtime_paths, publish_test_plugins
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from pathlib import Path

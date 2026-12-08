@@ -24,8 +24,8 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import SCENARIOS, Recorder, call_dict, load_golden, normalize
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import ScriptedModel
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path

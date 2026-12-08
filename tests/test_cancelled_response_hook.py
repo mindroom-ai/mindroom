@@ -67,24 +67,24 @@ from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    finish_edit_regenerations,
-    ignore_final_delivery_handoff,
-    install_runtime_journal_support,
-    make_conversation_reader_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    message_origin,
-    replace_edit_regenerator_deps,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    wrap_extracted_collaborators,
-)
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.outbox import ignore_final_delivery_handoff
+from tests.support.turn_deps import (
+    finish_edit_regenerations,
+    install_runtime_journal_support,
+    replace_edit_regenerator_deps,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import make_ingress_facts, message_origin, request_envelope
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine

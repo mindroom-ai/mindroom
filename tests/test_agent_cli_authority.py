@@ -47,18 +47,18 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    gc_paused,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    runtime_paths_for,
-)
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
     settled_receipt,
 )
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+)
+from tests.support.common import gc_paused
 
 if TYPE_CHECKING:
     from pathlib import Path

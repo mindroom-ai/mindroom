@@ -27,7 +27,7 @@ from mindroom.config.main import Config
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import ClaimContended, ClaimRefused, TurnClaim
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.test_turns_focused import (
     _SENDER,
     _THREAD_ROOT,

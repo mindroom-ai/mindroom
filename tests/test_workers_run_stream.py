@@ -46,8 +46,8 @@ from mindroom.tool_system.runtime_context import CallOutputStream
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers.runtime import reset_primary_worker_manager
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.minimal_agent_fixtures import capture_bash_batch
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.terminal.conftest import agent_toolkit, primary_paths, serve_runner
 from tests.test_workers_run_control import _make_owner
 

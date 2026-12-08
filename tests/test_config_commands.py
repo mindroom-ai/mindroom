@@ -50,13 +50,10 @@ from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import (
     make_test_command_handler_context,
 )
-from tests.conftest import (
-    assert_refused_for_concurrent_edit,
-    make_matrix_client_mock,
-    write_concurrent_edit_while_validating,
-    write_config_yaml,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.config_reload import assert_refused_for_concurrent_edit, write_concurrent_edit_while_validating
+from tests.support.plugins import write_config_yaml
 
 
 def _runtime_paths_for_config(config_path: Path) -> constants_mod.RuntimePaths:

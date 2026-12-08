@@ -24,7 +24,7 @@ from mindroom.providers.credentials import (
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS
 from mindroom.providers.registry import build_model_provider, configured_model
 from mindroom.topic_generator import generate_room_topic_ai
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

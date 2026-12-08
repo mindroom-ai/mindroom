@@ -37,17 +37,15 @@ from mindroom.turn_store import ClaimContended, TurnClaim
 from mindroom.turns.dispatch import TurnDispatcher
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import dispatch_reaction_durably
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    live_turn_claim,
-    make_pending_event,
-    record_turn_answered,
+from tests.journal_helpers import admit_dispatch_event
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import (
     replace_interactive_selection_handlers,
     replace_turn_deps,
-    turn_claim_is_live,
     unwrap_extracted_collaborator,
 )
-from tests.journal_helpers import admit_dispatch_event
+from tests.support.turn_inputs import live_turn_claim, make_pending_event, turn_claim_is_live
+from tests.support.turn_mocks import record_turn_answered
 from tests.test_live_message_coalescing import (
     _enqueue_for_dispatch,
     _image_event,

@@ -24,8 +24,8 @@ from mindroom.providers.anthropic.wire import checks_thinking_prefix
 from mindroom.providers.model_families import parse_claude_model, parse_gemini_version, parse_openai_gpt_version
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.responses import ResponsesAdapter
-from tests.conftest import test_runtime_paths
 from tests.providers.openai_family_support import provider_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from mindroom.providers.anthropic.settings import ClaudeRouteKind

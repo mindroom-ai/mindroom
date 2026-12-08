@@ -24,14 +24,11 @@ from mindroom.orchestration.server_state import publish_server_state, server_sta
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.worker_computer import provider as worker_computer_provider_mod
 from mindroom.worker_computer.sessions import ComputerError
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    write_config_yaml,
-)
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.plugins import write_config_yaml
 from tests.test_bot_ready_hook import _agent_bot
 
 if TYPE_CHECKING:

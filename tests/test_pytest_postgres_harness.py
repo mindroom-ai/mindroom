@@ -9,13 +9,13 @@ import uuid
 import pytest
 from pytest_mock import MockerFixture
 
-from tests import conftest
+from tests.support import postgres
 
 
 def test_postgres_port_url_uses_explicit_loopback_binding(mocker: MockerFixture) -> None:
     """Docker's reported host must not override the explicit IPv4 binding."""
     mocker.patch.object(
-        conftest.subprocess,
+        postgres.subprocess,
         "run",
         return_value=subprocess.CompletedProcess(
             args=[],
@@ -25,29 +25,29 @@ def test_postgres_port_url_uses_explicit_loopback_binding(mocker: MockerFixture)
         ),
     )
 
-    database_url = conftest._wait_for_postgres_container_port("docker", "postgres-test")
+    database_url = postgres._wait_for_postgres_container_port("docker", "postgres-test")
 
     assert database_url == "postgresql://cache:test@127.0.0.1:54321/mindroom"
 
 
 def test_postgres_server_keeps_its_data_directory_off_disk() -> None:
     """The image's declared volume must be covered, or every run orphans one."""
-    command = conftest._postgres_run_command("docker", "postgres-test", "run-id", conftest._POSTGRES_JOURNAL_IMAGE)
+    command = postgres._postgres_run_command("docker", "postgres-test", "run-id", postgres._POSTGRES_JOURNAL_IMAGE)
 
     tmpfs = command[command.index("--tmpfs") + 1]
-    assert tmpfs.startswith(f"{conftest._POSTGRES_JOURNAL_DATA_DIR}:")
+    assert tmpfs.startswith(f"{postgres._POSTGRES_JOURNAL_DATA_DIR}:")
     mounts = [command[index + 1] for index, argument in enumerate(command) if argument == "-v"]
-    assert all(conftest._POSTGRES_JOURNAL_DATA_DIR not in mount for mount in mounts)
+    assert all(postgres._POSTGRES_JOURNAL_DATA_DIR not in mount for mount in mounts)
 
 
 def test_postgres_server_watches_the_run_that_owns_it() -> None:
     """A killed run reaches no teardown, so its server must end itself instead."""
-    command = conftest._postgres_run_command("docker", "postgres-test", "run-id", conftest._POSTGRES_JOURNAL_IMAGE)
-    owner_pipe_dir = conftest._owner_pipe_dir("run-id")
+    command = postgres._postgres_run_command("docker", "postgres-test", "run-id", postgres._POSTGRES_JOURNAL_IMAGE)
+    owner_pipe_dir = postgres._owner_pipe_dir("run-id")
 
-    assert f"{owner_pipe_dir}:{conftest._POSTGRES_OWNER_MOUNT_DIR}:ro" in command
+    assert f"{owner_pipe_dir}:{postgres._POSTGRES_OWNER_MOUNT_DIR}:ro" in command
     assert command[command.index("--entrypoint") + 1] == "bash"
-    assert command[-1] == conftest._POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT
+    assert command[-1] == postgres._POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT
 
 
 def test_owner_death_escalates_past_a_bootstrap_that_ignores_sigint() -> None:
@@ -59,11 +59,11 @@ def test_owner_death_escalates_past_a_bootstrap_that_ignores_sigint() -> None:
     in that window left the container up and still serving ninety seconds
     later. With the escalation it goes after the grace period instead.
     """
-    script = conftest._POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT
+    script = postgres._POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT
     interrupt, kill = script.index('kill -INT "$server"'), script.index('kill -KILL "$server"')
 
     assert interrupt < kill
-    assert f"sleep {conftest._POSTGRES_OWNER_SHUTDOWN_GRACE_SECONDS}" in script[interrupt:kill]
+    assert f"sleep {postgres._POSTGRES_OWNER_SHUTDOWN_GRACE_SECONDS}" in script[interrupt:kill]
 
 
 def test_postgres_server_admits_every_worker_n_auto_starts() -> None:
@@ -89,10 +89,10 @@ def test_postgres_server_admits_every_worker_n_auto_starts() -> None:
     connections_per_store = _POOL_SIZE + 1
     n_auto_demand = (os.cpu_count() or 1) * connections_per_store
 
-    assert n_auto_demand <= conftest._POSTGRES_JOURNAL_MAX_CONNECTIONS
+    assert n_auto_demand <= postgres._POSTGRES_JOURNAL_MAX_CONNECTIONS
     assert (
-        f"-c max_connections={conftest._POSTGRES_JOURNAL_MAX_CONNECTIONS}"
-        in conftest._POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT
+        f"-c max_connections={postgres._POSTGRES_JOURNAL_MAX_CONNECTIONS}"
+        in postgres._POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT
     )
 
 
@@ -110,7 +110,7 @@ def test_postgres_server_actually_starts_with_the_raised_cap(postgres_journal_ur
         cap = db.execute("SHOW max_connections").fetchone()
 
     assert cap is not None
-    assert int(cap[0]) == conftest._POSTGRES_JOURNAL_MAX_CONNECTIONS
+    assert int(cap[0]) == postgres._POSTGRES_JOURNAL_MAX_CONNECTIONS
 
 
 def test_owner_pipe_reports_the_owner_s_death_and_nothing_else() -> None:
@@ -126,7 +126,7 @@ def test_owner_pipe_reports_the_owner_s_death_and_nothing_else() -> None:
     if owner == 0:  # pragma: no cover - the child is killed, never measured
         try:
             os.close(ready_read)
-            conftest._hold_owner_pipe(run_id)
+            postgres._hold_owner_pipe(run_id)
             os.write(ready_write, b"1")
             while True:
                 signal.pause()
@@ -138,7 +138,7 @@ def test_owner_pipe_reports_the_owner_s_death_and_nothing_else() -> None:
     os.close(ready_write)
     try:
         assert os.read(ready_read, 1) == b"1"
-        pipe = conftest._owner_pipe_dir(run_id) / conftest._POSTGRES_OWNER_PIPE_NAME
+        pipe = postgres._owner_pipe_dir(run_id) / postgres._POSTGRES_OWNER_PIPE_NAME
         # O_NONBLOCK so that opening cannot block on a writer, exactly as the
         # watcher opens it -- an owner that died first must report, not hang.
         watcher = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
@@ -155,18 +155,18 @@ def test_owner_pipe_reports_the_owner_s_death_and_nothing_else() -> None:
             os.close(watcher)
     finally:
         os.close(ready_read)
-        shutil.rmtree(conftest._owner_pipe_dir(run_id), ignore_errors=True)
+        shutil.rmtree(postgres._owner_pipe_dir(run_id), ignore_errors=True)
 
 
 def test_removing_the_postgres_server_takes_its_storage_with_it(mocker: MockerFixture) -> None:
     """A bare ``rm -f`` leaves the container's anonymous volumes behind."""
     run = mocker.patch.object(
-        conftest.subprocess,
+        postgres.subprocess,
         "run",
         return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
     )
 
-    conftest._remove_postgres_container("docker", "postgres-test")
+    postgres._remove_postgres_container("docker", "postgres-test")
 
     assert run.call_args.args[0] == ["docker", "rm", "-f", "-v", "postgres-test"]
 
@@ -174,7 +174,7 @@ def test_removing_the_postgres_server_takes_its_storage_with_it(mocker: MockerFi
 def test_remove_postgres_container_accepts_missing_container(mocker: MockerFixture) -> None:
     """Docker auto-removal racing controller cleanup is expected."""
     mocker.patch.object(
-        conftest.subprocess,
+        postgres.subprocess,
         "run",
         return_value=subprocess.CompletedProcess(
             args=[],
@@ -184,13 +184,13 @@ def test_remove_postgres_container_accepts_missing_container(mocker: MockerFixtu
         ),
     )
 
-    conftest._remove_postgres_container("docker", "postgres-test")
+    postgres._remove_postgres_container("docker", "postgres-test")
 
 
 def test_remove_postgres_container_rejects_cleanup_failure(mocker: MockerFixture) -> None:
     """Unexpected cleanup failures must not silently leak containers."""
     mocker.patch.object(
-        conftest.subprocess,
+        postgres.subprocess,
         "run",
         return_value=subprocess.CompletedProcess(
             args=[],
@@ -201,4 +201,4 @@ def test_remove_postgres_container_rejects_cleanup_failure(mocker: MockerFixture
     )
 
     with pytest.raises(RuntimeError, match="permission denied"):
-        conftest._remove_postgres_container("docker", "postgres-test")
+        postgres._remove_postgres_container("docker", "postgres-test")

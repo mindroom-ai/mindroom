@@ -14,7 +14,7 @@ from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.voice.handler import transcribe_speech
 from mindroom.voice.wav import wav_seconds
 from tests import conftest
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

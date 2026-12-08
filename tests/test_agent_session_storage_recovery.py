@@ -22,7 +22,7 @@ from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_ru
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import TableNames, table_names
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import create_agno_2_sessions_db, seed_session_row
+from tests.support.sessions import create_agno_2_sessions_db, seed_session_row
 
 if TYPE_CHECKING:
     from pathlib import Path

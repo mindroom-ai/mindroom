@@ -46,7 +46,6 @@ from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
 )
-from tests.conftest import install_model_providers, request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, scripted_body, tool_call
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -58,6 +57,9 @@ from tests.history_helpers import (
     stamp_request_identity,
     summary_tool_work,
 )
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import request_frame
 from tests.test_agent_cli_media import _run as run_cli_tool
 
 if TYPE_CHECKING:

@@ -15,7 +15,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.room_steward import _pick_steward, room_poster, room_steward
-from tests.conftest import install_bots, orchestrator_runtime_paths
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -28,8 +28,8 @@ from mindroom.knowledge_graph.usage import UsageTarget, usage_target
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import retry
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from pathlib import Path

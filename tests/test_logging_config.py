@@ -41,7 +41,7 @@ from mindroom.logging_config import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

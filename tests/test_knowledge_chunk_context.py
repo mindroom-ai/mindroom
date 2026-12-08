@@ -13,8 +13,8 @@ from mindroom.knowledge.chunk_context import _document_window, chunk_contexts
 from mindroom.knowledge.collections import _owned_collection_names, open_collection
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.providers import registry
-from tests.conftest import runtime_paths_for
 from tests.knowledge_test_support import _config, patch_vector_store, published_collection, stored_rows  # noqa: F401
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

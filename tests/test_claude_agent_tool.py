@@ -48,8 +48,8 @@ from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.usage.stats import collect_admin_usage
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.history_helpers import _forced_compaction_context, _session
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator

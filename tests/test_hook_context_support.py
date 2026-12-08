@@ -25,16 +25,16 @@ from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    delivered_matrix_side_effect,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.runtime_fakes import ready_runtime
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_side_effect
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

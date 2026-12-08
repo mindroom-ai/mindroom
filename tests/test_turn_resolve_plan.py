@@ -28,9 +28,9 @@ from mindroom.turn_model import TurnModel
 from mindroom.turn_plan import resolve_turn_plan
 from mindroom.workflow_runs.saved import save_source
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import answer
 from tests.response_runner_helpers import _config, _envelope, _plain_request, _target, streamed_answer
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_reply_endings_characterization import _silent_schedule, _turn
 from tests.test_turn_lifecycle_events import _publish_hooks
 

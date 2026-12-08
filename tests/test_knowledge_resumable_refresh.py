@@ -76,7 +76,6 @@ from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow, list
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.model_defaults import SENTENCE_TRANSFORMERS_DEFAULT
 from mindroom.providers.errors import classify_provider_error
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import (
     collection_meta,
     install_knowledge_embedder,
@@ -84,6 +83,7 @@ from tests.knowledge_test_support import (
     seed_collection,
     stored_rows,
 )
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence

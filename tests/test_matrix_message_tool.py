@@ -66,24 +66,26 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
     event_serving_client,
-    make_conversation_reader_mock,
     make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
     make_thread_reply_lookup,
-    make_visible_message,
     patch_send_file_outcome,
-    runtime_paths_for,
     serve_conversation_reader,
-    test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
+from tests.support.turn_mocks import make_visible_message
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 

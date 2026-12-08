@@ -38,7 +38,6 @@ from mindroom.response_turn import (
     TurnSinks,
     stream_response_turn,
 )
-from tests.conftest import patch_response_runner_module, unwrap_extracted_collaborator
 from tests.response_runner_helpers import (
     _bot,
     _noop_typing,
@@ -47,6 +46,8 @@ from tests.response_runner_helpers import (
     completed_outcome,
     stream_completion,
 )
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable

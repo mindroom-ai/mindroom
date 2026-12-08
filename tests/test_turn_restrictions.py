@@ -39,7 +39,7 @@ from mindroom.turn_restrictions import (
     turn_restrictions_from_trusted_content,
 )
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

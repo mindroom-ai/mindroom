@@ -13,7 +13,7 @@ from mindroom.matrix_rtc import call_writeback
 from mindroom.matrix_rtc.call_origin import CallOrigin
 from mindroom.matrix_rtc.call_writeback import _CallWriteback, format_call_writeback, post_call_writeback
 from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
-from tests.conftest import delivered_matrix_event
+from tests.support.delivery import delivered_matrix_event
 
 TURNS = (("user", "Book the train", 2), ("assistant", "Booked for 9am", 65))
 CALLER = "@alice:example.org"

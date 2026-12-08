@@ -19,7 +19,7 @@ from mindroom.tool_system.tool_calls import (
     record_tool_failure,
     record_tool_success,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

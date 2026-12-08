@@ -14,19 +14,17 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.teams.formation import TeamResolution
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_generate_response_mock,
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.turn_deps import (
     install_runtime_journal_support,
-    install_send_response_mock,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
     sync_bot_runtime_state,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock
 
 
 @pytest.mark.asyncio

@@ -40,10 +40,10 @@ from mindroom.runtime_shutdown import (
     ShutdownBudget,
 )
 from mindroom.turn_record import TurnRecord
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
 from tests.runtime_fakes import ReadyRuntime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,

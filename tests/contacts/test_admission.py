@@ -38,9 +38,9 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:

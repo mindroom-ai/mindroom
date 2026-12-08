@@ -33,8 +33,8 @@ from mindroom.room_settings import (
     resolve_room_setting,
     write_room_setting,
 )
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine

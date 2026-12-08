@@ -32,9 +32,9 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import watch_session_row
 from mindroom.session_storage.summary_rows import Fold
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import estimate_only_model
 from tests.history_helpers import compact_runs, log_of, replay_settings, stored_run_ids
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -22,8 +22,8 @@ from mindroom.session_storage.legacy_agno3_conversion import migrate_conversatio
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_runs_sql
 from mindroom.session_storage.schema import TableNames, table_names, usage_table_sql
 from mindroom.usage.stats_storage import UsageSessionRow, UsageStorageSource, iter_usage_storage_rows
-from tests.conftest import create_agno_2_sessions_db
 from tests.session_storage.agno_layout import recorded_owner
+from tests.support.sessions import create_agno_2_sessions_db
 
 _NAMES = AgnoTableNames("code")
 
