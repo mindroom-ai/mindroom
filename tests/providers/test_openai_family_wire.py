@@ -593,6 +593,8 @@ def _openrouter_choice_chunk(
         (_chunk({"content": "Pack a coat."}), False),
         (_chunk({"refusal": "Cannot comply"}), False),
         (_chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}), False),
+        (_chunk({"function_call": {"name": "lookup"}}), False),
+        (_chunk({"function_call": {"name": "", "arguments": ""}}), True),
         (_chunk({"reasoning": "Plan."}), False),
         (_chunk({"reasoning_content": ""}), True),
         (_chunk({"reasoning_details": [{"type": "reasoning.text", "text": "Plan."}]}), False),

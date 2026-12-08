@@ -28,6 +28,7 @@ from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     STREAM_STALLED,
+    AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
@@ -407,26 +408,33 @@ async def test_silent_stream_is_retried_once_then_fails_as_stalled() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("family", "chat_delta", "hosted_progress"),
+    ("family", "chat_delta", "keeps_alive"),
     [
         ("openai_responses", None, False),
         ("openai_chat", {}, False),
         ("openai_chat", {"reasoning_content": ""}, False),
+        ("openai_chat", {"function_call": {"arguments": "x"}}, True),
         ("openai_responses", None, True),
     ],
-    ids=["named-sse-keepalive", "empty-chat-chunk", "empty-chat-reasoning", "hosted-tool-progress"],
+    ids=[
+        "named-sse-keepalive",
+        "empty-chat-chunk",
+        "empty-chat-reasoning",
+        "legacy-function-call",
+        "hosted-tool-progress",
+    ],
 )
 async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
     tmp_path: Path,
     family: str,
-    chat_delta: dict[str, str] | None,
-    hosted_progress: bool,
+    chat_delta: dict[str, str | dict[str, str]] | None,
+    keeps_alive: bool,
 ) -> None:
     """A periodic frame outlasts the limit only if the wire treats it as model activity."""
     spec = FAMILIES[family]
     if chat_delta is not None:
         frame = sse_response([chat_chunk(chat_delta)]).content
-    elif hosted_progress:
+    elif keeps_alive:
         progress = {
             "type": "response.web_search_call.searching",
             "item_id": "ws_1",
@@ -446,7 +454,7 @@ async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
     provider = pipeline_provider(spec.adapter(tmp_path, wire), idle_timeout_seconds=0.5)
     request = ModelRequest(messages=[_user()])
 
-    if hosted_progress:
+    if keeps_alive:
         turn = await complete(provider, request)
         assert (turn.content, len(wire.requests)) == ("ok", 1)
     else:
@@ -456,11 +464,19 @@ async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [{"message": "Upstream idle timeout exceeded"}, {"code": "upstream_error"}])
-async def test_statusless_openrouter_sse_error_retries_before_commit(
+@pytest.mark.parametrize(
+    ("error", "retries"),
+    [
+        ({"message": "Upstream idle timeout exceeded", "code": "upstream_error"}, True),
+        ({"code": "upstream_error"}, True),
+        ({"message": "Invalid API key", "code": "upstream_error"}, False),
+    ],
+)
+async def test_statusless_openrouter_sse_error_only_retries_transient_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     error: dict[str, str],
+    retries: bool,
 ) -> None:
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
     spec = replace(
@@ -470,9 +486,14 @@ async def test_statusless_openrouter_sse_error_retries_before_commit(
     wire = Wire(sse_response([{"error": error}]), spec.reply())
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
 
-    turn = await complete(provider, ModelRequest(messages=[_user()]))
-
-    assert (turn.content, len(wire.requests)) == ("ok", 2)
+    request = ModelRequest(messages=[_user()])
+    if retries:
+        turn = await complete(provider, request)
+        assert (turn.content, len(wire.requests)) == ("ok", 2)
+    else:
+        with pytest.raises(AuthenticationFailed, match="Invalid API key"):
+            await complete(provider, request)
+        assert len(wire.requests) == 1
 
 
 @pytest.mark.asyncio

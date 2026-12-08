@@ -240,12 +240,13 @@ async def test_chat_rejecting_an_image_retries_without_the_images(rejection: dic
 
 
 @pytest.mark.asyncio
-async def test_chat_unauthorized_image_download_retries_with_pdf(tmp_path: Path) -> None:
-    """A download error naming only the image in its code leaves the PDF on the retry."""
+@pytest.mark.parametrize("field", ["code", "type"])
+async def test_chat_unauthorized_image_download_retries_with_pdf(tmp_path: Path, field: str) -> None:
+    """A download error naming only the image by code or type leaves the PDF on the retry."""
     url = "https://media.test/map.png"
     fetched = Image(id="att_map", url=url)
     message = Message(role="user", content=_PROMPT, images=[fetched], files=[_REPORT])
-    rejection = _rejected({"code": "failed_to_download_image", "message": "Unauthorized"})
+    rejection = _rejected({field: "FAILED_TO_DOWNLOAD_IMAGE", "message": "Unauthorized"})
 
     first, retry = await _sent_after("openai_chat", tmp_path, rejection, message)
 
@@ -299,15 +300,22 @@ async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_m
 
 
 @pytest.mark.asyncio
-async def test_openrouter_unauthorized_image_download_retries_with_pdf(tmp_path: Path) -> None:
-    """The upstream code, not OpenRouter's generic code or the bare auth wording, names the rejected image."""
+@pytest.mark.parametrize("field", ["code", "type"])
+@pytest.mark.parametrize("streamed", [False, True], ids=["http", "stream"])
+async def test_openrouter_unauthorized_image_download_retries_with_pdf(
+    tmp_path: Path,
+    field: str,
+    streamed: bool,
+) -> None:
+    """The upstream code or type names the rejected image, even when the wrapper has the only status."""
     spec = replace(
         FAMILIES["openai_chat"],
         config={"provider": "openrouter", "id": "z-ai/glm-5.3", "api_key": "test-key"},
     )
-    upstream = {"error": {"code": "failed_to_download_image", "message": "Unauthorized"}}
+    upstream = {"error": {field: "failed_to_download_image", "message": "Unauthorized"}}
     body = {"message": "Provider returned error", "code": 400, "metadata": {"raw": json.dumps(upstream)}}
-    wire = Wire(_rejected(body), spec.reply())
+    rejection = sse_response([{"error": body}]) if streamed else _rejected(body)
+    wire = Wire(rejection, spec.reply())
     url = "https://media.test/map.png"
     image = Image(id="att_map", url=url)
     message = Message(role="user", content=_PROMPT, images=[image], files=[_REPORT])
@@ -653,16 +661,20 @@ def test_openrouter_upstream_error_detail_is_surfaced(
     assert failure.provider_code == "400"
 
 
-@pytest.mark.parametrize("outer_code", ["400", None])
-def test_openrouter_upstream_error_type_identifies_provider_auth(outer_code: str | None) -> None:
+@pytest.mark.parametrize(("outer_code", "streamed"), [("400", False), (None, False), ("400", True)])
+def test_openrouter_upstream_error_type_identifies_provider_auth(outer_code: str | None, streamed: bool) -> None:
     """A generic wrapper must not hide an upstream credential failure with no auth wording."""
     upstream = {"error": {"code": "invalid_api_key", "type": "authentication_error", "message": "Access denied"}}
     body = {"message": "Provider returned error", "code": outer_code, "metadata": {"raw": json.dumps(upstream)}}
 
-    failure = openai_provider_error(_sdk_rejection(body), provider="OpenRouter")
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    rejection = (
+        openai.APIError("Provider returned error", request=request, body=body) if streamed else _sdk_rejection(body)
+    )
+    failure = openai_provider_error(rejection, provider="OpenRouter")
 
     assert isinstance(failure, AuthenticationFailed)
-    assert (failure.status_code, failure.provider_code) == (400, "invalid_api_key")
+    assert (failure.status_code, failure.provider_code) == ((None, "400") if streamed else (400, "invalid_api_key"))
 
 
 def test_openrouter_upstream_code_does_not_replace_the_only_status() -> None:
@@ -1104,13 +1116,21 @@ _READER_BODY = {
         ({"message": "Bad file", "param": "input[0].content[2].file_url"}, {"att_linked"}),
         ({"message": "Bad file", "param": "input[0].content[3].file_data"}, {"att_other"}),
         ({"message": "Bad file", "param": "input[0].content[4].file_data"}, {"att_linked", "att_other", "att_notes"}),
+        ({"message": "Unsupported file", "code": "unsupported_file"}, {"att_linked", "att_other", "att_notes"}),
         (
-            {"message": "Unsupported file", "param": None, "code": "unsupported_file"},
+            {"message": "Unsupported file", "param": None, "type": "UNSUPPORTED_FILE"},
             {"att_linked", "att_other", "att_notes"},
         ),
         ({"message": "Bad request", "param": "input[0].content[9].file_data"}, set()),
     ],
-    ids=["file-url", "file-type", "unreadable-file-part", "azure-unsupported-file", "path-past-the-parts"],
+    ids=[
+        "file-url",
+        "file-type",
+        "unreadable-file-part",
+        "unsupported-file-code",
+        "unsupported-file-type",
+        "path-past-the-parts",
+    ],
 )
 def test_an_openai_rejection_names_the_files_its_part_stands_for(error: dict[str, Any], named: set[str]) -> None:
     """A part at a URL names its file, a data URL every file of its type, and an unreadable part every file."""

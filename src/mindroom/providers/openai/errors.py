@@ -120,25 +120,28 @@ def _error_fields(
     *,
     openrouter: bool = False,
     has_http_status: bool = False,
-) -> tuple[str | None, str | None, str | None]:
-    """Return the message, code, and type of an error body the SDK already unwrapped from its ``error`` envelope."""
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return the SDK error body's message, code, type, and numeric stream wrapper code, if any."""
     if not isinstance(body, Mapping):
-        return (body if isinstance(body, str) and body else None), None, None
+        return (body if isinstance(body, str) and body else None), None, None, None
     fields = cast("Mapping[str, Any]", body)
     message, raw_code, raw_type = fields.get("message"), fields.get("code"), fields.get("type")
     text = message if isinstance(message, str) else None
     code = str(raw_code) if raw_code is not None else None
     error_type = raw_type if isinstance(raw_type, str) else None
+    stream_code = None
     if openrouter and text == _OPENROUTER_PROVIDER_ERROR:
         detail, upstream_code, upstream_type = _upstream_error_fields(fields.get("metadata"))
         if detail:
             text = f"{text}: {detail}"
-        # Inside a stream a numeric code is the only status, not redundant wrapper metadata.
-        if code is None or not code.strip() or (has_http_status and code.isdecimal()):
+        if code is None or not code.strip() or code.isdecimal():
+            # Save a numeric stream code separately: it is the only status, even with a nested error name.
+            if not has_http_status and code and code.isdecimal():
+                stream_code = code
             code = upstream_code or code
             if error_type is None or not error_type.strip() or error_type.isdecimal():
                 error_type = upstream_type or error_type
-    return text, code, error_type
+    return text, code, error_type, stream_code
 
 
 def body_retry_after(body: object) -> float | None:
@@ -163,7 +166,7 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
         return failure
     openrouter = _is_openrouter(provider, endpoint)
     if isinstance(error, openai.APIStatusError):
-        message, code, error_type = _error_fields(error.body, openrouter=openrouter, has_http_status=True)
+        message, code, error_type, _stream_code = _error_fields(error.body, openrouter=openrouter, has_http_status=True)
         if message is None:
             message = error.response.text or str(error)
         retry_after = retry_after_seconds(error.response.headers)
@@ -177,22 +180,38 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
         )
     if isinstance(error, openai.APIError):
         # The SDK raises an error chunk inside a stream as an ``APIError`` that carries the chunk's ``error`` body.
-        message, code, error_type = _error_fields(error.body, openrouter=openrouter)
+        message, code, error_type, stream_code = _error_fields(error.body, openrouter=openrouter)
         return classify_provider_error(
             message or error.message,
             provider=provider,
             code=code,
             error_type=error_type,
+            stream_code=stream_code,
             retry_after_seconds=body_retry_after(error.body),
         )
     return ProviderError(failure_text(error), provider=provider)
 
 
-def rejected_download_media(failure: ProviderError, messages: Sequence[Message]) -> frozenset[str]:
-    """Identify images by a download code alone when no trustworthy request path is available."""
-    if isinstance(failure, InvalidRequest) and (failure.provider_code or "").casefold() in IMAGE_DOWNLOAD_ERROR_CODES:
-        return media_ids(messages, "image")
-    return frozenset()
+def rejected_download_media(
+    failure: ProviderError,
+    messages: Sequence[Message],
+    *,
+    openrouter_error: Exception | None = None,
+) -> frozenset[str]:
+    """Use structured download names when no trustworthy request path is available."""
+    import openai  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(failure, InvalidRequest):
+        return frozenset()
+    code, error_type = failure.provider_code, None
+    if isinstance(openrouter_error, openai.APIError):
+        _, code, error_type, _ = _error_fields(
+            openrouter_error.body,
+            openrouter=True,
+            has_http_status=isinstance(openrouter_error, openai.APIStatusError),
+        )
+    names = {name.casefold() for name in (code, error_type) if name}
+    return media_ids(messages, "image") if names & IMAGE_DOWNLOAD_ERROR_CODES else frozenset()
 
 
 def rejected_media(  # noqa: PLR0911 - one return per rule
@@ -213,7 +232,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
        file, as for a model without file input.
     2. A download failure that quotes a URL names the media at that URL.
     3. Responses' "but got .md" names the files the body sent under a name with that extension.
-    4. An image code or wording names every image, and a file code or wording every file.
+    4. An image code, type, or wording names every image, and a file code, type, or wording every file.
 
     Anything else, an error without a body included, names none.
     """
@@ -221,7 +240,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     if not isinstance(error, openai.APIError):
         return frozenset()
-    message, code, _error_type = _error_fields(
+    message, code, error_type, _stream_code = _error_fields(
         error.body,
         openrouter=_is_openrouter(provider, endpoint),
         has_http_status=isinstance(error, openai.APIStatusError),
@@ -240,9 +259,10 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
     if (extension := _REJECTED_EXTENSION.search(lowered)) is not None:
         names = {name for name, _type in _sent_files(body) if name.casefold().endswith(extension[1])}
         return _files_named(names, messages, chat=chat)
-    if code in _IMAGE_CODES or any(wording in lowered for wording in _IMAGE_WORDING):
+    names = {name.casefold() for name in (code, error_type) if name}
+    if names & _IMAGE_CODES or any(wording in lowered for wording in _IMAGE_WORDING):
         return media_ids(messages, "image")
-    if code in _FILE_CODES or any(wording in lowered for wording in _FILE_WORDING):
+    if names & _FILE_CODES or any(wording in lowered for wording in _FILE_WORDING):
         return media_ids(messages, "file")
     return frozenset()
 

@@ -332,9 +332,9 @@ class ChatAdapter:
                 return
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
-            # OpenRouter's upstream paths refer to its rewritten request; a download code can still name a kind.
+            # OpenRouter's upstream paths refer to its rewritten request; a download code or type can still name a kind.
             if self.wire.route == "openrouter":
-                failure.rejected_media = rejected_download_media(failure, request.messages)
+                failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
             else:
                 failure.rejected_media = rejected_media(
                     error,

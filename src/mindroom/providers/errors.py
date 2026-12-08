@@ -131,11 +131,13 @@ _QUOTA_EXHAUSTED_WORDING = (
 )
 _GENERATION_BUDGET_SUFFIXES = ("token_budget_exceeded", "thinking_budget_exceeded")
 # Proxy budget denials, not per-request generation budgets.
+_BUDGET_SCOPE = "(?:monthly|daily|agent|trial|account|org(?:anization)?|project|spending|proxy)(?:['\u2019]s)?"
 _BUDGET_DENIAL = re.compile(
     r"\bexceed(?:s|ed)? (?:the |its |your )?"
-    r"(?:(?:trial|account|org(?:anization)?|project)['\u2019]s )?"
-    r"(?:monthly |daily )?(?:agent |trial |account |org(?:anization)? |project |spending )?budget\b"
-    r"|(?<!\btoken[ -])(?<!\bthinking[ -])\bbudget (?:has been )?exceeded\b",
+    rf"(?:(?:{_BUDGET_SCOPE} )+budget\b"
+    r"|budget\b(?! of [\d,.]+ (?:input |output |thinking |reasoning |completion )?tokens?\b))"
+    rf"|\b{_BUDGET_SCOPE} (?:token |thinking |reasoning |output )?budget (?:has been )?exceeded\b"
+    r"|(?<!\btoken[ -])(?<!\bthinking[ -])(?<!\breasoning[ -])(?<!\boutput[ -])\bbudget (?:has been )?exceeded\b",
 )
 # Z.ai's extra usage is a resetting allowance, not depleted credit.
 _CREDIT_DENIAL = re.compile(r"\binsufficient (?:credits|balance)\b(?! for extra usage\b)")
@@ -160,7 +162,6 @@ _TRANSIENT_NAMES = frozenset(
         "internal_server_error",
         "api_error",
         "timeout_error",
-        "upstream_error",
         "upstream_timeout",
         "vector_store_timeout",
     },
@@ -187,7 +188,7 @@ _CREDENTIAL_WORDING = re.compile(
 _ERROR_HTTP_URL = re.compile(r"""https?://[^\s<>"'`]+""")
 # Codes for a rejected image fetch, including when the host of the URL needs credentials.
 IMAGE_DOWNLOAD_ERROR_CODES = frozenset({"invalid_image_url", "failed_to_download_image"})
-# An HTTP 400 can report that same failure in its message rather than its code.
+# An HTTP 400 or streamed error can report that failure in its message rather than its code.
 _ATTACHMENT_DOWNLOAD_WORDING = re.compile(r"\bfailed to download (?:an? |the )?(?:image|file|audio|video|attachment)\b")
 
 # How OpenAI words the 429 of a request larger than the account's tokens-per-minute limit, which it sends with the
@@ -268,14 +269,15 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     status_code: int | None = None,
     code: str | None = None,
     error_type: str | None = None,
+    stream_code: str | None = None,
     retry_after_seconds: float | None = None,
 ) -> ProviderError:
     """Return the normalized error of one failed provider response; the first rule that matches decides.
 
     ``status_code`` is the HTTP status. An error event inside a stream that already succeeded has none, and a
-    numeric ``code``, as OpenAI-compatible servers send in one, counts as its status. ``code`` and ``error_type``
-    name the failure as the provider does, such as ``rate_limit_error`` or ``server_error``; the error keeps ``code``
-    as its ``provider_code``. ``retry_after_seconds`` is the response's ``Retry-After`` hint.
+    numeric ``code``, as OpenAI-compatible servers send in one, counts as its status. ``stream_code`` is that numeric
+    code when a proxy wraps separate upstream ``code`` and ``error_type`` names. The error keeps ``stream_code`` or
+    ``code`` as its ``provider_code``. ``retry_after_seconds`` is the response's ``Retry-After`` hint.
 
     1. A 429 status, or a rate-limit name on an event without a status, is ``RateLimited``, unless its wording says the
        request alone is larger than the account's tokens-per-minute limit, which makes it ``ContextWindowExceeded``
@@ -290,16 +292,22 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     5. A transient name, or wording that reports overload or an upstream timeout, is ``ProviderUnavailable``, unless
        the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
        names every status but 400 and 404 ``api_error``.
-    6. A failed attachment download on a 400 or an image-download code in a statusless stream is ``InvalidRequest``.
+    6. A failed attachment download on a 400 or an event without a status is ``InvalidRequest``.
        Other credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``.
     7. An invalid-request status is ``InvalidRequest``.
-    8. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
+    8. A generic ``upstream_error`` is ``ProviderUnavailable`` unless the status is a client error.
+    9. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
     A 402 status, or a name or wording that says the account has no credit left or reached its monthly spend or usage
     limit, outranks every rule: it is a final ``ProviderError`` marked ``QUOTA_EXHAUSTED``, since only a change to the
     account's billing lets it through, except OpenRouter's in-flight-budget 402, which stays final too.
     """
-    status = status_code if status_code is not None else (int(code) if code is not None and code.isdecimal() else None)
+    provider_code = stream_code or code
+    status = (
+        status_code
+        if status_code is not None
+        else (int(provider_code) if provider_code is not None and provider_code.isdecimal() else None)
+    )
     names = {value.casefold() for value in (code, error_type) if value}
     lowered = message.casefold()
     client_side = status is None or status in _HTTP_CLIENT_ERROR_RANGE
@@ -310,7 +318,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
             provider=provider,
             status_code=status_code,
             code=marker,
-            provider_code=code,
+            provider_code=provider_code,
             retry_after_seconds=retry_after_seconds,
             explicit_rejection=True,
         )
@@ -331,15 +339,16 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
         names & _TRANSIENT_NAMES or any(wording in lowered for wording in _TRANSIENT_WORDING)
     ) and status not in _HTTP_CLIENT_ERROR_RANGE:
         return typed(ProviderUnavailable)
-    rejected_download = status in {None, _BAD_REQUEST_STATUS} and (
-        names & IMAGE_DOWNLOAD_ERROR_CODES
-        or (status == _BAD_REQUEST_STATUS and _ATTACHMENT_DOWNLOAD_WORDING.search(lowered))
+    rejected_download = status in {None, _BAD_REQUEST_STATUS} and bool(
+        names & IMAGE_DOWNLOAD_ERROR_CODES or _ATTACHMENT_DOWNLOAD_WORDING.search(lowered),
     )
     if client_side and not rejected_download and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered)):
         return typed(AuthenticationFailed)
     if rejected_download or status in _INVALID_REQUEST_STATUSES:
         return typed(InvalidRequest)
-    return typed(ProviderError)
+    return typed(
+        ProviderUnavailable if "upstream_error" in names and status not in _HTTP_CLIENT_ERROR_RANGE else ProviderError,
+    )
 
 
 def retry_after_seconds(headers: Mapping[str, str], *, now: datetime | None = None) -> float | None:

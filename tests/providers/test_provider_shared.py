@@ -111,6 +111,10 @@ _REQUEST_TOO_LARGE = (
         (400, "thinking.budget_tokens must be less than max_tokens", None, InvalidRequest, False),
         (400, "The token budget has been exceeded", "token_budget_exceeded", InvalidRequest, False),
         (400, "Thinking budget exceeded", "custom_thinking_budget_exceeded", InvalidRequest, False),
+        (400, "The request exceeds the budget of 8192 output tokens", None, InvalidRequest, False),
+        (400, "The request exceeds the budget of 8,192 tokens", None, InvalidRequest, False),
+        (400, "Reasoning budget has been exceeded", None, InvalidRequest, False),
+        (400, "Output budget exceeded", None, InvalidRequest, False),
         (429, "Resource has been exhausted (e.g. check quota).", "RESOURCE_EXHAUSTED", RateLimited, True),
     ],
 )
@@ -216,6 +220,9 @@ def test_an_account_out_of_credit_or_past_its_limits_fails_at_once(
     [
         ("The request exceeds the trial's agent budget", "forall_budget_exceeded", None),
         ("The request exceeds the trial's agent budget", None, None),
+        ("The request exceeds the organization's daily budget of 8192 tokens", None, None),
+        ("The request exceeds its monthly spending budget", None, None),
+        ("Monthly output budget exceeded", None, None),
         ("Budget has been exceeded", "budget_exceeded", None),
         ("Budget has been exceeded", None, None),
         ("Not allowed", "Spend_Limit_Exceeded", None),
@@ -357,6 +364,9 @@ def test_a_z_ai_429_fails_at_once_only_when_its_code_says_the_account_cannot_pay
         ("invalid x-api-key", None, "authentication_error", AuthenticationFailed),
         ("Bad block", None, "invalid_request_error", ProviderError),
         ("An error occurred.", "invalid_prompt", None, ProviderError),
+        ("Failed to download image: 401 Unauthorized", None, None, InvalidRequest),
+        ("Failed to download image: 401 Unauthorized", "upstream_error", None, InvalidRequest),
+        ("Invalid API key", "upstream_error", None, AuthenticationFailed),
         # Only whole words of the auth family name the credentials.
         ("Not authorized to invoke this model", None, "invalid_request_error", AuthenticationFailed),
         ("'author' is not of type 'string'", None, "invalid_request_error", ProviderError),

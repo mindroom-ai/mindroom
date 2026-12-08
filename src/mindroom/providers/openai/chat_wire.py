@@ -739,10 +739,12 @@ def is_empty_keepalive_chunk(chunk: ChatCompletionChunk) -> bool:
         if (delta := choice.delta) is None:
             continue
         fields = _extra(delta)
+        legacy_call = getattr(delta, "function_call", None)
         if (
             delta.content
             or delta.refusal
             or delta.tool_calls
+            or (legacy_call is not None and (legacy_call.name or legacy_call.arguments))
             or _reasoning_field(fields)
             or fields.get("reasoning_details")
             or fields.get("executed_tools")
