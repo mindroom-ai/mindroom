@@ -2506,12 +2506,13 @@ def _expect_opener_notice(
         assert "mindroomChannel.postMessage(mindroomMessage);" in response.text
     else:
         assert "BroadcastChannel" not in response.text
-    close_condition = (
-        "mindroomNotified || !mindroomOpener" if status == "connected" and has_ui_flow else "mindroomNotified"
+    schedule_close = "window.setTimeout(() => window.close(), 1500);"
+    close = (
+        f"\n      {schedule_close}"
+        if status == "connected" and has_ui_flow
+        else f"if (mindroomNotified) {{\n        {schedule_close}\n      }}"
     )
-    assert (
-        f"if ({close_condition}) {{\n        window.setTimeout(() => window.close(), 1500);\n      }}" in response.text
-    ) is auto_close
+    assert (close in response.text) is auto_close
     assert response.text.count("window.setTimeout(() => window.close(),") == int(auto_close)
     assert '"*"' not in response.text
 

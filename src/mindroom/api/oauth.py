@@ -821,17 +821,13 @@ def _opener_notice_script(
         if has_ui_flow
         else ""
     )
-    close_condition = (
-        "mindroomNotified || !mindroomOpener" if status == "connected" and has_ui_flow else "mindroomNotified"
-    )
-    close = (
-        f"""
-      if ({close_condition}) {{
-        window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});
-      }}"""
-        if auto_close
-        else ""
-    )
+    close = ""
+    if auto_close:
+        schedule_close = f"window.setTimeout(() => window.close(), {_OAUTH_POPUP_CLOSE_DELAY_MS});"
+        if status == "connected" and has_ui_flow:
+            close = f"\n      {schedule_close}"
+        else:
+            close = f"\n      if (mindroomNotified) {{\n        {schedule_close}\n      }}"
     return f"""
       const mindroomTarget = {_script_json(notice.opener_origin)} || window.location.origin;
       const mindroomMessage = {_script_json(message)};
