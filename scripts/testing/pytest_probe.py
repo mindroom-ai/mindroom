@@ -1,4 +1,4 @@
-"""Record test-file execution edges on Python 3.13 and merge full CI shard artifacts."""
+"""Record per-test execution and audit edges on Python 3.13 and merge full CI shard artifacts."""
 
 from __future__ import annotations
 
@@ -9,27 +9,39 @@ import os
 import sys
 from collections import defaultdict
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from types import CodeType
 
     import pytest
 
 
+_DIRECTORY_EVENTS = {"os.scandir", "pathlib.Path.glob", "pathlib.Path.rglob"}
+_SPAWN_EVENTS = {"subprocess.Popen", "os.posix_spawn", "os.fork", "os.forkpty", "os.system"}
+_IGNORED_DIRS = {".venv", ".git", ".pytest_cache", ".mindroom-ci", "__pycache__"}
+
+
 class _Entry(TypedDict):
     executed: set[str]
+    opened: set[str]
+    dirs: set[str]
+    spawns_subprocess: bool
     duration_s: float
     test_count: int
 
 
 def _entry() -> _Entry:
-    return {"executed": set(), "duration_s": 0.0, "test_count": 0}
+    return _Entry(executed=set(), opened=set(), dirs=set(), spawns_subprocess=False, duration_s=0.0, test_count=0)
 
 
 def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
-    return {path: dict(row, executed=sorted(row["executed"])) for path, row in sorted(files.items())}
+    return {
+        path: {key: sorted(val) if isinstance(val, set) else val for key, val in row.items()}
+        for path, row in sorted(files.items())
+    }
 
 
 class _Probe:
@@ -37,29 +49,42 @@ class _Probe:
         self.root, self.output = root, output
         self.files: dict[str, _Entry] = defaultdict(_entry)
         self.current = ""
-        self.active: set[str] | None = None
+        self.active: _Entry | None = None
+        self.prefix = f"{root}/"
+        sys.addaudithook(self._on_audit)
         self.monitor = sys.monitoring
         self.tool = self.monitor.COVERAGE_ID
         self.monitor.use_tool_id(self.tool, "mindroom-tia")
         self.monitor.register_callback(self.tool, self.monitor.events.PY_START, self._start)
 
-        @cache
-        def relative(filename: str) -> str:
-            return filename.removeprefix(f"{root}/")
-
-        self.relative = relative
+        self.relative = cache(lambda filename: filename.removeprefix(self.prefix))
 
     def _start(self, code: CodeType, _offset: int) -> object:
-        if self.active is None:
+        if (row := self.active) is None:
             return None  # Do not disable a location that may first run between tests.
         path = self.relative(code.co_filename)
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
-            self.active.add(path)
+            row["executed"].add(path)
         return self.monitor.DISABLE
 
-    def pytest_collection_finish(self, session: pytest.Session) -> None:
-        for item in session.items:
-            self.files[item.path.relative_to(self.root).as_posix()]  # Include files skipped in setup.
+    def _on_audit(self, event: str, args: tuple) -> None:
+        if (row := self.active) is None:
+            return
+        if event in _SPAWN_EVENTS:
+            row["spawns_subprocess"] = True  # Never inspect the spawn details.
+        elif event == "open" or event in _DIRECTORY_EVENTS:
+            raw = "." if event == "os.scandir" and args[0] is None else args[0]
+            if not isinstance(raw, (str, bytes, os.PathLike)):
+                return
+            try:
+                absolute = os.path.abspath(os.fsdecode(raw))  # noqa: PTH100 - lexical, no per-event filesystem lookup.
+            except (OSError, TypeError, ValueError):
+                return  # E.g. a test removed its current directory.
+            path = "." if absolute == str(self.root) else absolute.removeprefix(self.prefix)
+            if path == absolute or path.endswith(".pyc") or not _IGNORED_DIRS.isdisjoint(path.split("/")):
+                return
+            if self.files.get(path) is not row:
+                row["opened" if event == "open" else "dirs"].add(path)
 
     def pytest_runtest_logstart(self, nodeid: str) -> None:
         path = nodeid.split("::", 1)[0]
@@ -68,7 +93,7 @@ class _Probe:
         if path != self.current:
             self.current = path
             self.monitor.restart_events()  # Work stealing can revisit a file after running another.
-        self.active = self.files[path]["executed"]
+        self.active = self.files[path]
 
     def pytest_runtest_logfinish(self) -> None:
         self.active = None
@@ -79,6 +104,7 @@ class _Probe:
         row["test_count"] += call.when == "call"
 
     def pytest_sessionfinish(self) -> None:
+        self.active = None  # Audit hooks live until process exit.
         self.monitor.set_events(self.tool, 0)
         self.monitor.register_callback(self.tool, self.monitor.events.PY_START, None)
         self.monitor.free_tool_id(self.tool)
@@ -96,7 +122,25 @@ def pytest_configure(config: pytest.Config) -> None:
     ):
         # Resolve before tests replace temporary roots or change the current directory.
         target = Path(output).resolve() / f"{(worker or {}).get('workerid', 'master')}.json"
-        config.pluginmanager.register(_Probe(config.rootpath, target))
+        import pytest  # noqa: PLC0415 - the merge CLI is stdlib-only.
+
+        class Probe(_Probe):
+            @pytest.hookimpl(hookwrapper=True)
+            def pytest_make_collect_report(self, collector: pytest.Collector) -> Iterator[None]:
+                module = collector if isinstance(collector, pytest.Module) else collector.getparent(pytest.Module)
+                prev = self.active
+                if module is not None and (path := module.path.resolve()).is_relative_to(self.root / "tests"):
+                    self.active = self.files[path.relative_to(self.root).as_posix()]
+                try:
+                    yield
+                finally:
+                    self.active = prev
+
+        config.pluginmanager.register(Probe(config.rootpath.resolve(), target))
+
+
+def _under(path: str, dirs: set[str]) -> bool:
+    return any(parent.as_posix() in dirs for parent in PurePosixPath(path).parents)
 
 
 def _merge(args: argparse.Namespace) -> None:
@@ -108,17 +152,25 @@ def _merge(args: argparse.Namespace) -> None:
                 if not path.startswith("tests/") or ".." in path or not (args.repo_root / path).is_file():
                     msg = f"Unexpected TIA test file {path!r} in {report}"
                     raise ValueError(msg)
-                files[path]["executed"].update(row["executed"])
-                files[path]["duration_s"] += row["duration_s"]
-                files[path]["test_count"] += row["test_count"]
+                merged = files[path]
+                for field in ("executed", "opened", "dirs"):
+                    merged[field].update(row[field])
+                merged["spawns_subprocess"] |= row["spawns_subprocess"]
+                merged["duration_s"] += row["duration_s"]
+                merged["test_count"] += row["test_count"]
                 found = True
         if not found:
             msg = f"Missing or empty TIA shard {shard}"
             raise ValueError(msg)
+    # Ignore vanished scratch paths and keep only the outermost directory watchers.
+    for row in files.values():
+        dirs = {path for path in row["dirs"] if (args.repo_root / path).is_dir()}
+        row["dirs"] = {path for path in dirs if not _under(path, dirs)}
+        row["opened"] = {path for path in row["opened"] if not _under(path, dirs) and (args.repo_root / path).is_file()}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(args.output, "wt", encoding="utf-8") as stream:
         data = {
-            "schema_version": 1,
+            "schema_version": 2,
             "sha": args.sha,
             "python_version": args.python_version,
             "files": _serializable(files),

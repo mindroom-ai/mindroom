@@ -14,7 +14,7 @@ import zlib
 from collections import defaultdict
 from fnmatch import fnmatchcase
 from importlib.util import resolve_name
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _GLOBAL = {
     "pyproject.toml",
@@ -25,23 +25,6 @@ _GLOBAL = {
     "scripts/testing/pytest_plan.py",
     "scripts/testing/pytest_probe.py",
     "hatch_build.py",
-}
-# These checks read source or assert imports in a fresh process, outside the probe's view.
-_SOURCE_CHECKS = {
-    f"tests/{name}.py"
-    for name in """
-        api/test_api_architecture_boundaries api/test_sandbox_forkserver
-        providers/test_provider_layer_imports providers/test_provider_pipeline providers/test_registry
-        test_agent_cli_main test_agno_boundary test_cli_config
-        test_config_architecture_boundaries test_config_discovery test_conftest_imports test_history_import_boundaries
-        test_import_graph test_init test_knowledge_graph_store test_live_matrix_fuzz test_matrix_content_read_boundary
-        test_matrix_public_sync_cutover test_matrix_rtc_audio_process test_matrix_rtc_voice_agent
-        test_matrix_write_boundary test_moviepy_video_tools_isolation test_oauth_client_imports
-        test_package_boundaries test_reexport_ratchet test_runtime_env_policy test_script_gateway_transport
-        test_tach_module_attribute_access test_tach_split_matrix_client_boundaries test_tach_visibility
-        test_timing test_tool_dependencies test_tool_env_fallback test_tool_system_facade_boundaries
-        test_tools_metadata test_worker_log_ids
-    """.split()  # noqa: SIM905 (compact audited inventory)
 }
 # Path patterns followed by their audited test consumers. Unlisted paths fail closed, including other skills.
 _DOCS_CHECKS = """
@@ -96,12 +79,15 @@ def _read_map(path: Path) -> dict:
         with gzip.open(path, "rt", encoding="utf-8") as stream:
             data = json.load(stream)
         if (
-            data["schema_version"] == 1
+            data["schema_version"] == 2
             and data["python_version"] == "3.13"
             and data["files"]
             and all(
-                isinstance(row["executed"], list)
-                and all(isinstance(edge, str) for edge in row["executed"])
+                all(
+                    isinstance(row[key], list) and all(isinstance(edge, str) for edge in row[key])
+                    for key in ("executed", "opened", "dirs")
+                )
+                and isinstance(row["spawns_subprocess"], bool)
                 and math.isfinite(row["duration_s"])
                 and row["duration_s"] >= 0
                 and isinstance(row["test_count"], int)
@@ -201,14 +187,24 @@ def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[st
     return matched
 
 
+def _reverse(files: dict, mapped: set[str], field: str) -> dict[str, set[str]]:
+    reverse: dict[str, set[str]] = defaultdict(set)
+    for test in mapped:
+        for path in files[test][field]:
+            reverse[path].add(test)
+    return reverse
+
+
 def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tuple[set[str], str]:
     selected = (tests - files.keys()) | (tests & changed)
-    reverse: dict[str, set[str]] = defaultdict(set)
-    for test in tests & files.keys():
-        for path in files[test]["executed"]:
-            reverse[path].add(test)
+    mapped = tests & files.keys()
+    reverse_exec = _reverse(files, mapped, "executed")
+    reverse_opened = _reverse(files, mapped, "opened")
+    dir_watchers = _reverse(files, mapped, "dirs")
     python_paths = set()
     for path in sorted(changed):
+        selected.update(reverse_opened.get(path, ()))
+        selected.update(*(dir_watchers.get(parent.as_posix(), ()) for parent in PurePosixPath(path).parents))
         if path.startswith(("src/", "tests/")) and path.endswith(".py"):
             python_paths.add(path)
         elif rule := next(
@@ -219,14 +215,15 @@ def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tupl
         else:
             return tests, f"No audited rule for {path!r}"
     if python_paths:
-        for path, consumers in sorted(_python_tests(root, python_paths, tests, reverse).items()):
-            # A deleted cached test file can only affect its consumers, just like a runnable test.
-            if not consumers and path not in tests and (path not in files or (root / path).is_file()):
+        # A deleted cached test is not a helper, but its consumers still need to run.
+        non_test_python = {path for path in python_paths - tests if path not in files or (root / path).is_file()}
+        for path, consumers in sorted(_python_tests(root, python_paths, tests, reverse_exec).items()):
+            if not consumers and path in non_test_python:
                 return tests, f"No tracked test consumers for Python file {path!r}"
             selected.update(consumers)
-        if any(path.startswith("src/") for path in python_paths):
-            selected.update(tests & _SOURCE_CHECKS)
-    return selected, "TIA execution edges and audited path rules" if selected else "No affected test files"
+        if non_test_python:
+            selected.update(test for test in mapped if files[test]["spawns_subprocess"])
+    return selected, "TIA dependency edges and audited path rules" if selected else "No affected test files"
 
 
 def _selection(root: Path, args: argparse.Namespace, tests: set[str], data: dict) -> tuple[str, str, set[str]]:

@@ -41,13 +41,26 @@ def _commit(root: Path, changes: dict[str, str]) -> str:
     return _git(root, "rev-parse", "HEAD")
 
 
-def _row(*paths: str, seconds: float = 1) -> dict:
-    return {"executed": list(paths), "duration_s": seconds, "test_count": 1}
+def _row(
+    *paths: str,
+    seconds: float = 1,
+    opened: tuple[str, ...] = (),
+    dirs: tuple[str, ...] = (),
+    spawns_subprocess: bool = False,
+) -> dict:
+    return {
+        "executed": list(paths),
+        "opened": list(opened),
+        "dirs": list(dirs),
+        "spawns_subprocess": spawns_subprocess,
+        "duration_s": seconds,
+        "test_count": 1,
+    }
 
 
-def _map(path: Path, sha: str, files: dict) -> None:
+def _map(path: Path, sha: str, files: dict, *, schema: int = 2) -> None:
     with gzip.open(path, "wt", encoding="utf-8") as out:
-        json.dump({"schema_version": 1, "sha": sha, "python_version": "3.13", "files": files}, out)
+        json.dump({"schema_version": schema, "sha": sha, "python_version": "3.13", "files": files}, out)
 
 
 def _plan(root: Path, output: Path, event: str, *flags: str, force_label: str = "false") -> dict[str, str]:
@@ -92,7 +105,6 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
     assert set(selected) == inventory
     assert "tests/test_helpers.py" not in selected
     assert len(outputs["matrix"].encode("utf-16-le")) < 500_000
-    assert inventory >= pytest_plan._SOURCE_CHECKS
     for targets in pytest_plan._PATH_RULES.values():
         assert all(matching_files(inventory, pattern) for pattern in targets.split())
 
@@ -111,7 +123,7 @@ def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) ->
 def test_changed_runnable_tests_also_select_their_consumers(tmp_path: Path) -> None:
     """Runnable modules can also be helpers; changing an ordinary leaf still only selects itself."""
     a, b, c, leaf = (f"tests/test_{name}.py" for name in ("a", "b", "c", "leaf"))
-    files = {a: _row(), b: _row(), c: _row(a), leaf: _row()}
+    files = {a: _row(), b: _row(), c: _row(a, spawns_subprocess=True), leaf: _row()}
     for path in files:
         _write(tmp_path, path, "def test_ok(): pass\n")
     _write(tmp_path, a, "def helper(): pass\ndef test_ok(): helper()\n")
@@ -128,10 +140,14 @@ def test_changed_runnable_tests_also_select_their_consumers(tmp_path: Path) -> N
 @pytest.mark.parametrize("path", ["tests/providers/claude_code/fake_claude.py", "src/pkg/parent_death_exec.py"])
 def test_untracked_subprocess_python_fails_closed(tmp_path: Path, path: str) -> None:
     """An entrypoint invoked by filename is invisible to both monitoring and static imports."""
-    files = {"tests/test_integration.py": _row(), "tests/test_conftest_imports.py": _row()}
+    integration = "tests/test_integration.py"
+    files = {
+        integration: _row(spawns_subprocess=True),
+        "tests/test_scan.py": _row(opened=(path,), dirs=(str(Path(path).parent),)),
+        "tests/test_leaf.py": _row(),
+    }
     _write(tmp_path, path, "def main(): pass\n")
-    _write(tmp_path, "tests/test_integration.py", f"import subprocess\ndef test_run(): subprocess.run([{path!r}])\n")
-    _write(tmp_path, "tests/test_conftest_imports.py", "def test_ok(): pass\n")
+    _write(tmp_path, integration, f"import subprocess\ndef test_run(): subprocess.run([{path!r}])\n")
     selected, reason = pytest_plan._select(tmp_path, {path}, set(files), files)
     assert selected == files.keys()
     assert reason == f"No tracked test consumers for Python file {path!r}"
@@ -185,7 +201,8 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
         del files[f"tests/test_{name}.py"]
     files.update(
         {
-            "tests/test_dynamic.py": _row("src/pkg/worker.py", "src/pkg/data.py"),
+            "tests/test_dynamic.py": _row("src/pkg/worker.py", "src/pkg/data.py", opened=("src/pkg/zero.py",)),
+            "tests/test_conftest_imports.py": _row(dirs=("src",)),
             "tests/test_via_importer.py": _row("src/pkg/consumer.py"),
             "tests/test_removed_source.py": _row("src/pkg/deleted.py"),
             "tests/test_old_name.py": _row(),
@@ -325,11 +342,132 @@ def test_shards_minimize_cost_using_actual_loads() -> None:
     assert cost == (13 + 5 * 2) * 16
 
 
-def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path: Path) -> None:
-    """Run A/B/A on each worker; a code location disabled in B must fire again on the revisit to A."""
+@pytest.mark.parametrize(
+    ("schema", "malformed"),
+    [(1, {}), (2, {"opened": [7]}), (2, {"dirs": "src"}), (2, {"spawns_subprocess": 1})],
+)
+def test_tia_map_rejects_old_or_malformed_audit_schema(tmp_path: Path, schema: int, malformed: dict) -> None:
+    """An old or partial audit map must not silently disable the new dependency tracking."""
+    path = tmp_path / "map.json.gz"
+    _map(path, "a" * 40, {"tests/test_a.py": _row() | malformed}, schema=schema)
+    assert not pytest_plan._read_map(path)
+
+
+def test_open_and_directory_edges_also_apply_to_non_python() -> None:
+    """An audited path's explicit rule is additive, not a substitute for observed reads."""
+    path = "docs/guide.md"
+    files = {
+        "tests/test_docs_links.py": _row(),
+        "tests/test_reader.py": _row(opened=(path,)),
+        "tests/test_root_scan.py": _row(dirs=(".",)),
+        "tests/test_spawner.py": _row(spawns_subprocess=True),
+    }
+    selected, _ = pytest_plan._select(ROOT, {path}, set(files), files)
+    assert selected == set(files) - {"tests/test_spawner.py"}
+
+
+def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> list[str]:
+    return [
+        sys.executable,
+        "-S",
+        "-m",
+        "scripts.testing.pytest_probe",
+        "merge",
+        "--input-dir",
+        str(input_dir),
+        "--output",
+        str(output),
+        "--expected-shards",
+        str(count),
+        "--sha",
+        "a" * 40,
+        "--python-version",
+        "3.13",
+        "--repo-root",
+        str(root),
+    ]
+
+
+def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path: Path) -> None:
+    """The same Python edit reaches runtime, subprocess, and collection-only dependencies."""
+    reports = tmp_path / "reports"
+    output = tmp_path / "map.json.gz"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-n",
+            "0",
+            "-p",
+            "scripts.testing.pytest_probe",
+            "tests/test_config_architecture_boundaries.py::test_config_modules_do_not_import_matrix_runtime_modules",
+            "tests/test_model_defaults.py::test_default_model_strings_are_not_redeclared_in_source",
+            "tests/test_agents_md.py",
+            "tests/test_shell_supervisor.py::test_script_shim_cleanup_permission_error_preserves_source_validation[stat]",
+            "tests/test_workflow_local_integration.py::test_real_local_script_returns_its_report",
+            "tests/test_provider_limits.py::test_claude_code_fake_cli_isolation_rejection_and_timeout",
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTEST_ADDOPTS": "", "MINDROOM_TIA_OUT": str(reports / "tia-shard-1")},
+        check=True,
+        timeout=60,
+    )
+    subprocess.run(_merge_command(ROOT, reports, output, 1), cwd=ROOT, check=True, timeout=15)
+    files = pytest_plan._read_map(output)["files"]
+    arch = "tests/test_config_architecture_boundaries.py"
+    defaults = "tests/test_model_defaults.py"
+    agents = "tests/test_agents_md.py"
+    shim = "src/mindroom/script_runs/shim.py"
+    workflow = "tests/test_workflow_local_integration.py"
+    providers = "tests/test_provider_limits.py"
+    assert files[arch]["dirs"] == ["src/mindroom"]
+    assert files[defaults]["dirs"] == ["scripts", "src/mindroom"]
+    assert files[agents]["opened"] == ["AGENTS.md"]
+    assert shim in files["tests/test_shell_supervisor.py"]["executed"]
+    for spawner in (providers, workflow):
+        assert files[spawner]["spawns_subprocess"] is True
+        assert shim not in files[spawner]["executed"]
+    selected, _ = pytest_plan._select(ROOT, {shim}, set(files), files)
+    assert selected == set(files) - {agents}
+
+    new, new_test = "src/mindroom/new_module.py", "tests/test_new.py"
+    neighbor = "tests/test_neighbor.py"
+    files[neighbor] = _row(dirs=("src/mind",))
+    _write(tmp_path, new, "VALUE = 1\n")
+    _write(tmp_path, new_test, "from mindroom.new_module import VALUE\ndef test_new(): assert VALUE == 1\n")
+    selected, _ = pytest_plan._select(tmp_path, {new, new_test}, set(files) | {new_test}, files)
+    assert {arch, defaults, new_test} <= selected
+    assert neighbor not in selected
+
+
+def _write_probe_suite(tmp_path: Path) -> None:
     _write(tmp_path, "pytest.ini", "[pytest]\n")
     _write(tmp_path, "src/setup_edge.py", "def setup(): pass\n")
-    _write(tmp_path, "src/edges.py", "def first(): pass\n")
+    _write(tmp_path, "src/nested/input.txt", "covered")
+    _write(tmp_path, "fixture.txt", "kept")
+    _write(tmp_path, ".git/irrelevant", "ignored")
+    _write(
+        tmp_path,
+        "src/edges.py",
+        """
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        def first(worker_group):
+            list(Path("src").rglob("*.py"))
+            os.listdir(".")  # The importlib event must not create a root directory watcher.
+            for path in ("src/nested/input.txt", "fixture.txt", ".git/irrelevant"):
+                Path(path).read_bytes()
+            with NamedTemporaryFile(dir=".", prefix="transient-") as scratch:
+                Path(scratch.name).read_bytes()
+            if worker_group == 0:
+                subprocess.run([sys.executable, "-IS", "-c", "pass"], check=True)
+    """,
+    )
     _write(tmp_path, "src/late.py", "def later(): pass\n")
     _write(tmp_path, "tests/teardown_helper.py", "def teardown(): pass\n")
     _write(
@@ -363,11 +501,11 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
             items.sort(key=lambda item: (item.callspec.id, item.name))
     """,
     )
-    for name, calls in (("a", {"first": "first", "last": "later"}), ("b", {"intermediate": "later"})):
+    for name, calls in (("a", {"first": "first(worker_group)", "last": "later()"}), ("b", {"intermediate": "later()"})):
         test_file = "import pytest\nfrom src.edges import first\nfrom src.late import later\n"
         for phase, call in calls.items():
             fixtures = "worker_group, rendezvous" if phase == "intermediate" else "worker_group"
-            test_file += f'\n@pytest.mark.parametrize("worker_group", [0, 1])\ndef test_{phase}({fixtures}): {call}()\n'
+            test_file += f'\n@pytest.mark.parametrize("worker_group", [0, 1])\ndef test_{phase}({fixtures}): {call}\n'
         _write(tmp_path, f"tests/test_{name}.py", test_file)
     _write(
         tmp_path,
@@ -379,6 +517,11 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
         def test_skip(worker_group): pass
     """,
     )
+
+
+def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path: Path) -> None:
+    """Run A/B/A on each worker; a code location disabled in B must fire again on the revisit to A."""
+    _write_probe_suite(tmp_path)
     shard = tmp_path / "reports/tia-shard-1"
     child_env = {
         **os.environ,
@@ -403,25 +546,9 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
         assert report[a]["executed"] == ["src/edges.py", "src/late.py", "src/setup_edge.py", "tests/teardown_helper.py"]
         assert report[a]["test_count"] == 2
         assert report[skipped]["test_count"] == 0
+    assert {worker[a]["spawns_subprocess"] for worker in workers} == {True, False}
     output = tmp_path / "out/tia-map.json.gz"
-    merge = [
-        sys.executable,
-        "-m",
-        "scripts.testing.pytest_probe",
-        "merge",
-        "--input-dir",
-        str(shard.parent),
-        "--output",
-        str(output),
-        "--expected-shards",
-        "2",
-        "--sha",
-        "a" * 40,
-        "--python-version",
-        "3.13",
-        "--repo-root",
-        str(tmp_path),
-    ]
+    merge = _merge_command(tmp_path, shard.parent, output, 2)
     result = subprocess.run(merge, capture_output=True, text=True, check=False, timeout=15)
     assert result.returncode != 0
     assert "Missing or empty TIA shard 2" in result.stderr
@@ -432,11 +559,20 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
     subprocess.run(merge, check=True, timeout=15)
     with gzip.open(output, "rt", encoding="utf-8") as stream:
         data = json.load(stream)
-    assert data == {"schema_version": 1, "sha": "a" * 40, "python_version": "3.13", "files": data["files"]}
-    assert data["files"][a] == {
-        "executed": workers[0][a]["executed"],
-        "duration_s": pytest.approx(sum(report[a]["duration_s"] for report in workers)),
-        "test_count": 4,
-    }
-    assert data["files"][a]["duration_s"] > 0
+    assert data == {"schema_version": 2, "sha": "a" * 40, "python_version": "3.13", "files": data["files"]}
+    merged = data["files"][a]
+    assert merged["executed"] == workers[0][a]["executed"]
+    assert merged["dirs"] == ["src"]
+    assert merged["spawns_subprocess"] is True
+    for report in workers:
+        raw = report[a]["opened"]
+        assert "src/nested" in report[a]["dirs"]
+        assert "src/nested/input.txt" in raw
+        assert any(path.startswith("transient-") for path in raw)
+        assert ".git/irrelevant" not in raw
+    assert "fixture.txt" in merged["opened"]
+    assert all(not path.startswith(("src/", "transient-")) for path in merged["opened"])
+    assert merged["duration_s"] == pytest.approx(sum(report[a]["duration_s"] for report in workers))
+    assert merged["duration_s"] > 0
+    assert merged["test_count"] == 4
     assert data["files"][skipped]["test_count"] == 0

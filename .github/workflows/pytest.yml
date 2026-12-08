@@ -41,8 +41,8 @@ jobs:
       - uses: actions/cache/restore@v5
         with:
           path: .mindroom-ci/tia-map.json.gz
-          key: tia-map-v1-${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-          restore-keys: tia-map-v1-
+          key: tia-map-v2-${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+          restore-keys: tia-map-v2-
       - name: Select affected tests and pack shards
         id: plan
         env:
@@ -311,7 +311,7 @@ jobs:
         continue-on-error: true
         with:
           path: .mindroom-ci/tia-map.json.gz
-          key: tia-map-v1-${{ github.sha }}
+          key: tia-map-v2-${{ github.sha }}
 
   pytest:
     name: pytest
