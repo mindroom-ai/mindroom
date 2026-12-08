@@ -2523,6 +2523,7 @@ expose = [
     "OAuthProvider",
     "OAuthProviderError",
     "OAuthRefreshRejectedError",
+    "OAuthRuntimeBootstrapper",
     "OAuthRuntimeEndpoints",
     "OAuthTokenEndpointChangedError",
     "OAuthTokenResponseBodyError",

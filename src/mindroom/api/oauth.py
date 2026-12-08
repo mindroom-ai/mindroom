@@ -83,6 +83,7 @@ from mindroom.oauth.providers import (
     OAuthProvider,
     OAuthProviderError,
     OAuthRefreshRejectedError,
+    OAuthRuntimeBootstrapper,
     OAuthUserFacingError,
     is_oauth_loopback_hostname,
     is_valid_hosted_oauth_callback_for_request,
@@ -273,7 +274,8 @@ def _client_returns_to_request(
 
 def _can_attempt_client_setup(request: Request, provider: OAuthProvider, runtime_paths: RuntimePaths) -> bool:
     """Offer offline setup only where a bootstrapped client can return to the browser."""
-    if provider.runtime_bootstrapper is None or provider.can_attempt_client_setup is None:
+    bootstrapper = provider.runtime_bootstrapper
+    if not provider.client_config_services or not isinstance(bootstrapper, OAuthRuntimeBootstrapper):
         return False
     on_loopback = is_oauth_loopback_hostname(request.url.hostname)
     if not on_loopback and not is_valid_hosted_oauth_callback_for_request(
@@ -281,7 +283,7 @@ def _can_attempt_client_setup(request: Request, provider: OAuthProvider, runtime
         oauth_callback_hostname(request),
     ):
         return False
-    return provider.can_attempt_client_setup(runtime_paths, on_loopback)
+    return bootstrapper.can_attempt_client_setup(runtime_paths, on_loopback)
 
 
 async def _client_config_resolution_for_request(

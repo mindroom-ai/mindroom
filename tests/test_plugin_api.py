@@ -345,7 +345,7 @@ _SIGNATURES = {
         "requester_scoped_credentials, tool_config_oauth_fallback_fields, allowed_email_domains, "
         "allowed_hosted_domains, allowed_email_domains_env, allowed_hosted_domains_env, status_capabilities, "
         "token_parser, token_exchanger, claim_validator, runtime_bootstrapper, account_claims_reader, "
-        "legacy_credentials, consent_group, optional_scopes)"
+        "legacy_credentials, consent_group, optional_scopes, access_verifier)"
     ),
     "PluginContext": "(plugin_name, runtime_paths)",
     "PluginLifecycle": "(plugin_name, process_state)",
@@ -837,7 +837,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 59), "82176afe633a63f337166eae4802fd3418ac067facd8232e13234cc6d9408519")
+_PINNED_VERSION = ((1, 60), "1a4d920c2448ddc85c7272403c956a7682fccc1581917adfbfde03ea4c41fbd5")
 
 
 def _is_enum(obj: object) -> bool:

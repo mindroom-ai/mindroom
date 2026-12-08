@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from mindroom.egress_broker.audit import AuditLog, AuditRecord
 from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
 from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import save_user_service
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import google as google_oauth
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope, resolve_worker_target
 from tests.api.conftest import (
@@ -41,6 +43,7 @@ from tests.api.test_egress_credentials_api import (
 )
 from tests.api.test_oauth_api import _fail_connection_status
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
@@ -795,6 +798,89 @@ def test_dashboard_agent_keys_offers_connect_before_provisioning_an_oauth_client
     assert response.status_code == 200, response.text
     assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
     provision.assert_awaited_once()
+
+
+def test_dashboard_agent_keys_offers_connect_for_discoverable_oauth_plugin(
+    egress_config_file: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented plugin bootstrapper offers Connect without discovering or registering during listing."""
+    from mindroom.api import main  # noqa: PLC0415
+
+    plugin = tmp_path / "acme-drive"
+    plugin.mkdir()
+    (plugin / "mindroom.plugin.json").write_text(
+        '{"name": "acme_drive", "oauth_module": "oauth_provider.py"}',
+        encoding="utf-8",
+    )
+    (plugin / "oauth_provider.py").write_text(
+        textwrap.dedent("""\
+            from mindroom.plugin_api import OAuthDiscoveryConfig, OAuthProvider, oauth_runtime_bootstrapper
+
+            def register_oauth_providers(settings, runtime_paths):
+                return [OAuthProvider(
+                    id="acme_drive",
+                    display_name="Acme Drive",
+                    authorization_url="",
+                    token_url="",
+                    scopes=("files.read",),
+                    credential_service="acme_drive_oauth",
+                    client_config_services=("acme_drive_oauth_client",),
+                    token_endpoint_auth_method="none",
+                    pkce_code_challenge_method="S256",
+                    runtime_bootstrapper=oauth_runtime_bootstrapper(OAuthDiscoveryConfig(
+                        resource="https://api.acme.example",
+                        token_endpoint_auth_method="none",
+                        pkce_code_challenge_method="S256",
+                    )),
+                )]
+            """),
+        encoding="utf-8",
+    )
+    config = yaml.safe_load(egress_config_file.read_text(encoding="utf-8"))
+    config["plugins"] = [{"path": str(plugin)}]
+    egress_config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+    _add_services(
+        egress_config_file,
+        acme_drive={
+            "oauth_provider": "acme_drive",
+            "rules": [{"host": "api.acme.example", "auth": {"type": "bearer"}}],
+        },
+    )
+    client = _admin_client(egress_config_file)
+    snapshot = main._app_context(main.app)
+    assert snapshot.runtime_config is not None
+    publish_test_plugins(snapshot.runtime_config, snapshot.runtime_paths)
+    discover = AsyncMock(
+        return_value=oauth_discovery._DiscoveredOAuthMetadata(
+            authorization_url="https://auth.acme.example/authorize",
+            token_url="https://auth.acme.example/token",  # noqa: S106
+            registration_url="https://auth.acme.example/register",
+            token_endpoint_auth_method="none",  # noqa: S106
+            client_id_metadata_document_supported=False,
+        ),
+    )
+    register = AsyncMock(
+        side_effect=lambda provider, _config, _url, paths, **_kwargs: {
+            "client_id": "test-registered-client",
+            "redirect_uris": [provider.default_redirect_uri(paths)],
+        },
+    )
+    monkeypatch.setattr(oauth_discovery, "_discover_metadata", discover)
+    monkeypatch.setattr(oauth_discovery, "_post_registration", register)
+
+    status = _service(client, "acme_drive")["oauth"]
+    discover.assert_not_awaited()
+    register.assert_not_awaited()
+    assert not status["connected"]
+    assert status["can_connect"]
+
+    response = client.post("/api/egress-broker/services/acme_drive/connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-registered-client"]
+    discover.assert_awaited()
+    register.assert_awaited_once()
 
 
 @pytest.mark.parametrize("agent_name", [None, "test_agent"])

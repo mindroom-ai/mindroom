@@ -55,6 +55,7 @@ __all__ = [
     "OAuthProvider",
     "OAuthProviderError",
     "OAuthRefreshRejectedError",
+    "OAuthRuntimeBootstrapper",
     "OAuthRuntimeEndpoints",
     "OAuthTokenEndpointChangedError",
     "OAuthTokenResponseBodyError",
@@ -393,7 +394,19 @@ _OAuthTokenExchanger = Callable[
 ]
 _OAuthClaimValidator = Callable[[_OAuthClaimValidationContext], None]
 _OAuthAccountClaimsReader = Callable[[Mapping[str, Any]], Mapping[str, Any]]
-_OAuthRuntimeBootstrapper = Callable[["OAuthProvider", "RuntimePaths"], Awaitable[OAuthRuntimeEndpoints]]
+_OAuthRuntimeResolver = Callable[["OAuthProvider", "RuntimePaths"], Awaitable[OAuthRuntimeEndpoints]]
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthRuntimeBootstrapper:
+    """Async endpoint resolver with a local-only check for first-time client setup."""
+
+    resolve: _OAuthRuntimeResolver
+    can_attempt_client_setup: Callable[[RuntimePaths, bool], bool]
+
+    async def __call__(self, provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+        """Resolve endpoints and provision the client if needed."""
+        return await self.resolve(provider, runtime_paths)
 
 
 def _normalize_env_names(names: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -705,14 +718,7 @@ class OAuthProvider:
     token_parser: _OAuthTokenParser | None = None
     token_exchanger: _OAuthTokenExchanger | None = None
     claim_validator: _OAuthClaimValidator | None = None
-    runtime_bootstrapper: _OAuthRuntimeBootstrapper | None = None
-    # Offline eligibility for trying first-time client setup, with whether the browser is on loopback.
-    # The connect action still discovers or provisions the client and may fail.
-    can_attempt_client_setup: Callable[[RuntimePaths, bool], bool] | None = field(
-        default=None,
-        compare=False,
-        repr=False,
-    )
+    runtime_bootstrapper: _OAuthRuntimeResolver | None = None
     # Reads verified account claims with the token a standard code exchange just returned, for a provider whose
     # token response carries none (GitHub's login). It runs once per connection and never on refresh, which keeps
     # the claims already stored. It is best effort: it may return no claims or raise, and a failed read (an
