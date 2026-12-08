@@ -8912,7 +8912,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.conversation_state_writer"
 depends_on = [
-    "mindroom.tool_system.toolkit_run_state",
     "mindroom.history.run_checkpoint",
     "mindroom.history.session_context",
     "mindroom.history.types",

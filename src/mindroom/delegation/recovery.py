@@ -37,7 +37,7 @@ from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_rec
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -235,43 +235,10 @@ async def interrupt_child(
     runtime_paths: RuntimePaths,
     reason: str,
     status: Literal["cancelled", "failed"] = "cancelled",
-    owner: ToolExecutionIdentity | None = None,
-) -> DelegationChild | None:
-    """Settle a live child, or require a primary-owned snapshot when called with a metadata reference."""
-    try:
-        retained = await load_retained_subagent_turn(child, runtime_paths, owner=owner)
-    except SubagentSessionError:
-        if owner is None:
-            raise
-        return None  # An invalid metadata handle cannot name a retained turn.
-    if owner is not None:
-        if retained is None:
-            return None
-        child = retained
-    await _settle_interrupted_child(
-        child,
-        retained,
-        config=config,
-        runtime_paths=runtime_paths,
-        reason=reason,
-        status=status,
-    )
-    return child
-
-
-async def _settle_interrupted_child(
-    child: DelegationChild,
-    retained: DelegationChild | None,
-    *,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    reason: str,
-    status: Literal["cancelled", "failed"] = "cancelled",
 ) -> None:
+    """Settle retained descendants and preserve any already completed child outcome."""
+    retained = await load_retained_subagent_turn(child, runtime_paths)
     if retained is not None:
-        await run_blocking_until_complete(
-            partial(delete_toolkit_run_state, runtime_paths, session_id=retained.session_id, run_id=retained.run_id),
-        )
         child.adopt_retained_attempt(retained)
         # What the saved turn cost so far stands too; a settlement below adds only what it settles.
         child.cost_usd, child.subagents_cost_usd = retained.cost_usd, retained.subagents_cost_usd
@@ -290,13 +257,7 @@ async def _settle_interrupted_child(
         await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
         return
     if response is not None and not recovered:
-        await _cancel_delegations(
-            response,
-            owner=child_execution_identity(retained) if retained is not None else None,
-            config=config,
-            runtime_paths=runtime_paths,
-            reason=reason,
-        )
+        await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
 
         def persist(storage: ConversationStore) -> None:
             # The run exists; this rewrites its row through a stand-in session.
@@ -308,7 +269,6 @@ async def _settle_interrupted_child(
             record_usage = checkpoint_has_settled_usage(response)
             response.status = RunStatus.cancelled if status == "cancelled" else RunStatus.error
             response.error = reason
-
             for tool in response.tools or ():
                 if tool.is_paused:
                     tool.result = reason
@@ -333,28 +293,15 @@ async def _settle_interrupted_child(
 async def _cancel_delegations(
     response: AnyRunRecord,
     *,
-    owner: ToolExecutionIdentity | None,
     config: Config,
     runtime_paths: RuntimePaths,
     reason: str,
-    team_member_names: tuple[str, ...] = (),
 ) -> None:
     """Cancel retained descendants without running any of their pending tools."""
-    if owner is None:
-        return  # A child without a retained handle cannot authorize cleanup of any descendants.
     state = DelegationState.from_metadata(response.metadata)
-    for index, child in enumerate(state.children):
-        if child.status in TERMINAL_CHILD_STATUSES:
-            continue
-        # Team member calls share the root conversation and transport but run as the member.
-        caller = (
-            replace(owner, agent_name=child.caller_agent_name)
-            if child.caller_agent_name in team_member_names
-            else owner
-        )
-        settled = await interrupt_child(child, config=config, runtime_paths=runtime_paths, reason=reason, owner=caller)
-        if settled is not None:
-            state.children[index] = settled
+    for child in state.children:
+        if child.status not in TERMINAL_CHILD_STATUSES:
+            await interrupt_child(child, config=config, runtime_paths=runtime_paths, reason=reason)
     for pause_id, hook_state in state.hooks.items():
         child = next((item for item in state.children if item.parent_requirement_id == pause_id), None)
         await after_delegation(
@@ -376,7 +323,8 @@ async def cancel_approval_delegations(
     runtime_paths: RuntimePaths,
     reason: str,
 ) -> None:
-    """Discard the journal-owned root checkpoint and settle any retained child waits."""
+    """Read the frozen root scope and settle its retained child waits on failure."""
+    # Only primary-owned journal IDs delete checkpoints; worker-writable session rows never select them.
     await run_blocking_until_complete(
         partial(
             delete_toolkit_run_state,
@@ -404,25 +352,8 @@ async def cancel_approval_delegations(
         lambda opened: (opened, opened.get_run(continuation.run_id)),
         session_id=continuation.session_id,
     )
-    if isinstance(response, TeamRunRecord):
-        for member in response.member_responses:
-            await run_blocking_until_complete(
-                partial(
-                    delete_toolkit_run_state,
-                    runtime_paths,
-                    session_id=continuation.session_id,
-                    run_id=member.run_id,
-                ),
-            )
     if response is not None and bool((response.metadata or {}).get(DELEGATION_STATE_KEY)):
-        await _cancel_delegations(
-            response,
-            owner=continuation.execution_identity,
-            team_member_names=continuation.team_member_names if continuation.entity_kind == "team" else (),
-            config=config,
-            runtime_paths=runtime_paths,
-            reason=reason,
-        )
+        await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
         changes = {DELEGATION_STATE_KEY: (response.metadata or {})[DELEGATION_STATE_KEY]}
         run_id = response.run_id
         await run_session_storage_operation(

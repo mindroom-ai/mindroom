@@ -39,9 +39,8 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn, update_subagent_turn
+from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
-from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
@@ -61,7 +60,11 @@ from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    agent_workspace_root_path,
+    serialize_tool_execution_identity,
+)
 from tests import delegation_helpers
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import (
@@ -293,111 +296,69 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "scenario",
-    ["advanced", "advanced-team", "unretained", "invalid-handle", "different-owner", "different-turn"],
-)
-async def test_cancelling_parent_uses_only_its_retained_child_checkpoint(
-    tmp_path: Path,
-    scenario: str,
-) -> None:
-    """Worker-writable child references cannot select a checkpoint for cleanup."""
+@pytest.mark.parametrize("row", ["retained-child", "forged-child", "forged-team"])
+async def test_approval_failure_only_deletes_its_journal_owned_toolkit_checkpoint(tmp_path: Path, row: str) -> None:
+    """Even a genuine child of a different parent in the same conversation cannot select a checkpoint to delete."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
-    team = scenario == "advanced-team"
-    entity = "team" if team else "leader"
-    owner = replace(_leader_identity(), transport_agent_name="team") if team else _leader_identity()
-    root_owner = replace(owner, agent_name=entity)
-    advanced = scenario in {"advanced", "advanced-team"}
-    child = lifecycle.prepare_child_turn(
-        "leader",
-        "code",
-        "Write report",
-        owner=owner,
-        config=config,
-        runtime_paths=paths,
-        depth=0,
-        budget_monitor=None,
-        model=None,
-        agent_mode="standard",
-        previous=None,
-        persona=None,
+    owner = _leader_identity()
+    continuation = approval_continuation(
+        entity_name="leader",
+        session_id="parent",
+        run_id="parent-run",
+        execution_identity=owner,
+        state="failing",
     )
-    child.status = "paused"
-    latest = replace(child, run_id="latest-attempt")
-    scope = HistoryScope(kind="team" if team else "agent", scope_id=entity)
-    storage = create_scope_session_storage(
-        scope=scope,
-        config=config,
-        runtime_paths=paths,
-        execution_identity=root_owner,
-    )
-    session = new_scope_session(session_id="parent", scope=scope)
-    unrelated = {"session_id": "unrelated-session", "run_id": "unrelated-run", "agent_id": "code"}
-    live = {"session_id": latest.session_id, "run_id": latest.run_id, "agent_id": "code"}
-    stale = {**live, "run_id": child.run_id}
-    saved = child
-    if advanced:
-        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
-        await update_subagent_turn(latest, paths)
-    elif scenario == "different-owner":
-        # Even knowing both exact IDs cannot authorize an unrelated caller's retained turn.
-        saved = replace(latest, caller_agent_name="code")
-        await reserve_subagent_turn(saved, owner=replace(owner, agent_name="code"), runtime_paths=paths)
-    elif scenario == "different-turn":
-        await reserve_subagent_turn(replace(latest, delegation_id="b" * 32), owner=owner, runtime_paths=paths)
-    else:
-        saved = replace(child, session_id=unrelated["session_id"], run_id=unrelated["run_id"])
-        if scenario == "invalid-handle":
-            saved = replace(saved, subagent_id="invalid")
-    for checkpoint in (unrelated, stale, live):
-        save_toolkit_run_state(paths, **checkpoint, states={})
-    metadata = {DELEGATION_STATE_KEY: DelegationState(children=[saved], pending_child_id=saved.delegation_id).to_dict()}
-    record = (
-        TeamRunRecord(
-            run_id="parent-run",
-            session_id=session.session_id,
-            team_id=entity,
-            status=RunStatus.paused,
-            metadata=metadata,
-        )
-        if team
-        else RunRecord(
-            run_id="parent-run",
-            session_id=session.session_id,
-            agent_id=entity,
-            status=RunStatus.paused,
-            metadata=metadata,
-        )
-    )
+    storage = create_session_storage("leader", config, paths, owner)
+    session = new_scope_session(session_id=continuation.session_id, scope=HistoryScope(kind="agent", scope_id="leader"))
+    root = {"session_id": session.session_id, "run_id": continuation.run_id, "agent_id": "leader"}
+    record = RunRecord(**root, status=RunStatus.paused)
     storage.save_run(session, record, record_usage=False)
 
-    await cancel_approval_delegations(
-        approval_continuation(
-            run_id="parent-run",
+    if row == "forged-team":
+        other = {"session_id": session.session_id, "run_id": "other-run", "agent_id": "code"}
+        forged = TeamRunRecord(
+            run_id=record.run_id,
             session_id=session.session_id,
-            entity_kind=scope.kind,
-            entity_name=entity,
-            history_scope=scope,
-            team_member_names=("leader",) if team else (),
-            room_id=owner.room_id,
-            thread_id=owner.thread_id,
-            requester_id=REQUESTER,
-            execution_identity=root_owner,
-            state="failing",
-        ),
-        config=config,
-        runtime_paths=paths,
-        reason="Stopped",
-    )
+            team_id="forged-team",
+            status=RunStatus.paused,
+        )
+        storage.save_run(session, forged, record_usage=False)
+        member = RunRecord(**other, parent_run_id=record.run_id, status=RunStatus.paused)
+        storage.save_run(session, member, record_usage=False)
+        stored = storage.get_run(record.run_id)
+        assert isinstance(stored, TeamRunRecord)
+        assert [run.run_id for run in stored.member_responses] == [other["run_id"]]
+    else:
+        child_owner = replace(owner, agent_name="code", session_id="other-child-session")
+        child = replace(
+            job_child(),
+            caller_agent_name="leader",
+            child_agent_name="code",
+            session_id="other-child-session",
+            run_id="other-child-run",
+            execution_identity=serialize_tool_execution_identity(child_owner),
+            status="paused",
+        )
+        if row == "retained-child":
+            await lifecycle.start_child_turn(
+                child,
+                parent_run_id="other-parent-run",
+                config=config,
+                runtime_paths=paths,
+                caller_execution_identity=owner,
+            )
+            await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+        record.metadata = {DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict()}
+        storage.save_run(session, record, record_usage=False)
+        other = {"session_id": child.session_id, "run_id": child.run_id, "agent_id": child.child_agent_name}
 
-    assert load_toolkit_run_state(paths, **unrelated) == {}
-    assert load_toolkit_run_state(paths, **stale) == {}
-    assert load_toolkit_run_state(paths, **live) == (None if advanced else {})
-    if advanced:
-        retained = await load_retained_subagent_turn(child, paths, owner=owner)
-        assert retained is not None
-        assert (retained.status, retained.run_id) == ("cancelled", latest.run_id)
+    save_toolkit_run_state(paths, **root, states={})
+    save_toolkit_run_state(paths, **other, states={})
+    await cancel_approval_delegations(continuation, config=config, runtime_paths=paths, reason="Stopped")
+
+    assert load_toolkit_run_state(paths, **root) is None
+    assert load_toolkit_run_state(paths, **other) == {}
 
 
 @pytest.mark.asyncio

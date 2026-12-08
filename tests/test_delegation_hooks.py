@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -202,18 +201,14 @@ async def test_native_subagent_preserves_plugin_call_lifecycle(  # noqa: C901, P
         if outcome in {"cancel", "recovery_cancel"}:
             if outcome == "recovery_cancel":
                 monkeypatch.setattr(ConfigPlugins, "hooks", property(lambda _plugins: registry))
-            runtime = _delegate_runtime_context(config, paths, execution_identity=identity, hook_registry=registry)
-            with tool_runtime_context(None if outcome == "recovery_cancel" else runtime):
-                cancel = partial(
-                    _cancel_delegations,
-                    stored,
-                    owner=runtime.execution_identity,
-                    config=config,
-                    runtime_paths=paths,
-                    reason="Delegation cancelled.",
-                )
-                await cancel()
-                await cancel()
+            context = (
+                None
+                if outcome == "recovery_cancel"
+                else _delegate_runtime_context(config, paths, execution_identity=identity, hook_registry=registry)
+            )
+            with tool_runtime_context(context):
+                await _cancel_delegations(stored, config=config, runtime_paths=paths, reason="Delegation cancelled.")
+                await _cancel_delegations(stored, config=config, runtime_paths=paths, reason="Delegation cancelled.")
         else:
             if outcome == "revoke":
                 config.agents["leader"].delegate_to = []

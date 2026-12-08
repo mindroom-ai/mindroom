@@ -17,7 +17,6 @@ from mindroom.runtime_protocols import SupportsConfig  # noqa: TC001
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import watch_session_row
 from mindroom.tool_system.runtime_context import scope_hook_context_kwargs
-from mindroom.tool_system.toolkit_run_state import delete_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection, Sequence
@@ -157,23 +156,15 @@ class ConversationStateWriter:
 
         Returns the attempts their replay continues, off-loop in the session target's FIFO lane.
         """
-
-        def recover(storage: ConversationStore) -> InterruptedTurn:
-            recovered = recover_interrupted_turn(
+        return await run_session_storage_operation(
+            partial(self.create_storage, execution_identity, scope=scope),
+            lambda storage: recover_interrupted_turn(
                 storage,
                 session_id,
                 scope,
                 event_ids,
                 natively=natively,
                 owner_run_invocation=owner_run_invocation,
-            )
-            # Replay has abandoned these attempt IDs (the team members are in ran as well).
-            for run_id in recovered.ran:
-                delete_toolkit_run_state(self.deps.runtime_paths, session_id=session_id, run_id=run_id)
-            return recovered
-
-        return await run_session_storage_operation(
-            partial(self.create_storage, execution_identity, scope=scope),
-            recover,
+            ),
             session_id=session_id,
         )
