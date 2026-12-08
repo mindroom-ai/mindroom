@@ -204,6 +204,7 @@ class FakeProvider:
     get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
     window_id_calls: list[int | None] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
+    paste_deadlines: list[float | None] = field(default_factory=list)
 
     def status(self) -> dict[str, object]:
         """Record status."""
@@ -363,11 +364,13 @@ class FakeProvider:
         element_index: int | None = None,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         """Record one rich paste action."""
         del is_interrupted, allow_value_change
         self.calls.append(("paste", (destination.app_id, destination.state_id, text, fmt, element_index)))
         self.window_fallback_calls.append(("paste", destination.validation == "same_window"))
+        self.paste_deadlines.append(deadline_monotonic)
 
     def click(
         self,

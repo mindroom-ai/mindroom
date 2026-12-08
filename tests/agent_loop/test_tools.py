@@ -30,15 +30,17 @@ from mindroom.agent_loop.tools import (
     plan_tool_batch,
     toolkit_instructions,
 )
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import Image
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT
 from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
-from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import add, boom, context, echo, external, gated, spec, toolkit
+from tests.agent_tool_helpers import pause_final_progress
 from tests.fakes.scripted_model import ScriptedModel, raw_tool_call, tool_call
 
 if TYPE_CHECKING:
@@ -486,8 +488,8 @@ async def test_a_running_calls_output_is_redacted_before_it_leaves_the_call() ->
 
 @pytest.mark.asyncio
 async def test_a_credential_longer_than_the_shown_output_stays_masked() -> None:
-    """The output is masked before it is cut to its latest characters, which would drop a long credential's label."""
-    secret = "".join(f"{index:04x}" for index in range(800))
+    """The value is masked before either cut can drop its credential label."""
+    secret = "".join(f"{index:04x}" for index in range(2500))
 
     def export(name: str) -> str:
         """Print a long key, then finish.
@@ -504,34 +506,28 @@ async def test_a_credential_longer_than_the_shown_output_stays_masked() -> None:
     items = [item async for item in dispatch_tool_calls(planned, run=context(), middleware=())]
 
     [progress] = [item for item in items if isinstance(item, ToolProgress)]
-    assert secret[-40:] not in progress.text
-    assert progress.text.endswith("\nready")
+    assert progress.text == f"export API_KEY={REDACTED}\nready"
 
 
 @pytest.mark.asyncio
-async def test_output_longer_than_redaction_accepts_still_shows_its_latest_characters() -> None:
-    """Huge output, such as long compile lines and template errors together, shows its tail rather than a failure."""
+@pytest.mark.parametrize("inspectable", [True, False], ids=["inspectable", "above-redaction-limit"])
+async def test_large_progress_shows_a_tail_only_if_redaction_can_inspect_it(*, inspectable: bool) -> None:
+    """A long build log stays useful unless it exceeds the redactor's input limit."""
+    line = "g++ -c a.cpp "
+    output = line * (4000 if inspectable else REDACTION_MAX_TEXT_INPUT_CHARS // len(line) + 1)
+    output += "\nerror: no matching call"
 
-    def compile_all(unit: str) -> str:
-        """Compile everything.
-
-        Args:
-            unit: The unit to compile.
-
-        """
-        report_tool_progress(f"g++ -c {unit} " * 6000 + "\nerror: no matching call")
+    def compile_all() -> str:
+        """Compile everything."""
+        report_tool_progress(output)
         return "failed"
 
-    planned = _planned(
-        spec(ScriptedModel([]), toolkit(compile_all)).functions,
-        tool_call("compile_all", "c1", unit="a.cpp"),
-    )
+    planned = _planned(spec(ScriptedModel([]), toolkit(compile_all)).functions, tool_call("compile_all", "c1"))
 
     items = [item async for item in dispatch_tool_calls(planned, run=context(), middleware=())]
 
     [progress] = [item for item in items if isinstance(item, ToolProgress)]
-    assert progress.text != REDACTION_FAILED
-    assert progress.text.endswith("\nerror: no matching call")
+    assert progress.text == (output[-1000:] if inspectable else REDACTION_FAILED)
 
 
 @pytest.mark.asyncio
@@ -587,33 +583,38 @@ async def test_a_call_reporting_faster_than_frames_go_out_yields_at_most_ten_eve
 
 @pytest.mark.asyncio
 async def test_a_flood_of_progress_reports_costs_a_few_events_and_keeps_the_latest() -> None:
-    """A call that reports far faster than the loop turns, as untrusted worker code can, yields only its newest reports."""
+    """Only emitted reports are scanned, off the loop, and the final update precedes the result."""
+    lead = "password=" + "x" * 10_000 + "\n"
+    burst = (lead + "step one", lead + "step two")
+    final = lead + "finished reporting"
+    scans: list[tuple[str, int]] = []
 
-    def flood(count: int) -> str:
-        """Report many times from this thread, then finish.
+    def scan(text: str) -> str:
+        scans.append((text, threading.get_ident()))
+        return redact_sensitive_text(text)
 
-        Args:
-            count: How many reports to make.
-
-        """
-        for index in range(count):
-            report_tool_progress(f"report {index}")
+    def flood() -> str:
+        """Report many times from this thread, then finish."""
+        for index in range(5_000):
+            report_tool_progress(burst[index % 2])
+        report_tool_progress(final)
         return "done"
 
-    planned = _planned(spec(ScriptedModel([]), toolkit(flood)).functions, tool_call("flood", "c1", count=20000))
-
+    planned = _planned(spec(ScriptedModel([]), toolkit(flood)).functions, tool_call("flood", "c1"))
     loop = asyncio.get_running_loop()
     with (
-        patch("mindroom.tool_system.progress.redact_sensitive_text", wraps=redact_sensitive_text) as redact,
+        patch("mindroom.tool_system.progress.redact_sensitive_text", side_effect=scan),
         patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as hop,
     ):
         items = [item async for item in dispatch_tool_calls(planned, run=context(), middleware=())]
 
     reports = [item for item in items if isinstance(item, ToolProgress)]
-    assert 0 < len(reports) < 1000
-    assert redact.call_count == len(reports)
-    assert hop.call_count < 1000
-    assert reports[-1].text == "report 19999"
+    assert len(scans) == len(reports)
+    assert all(thread != threading.get_ident() for _, thread in scans)
+    assert hop.call_count < 12
+    assert scans[-1][0] == final
+    assert items[-2] == ToolProgress("c1", f"password={REDACTED}\nfinished reporting")
+    assert items[-1] == (planned[0], planned[0].answer)
 
 
 @pytest.mark.asyncio
@@ -805,6 +806,43 @@ async def test_a_cancelled_dispatch_waits_for_every_call_to_unwind() -> None:
     with pytest.raises(asyncio.CancelledError):
         await dispatch
     assert finished == ["linger"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_dispatch_during_final_progress_keeps_the_finished_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop can interrupt display without undoing the tool's already completed outcome."""
+
+    async def finish() -> str:
+        """Report immediately before returning the result."""
+        report_tool_progress("last update")
+        return "finished"
+
+    planned = _planned(spec(ScriptedModel([]), toolkit(finish)).functions, tool_call("finish", "c1"))
+    delivered: list[object] = []
+
+    async def collect() -> None:
+        async for event in dispatch_tool_calls(planned, run=context(), middleware=()):
+            delivered.append(event)  # noqa: PERF401 - Record each delivery before cancellation.
+
+    with pause_final_progress(monkeypatch) as wait_for_drain:
+        dispatch = asyncio.create_task(collect())
+        try:
+            await wait_for_drain()
+            dispatch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch
+        finally:
+            if not dispatch.done():
+                dispatch.cancel()
+                await asyncio.gather(dispatch, return_exceptions=True)
+
+    [call] = planned
+    assert (call.execution.result, call.execution.is_error) == ("finished", False)
+    assert call.answer is not None
+    assert call.answer.content == "finished"
+    assert delivered == []
 
 
 @pytest.mark.asyncio

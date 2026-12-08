@@ -142,6 +142,7 @@ _EXPORTS = [
     "ResponseResult",
     "RoomMemberJoinedContext",
     "RoomMemberLeftContext",
+    "RoomStateEvent",
     "RunTelemetry",
     "RuntimePaths",
     "ScheduleFiredContext",
@@ -239,7 +240,7 @@ _EXPORTS = [
 _HOOK = "event_name, config, runtime_paths, correlation_id"
 _HOOK_HELPERS = (
     "plugin_name, settings, logger, runtime_started_at, message_sender, agent_message_snapshot_reader, matrix_admin, "
-    "room_state_querier, room_state_putter, turn_id, parent_turn_id"
+    "room_state_querier, room_state_putter, turn_id, parent_turn_id, room_state_events_querier"
 )
 _TOOL_HOOK = f"config, runtime_paths, correlation_id, *, event_name, {_HOOK_HELPERS}"
 
@@ -312,7 +313,7 @@ _SIGNATURES = {
     "HelperResult": "(*, content, usage, stop_reason, fallback_model)",
     "HookBindings": (
         "(registry, registry_state, message_sender, matrix_admin, room_state_querier, room_state_putter, "
-        "agent_message_snapshot_reader, runtime_started_at)"
+        "agent_message_snapshot_reader, runtime_started_at, *, room_state_events_querier)"
     ),
     "HookContext": f"({_HOOK}, *, {_HOOK_HELPERS})",
     "Image": "(*, id, url, filepath, content, format, mime_type, detail, original_prompt, revised_prompt, alt_text, metadata)",
@@ -372,6 +373,7 @@ _SIGNATURES = {
         f"({_HOOK}, agent_name, room_id, event_id, user_id, sender_id, display_name, avatar_url, membership, "
         f"prev_membership, *, {_HOOK_HELPERS})"
     ),
+    "RoomStateEvent": "(event_type, state_key, sender, content, event_id, origin_server_ts)",
     "RunTelemetry": (
         "(*, run_id, parent_run_id, workflow_run_id, model_name, model_id, provider, fallback_from, budget_fallback_from, "
         "tokens, time_to_first_token_ms, duration_ms, cost_usd, cost_unknown, subagents_cost_usd, tool_count, "
@@ -566,7 +568,9 @@ _ENUM_MEMBERS = {
 
 # The methods and properties docs/plugins.md and docs/hooks.md have plugins use, by owning class, each method's
 # parameters written as `_SIGNATURES` writes them. `ScheduleFiredContext` overrides `send_message` with the same ones.
-_SEND_MESSAGE = "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned)"
+_SEND_MESSAGE = (
+    "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
+)
 _MEMBERS = {
     "mindroom.plugin_api.ReactionReceivedContext": {"request_rerun": "(self, *, model_name)"},
     "mindroom.plugin_api.TurnRerunResult": {"accepted": "property"},
@@ -574,6 +578,7 @@ _MEMBERS = {
         "state_root": "property",
         "send_message": _SEND_MESSAGE,
         "query_room_state": "(self, room_id, event_type, state_key)",
+        "query_room_state_events": "(self, room_id, event_type)",
         "get_latest_agent_message_snapshot": "(self, room_id, sender, *, thread_id)",
         "put_room_state": "(self, room_id, event_type, state_key, content)",
     },
@@ -832,7 +837,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 58), "14d798a9e9bbdf754bd4bd6bee8bddf54fb1c7581518096bcc1254b5abe0cfbc")
+_PINNED_VERSION = ((1, 59), "82176afe633a63f337166eae4802fd3418ac067facd8232e13234cc6d9408519")
 
 
 def _is_enum(obj: object) -> bool:

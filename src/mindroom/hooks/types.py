@@ -50,11 +50,13 @@ __all__ = [
     "HookCallback",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
     "HookRoomStatePutter",
     "HookRoomStateQuerier",
     "HookScope",
     "ModelSelectionSource",
     "RegisteredHook",
+    "RoomStateEvent",
     "TurnAgentMode",
     "TurnOutcome",
     "TurnPlan",
@@ -323,6 +325,19 @@ class HookMatrixAdmin(Protocol):
         """Write one room state event."""
 
 
+@dataclass(frozen=True, slots=True)
+class RoomStateEvent:
+    """Matrix room state with its homeserver-supplied sender and optional event metadata."""
+
+    event_type: str
+    state_key: str
+    sender: str
+    content: dict[str, Any]
+    event_id: str | None = None
+    origin_server_ts: int | None = None
+
+
+type HookRoomStateEventsQuerier = Callable[[str, str], Awaitable[dict[str, RoomStateEvent] | None]]
 type HookRoomStateQuerier = Callable[
     [str, str, str | None],
     Awaitable[dict[str, Any] | None],

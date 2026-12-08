@@ -38,6 +38,8 @@ Events older than the current `m.room.history_visibility` state event use the co
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
+`thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
+It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
 
 ## Protecting the primary from worker code
 

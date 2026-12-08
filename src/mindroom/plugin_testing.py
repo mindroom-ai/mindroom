@@ -52,7 +52,7 @@ from mindroom.hooks.context import (
 )
 from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
 from mindroom.hooks.registry import HookRegistryState
-from mindroom.hooks.state import build_hook_room_state_querier
+from mindroom.hooks.state import build_hook_room_state_events_querier, build_hook_room_state_querier
 from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -164,7 +164,14 @@ def _state_events(room: Room) -> list[dict[str, Any]]:
         for user, name in room.members.items()
     )
     return [
-        {"type": kind, "state_key": key, "content": content, "origin_server_ts": 0} for kind, key, content in events
+        {
+            "type": kind,
+            "state_key": key,
+            "sender": key if kind == "m.room.member" else "@plugin-testing-state:localhost",
+            "content": content,
+            "origin_server_ts": 0,
+        }
+        for kind, key, content in events
     ]
 
 
@@ -515,6 +522,7 @@ class LoadedPlugin:
                 registry_state=HookRegistryState(plugins.hooks),
                 message_sender=self._send,
                 room_state_querier=build_hook_room_state_querier(self._client),
+                room_state_events_querier=build_hook_room_state_events_querier(self._client),
             ),
         )
 

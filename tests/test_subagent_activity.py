@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from mindroom.budgets.pricing import model_prices, run_cost_usd
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import activity as activity_module
@@ -43,7 +45,7 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry
@@ -188,19 +190,67 @@ def test_a_secret_split_across_deltas_is_redacted() -> None:
     assert "***redacted***" in text
 
 
-def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
-    """The cap cuts the redacted text, so a secret whose head the cut passes never shows in any snapshot."""
+_PASSWORD_DELTAS = ("pass", "word=" + "x" * 5_000, "y" * 5_000 + "\nready\n")
+
+
+def test_oversized_text_stays_withheld_until_a_new_tool_row_starts() -> None:
+    """No uninspectable suffix of the same text run shows, but the next run can display text normally."""
     a = _activity()
-    link = "see https://x.sharepoint.com/a/download.aspx?UniqueId=1&tempauth=v1.secret done\n"
-    a.add_text(link)
-    a.add_text("x" * (6_000 - len(link) - 100))
-    snapshots = []
-    for _ in range((4_200 + len(link)) // 7 + 1):
-        a.add_text("x" * 7)
-        snapshots.append(a.snapshot())
-    assert not [snapshot for snapshot in snapshots if "v1.secret" in _text(snapshot)]
-    assert set(_text(snapshots[-1])) == {"x"}
-    assert 5_000 <= len(_text(snapshots[-1])) <= 6_000
+    a.add_text("x" * REDACTION_MAX_TEXT_INPUT_CHARS)
+    assert _text(a.snapshot()) == "x" * 5_000
+    a.add_text("x")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+    a.add_text("uninspectable suffix")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("ready")
+    assert [(item.kind, item.text) for item in a.snapshot().items] == [
+        ("text", REDACTION_FAILED),
+        ("tool", ""),
+        ("text", "ready"),
+    ]
+
+
+def test_updating_an_earlier_tool_row_does_not_finalize_trailing_text() -> None:
+    """A completion that updates a running row leaves the current text run open for credential detection."""
+    a = _activity()
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    for delta in _PASSWORD_DELTAS[:-1]:
+        a.add_text(delta)
+    a.tool_completed(ToolCompleted(call=_call("c1", result="done")), now=2.0)
+    a.add_text(_PASSWORD_DELTAS[-1])
+    snapshot = a.snapshot()
+    assert snapshot.items[0].state == "done"
+    assert _text(snapshot) == f"password={REDACTED}\nready\n"
+
+
+def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
+    """A long split password is masked before the cap can detach the value from its label."""
+    a = _activity()
+    for delta in _PASSWORD_DELTAS:
+        a.add_text(delta)
+    assert _text(a.snapshot()) == f"password={REDACTED}\nready\n"
+    a.add_text("z" * 5_990)
+    assert _text(a.snapshot()) == "z" * 5_000
+
+
+@pytest.mark.parametrize(
+    ("old_size", "new_size"),
+    [(8_000, 6_100), (REDACTION_MAX_TEXT_INPUT_CHARS, 1_000)],
+    ids=["display-window", "scan-budget"],
+)
+def test_large_transcript_evicts_a_closed_text_run_whole(old_size: int, new_size: int) -> None:
+    """Raw retention never slices a secret away from its label, even to fit a new run under the scan budget."""
+    a = _activity()
+    a.add_text("password=" + "s" * (old_size - len("password=")))
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("a" * new_size)
+
+    snapshot = a.snapshot()
+    assert a.items_dropped == snapshot.items_dropped == 1
+    assert [item.kind for item in snapshot.items] == ["tool", "text"]
+    assert _text(snapshot) == "a" * (5_000 if new_size > 6_000 else new_size)
 
 
 def _checked_entry(item: _SubagentItem) -> ToolTraceEntry:
@@ -312,6 +362,8 @@ def test_text_after_a_cut_keeps_its_start_until_the_next_cut() -> None:
     after_cut = _text(a.snapshot())
     a.add_text("b" * 900)
     grown = _text(a.snapshot())
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    assert _text(a.snapshot()) == grown
     a.add_text("c" * 200)
     next_cut = _text(a.snapshot())
     assert (len(after_cut), len(grown), len(next_cut)) == (5_000, 5_900, 5_000)
@@ -320,8 +372,8 @@ def test_text_after_a_cut_keeps_its_start_until_the_next_cut() -> None:
     assert next_cut == "a" * 3_900 + "b" * 900 + "c" * 200
 
 
-def test_raw_text_past_the_cap_and_its_margin_is_cut_and_shows_its_newest_5000() -> None:
-    """Text arriving faster than snapshots stays bounded, and the next snapshot cuts afresh."""
+def test_the_first_snapshot_after_a_large_burst_displays_only_the_newest_5000() -> None:
+    """If no intermediate frame was sent, the display cuts the whole burst to 5,000 at once."""
     a = _activity()
     a.add_text("a" * 6_000)
     a.add_text("b" * 5_000)
@@ -763,7 +815,28 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     seen: _Sink,
 ) -> None:
     """A child's run reaches the sink as it starts, with its tool and words, and finally with its result."""
-    child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
+    raw = "".join(_PASSWORD_DELTAS)
+    masked = f"password={REDACTED}\nready\n"
+    large_scans: list[tuple[str, int]] = []
+
+    def scan(text: str) -> str:
+        if len(text) >= len(raw):
+            large_scans.append((text, threading.get_ident()))
+        return redact_sensitive_text(text)
+
+    async def wait_for_live_text() -> None:
+        count = 1
+        while not _text(live := await seen.wait_for(count)).endswith("\nready\n"):
+            count += 1
+        assert live.status == "running"
+        assert _text(live) == masked
+
+    monkeypatch.setattr(activity_module, "redact_sensitive_text", scan)
+    calculation = calls(tool_call("calculate", "add", action="add", a=1, b=2), content=raw)
+    child_turns = [
+        [*(TextDelta(delta) for delta in _PASSWORD_DELTAS), Await(wait_for_live_text), *calculation[1:]],
+        answer("Three"),
+    ]
     turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
 
     with tool_runtime_context(runtime):
@@ -773,11 +846,13 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     last = await seen.wait_for_status("completed")
     assert seen.snapshots[0].status == "running"
     assert last is seen.snapshots[-1]
-    assert last.result_preview == "Three"
-    assert [item.kind for item in last.items] == ["tool", "text"]
-    assert last.items[0].tool is not None
-    assert (last.items[0].tool.tool_name, last.items[0].state) == ("calculate", "done")
-    assert _text(last) == "Three"
+    assert last.result_preview == f"password={REDACTED}"
+    assert [item.kind for item in last.items] == ["text", "tool", "text"]
+    assert last.items[1].tool is not None
+    assert (last.items[1].tool.tool_name, last.items[1].state) == ("calculate", "done")
+    assert _text(last) == masked + "Three"
+    assert large_scans
+    assert all(scanned == raw and thread != threading.get_ident() for scanned, thread in large_scans)
     assert (last.caller_agent_name, last.agent_name) == ("leader", "child")
     assert (last.task, last.title) == ("Add one and two", "Add numbers")
     assert last.parent_delegation_id is None

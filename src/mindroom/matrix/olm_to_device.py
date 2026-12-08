@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import nio
 from aiohttp import ClientError
 
+from mindroom.matrix.client_session import MatrixToDeviceSendAbortedError, MindRoomAsyncClient
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Mapping
+    from contextlib import AbstractContextManager
 
     from nio.crypto import OlmDevice
 
@@ -25,6 +31,10 @@ type ToDeviceCallbackWrapper = Callable[[_ToDeviceCallback], Callable[..., Await
 
 class OlmToDeviceError(RuntimeError):
     """One pinned encrypted to-device operation failed closed."""
+
+
+class OlmToDeviceSendAbortedError(OlmToDeviceError):
+    """Recompute the reply under the current application policy before retrying."""
 
 
 class ToDeviceDroppedError(Exception):
@@ -75,18 +85,32 @@ async def send_encrypted_to_device(
     *,
     event_type: str,
     content: Mapping[str, object],
+    authorize: Callable[[], bool] | None = None,
+    delivery_key: str | None = None,
 ) -> None:
-    """Let NIO own pinned encryption, crypto persistence and exact HTTP retries."""
+    """Let NIO own pinned encryption and retries, optionally gated by live policy."""
+    message = nio.ToDeviceMessage(event_type, target.user_id, target.device_id, dict(content))
+    scope: AbstractContextManager[str | None] = nullcontext(None)
+    if authorize is not None:
+        if not isinstance(client, MindRoomAsyncClient):
+            msg = "Scoped encrypted delivery requires MindRoomAsyncClient."
+            raise OlmToDeviceError(msg)
+        digest = None
+        if delivery_key is not None:
+            canonical = json.dumps(
+                [delivery_key, target.user_id, target.device_id, target.ed25519, event_type, message.content],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            digest = sha256(canonical.encode()).hexdigest()[:32]
+        scope = client.scoped_to_device_send(authorize, delivery_digest=digest)
     try:
-        response = await client.encrypted_to_device(
-            nio.ToDeviceMessage(
-                type=event_type,
-                recipient=target.user_id,
-                recipient_device=target.device_id,
-                content=dict(content),
-            ),
-            recipient_ed25519=target.ed25519,
-        )
+        with scope as tx_id:
+            transaction = {} if tx_id is None else {"tx_id": tx_id}
+            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **transaction)
+    except MatrixToDeviceSendAbortedError as exc:
+        msg = "Live authorization changed before encrypted Matrix delivery."
+        raise OlmToDeviceSendAbortedError(msg) from exc
     except (nio.LocalProtocolError, nio.EncryptionError, ClientError, TimeoutError) as exc:
         msg = f"Encrypted Matrix delivery failed for {target.user_id} {target.device_id}: {exc}"
         raise OlmToDeviceError(msg) from exc
@@ -236,6 +260,7 @@ def register_admitted_to_device_callback(
 
 __all__ = [
     "OlmToDeviceError",
+    "OlmToDeviceSendAbortedError",
     "ToDeviceAdmission",
     "ToDeviceCallbackWrapper",
     "ToDeviceDroppedError",

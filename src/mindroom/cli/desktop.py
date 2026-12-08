@@ -18,7 +18,12 @@ from rich.console import Console
 from mindroom import constants
 from mindroom.cli.config import activate_cli_runtime, print_literal
 from mindroom.cli.help_format import PanelOrderedGroup
-from mindroom.desktop.command_journal import DesktopCommandJournalError, check_controller_binding
+from mindroom.desktop.command_journal import (
+    DesktopCommandJournalError,
+    check_controller_binding,
+    controller_journal_key,
+    retire_offline_controller,
+)
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
@@ -490,11 +495,11 @@ def desktop_setup(
         NativeConfigError,
         NativeControllerEntry,
         NativeDesktopConfig,
-        load_native_config,
         native_config_path,
         new_pairing_id,
         save_native_config,
     )
+    from mindroom.desktop.native_host import desktop_host_lock  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
         DesktopSessionError,
         desktop_session_path,
@@ -528,15 +533,7 @@ def desktop_setup(
         )
     try:
         path = native_config_path(runtime_paths.storage_root)
-        try:
-            previous = load_native_config(path)
-            base_revision = previous.revision
-        except NativeConfigError as exc:
-            # Setup can replace malformed JSON but must not overwrite a valid config with unsafe permissions.
-            if exc.code not in {"configuration_missing", "configuration_repair_required"}:
-                raise
-            previous = None
-            base_revision = exc.revision
+        previous, base_revision = _load_setup_config(path)
         controller = PinnedMatrixDevice(controller_user_id, controller_device_id, controller_ed25519)
         check_controller_binding(runtime_paths.storage_root)
         session = load_desktop_session(session_path)
@@ -557,16 +554,29 @@ def desktop_setup(
             cloudflare_access=cloudflare_access,
             matrix_http_headers_file=matrix_http_headers_file,
         )
-        _print_pairing_confirmation(code, verification)
-        save_desktop_session(
-            session_path,
-            replace(session, cloudflare_access=cloudflare_access or session.cloudflare_access),
-            expected_session=session,
-        )
-        save_native_config(path, config, expected_revision=config.revision)
+        with desktop_host_lock(runtime_paths.storage_root):
+            # A competing edit during pairing must not cause us to retire a currently saved pin.
+            if _load_setup_config(path)[1] != base_revision:
+                raise NativeConfigError(
+                    "revision_conflict",
+                    "Native desktop configuration changed; reload it and try again.",
+                )
+            previous_keys = _config_controller_keys(previous)
+            new_keys = _config_controller_keys(config)
+            for key in new_keys - previous_keys:
+                retire_offline_controller(runtime_paths.storage_root, key)
+            save_desktop_session(
+                session_path,
+                replace(session, cloudflare_access=cloudflare_access or session.cloudflare_access),
+                expected_session=session,
+            )
+            save_native_config(path, config, expected_revision=base_revision)
+            for key in previous_keys - new_keys:
+                retire_offline_controller(runtime_paths.storage_root, key)
     except (DesktopCommandJournalError, DesktopSessionError, ValueError) as exc:
         print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
         raise typer.Exit(1) from None
+    _print_pairing_confirmation(code, verification)
     _console.print("Desktop connection saved.")
     if not config.has_local_capability:
         _console.print(
@@ -576,6 +586,27 @@ def desktop_setup(
         )
     _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
     _console.print("To start from MindRoom Chat instead, set up a separate connection under Computer access.")
+
+
+def _load_setup_config(path: Path) -> tuple[NativeDesktopConfig | None, int]:
+    from mindroom.desktop.native_config import NativeConfigError, load_native_config  # noqa: PLC0415
+
+    try:
+        config = load_native_config(path)
+    except NativeConfigError as exc:
+        # Setup can replace malformed JSON, but must not overwrite unsafe permissions.
+        if exc.code not in {"configuration_missing", "configuration_repair_required"}:
+            raise
+        return None, exc.revision
+    return config, config.revision
+
+
+def _config_controller_keys(config: NativeDesktopConfig | None) -> frozenset[str]:
+    return (
+        frozenset(controller_journal_key(entry.controller) for entry in config.controllers)
+        if config is not None
+        else frozenset()
+    )
 
 
 def _build_setup_config(
@@ -905,30 +936,30 @@ def desktop_run(
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
-        config = _resolve_run_config(
-            runtime_paths.storage_root,
-            controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
-            allow_requester=allow_requester,
-            allow_agent=allow_agent,
-            allow_app=allow_app,
-            max_screenshot_width=max_screenshot_width,
-            jpeg_quality=jpeg_quality,
-            browser_extension=browser_extension,
-            browser_executable=browser_executable,
-            browser_timeout_seconds=browser_timeout_seconds,
-        )
-        _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
-        _validate_browser_options(
-            enabled=config.browser.enabled,
-            executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
-        )
-        session = load_desktop_session(desktop_session_path(runtime_paths))
-        http_headers = desktop_http_headers(
-            session.homeserver,
-            matrix_http_headers_file,
-            cloudflare_access=cloudflare_access or session.cloudflare_access,
-        )
         with desktop_host_lock(runtime_paths.storage_root):
+            config, preserved_controller_keys, defer_legacy_import = _resolve_run_config(
+                runtime_paths.storage_root,
+                controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
+                allow_requester=allow_requester,
+                allow_agent=allow_agent,
+                allow_app=allow_app,
+                max_screenshot_width=max_screenshot_width,
+                jpeg_quality=jpeg_quality,
+                browser_extension=browser_extension,
+                browser_executable=browser_executable,
+                browser_timeout_seconds=browser_timeout_seconds,
+            )
+            _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
+            _validate_browser_options(
+                enabled=config.browser.enabled,
+                executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
+            )
+            session = load_desktop_session(desktop_session_path(runtime_paths))
+            http_headers = desktop_http_headers(
+                session.homeserver,
+                matrix_http_headers_file,
+                cloudflare_access=cloudflare_access or session.cloudflare_access,
+            )
             # Folder and shell access need no GUI runtime or macOS GUI permissions.
             if config.allowed_app_ids:
                 _ensure_desktop_dependencies(runtime_paths)
@@ -937,6 +968,8 @@ def desktop_run(
                     runtime_paths=runtime_paths,
                     session=session,
                     config=config,
+                    preserved_controller_keys=preserved_controller_keys,
+                    defer_legacy_import=defer_legacy_import,
                     allow_control=allow_control,
                     lease_minutes=lease_minutes,
                     shell_auto_approve_minutes=shell_auto_approve_minutes,
@@ -970,8 +1003,8 @@ def _resolve_run_config(
     browser_extension: bool | None,
     browser_executable: Path | None,
     browser_timeout_seconds: int | None,
-) -> NativeDesktopConfig:
-    """Resolve one run without combining a new controller with saved authority."""
+) -> tuple[NativeDesktopConfig, frozenset[str], bool]:
+    """Resolve a run, which saved pins to preserve, and whether to defer legacy receipt import."""
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeBrowserConfig,
         NativeCaptureConfig,
@@ -989,6 +1022,8 @@ def _resolve_run_config(
         if exc.code != "configuration_missing":
             raise
         config = None
+    saved_keys = _config_controller_keys(config)
+    saved_primary = controller_journal_key(config.controller) if config is not None and config.controllers else None
     if any(field is not None for field in controller_fields):
         user_id, device_id, fingerprint = controller_fields
         if user_id is None or device_id is None or fingerprint is None:
@@ -1057,7 +1092,8 @@ def _resolve_run_config(
             "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
-    return config
+    defer_legacy_import = saved_primary is not None and saved_primary != controller_journal_key(config.controller)
+    return config, saved_keys - _config_controller_keys(config), defer_legacy_import
 
 
 def _require_saved_shell_for_auto_approval(config: NativeDesktopConfig, minutes: int | None) -> None:
@@ -1102,6 +1138,8 @@ async def _run_bridge(
     allow_control: bool,
     lease_minutes: int,
     shell_auto_approve_minutes: int | None = None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
     http_headers: Mapping[str, str] | None = None,
     deps: _BridgeRunDeps = _DEFAULT_BRIDGE_RUN_DEPS,
 ) -> None:
@@ -1116,6 +1154,8 @@ async def _run_bridge(
         session,
         runtime_paths=runtime_paths,
         http_headers=http_headers,
+        preserved_controller_keys=preserved_controller_keys,
+        defer_legacy_import=defer_legacy_import,
         control_lease_seconds=lease_minutes * 60 if allow_control else None,
         shell_auto_approve_seconds=None if shell_auto_approve_minutes is None else shell_auto_approve_minutes * 60,
         deps=deps.session,

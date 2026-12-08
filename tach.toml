@@ -4645,6 +4645,7 @@ visibility = [
     "mindroom.custom_tools.matrix_room",
     "mindroom.custom_tools.matrix_room_threads",
     "mindroom.custom_tools.react",
+    "mindroom.custom_tools.thread_move",
     "mindroom.custom_tools.thread_summary",
     "mindroom.custom_tools.thread_tags",
 ]
@@ -4910,6 +4911,7 @@ path = "mindroom.custom_tools.thread_move"
 depends_on = [
     "mindroom.constants",
     "mindroom.custom_tools.attachment_helpers",
+    "mindroom.custom_tools.room_read_history",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_delivery",
@@ -5661,7 +5663,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.hooks.state"
-depends_on = []
+depends_on = ["mindroom.hooks.types"]
 
 [[modules]]
 path = "mindroom.hooks.types"
@@ -6831,6 +6833,7 @@ depends_on = [
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_auto_flush",
+    "mindroom.memory.shared",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.runtime_resolution",
@@ -6887,6 +6890,7 @@ visibility = [
 path = "mindroom.memory.shared"
 depends_on = []
 visibility = [
+    "mindroom.memory.auto_flush",
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory._semantic_file_search",
@@ -7536,6 +7540,7 @@ visibility = [
     "mindroom.desktop.session",
     "mindroom.matrix.appservice",
     "mindroom.matrix._owned_session",
+    "mindroom.matrix.olm_to_device",
     "mindroom.matrix.provisioning",
     "mindroom.matrix.provisioning_env",
     "mindroom.matrix.typing",
@@ -7569,8 +7574,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.olm_to_device"
-depends_on = [
-]
+depends_on = ["mindroom.matrix.client_session"]
 
 [[modules]]
 path = "mindroom.matrix.device_identity"
@@ -7917,6 +7921,7 @@ depends_on = [
     "mindroom.desktop.native_config",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.macos_imageio",
+    "mindroom.desktop.protocol",
 ]
 
 [[modules]]
@@ -9386,6 +9391,7 @@ depends_on = [
     "mindroom.hooks.state",
     "mindroom.hooks.types",
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.identity",
     "mindroom.response_admission",
     "mindroom.runtime_protocols",
     "mindroom.tool_system.events",
@@ -10136,7 +10142,7 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 
 [[modules]]
 path = "mindroom.tool_system.progress"
-depends_on = ["mindroom.redaction"]
+depends_on = ["mindroom.redaction", "mindroom.constants"]
 visibility = [
     "mindroom.plugin_api",
     "mindroom.custom_tools.code_mode",
@@ -11944,6 +11950,7 @@ visibility = [
     "mindroom.matrix._owned_session",
     "mindroom.matrix.typing",
     "mindroom.desktop.session",
+    "mindroom.matrix.olm_to_device",
     "mindroom.orchestration.runtime",
     "mindroom.matrix.user_masquerade",
     "mindroom.room_steward",
@@ -11953,6 +11960,11 @@ visibility = [
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.large_messages"]
+
+[[interfaces]]
+expose = ["MatrixToDeviceSendAbortedError"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.matrix.olm_to_device"]
 
 [[interfaces]]
 expose = ["OutboundProvenance", "PROVENANCE_CONTENT_KEYS", "TurnOutput", "UNRESTRICTED_OUTPUT", "stamped"]
@@ -13449,6 +13461,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.activity"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.state",
     "mindroom.tool_system.events",
     "mindroom.tool_system.progress",

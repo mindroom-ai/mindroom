@@ -60,13 +60,13 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
+from mindroom.tool_system.progress import append_bounded_text, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
@@ -159,8 +159,8 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
-    # The tail of what the child said and which tools it called, reported as its caller's progress.
-    activity: str = ""
+    # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
+    activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
     turn_id: str = field(default_factory=lambda: uuid4().hex)
     # Whether the child's published tool rows carry previews: whether the turn in the room that started its chain shows
@@ -727,9 +727,10 @@ def report_child_approval_wait(child: DelegationChild, *, awaiting: bool) -> Non
 
 
 def _report_child_activity(observation: ChildRunObservation, text: str) -> None:
-    if text:
-        observation.activity = cap_report(observation.activity + text)
-        report_tool_progress(observation.activity)
+    if not text:
+        return
+    observation.activity = append_bounded_text(observation.activity, text)
+    report_tool_progress(REDACTION_FAILED if observation.activity is None else observation.activity)
 
 
 async def observe_child_event(event: RunEvent) -> None:
