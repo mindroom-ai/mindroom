@@ -160,9 +160,10 @@ def test_redact_sensitive_text_redacts_microsoft_graph_share_ids() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "Agent Keys adds the user's API key or connected account on the wire.",
+        "Agent Keys sends an API key or a connected account on the wire.",
         "Services have neither an API key nor a connected account.",
         "An API key wins over a connected account.",
+        "Check the API key's quota.",
         "Your API keys are expiring soon: 1 API key for Acme.",
         "Send a bearer token with each request, as bearer tokens expire.",
         "permissions:\n  contents: read\n  id-token: write",
@@ -181,13 +182,21 @@ def test_redact_sensitive_text_keeps_prose_about_credentials(text: str) -> None:
     [
         ("API key: hunter", f"API key: {REDACTED}"),
         ('API key: "example"', f'API key: "{REDACTED}"'),
+        ('API key: ""', f'API key: "{REDACTED}"'),
+        ("API key = hunter", f"API key = {REDACTED}"),
+        ("API key provided=`example value`", f"API key provided=`{REDACTED}`"),
+        ("API\tkey: `example value`.", f"API\tkey: `{REDACTED}`."),
+        (r"API key `ex\`ample`.", f"API key `{REDACTED}`."),
+        (r'API key "ex\"ample".', f'API key "{REDACTED}".'),
         ('API key\n"example"', f'API key\n"{REDACTED}"'),
+        ('API key: "example\\\r\nBudget spent.', f'API key: "{REDACTED}\r\nBudget spent.'),
         (
             r"Incorrect API key provided: 'ex\'ample'. Budget spent.",
             f"Incorrect API key provided: '{REDACTED}'. Budget spent.",
         ),
-        ('token=example API key: "another example"', f'token={REDACTED} API key: "{REDACTED}"'),
-        ("token=example API key 'another example'", f"token={REDACTED} API key '{REDACTED}'"),
+        # The API-key phrase is masked first; the assignment can then swallow some of its label.
+        ('token=example API key: "another example"', f'token={REDACTED} key: "{REDACTED}"'),
+        ("token=example API key 'another example'", f"token={REDACTED} '{REDACTED}'"),
         ("Invalid API key hunter", f"Invalid API key {REDACTED}"),
         ("Authorization header Bearer hunter", f"Authorization header Bearer {REDACTED}"),
         ("Authorization: Bearer hunter", f"Authorization: Bearer {REDACTED}"),
@@ -201,6 +210,22 @@ def test_redact_sensitive_text_keeps_prose_about_credentials(text: str) -> None:
 def test_redact_sensitive_text_still_hides_credentials_spelled_like_words(text: str, expected: str) -> None:
     """A labeled value, an Authorization header, or a mixed-case run is a credential even without digits."""
     assert redact_sensitive_text(text) == expected
+
+
+def test_config_prose_distinguishes_api_key_references_from_generated_tokens() -> None:
+    """Keep prose words and code references to env names, not generated credentials."""
+    prose = "Keep the API key server-side. Read the API key `SERVICE_API_KEY` from the environment."
+    assert redact_config_text(f"{prose} Invalid API key: `sk-Fake0Key1Fake2Key3`.") == (
+        f"{prose} Invalid API key: `{REDACTED}`."
+    )
+
+
+def test_api_key_phrase_redaction_stays_linear_over_many_quotes() -> None:
+    """A missing closing delimiter does not drive rescans or hide the next line."""
+    with cpu_budget(0.25):
+        redacted = redact_sensitive_text("API key=`x\\\n" * 5_000)
+
+    assert redacted == f"API key=`{REDACTED}\n" * 5_000
 
 
 @pytest.mark.parametrize(

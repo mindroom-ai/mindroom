@@ -395,6 +395,22 @@ def test_a_used_up_ai_budget_says_so_without_the_providers_billing_text(
     assert info.action is None
 
 
+@pytest.mark.parametrize("quote", ['"', "`"])
+def test_quota_replies_do_not_leak_billing_links_quoted_as_api_keys(quote: str) -> None:
+    """Mask the entire link, not just its scheme, when it looks like a quoted key."""
+    reason = "Key limit exceeded (monthly limit)."
+    error = classify_provider_error(
+        f"{reason} Manage API key: {quote}https://openrouter.ai/settings/keys{quote}",
+        provider="openrouter",
+        status_code=403,
+    )
+
+    info = describe_reply_error(error)
+    for text in (info.plain_text, json.dumps(info.to_wire())):
+        assert reason in text
+        assert "openrouter.ai" not in text
+
+
 @pytest.mark.parametrize(
     ("message", "expected_detail"),
     [
@@ -451,8 +467,10 @@ def test_proxy_http_400_budget_replies_redact_message_and_code() -> None:
     ("separator", "quote"),
     [
         pytest.param(": ", '"', id="colon"),
+        pytest.param(": ", "`", id="colon-backtick"),
         pytest.param(" ", "'", id="space-single-quote"),
         pytest.param(" ", '"', id="space-double-quote"),
+        pytest.param(" ", "`", id="space-backtick"),
     ],
 )
 def test_proxy_http_400_budget_replies_redact_quoted_api_keys(separator: str, quote: str) -> None:

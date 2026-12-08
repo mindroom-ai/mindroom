@@ -62,21 +62,25 @@ _BEARER_TOKEN_PATTERN = re.compile(
     r"(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
-# Don't backtrack into the label and mask "provided" when the actual value is quoted.
+# Don't backtrack into the label and mask "provided" instead of the value. A quoted value ends at
+# its matching unescaped delimiter or at the end of that line, even after a trailing backslash.
 _API_KEY_MESSAGE_PATTERN = re.compile(
-    r"(?P<prefix>(?:(?:incorrect|invalid)\s+)?api\s+key(?:\s+provided(?=[:\s]))?+"
-    r"(?::\s*|\s+))(?P<token>[A-Za-z0-9._~+/=-]+)",
+    r"(?P<prefix>(?:(?:incorrect|invalid)\s++)?api\s++key(?:\s++provided(?=[:=\s]))?+"
+    r"(?:[^\S\r\n]*+[:=]\s*+|\s++))"
+    r"""(?:(?P<quote>["'`])(?P<quoted>(?:\\[^\r\n]?+|(?!(?P=quote))[^\\\r\n])*+)(?P=quote)?+"""
+    r"|(?P<token>[A-Za-z0-9._~+/=-]++))",
     re.IGNORECASE,
 )
-# Spaced API-key labels may introduce a quoted value with or without punctuation.
-# Unquoted values still use the phrase matcher so the rest of the message stays intact.
-_ASSIGNMENT_PREFIX = (
-    r"(?P<open>[\"']?)(?P<key>(?P<api_key_label>api[ \t]++key(?:[ \t]++provided)?)|[A-Za-z0-9_.-]++)"
-    r"(?P<close>[\"']?)"
-    r"(?(api_key_label)(?:[^\S\r\n]*+[:=]\s*+|\s++)(?=[\"'])|[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+)"
+_ASSIGNMENT_PREFIX_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+",
+    re.IGNORECASE,
 )
-_ASSIGNMENT_PREFIX_PATTERN = re.compile(rf"(?<![A-Za-z0-9_.-]){_ASSIGNMENT_PREFIX}", re.IGNORECASE)
-_NEXT_ASSIGNMENT_PATTERN = re.compile(rf"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?{_ASSIGNMENT_PREFIX}", re.IGNORECASE)
+_NEXT_ASSIGNMENT_PATTERN = re.compile(
+    r"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?"
+    r"[\"']?[A-Za-z0-9_.-]++[\"']?[^\S\r\n]*+(?::|=(?!=))",
+    re.IGNORECASE,
+)
 _ASSIGNMENT_VALUE_TERMINATOR_PATTERN = re.compile(r"[\r\n,&)\]}\"']")
 _YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
 # YAML's literal/folded indicators can include indentation, chomping, and a trailing comment.
@@ -198,6 +202,7 @@ _ORDINARY_WORD_PATTERN = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*\.?")
 # generated token, and a colon, an Authorization header, or "invalid"/"provided" labels the next word a credential.
 _PROSE_WORD_PATTERN = re.compile(r"[A-Z]?[a-z]+(?:-[a-z]+)*\.?")
 _BARE_CREDENTIAL_PHRASE_PATTERN = re.compile(r"(?:api\s+key|bearer(?:\s+token)?)\s+", re.IGNORECASE)
+_API_KEY_ENV_NAME_PATTERN = re.compile(r"(?:[A-Z][A-Z0-9_]*_)?API_KEY")
 # GitHub Actions grants a job's OIDC token with `id-token: write`, so one of these words names a permission, alone
 # or before a YAML comment or the end of a Markdown code span.
 _ID_TOKEN_PERMISSION_PATTERN = re.compile(r"(?:none|read|write)(?=\s*(?:#|`|$))", re.IGNORECASE)
@@ -591,7 +596,7 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
 
 def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
     """Redact shallow key assignments and report an ambiguous mask through EOF."""
-    if ":" not in value and "=" not in value and not (("'" in value or '"' in value) and "api" in value.lower()):
+    if ":" not in value and "=" not in value:
         return value, False
     spans: list[tuple[int, int]] = []
     incomplete = False
@@ -807,6 +812,16 @@ def _redact_url_match(match: re.Match[str]) -> str:
 def _redact_prose_token(match: re.Match[str]) -> str:
     """Keep an ordinary word or kebab-case name that authored prose holds where a log would hold a token."""
     token = match.group("token")
+    if token is None:
+        # A bare phrase can name the variable in inline code; an explicit label still introduces a secret.
+        if (
+            match["quote"] == "`"
+            and match[0].endswith("`")
+            and _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match["prefix"])
+            and _API_KEY_ENV_NAME_PATTERN.fullmatch(match["quoted"])
+        ):
+            return match[0]
+        return _redact_matched_token(match, "quoted")
     ordinary = _ORDINARY_WORD_PATTERN.fullmatch(token) and not token.lower().startswith(_KEBAB_PREFIXES)
     if ordinary or not _looks_generated(token):
         return match.group(0)
@@ -815,9 +830,10 @@ def _redact_prose_token(match: re.Match[str]) -> str:
 
 def _redact_phrase_token(match: re.Match[str]) -> str:
     """Keep a prose word after a bare "API key" or "bearer"; a labeled value is hidden whatever it looks like."""
-    if _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match.group("prefix")) and _PROSE_WORD_PATTERN.fullmatch(
-        match.group("token"),
-    ):
+    token = match.group("token")
+    if token is None:
+        return _redact_matched_token(match, "quoted")
+    if _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match["prefix"]) and _PROSE_WORD_PATTERN.fullmatch(token):
         return match.group(0)
     return _redact_matched_token(match)
 
@@ -863,7 +879,7 @@ def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[st
     has_url = "://" in value
     lowered_value = value.lower()
     has_bearer = "bearer" in lowered_value
-    has_api_key_message = "api key" in lowered_value
+    has_api_key_message = "api" in lowered_value and "key" in lowered_value
     has_token = any(marker in value for marker in _TOKEN_LIKE_MARKERS)
     has_password_option = any(program in value for program in ("curl", "mysql", "mariadb"))
     # Keys go first, so the patterns below never see a key's body.
