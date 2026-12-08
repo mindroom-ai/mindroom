@@ -896,6 +896,7 @@ class WorkflowEngine:
                             context,
                             source=run.source,
                             workflow_run_id=run_id,
+                            # Resuming a refused first launch advances the epoch, not the attempt.
                             fresh_attempt=run.attempt == 0 and run.epoch == 0,
                             resource_profile=cast("ScriptResourceProfileName | None", run.resource_profile),
                             limits=ScriptRunLimits(max_tool_calls_per_minute=limits.max_tool_calls_per_minute),

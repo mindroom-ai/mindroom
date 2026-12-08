@@ -400,13 +400,22 @@ def test_tool_removed_after_launch_is_refused_at_the_call(tmp_path: Path) -> Non
     assert not offered(reloaded, "compact_context", "compact_context")
 
 
-@pytest.mark.parametrize("marker_kind", ["regular", "absent", "symlink", "directory"])
-def test_shim_only_passes_the_fresh_attempt_hint_for_a_regular_marker(
+@pytest.mark.parametrize(
+    "marker_kind",
+    [
+        "regular",
+        "absent",
+        "symlink",
+        "directory",
+        pytest.param("unreadable", marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")),
+    ],
+)
+def test_shim_only_passes_the_fresh_attempt_hint_for_a_readable_regular_marker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     marker_kind: str,
 ) -> None:
-    """A new shim accepts old snapshots and does not follow a marker symlink outside the snapshot root."""
+    """The shim accepts old snapshots and ignores hints it cannot safely open as a regular file."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = b"def main(args): return 1\n"
@@ -415,7 +424,7 @@ def test_shim_only_passes_the_fresh_attempt_hint_for_a_regular_marker(
         SCRIPT_RUN_ID,
         source=source,
         token=TOKEN,
-        fresh_attempt=marker_kind == "regular",
+        fresh_attempt=marker_kind in {"regular", "unreadable"},
     )
     marker = snapshot.source.with_name(launch_contract.FRESH_ATTEMPT_FILE_NAME)
     if marker_kind == "symlink":
@@ -424,6 +433,8 @@ def test_shim_only_passes_the_fresh_attempt_hint_for_a_regular_marker(
         marker.symlink_to(outside)
     elif marker_kind == "directory":
         marker.mkdir()
+    elif marker_kind == "unreadable":
+        marker.chmod(0o000)
 
     monkeypatch.setenv(launch_contract.ENTRY_ENV, "workflow")
     monkeypatch.setenv(launch_contract.WORKSPACE_ROOT_ENV, str(workspace))

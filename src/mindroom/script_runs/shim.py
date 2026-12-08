@@ -11,7 +11,11 @@ import stat
 import sys
 from pathlib import Path
 
-from mindroom.path_confinement import open_directory_within_root, resolve_path_within_root
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_regular_file_within_root,
+    resolve_path_within_root,
+)
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from mindroom.script_runs.launch_contract import (
     ENTRY_ENV,
@@ -64,10 +68,10 @@ def _validate_source_digest(source_path: Path) -> None:
 
 def _has_fresh_attempt_marker(snapshot_root: Path, source_path: Path) -> bool:
     try:
-        with open_directory_within_root(snapshot_root, source_path.parent.relative_to(snapshot_root)) as directory:
-            metadata = os.stat(FRESH_ATTEMPT_FILE_NAME, dir_fd=directory, follow_symlinks=False)
-            return stat.S_ISREG(metadata.st_mode)
-    except OSError:
+        marker = source_path.with_name(FRESH_ATTEMPT_FILE_NAME).relative_to(snapshot_root)
+        with open_regular_file_within_root(snapshot_root, marker):
+            return True
+    except (OSError, ValueError):
         # An absent or inaccessible hint keeps the ordinary reconnect budget.
         return False
 
