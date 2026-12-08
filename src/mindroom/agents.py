@@ -1768,12 +1768,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 deferred_entry.name,
                 metadata.description if metadata else "",
                 materialize,
-                checkpoint_key=(
-                    deferred_entry.name
-                    if metadata
+                checkpoints_run_state=bool(
+                    metadata
                     and metadata.checkpoints_run_state
-                    and not agent_tools.runs_in_worker(deferred_entry.name, placement)
-                    else None
+                    and not agent_tools.runs_in_worker(deferred_entry.name, placement),
                 ),
             ),
         )

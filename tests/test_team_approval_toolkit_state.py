@@ -33,6 +33,30 @@ from tests.teams.squad import REQUESTER, SQUAD, approval, collect, prompt, resum
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from tests.fakes.scripted_model import ScriptedModel
+
+
+def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated: bool = False) -> TeamMember:
+    def build() -> MemberBuild:
+        daytona = _DaytonaTools(api_key="test-key", persistent=True, sandbox_id=sandbox_id)
+        adapted = adapt_toolkit(daytona, key="daytona")
+        adapted = replace(
+            adapted,
+            functions=tuple(
+                replace(fn, gate=ToolGate.POLICY) if gated and fn.name == "daytona_files" else fn
+                for fn in adapted.functions
+            ),
+            run_state=run_state_checkpoint(daytona, registered_name="daytona"),
+        )
+        return MemberBuild(
+            spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=(adapted,)),
+            new_hooks=lambda: NO_HOOKS,
+            request_template=EMPTY_REQUEST,
+            toolkit_owners={("checker", fn.name): "daytona" for fn in adapted.functions} if gated else {},
+        )
+
+    return TeamMember(id="checker", name="Checker", role="Check files", build=build)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True], ids=["checkpoint", "legacy"])
@@ -58,24 +82,7 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
         answer("Read."),
     )
 
-    def build() -> MemberBuild:
-        daytona = _DaytonaTools(api_key="test-key", sandbox_id=sandbox.id)
-        adapted = adapt_toolkit(daytona, key="daytona")
-        adapted = replace(
-            adapted,
-            functions=tuple(
-                replace(fn, gate=ToolGate.POLICY) if fn.name == "daytona_files" else fn for fn in adapted.functions
-            ),
-            run_state=run_state_checkpoint(daytona, registered_name="daytona"),
-        )
-        return MemberBuild(
-            spec=AgentSpec(id="checker", name="Checker", model=checker, system_messages=(), toolkits=(adapted,)),
-            new_hooks=lambda: NO_HOOKS,
-            request_template=EMPTY_REQUEST,
-            toolkit_owners={("checker", fn.name): "daytona" for fn in adapted.functions},
-        )
-
-    member = TeamMember(id="checker", name="Checker", role="Check files", build=build)
+    member = _checker(checker, sandbox_id=sandbox.id, gated=True)
     team = team_spec("squad", "Squad", leader, "You lead.", (member,))
     scope = HistoryScope(kind="team", scope_id="squad")
     store = create_state_storage(TableNames.of_team(scope).storage_name, tmp_path, scope)
@@ -141,20 +148,7 @@ async def test_two_fresh_member_runs_share_the_same_sandbox(monkeypatch: pytest.
         answer("Written."),
     )
 
-    def build() -> MemberBuild:
-        daytona = _DaytonaTools(api_key="test-key", persistent=True, sandbox_id=None)
-        adapted = replace(
-            adapt_toolkit(daytona, key="daytona"),
-            run_state=run_state_checkpoint(daytona, registered_name="daytona"),
-        )
-        return MemberBuild(
-            spec=AgentSpec(id="checker", name="Checker", model=checker, system_messages=(), toolkits=(adapted,)),
-            new_hooks=lambda: NO_HOOKS,
-            request_template=EMPTY_REQUEST,
-            toolkit_owners={},
-        )
-
-    member = TeamMember(id="checker", name="Checker", role="Check files", build=build)
+    member = _checker(checker)
     team = team_spec("squad", "Squad", leader, "You lead.", (member,))
     scope = HistoryScope(kind="team", scope_id="squad")
     session = new_scope_session(session_id=SQUAD, scope=scope)

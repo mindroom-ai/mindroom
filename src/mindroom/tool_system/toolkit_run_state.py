@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import implements_run_state
 from mindroom.tool_system.toolkits import toolkit_has_local_calls
 
 if TYPE_CHECKING:
@@ -23,11 +23,15 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.authoring import Toolkit
 
 __all__ = [
     "InitialToolkitState",
     "RunToolkitCheckpoint",
     "ToolkitRunState",
+    "adelete_toolkit_run_state",
+    "aload_toolkit_run_state",
+    "asave_toolkit_run_state",
     "delete_toolkit_run_state",
     "load_toolkit_run_state",
     "restore_toolkit_states",
@@ -42,6 +46,11 @@ class InitialToolkitState:
     """State handed to a fresh build within this reply; None inside the wrapper means restore must fail closed."""
 
     states: dict[str, Any] | None
+
+    @classmethod
+    def capture(cls, checkpoints: tuple[ToolkitRunState, ...]) -> InitialToolkitState | None:
+        """Carry the live state only when this build has stateful toolkits."""
+        return cls(snapshot_toolkit_states(checkpoints)) if checkpoints else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,29 +75,23 @@ class RunToolkitCheckpoint:
     async def restore(self, *, resuming: bool) -> None:
         """Restore a paused run before connecting any toolkit."""
         if resuming and self.toolkits:
-            states = await run_blocking_until_complete(
-                partial(
-                    load_toolkit_run_state,
-                    self.runtime_paths,
-                    session_id=self.session_id,
-                    run_id=self.run_id,
-                    agent_id=self.agent_id,
-                ),
+            states = await aload_toolkit_run_state(
+                self.runtime_paths,
+                session_id=self.session_id,
+                run_id=self.run_id,
+                agent_id=self.agent_id,
             )
             restore_toolkit_states(self.toolkits, states)
 
     async def finish(self, *, paused: bool, resuming: bool) -> None:
         """Save state before publishing a pause, or discard it for a terminal run."""
         if paused and self.toolkits:
-            await run_blocking_until_complete(
-                partial(
-                    save_toolkit_run_state,
-                    self.runtime_paths,
-                    session_id=self.session_id,
-                    run_id=self.run_id,
-                    agent_id=self.agent_id,
-                    states=snapshot_toolkit_states(self.toolkits),
-                ),
+            await asave_toolkit_run_state(
+                self.runtime_paths,
+                session_id=self.session_id,
+                run_id=self.run_id,
+                agent_id=self.agent_id,
+                states=snapshot_toolkit_states(self.toolkits),
             )
         elif not paused and (self.toolkits or resuming):
             await self.discard()
@@ -96,13 +99,10 @@ class RunToolkitCheckpoint:
     async def discard(self, preserve: Callable[[], bool] | None = None) -> None:
         """Remove terminal state unless a pending approval owns the checkpoint."""
         if self.runtime_paths is not None and not (preserve and preserve()):
-            await run_blocking_until_complete(
-                partial(
-                    delete_toolkit_run_state,
-                    self.runtime_paths,
-                    session_id=self.session_id,
-                    run_id=self.run_id,
-                ),
+            await adelete_toolkit_run_state(
+                self.runtime_paths,
+                session_id=self.session_id,
+                run_id=self.run_id,
             )
 
 
@@ -112,8 +112,7 @@ def run_state_checkpoint(
     registered_name: str,
 ) -> ToolkitRunState | None:
     """Attach checkpointing only to local toolkits that implement it."""
-    cls = type(toolkit)
-    if cls.snapshot_run_state is Toolkit.snapshot_run_state and cls.restore_run_state is Toolkit.restore_run_state:
+    if not implements_run_state(type(toolkit)):
         return None
     if not toolkit_has_local_calls(toolkit):
         return None
@@ -185,11 +184,11 @@ def save_toolkit_run_state(
     states: Mapping[str, Any] | None,
 ) -> None:
     """Publish a paused run's local toolkit state before publishing the paused run itself."""
-    if states is None:
-        delete_toolkit_run_state(runtime_paths, session_id=session_id, run_id=run_id)
-        return
     if runtime_paths is None:
         # An unstored run cannot publish a durable checkpoint. Any attempted resume will fail closed.
+        return
+    if states is None:
+        delete_toolkit_run_state(runtime_paths, session_id=session_id, run_id=run_id)
         return
     path = _checkpoint_path(runtime_paths, session_id, run_id, create=True)
     with suppress(FileNotFoundError):
@@ -249,9 +248,48 @@ def delete_toolkit_run_state(runtime_paths: RuntimePaths | None, *, session_id: 
     """Best-effort removal of one run's state, without traversing any checkpoint symlinks."""
     if runtime_paths is None:
         return
-    try:
+    with suppress(OSError):
         path = _checkpoint_path(runtime_paths, session_id, run_id)
         _check_regular_file(path)
         path.unlink()
-    except OSError:
-        pass
+
+
+async def aload_toolkit_run_state(
+    runtime_paths: RuntimePaths | None,
+    *,
+    session_id: str,
+    run_id: str,
+    agent_id: str | None,
+) -> dict[str, Any] | None:
+    """Load a checkpoint off the event loop."""
+    return await run_blocking_until_complete(
+        partial(load_toolkit_run_state, runtime_paths, session_id=session_id, run_id=run_id, agent_id=agent_id),
+    )
+
+
+async def asave_toolkit_run_state(
+    runtime_paths: RuntimePaths | None,
+    *,
+    session_id: str,
+    run_id: str,
+    agent_id: str | None,
+    states: Mapping[str, Any] | None,
+) -> None:
+    """Publish a checkpoint off the event loop, draining the write on cancellation."""
+    await run_blocking_until_complete(
+        partial(
+            save_toolkit_run_state,
+            runtime_paths,
+            session_id=session_id,
+            run_id=run_id,
+            agent_id=agent_id,
+            states=states,
+        ),
+    )
+
+
+async def adelete_toolkit_run_state(runtime_paths: RuntimePaths | None, *, session_id: str, run_id: str) -> None:
+    """Discard a checkpoint off the event loop, draining the unlink on cancellation."""
+    await run_blocking_until_complete(
+        partial(delete_toolkit_run_state, runtime_paths, session_id=session_id, run_id=run_id),
+    )

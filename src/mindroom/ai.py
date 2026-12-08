@@ -140,7 +140,6 @@ from mindroom.tool_system.runtime_context import current_plugins, detached_tool_
 from mindroom.tool_system.toolkit_run_state import (
     InitialToolkitState,
     restore_toolkit_states,
-    snapshot_toolkit_states,
 )
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
@@ -792,8 +791,7 @@ async def _start_agent_run(
     async with closing_async_stream(driven):
         async for event in driven:
             yield event
-    if spec.toolkit_checkpoints:
-        state.toolkit_state = InitialToolkitState(snapshot_toolkit_states(spec.toolkit_checkpoints))
+    state.toolkit_state = InitialToolkitState.capture(spec.toolkit_checkpoints)
 
 
 @dataclass(frozen=True)

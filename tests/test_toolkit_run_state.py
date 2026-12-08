@@ -56,11 +56,7 @@ def test_symlinks_are_refused_without_modifying_their_target(tmp_path: Path, com
     target = tmp_path / "target"
     link.rename(target)
     link.symlink_to(target, target_is_directory=component != "checkpoint")
-    payload = {
-        "tracking": target / "toolkit_run_state" / filename,
-        "toolkit_run_state": target / filename,
-        "checkpoint": target,
-    }[component]
+    payload = target / (directory / filename).relative_to(link)
     original = payload.read_bytes()
 
     assert load_toolkit_run_state(paths, agent_id="agent", **identity) is None

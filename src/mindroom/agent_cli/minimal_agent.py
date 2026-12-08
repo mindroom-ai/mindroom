@@ -20,7 +20,6 @@ from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
-from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import (
@@ -32,7 +31,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.toolkit_run_state import ToolkitRunState, load_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import ToolkitRunState, aload_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -299,14 +298,11 @@ async def prepare_minimal_catalog(
                 catalog.add_deferred(deferred)
         if catalog.has_stateful_toolkits:
             if record is not None:
-                states = await run_blocking_until_complete(
-                    partial(
-                        load_toolkit_run_state,
-                        catalog.runtime_paths,
-                        session_id=run.session_id,
-                        run_id=run.run_id,
-                        agent_id=build.spec.id,
-                    ),
+                states = await aload_toolkit_run_state(
+                    catalog.runtime_paths,
+                    session_id=run.session_id,
+                    run_id=run.run_id,
+                    agent_id=build.spec.id,
                 )
                 catalog.restore_run_state(states)
             elif initial_toolkit_state is not None:
@@ -374,8 +370,7 @@ async def minimal_attempt(
     """
     sandbox_only = build.surface.worker_sandbox is not None
     runtime = get_tool_runtime_context()
-    lifetime = current_cli_lifetime()
-    if lifetime is None or (runtime is not None and not sandbox_only and runtime.orchestrator is None):
+    if current_cli_lifetime() is None or (runtime is not None and not sandbox_only and runtime.orchestrator is None):
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal Bash requires an active managed response owner"),
         )

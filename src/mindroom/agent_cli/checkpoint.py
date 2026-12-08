@@ -11,14 +11,12 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.tools import tool_result_message
-from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.tool_system.toolkit_run_state import delete_toolkit_run_state, save_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import adelete_toolkit_run_state, asave_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -156,17 +154,15 @@ class BatchCheckpoint:
         if store is None:
             msg = "CLI history requires persisted session storage"
             raise RuntimeError(msg)
+        assert run.session_id is not None
         runtime_paths = self.catalog.runtime_paths
-        identity = {"session_id": run.session_id, "run_id": run.run_id}
         if self.catalog.has_stateful_toolkits and not self._approval_handed_off:
-            await run_blocking_until_complete(
-                partial(
-                    save_toolkit_run_state,
-                    runtime_paths,
-                    agent_id=self.catalog.agent_name,
-                    states=self.catalog.snapshot_run_state(),
-                    **identity,
-                ),
+            await asave_toolkit_run_state(
+                runtime_paths,
+                session_id=run.session_id,
+                run_id=run.run_id,
+                agent_id=self.catalog.agent_name,
+                states=self.catalog.snapshot_run_state(),
             )
         if await save_run_checkpoint(store, self.catalog.session, run) == "final":
-            await run_blocking_until_complete(partial(delete_toolkit_run_state, runtime_paths, **identity))
+            await adelete_toolkit_run_state(runtime_paths, session_id=run.session_id, run_id=run.run_id)

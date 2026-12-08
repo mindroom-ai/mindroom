@@ -152,8 +152,8 @@ def continue_team(
     decisions.require_consumed()
 
     async def entry(members: _MemberRuns) -> None:
-        builds = [await plan.prepare_build() for plan in plans]
-        for plan, build in zip(plans, builds, strict=True):
+        prepared = [(plan, await plan.prepare_build()) for plan in plans]
+        for plan, build in prepared:
             resumed = await members.resume(plan, build)
             if resumed.status is RunStatus.paused:
                 record.member_responses.append(resumed)

@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.delegation import advance_cli_delegation
@@ -17,7 +16,6 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, reload_stop_text
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.tool_owners import validate_approval_tool_owners
-from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.interrupted_replay import (
     build_interrupted_replay_snapshot,
     persist_interrupted_replay_snapshot,
@@ -45,7 +43,11 @@ from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolC
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState, delete_toolkit_run_state, load_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import (
+    InitialToolkitState,
+    adelete_toolkit_run_state,
+    aload_toolkit_run_state,
+)
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
@@ -326,16 +328,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 controls = recovery_owner.control_calls
         if catalog is not None:
             carry = catalog.snapshot_run_state()
-        elif build.spec.toolkit_checkpoints or any(toolkit.checkpoint_key for toolkit in build.surface.deferred):
+        elif build.spec.toolkit_checkpoints or any(toolkit.checkpoints_run_state for toolkit in build.surface.deferred):
             # Denying a call or refusing to replay the outer Bash did not build a live catalog.
-            carry = await run_blocking_until_complete(
-                partial(
-                    load_toolkit_run_state,
-                    runtime_context.runtime_paths,
-                    session_id=run.session_id,
-                    run_id=run.run_id,
-                    agent_id=build.spec.id,
-                ),
+            carry = await aload_toolkit_run_state(
+                runtime_context.runtime_paths,
+                session_id=run.session_id,
+                run_id=run.run_id,
+                agent_id=build.spec.id,
             )
         else:
             carry = None
@@ -384,9 +383,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             state=state,
         ),
     )
-    await run_blocking_until_complete(
-        partial(delete_toolkit_run_state, runtime_context.runtime_paths, session_id=run.session_id, run_id=run.run_id),
-    )
+    await adelete_toolkit_run_state(runtime_context.runtime_paths, session_id=run.session_id, run_id=run.run_id)
     count = continuation.continuation_count
     decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run

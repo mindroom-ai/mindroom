@@ -233,7 +233,6 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.checkpoint"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_loop",
     "mindroom.history.run_checkpoint",
@@ -14290,7 +14289,6 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.recovery"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.tool_system.toolkit_run_state",
     "mindroom.constants",
     "mindroom.delegation.cost",
@@ -15548,7 +15546,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.tool_system.toolkit_run_state",
     "mindroom.owner_run_options",
     "mindroom.turn_origin",
@@ -15616,7 +15613,6 @@ visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents"]
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.bash",

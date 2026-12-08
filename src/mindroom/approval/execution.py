@@ -89,7 +89,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState, snapshot_toolkit_states
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -437,13 +437,14 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
                 progress=progress,
             )
             controls = cli_control_calls(continuation.run_id) if cli_enabled else ()
-            if cli_enabled:
+            if lifetime is not None:
                 # Deferred toolkits live in the catalog, which the lifetime closes on exit.
-                owner = lifetime.owner if lifetime is not None else None
-                toolkit_state = InitialToolkitState(owner.catalog.snapshot_run_state() if owner is not None else None)
+                cli_owner = lifetime.owner
+                toolkit_state = InitialToolkitState(
+                    cli_owner.catalog.snapshot_run_state() if cli_owner is not None else None,
+                )
             else:
-                checkpoints = build.spec.toolkit_checkpoints
-                toolkit_state = InitialToolkitState(snapshot_toolkit_states(checkpoints)) if checkpoints else None
+                toolkit_state = InitialToolkitState.capture(build.spec.toolkit_checkpoints)
     except ResponsePausedForApproval as error:
         return replace(error.paused, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
     except Exception as error:

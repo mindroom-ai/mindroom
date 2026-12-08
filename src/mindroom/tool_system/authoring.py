@@ -250,6 +250,14 @@ class Toolkit:
         """Restore a resumed run in memory; None marks a missing or invalid checkpoint, not untouched defaults."""
 
 
+def implements_run_state(toolkit_cls: type[Toolkit]) -> bool:
+    """Whether the toolkit implements either half of the run-state protocol."""
+    return (
+        toolkit_cls.snapshot_run_state is not Toolkit.snapshot_run_state
+        or toolkit_cls.restore_run_state is not Toolkit.restore_run_state
+    )
+
+
 def tool_attributes(cls: type[Toolkit]) -> tuple[str, ...]:
     """Return the attributes of ``cls`` that ``@tool`` marks as its functions, in the order the class defines them."""
     attributes = dict.fromkeys(attribute for base in reversed(cls.__mro__) for attribute in vars(base))
@@ -264,6 +272,7 @@ __all__ = [
     "CapabilityRequirement",
     "ToolMark",
     "Toolkit",
+    "implements_run_state",
     "passthrough_tool",
     "tool",
     "tool_attributes",

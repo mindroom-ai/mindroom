@@ -1418,6 +1418,55 @@ async def _checkpointed_batch(
     return persisted, saved_session
 
 
+def _daytona_runtime(
+    tmp_path: Path,
+    *,
+    cli_registry: TurnToolRegistry | None = None,
+    defer: bool = True,
+    require_approval: bool = True,
+) -> ToolRuntimeContext:
+    options = {"defer": True} if defer else {"api_url": "https://daytona.example/api"}
+    runtime = _helper_runtime(tmp_path, cli_registry=cli_registry, tools=["shell", {"daytona": options}])
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    if require_approval:
+        runtime.config.tool_approval = ToolApprovalConfig(
+            rules=[ApprovalRuleConfig(match="daytona_files", action="require_approval")],
+        )
+        persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    return runtime
+
+
+@pytest.mark.asyncio
+async def test_missing_daytona_state_stays_missing_until_the_deferred_toolkit_is_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unbound toolkit must not be checkpointed as untouched after a failed restore."""
+    remote = FakeDaytona(monkeypatch)
+    runtime = _daytona_runtime(tmp_path, require_approval=False)
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    with tool_runtime_context(runtime):
+        catalog = await prepare_minimal_catalog(
+            _minimal_build(runtime),
+            run=run,
+            storage=RunStorage(store, session, None),
+            delegation_depth=0,
+            initial_toolkit_state=InitialToolkitState(None),
+        )
+        try:
+            assert catalog.has_stateful_toolkits
+            assert catalog.is_deferred("daytona")
+            assert catalog.snapshot_run_state() is None
+            await catalog.bind(ToolKey("daytona", "daytona_run"))
+            assert catalog.snapshot_run_state() == {"daytona": {"version": 1, "legacy_missing": True}}
+        finally:
+            await catalog.close()
+    assert not remote.created
+    assert not remote.lookups
+
+
 @pytest.mark.asyncio
 async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery(
     tmp_path: Path,
@@ -1425,8 +1474,7 @@ async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery
 ) -> None:
     """A sibling's late batch refresh persists its tool result, but not its changed toolkit state."""
     FakeDaytona(monkeypatch)
-    runtime = _helper_runtime(tmp_path, tools=["shell", {"daytona": {"defer": True}}])
-    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    runtime = _daytona_runtime(tmp_path, require_approval=False)
     store = create_agent_state_storage("helper", tmp_path)
     session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
     run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
@@ -1453,7 +1501,10 @@ async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery
         assert saved is not None
         assert saved["daytona"]["working_directory"] == "/home/daytona/project"
         checkpoint.handoff_approval()
-        _ = [event async for event in execute_agent_tool_call(cd, "cd2", {"action": "shell", "command": "cd /home/daytona"})]
+        _ = [
+            event
+            async for event in execute_agent_tool_call(cd, "cd2", {"action": "shell", "command": "cd /home/daytona"})
+        ]
         assert catalog.snapshot_run_state() != saved
         checkpoint.complete("sibling", ToolOutcome(content="Finished"))
         await checkpoint.persist("sibling", refresh=True)
@@ -1474,12 +1525,7 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
 ) -> None:
     """The recovered relative write hits the original sandbox; only recovery owns its trusted checkpoint."""
     remote = FakeDaytona(monkeypatch)
-    runtime = _helper_runtime(tmp_path, tools=["shell", {"daytona": {"defer": True}}])
-    runtime.config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="daytona_files", action="require_approval")],
-    )
-    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
-    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    runtime = _daytona_runtime(tmp_path)
     store = create_agent_state_storage("helper", tmp_path)
     session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
     storage = RunStorage(store, session, None)
@@ -1601,16 +1647,7 @@ async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off
     """Drain Bash with a live approval, then recover into the eager toolkit with or without a forced rebuild."""
     remote = FakeDaytona(monkeypatch)
     registry = TurnToolRegistry()
-    runtime = _helper_runtime(
-        tmp_path,
-        cli_registry=registry,
-        tools=["shell", {"daytona": {"api_url": "https://daytona.example/api"}}],
-    )
-    runtime.config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="daytona_files", action="require_approval")],
-    )
-    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
-    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    runtime = _daytona_runtime(tmp_path, cli_registry=registry, defer=False)
     source = runtime.reply_to_event_id
     assert source is not None
     identity = runtime.execution_identity

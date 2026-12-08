@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.llm.provider import ToolSpec
-from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.authoring import Toolkit, implements_run_state, passthrough_tool, tool
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, parse_tool_arguments
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
@@ -67,10 +67,7 @@ def test_registered_checkpoint_flags_match_the_toolkit_implementation() -> None:
             assert not metadata.checkpoints_run_state, name
             continue
         cls = metadata.factory()
-        implements_checkpoint = issubclass(cls, Toolkit) and (
-            cls.snapshot_run_state is not Toolkit.snapshot_run_state
-            or cls.restore_run_state is not Toolkit.restore_run_state
-        )
+        implements_checkpoint = issubclass(cls, Toolkit) and implements_run_state(cls)
         assert metadata.checkpoints_run_state == implements_checkpoint, name
 
 

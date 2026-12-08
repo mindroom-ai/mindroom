@@ -89,7 +89,6 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -1947,22 +1946,9 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
                 await both_resolved.wait()
         return target
 
-    async def reserve_new(
-        child: DelegationChild,
-        *,
-        owner: ToolExecutionIdentity,
-        runtime_paths: RuntimePaths,
-        allow_create: bool = True,
-        parent_run_id: str | None = None,
-    ) -> None:
+    async def reserve_new(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 - forward the patched signature
         try:
-            await reserve(
-                child,
-                owner=owner,
-                runtime_paths=runtime_paths,
-                allow_create=allow_create,
-                parent_run_id=parent_run_id,
-            )
+            await reserve(*args, **kwargs)
         except SubagentSessionError:
             release.set()
             raise

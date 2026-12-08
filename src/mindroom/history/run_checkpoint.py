@@ -355,14 +355,7 @@ def recover_interrupted_turn(
         recovered = _recover_interrupted_attempt(store, session, run, natively=natively)
         was_recovered = is_recovered_run(run)
         if not natively and was_recovered and is_model_history_visible_run(run) and run.run_id in loaded:
-            store.save_interrupted_record(
-                session,
-                replace(
-                    run,
-                    status=RunStatus.error,
-                    error=_CRASH_LOOP_ERROR,
-                ),
-            )
+            store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
             # An unfinished attempt spends its requests even if it left nothing to recover into history. A goal's

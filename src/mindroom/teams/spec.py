@@ -90,7 +90,7 @@ class TeamMember:
 
     async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
         """Isolate each checkpoint restore from other runs without resetting the resumed run's hooks."""
-        if not any(toolkit.run_state is not None for toolkit in built.spec.toolkits):
+        if not built.spec.toolkit_checkpoints:
             return built
         async with self._building:
             resumed = await run_blocking_until_complete(self.build)

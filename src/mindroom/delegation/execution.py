@@ -101,7 +101,7 @@ from mindroom.tool_system.tool_function import (
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     normalize_output_path_argument,
 )
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState, snapshot_toolkit_states
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workers.placements import placement_for_session
@@ -501,7 +501,6 @@ async def _execute_child(
                 return _ChildOutcome(response, toolkit_owners)
             note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
-            checkpoints = build.spec.toolkit_checkpoints
             return await _start_child_envelope(
                 child,
                 observation,
@@ -514,9 +513,7 @@ async def _execute_child(
                 prior_usage=prior_usage_by_run(response.metadata) | spent,
                 model_calls=model_calls,
                 include_folded_tool_outputs=False,
-                initial_toolkit_state=InitialToolkitState(snapshot_toolkit_states(checkpoints))
-                if checkpoints
-                else None,
+                initial_toolkit_state=InitialToolkitState.capture(build.spec.toolkit_checkpoints),
             )
     return _ChildOutcome(response, toolkit_owners)
 
@@ -1347,15 +1344,16 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if child.result is None:
             # Scope violations must propagate; they are not ordinary child failures.
             _validate_child_scope(child, target, caller_identity=caller_identity, config=config, depth=delegation_depth)
+            reserve = partial(
+                reserve_child_turn,
+                child,
+                owner=caller_identity,
+                runtime_paths=runtime_paths,
+                parent_run_id=caller_run_id,
+            )
             # A resumed wait must resolve to its primary-owned handle before execution or failure settlement.
             if not fresh:
-                await reserve_child_turn(
-                    child,
-                    owner=caller_identity,
-                    runtime_paths=runtime_paths,
-                    allow_create=False,
-                    parent_run_id=caller_run_id,
-                )
+                await reserve(allow_create=False)
             try:
                 if fresh:
                     await start_child_turn(
@@ -1367,12 +1365,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
-                    await reserve_child_turn(
-                        child,
-                        owner=caller_identity,
-                        runtime_paths=runtime_paths,
-                        parent_run_id=caller_run_id,
-                    )
+                    await reserve()
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,

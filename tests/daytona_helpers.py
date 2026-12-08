@@ -25,6 +25,7 @@ class FakeSandbox:
 
     def exec(self, command: str, cwd: str | None = None) -> SimpleNamespace:
         """Interpret the toolkit's filesystem commands without running a shell."""
+        del cwd
         result = ""
         match shlex.split(command):
             case ["test", "-d", path, "&&", "echo", yes, "||", "echo", no]:
@@ -37,8 +38,6 @@ class FakeSandbox:
                 self.files.pop(path, None)
             case ["cat", path]:
                 return SimpleNamespace(exit_code=int(path not in self.files), result=self.files.get(path, "not found"))
-            case ["pwd"]:
-                result = cwd or "/home/daytona"
             case _:
                 msg = f"Unexpected Daytona command: {command}"
                 raise AssertionError(msg)
@@ -71,8 +70,3 @@ class FakeDaytona:
         """Look up an existing sandbox, raising if it no longer exists."""
         self.lookups.append(sandbox_id)
         return self.sandboxes[sandbox_id]
-
-    def start(self, sandbox: FakeSandbox, *, timeout: int) -> None:
-        """Start a stopped sandbox."""
-        del timeout
-        sandbox.state = "started"

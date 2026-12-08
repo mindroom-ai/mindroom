@@ -41,6 +41,12 @@ _DaytonaFilesAction = Literal["create_file", "delete_file", "change_directory"]
 _VALID_LANGUAGES = frozenset({"python", "javascript", "typescript"})
 _DEFAULT_API_URL = "https://app.daytona.io/api"
 _DEFAULT_WORKING_DIRECTORY = "/home/daytona"
+_RESTORE_REFUSAL_REASONS = {
+    "legacy_missing": "this paused run has no valid sandbox state checkpoint",
+    "credential_bearing_url": "Daytona api_url contains credentials or unsupported URL components and cannot be checkpointed",
+    "config_changed": "sandbox configuration changed",
+    "invalid_state": "saved sandbox state is invalid",
+}
 _DEFAULT_INSTRUCTIONS = (
     "You have a Daytona remote sandbox that keeps its working directory across calls in this reply. "
     "Execute code in the sandbox and report the actual output."
@@ -116,8 +122,7 @@ class _DaytonaTools(Toolkit):
         self._client: Any | None = None
         self._working_directory = _DEFAULT_WORKING_DIRECTORY
         self._established_sandbox_id: str | None = None
-        self._restore_error: str | None = None
-        self._latched_snapshot: dict[str, Any] | None = None
+        self._restore_refusal: str | None = None
 
         resolved_instructions = (
             instructions.strip() if isinstance(instructions, str) and instructions.strip() else _DEFAULT_INSTRUCTIONS
@@ -128,8 +133,16 @@ class _DaytonaTools(Toolkit):
             tools=[self.daytona_run, self.daytona_inspect, self.daytona_files],
         )
 
+    @property
+    def _effective_api_url(self) -> str:
+        return self.api_url or _DEFAULT_API_URL
+
+    @property
+    def _pins_sandbox(self) -> bool:
+        return self.persistent or self.sandbox_id is not None
+
     def _config_binding(self) -> dict[str, str | bool | None] | None:
-        effective_url = self.api_url or _DEFAULT_API_URL
+        effective_url = self._effective_api_url
         try:
             parsed = urlsplit(effective_url)
         except ValueError:
@@ -137,8 +150,6 @@ class _DaytonaTools(Toolkit):
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
             or "@" in parsed.netloc
             or "?" in effective_url
             or "#" in effective_url
@@ -154,8 +165,8 @@ class _DaytonaTools(Toolkit):
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Save the working directory and the actual remote sandbox ID, never credentials."""
-        if self._latched_snapshot is not None:
-            return dict(self._latched_snapshot)
+        if self._restore_refusal is not None:
+            return {"version": 1, self._restore_refusal: True}
         if self._working_directory == _DEFAULT_WORKING_DIRECTORY and self._established_sandbox_id is None:
             return None
         binding = self._config_binding()
@@ -168,36 +179,24 @@ class _DaytonaTools(Toolkit):
             "config_binding": binding,
         }
 
-    def _latch_restore_failure(self, marker: str, reason: str) -> None:
-        self._restore_error = f"Cannot safely resume Daytona call: {reason}; please retry in a new turn."
-        # Carry the refusal through another pause without copying any untrusted checkpoint fields.
-        self._latched_snapshot = {"version": 1, marker: True}
-
     def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
         """Validate the checkpoint before any access to Daytona."""
         if state is None or state.get("legacy_missing") is True:
-            self._latch_restore_failure(
-                "legacy_missing",
-                "this paused run has no valid sandbox state checkpoint",
-            )
+            self._restore_refusal = "legacy_missing"
             return
 
         current_binding = self._config_binding()
         if state.get("credential_bearing_url") is True or current_binding is None:
-            self._latch_restore_failure(
-                "credential_bearing_url",
-                "Daytona api_url contains credentials or unsupported URL components and cannot be checkpointed",
-            )
+            self._restore_refusal = "credential_bearing_url"
             return
 
         binding = state.get("config_binding")
         if state.get("config_changed") is True or (isinstance(binding, dict) and binding != current_binding):
-            self._latch_restore_failure("config_changed", "sandbox configuration changed")
+            self._restore_refusal = "config_changed"
             return
 
         cwd, sandbox_id = state.get("working_directory"), state.get("established_sandbox_id")
-        pins_sandbox = self.persistent or self.sandbox_id is not None
-        valid_id = _valid_sandbox_id(sandbox_id) if pins_sandbox else sandbox_id is None
+        valid_id = _valid_sandbox_id(sandbox_id) if self._pins_sandbox else sandbox_id is None
         if (
             type(state.get("version")) is not int
             or state["version"] != 1
@@ -209,12 +208,11 @@ class _DaytonaTools(Toolkit):
             or "\0" in cwd
             or not valid_id
         ):
-            self._latch_restore_failure("invalid_state", "saved sandbox state is invalid")
+            self._restore_refusal = "invalid_state"
             return
         self._working_directory = posixpath.normpath(cwd)
         self._established_sandbox_id = sandbox_id
-        self._restore_error = None
-        self._latched_snapshot = None
+        self._restore_refusal = None
 
     def _reject_ambient_daytona_env(self) -> None:
         """Fail closed before Daytona() starts if ambient env/.env values would leak into unset fields."""
@@ -242,7 +240,7 @@ class _DaytonaTools(Toolkit):
             self._reject_ambient_daytona_env()
             config = DaytonaConfig(
                 api_key=self.api_key,
-                api_url=self.api_url or _DEFAULT_API_URL,
+                api_url=self._effective_api_url,
                 target=self.sandbox_target,
                 organization_id=self.organization_id,
                 use_deprecated_polling=False,
@@ -293,8 +291,10 @@ class _DaytonaTools(Toolkit):
 
     def _get_or_create_sandbox(self) -> Any:  # noqa: ANN401 - optional daytona.Sandbox
         with self._sandbox_lock:
-            if self._restore_error is not None:
-                raise RuntimeError(self._restore_error)
+            if self._restore_refusal is not None:
+                reason = _RESTORE_REFUSAL_REASONS[self._restore_refusal]
+                msg = f"Cannot safely resume Daytona call: {reason}; please retry in a new turn."
+                raise RuntimeError(msg)
             target_id = self._established_sandbox_id or self.sandbox_id
             if target_id is None and not self.auto_create_sandbox:
                 msg = "No Daytona sandbox is configured and auto_create_sandbox is disabled."
@@ -312,7 +312,7 @@ class _DaytonaTools(Toolkit):
                 if sandbox is None:
                     raise RuntimeError(msg)
 
-            if self.persistent or self.sandbox_id is not None:
+            if self._pins_sandbox:
                 actual_id = getattr(sandbox, "id", None)
                 if not _valid_sandbox_id(actual_id):
                     msg = "Daytona returned a sandbox without a valid ID."

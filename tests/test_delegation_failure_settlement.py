@@ -236,7 +236,6 @@ async def test_unavailable_owner_cancels_children_before_discarding(tmp_path: Pa
     recovery = ApprovalRecovery(
         deliver_unavailable_notice=AsyncMock(return_value=notice_store),
         journal_provider=lambda: journal,
-        entity_configured=lambda name: name in config.agents,
         cancel_delegations=cancel,
     )
     with patch("mindroom.approval.recovery.prepare_approval_failure", new=AsyncMock(return_value=continuation)):

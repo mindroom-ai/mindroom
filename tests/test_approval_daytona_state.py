@@ -95,11 +95,12 @@ def _model(scenario: str, interruption: BaseException | None) -> ScriptedModel:
 
 
 def _assert_file_results(record: RunRecord, files: dict[str, str], *, scenario: str) -> None:
+    refused = scenario in _INVALID_CHECKPOINTS or scenario == "missing"
     expected = {_ROOT_FILE: "root"}
     if scenario != "explicit-delete":
-        expected[_PROJECT_FILE] = "before" if scenario in _INVALID_CHECKPOINTS or scenario == "missing" else "updated"
+        expected[_PROJECT_FILE] = "before" if refused else "updated"
     assert files == expected
-    if scenario in _INVALID_CHECKPOINTS or scenario == "missing":
+    if refused:
         results = {tool.tool_call_id: tool.result for tool in record.tools or ()}
         failure = json.loads(str(results["mutate"]))
         assert failure["status"] == "error"
@@ -132,12 +133,10 @@ def _tamper(
             }
         )
         paused.metadata = {**(paused.metadata or {}), _IGNORED_METADATA_KEY: {"version": 1, "toolkits": forged_states}}
-        store.save_run(session, paused, record_usage=False)
-    if scenario == "deleted":
+    elif scenario == "deleted":
         checkpoint.unlink()
         # Even a formerly legitimate envelope copied to worker-writable metadata cannot replace the file.
         paused.metadata = {**(paused.metadata or {}), _IGNORED_METADATA_KEY: envelope}
-        store.save_run(session, paused, record_usage=False)
     elif scenario == "corrupt":
         checkpoint.write_text("{", encoding="utf-8")
     elif scenario == "symlink":
@@ -145,6 +144,8 @@ def _tamper(
         checkpoint.symlink_to(replacement)
     elif scenario in _INVALID_CHECKPOINTS:
         checkpoint.write_text(json.dumps({**envelope, scenario: "mismatched"}), encoding="utf-8")
+    if other is not None or scenario == "deleted":
+        store.save_run(session, paused, record_usage=False)
     return None if other is None else other.files
 
 

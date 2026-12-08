@@ -8,7 +8,7 @@ import json
 import re
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir
@@ -98,7 +98,11 @@ def _read(path: Path, owner: ToolExecutionIdentity) -> DelegationChild:
     if not owner.session_id or not path.exists():
         raise SubagentSessionError(_UNAVAILABLE)
     payload = json.loads(path.read_text())
-    if payload["owner"] != _owner(owner):
+    return _owned_child(payload, owner)
+
+
+def _owned_child(payload: dict[str, Any], owner: ToolExecutionIdentity) -> DelegationChild:
+    if not owner.session_id or payload["owner"] != _owner(owner):
         raise SubagentSessionError(_UNAVAILABLE)
     return DelegationChild.from_dict(payload["child"])
 
@@ -296,9 +300,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
                 payload = json.loads(path.read_text())
-                if not owner.session_id or payload["owner"] != _owner(owner):
-                    raise SubagentSessionError(_UNAVAILABLE)
-                previous = DelegationChild.from_dict(payload["child"])
+                previous = _owned_child(payload, owner)
                 expected_worker = (
                     previous.dedicated_worker,
                     previous.worker_resource_profile,

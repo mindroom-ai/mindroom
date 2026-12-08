@@ -8,7 +8,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
@@ -41,7 +40,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
-from mindroom.tool_system.toolkit_run_state import delete_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import adelete_toolkit_run_state
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
@@ -325,13 +324,10 @@ async def cancel_approval_delegations(
 ) -> None:
     """Read the frozen root scope and settle its retained child waits on failure."""
     # Only primary-owned journal IDs delete checkpoints; worker-writable session rows never select them.
-    await run_blocking_until_complete(
-        partial(
-            delete_toolkit_run_state,
-            runtime_paths,
-            session_id=continuation.session_id,
-            run_id=continuation.run_id,
-        ),
+    await adelete_toolkit_run_state(
+        runtime_paths,
+        session_id=continuation.session_id,
+        run_id=continuation.run_id,
     )
     config = delegation_storage_config(config, continuation.delegation_storage_bindings)
     scope = continuation.history_scope
