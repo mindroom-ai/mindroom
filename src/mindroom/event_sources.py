@@ -41,6 +41,7 @@ __all__ = [
     "delivery_pause_reason",
     "event_source_hook_source",
     "github_pr_hook_source",
+    "normalize_receipt_filters",
     "safe_describe_event_source",
 ]
 
@@ -134,6 +135,25 @@ def _receipt_arg(value: str, name: str) -> str:
         msg = f"{name} must be a non-empty string"
         raise ValueError(msg)
     return stripped
+
+
+def normalize_receipt_filters(
+    *,
+    event_id: str | None,
+    dedupe_key: str | None,
+    trigger_id: str | None,
+    room_id: str | None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Strip supplied filters, requiring nonblank strings and an event ID or dedupe key."""
+    if event_id is None and dedupe_key is None:
+        msg = "At least one of event_id or dedupe_key is required"
+        raise ValueError(msg)
+    return (
+        _receipt_arg(event_id, "event_id") if event_id is not None else None,
+        _receipt_arg(dedupe_key, "dedupe_key") if dedupe_key is not None else None,
+        _receipt_arg(trigger_id, "trigger_id") if trigger_id is not None else None,
+        _receipt_arg(room_id, "room_id") if room_id is not None else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,13 +403,12 @@ class EventSourceEmitter:
         """Look up all retained receipts for an owner, matching every supplied filter."""
         self._require_active()
         owner = _receipt_arg(owner_user_id, "owner_user_id")
-        if event_id is None and dedupe_key is None:
-            msg = "At least one of event_id or dedupe_key is required"
-            raise ValueError(msg)
-        event_id = _receipt_arg(event_id, "event_id") if event_id is not None else None
-        dedupe_key = _receipt_arg(dedupe_key, "dedupe_key") if dedupe_key is not None else None
-        trigger_id = _receipt_arg(trigger_id, "trigger_id") if trigger_id is not None else None
-        room_id = _receipt_arg(room_id, "room_id") if room_id is not None else None
+        event_id, dedupe_key, trigger_id, room_id = normalize_receipt_filters(
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+            trigger_id=trigger_id,
+            room_id=room_id,
+        )
         handler = self._registry._receipt_handler
         if handler is None:
             msg = "Event source delivery receipt handler is unavailable"

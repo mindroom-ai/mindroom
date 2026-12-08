@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -1227,7 +1227,7 @@ async def test_plugin_lifespan_event_source_registration_reload_and_cleanup(tmp_
         ended_lifecycle.register_event_source(FakeEventSource("acme_builds"))
 
 
-def _assert_http_delivery_receipts(
+async def _assert_http_delivery_receipts(
     app: FastAPI,
     client: TestClient,
     store: ReactiveTriggerStore,
@@ -1248,14 +1248,31 @@ def _assert_http_delivery_receipts(
     assert (
         client.get(receipts_url.replace("/acme/", "/other/"), headers=owner_headers, params=params).status_code == 503
     )
-    with pytest.raises(ValueError, match="event_id"):
-        client.get(receipts_url, headers=owner_headers, params={"event_id": " "})
-    with patch.object(store, "delivery_receipts", side_effect=sqlite3.OperationalError("ledger unavailable")):
-        assert client.get(receipts_url, headers=owner_headers, params=params).status_code == 503
-
-    # Unregister only after the lookup has completed, exercising the in-flight fence as well as HTTP translation.
+    request = Request({"type": "http", "app": app, "headers": [], PLUGIN_NAME_SCOPE_KEY: "acme"})
+    user = plugin_http.ClientUser(_OWNER)
     emitter = registry.emitter_for_plugin("acme", "acme_builds")
     assert emitter is not None
+    for filters, message in (
+        ({"event_id": " "}, "event_id must be a non-empty string"),
+        ({"event_id": "http-acme_builds", "dedupe_key": " "}, "dedupe_key must be a non-empty string"),
+        ({"event_id": "http-acme_builds", "trigger_id": ""}, "trigger_id must be a non-empty string"),
+        ({"event_id": "http-acme_builds", "room_id": 123}, "room_id must be a non-empty string"),
+        ({}, "At least one of event_id or dedupe_key is required"),
+    ):
+        with pytest.raises(HTTPException, match=message) as exc:
+            await event_source_delivery_receipts(request, user, "acme_builds", **filters)
+        assert exc.value.status_code == 400
+        with pytest.raises(ValueError, match=message):
+            await emitter.delivery_receipts(owner_user_id=_OWNER, **filters)
+    with patch.object(store, "delivery_receipts", side_effect=sqlite3.OperationalError("ledger unavailable")):
+        assert client.get(receipts_url, headers=owner_headers, params=params).status_code == 503
+    with (
+        patch.object(store, "delivery_receipts", side_effect=ValueError("unexpected ledger error")),
+        pytest.raises(ValueError, match="unexpected ledger error"),
+    ):
+        await event_source_delivery_receipts(request, user, "acme_builds", event_id="http-acme_builds")
+
+    # Unregister only after the lookup has completed, exercising the in-flight fence as well as HTTP translation.
     read_receipts = store.delivery_receipts
 
     def read_then_unregister(**kwargs: Any) -> tuple[EventSourceDeliveryReceipt, ...]:  # noqa: ANN401
@@ -1299,7 +1316,7 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
         with pytest.raises(RuntimeError, match="event_source_emitter"):
             plugin_http.event_source_emitter(plain_request, "acme_builds")
         with pytest.raises(RuntimeError, match="event_source_emitter"):
-            await event_source_delivery_receipts(plain_request, owner, "acme_builds", event_id="ev")
+            await event_source_delivery_receipts(plain_request, owner, "acme_builds")
 
         client = TestClient(app)
         assert client.post("/api/plugins/acme/emit/acme_builds").status_code == 503
@@ -1317,7 +1334,7 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
         ):
             assert client.post(path).status_code == 503
 
-        _assert_http_delivery_receipts(app, client, store, service.event_sources)
+        await _assert_http_delivery_receipts(app, client, store, service.event_sources)
 
         # Integration binding forwards explicit reactive_triggers and defaults to None when omitted.
         seen_triggers: list[object] = []
@@ -1343,7 +1360,7 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
         with pytest.raises(PluginInactiveError):
             plugin_http.event_source_emitter(stale_request, "acme_builds")
         with pytest.raises(PluginInactiveError):
-            await event_source_delivery_receipts(stale_request, owner, "acme_builds", event_id="ev")
+            await event_source_delivery_receipts(stale_request, owner, "acme_builds")
     finally:
         await lifespans.stop()
 

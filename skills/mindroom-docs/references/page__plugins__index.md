@@ -1706,10 +1706,12 @@ Key contracts:
 Provide `event_id`, `dedupe_key`, or both (both must match when supplied); optional `trigger_id` and `room_id` narrow the results.
 When a custom dedupe key coalesces later events, looking up that key returns the originally enqueued event ID.
 In an HTTP route, use `await event_source_delivery_receipts(request, user, source_id, ...)` from `mindroom.plugin_http` with the `ClientUser` returned by `require_client_user` or another authenticated dependency, not an owner ID supplied by the caller.
+The HTTP helper answers 400 if neither `event_id` nor `dedupe_key` is supplied or if any supplied filter is blank or not a string.
 
 `EventSourceDeliveryReceipts` reports `outcome="found"` with all matches, or `"unknown"` with no receipts; `"unknown"` is not proof that delivery failed or never happened.
 Each `EventSourceDeliveryReceipt` contains the trigger, room, source event and dedupe IDs, timestamps, and firing status, but no event payload or trigger settings.
-Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered` (triaged out, failed, or skipped).
+Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered`.
+A `not_delivered` receipt means MindRoom reached a terminal firing status (`triaged_no`, `failed`, or `skipped`) without recording a Matrix delivery, but the homeserver may still have accepted the send if its acknowledgment was lost before retries ran out or the rule expired.
 Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
 The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
 An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger raises `EventSourceReceiptReadError`; the HTTP helper answers 503 for either rather than reporting `"unknown"`.

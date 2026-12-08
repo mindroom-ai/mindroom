@@ -42,6 +42,7 @@ from mindroom.event_sources import (
     EventSourceDeliveryReceipts,
     EventSourceInactiveError,
     EventSourceReceiptReadError,
+    normalize_receipt_filters,
 )
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
@@ -742,9 +743,14 @@ async def event_source_delivery_receipts(
 ) -> EventSourceDeliveryReceipts:
     """Read receipts for the authenticated client user and the serving plugin's own source.
 
+    Answer 400 for invalid lookup filters and 503 if the emitter is inactive or the ledger is unavailable.
     Pass the ``ClientUser`` resolved by a dependency like ``require_client_user``, never one built from request data.
     """
     emitter = event_source_emitter(request, source_id)
+    try:
+        normalize_receipt_filters(event_id=event_id, dedupe_key=dedupe_key, trigger_id=trigger_id, room_id=room_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     try:
         return await emitter.delivery_receipts(
             owner_user_id=user.user_id,
