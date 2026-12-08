@@ -539,18 +539,11 @@ class ConversationStore:
         ) -> tuple[dict[str, Any] | None, _Saved, dict[str, Any] | None]:
             created = ensure_session_row(connection, self.names, session)
             saved = _write_run(connection, self.names, session.session_id, data, kind, interrupted, written)
-            if usage is not None and saved.outcome != "final":
-                _record_usage(
-                    connection,
-                    self.names,
-                    session.session_id,
-                    data["run_id"],
-                    usage,
-                    created_at=saved.created_at,
-                    updated_at=saved.updated_at,
-                )
-            elif saved.moved and data["status"] not in _NON_VISIBLE:
-                _move_update_time(connection, self.names, session.session_id, saved.updated_at)
+            snapshot, updated_at = saved.session_updates(usage, data["status"])
+            if snapshot is not None:
+                _upsert_usage(connection, self.names, session.session_id, saved.run_id, snapshot)
+            if updated_at is not None:
+                _move_update_time(connection, self.names, session.session_id, updated_at)
             return created, saved, self._write_state(connection, session, created, state)
 
         run_id = data["run_id"]
@@ -655,24 +648,22 @@ class ConversationStore:
             flags = exists.fetchone()
             assert flags is not None
             session_exists, removed, has_requester = flags
-            seen = records.fetchall()
-            if any(row_id == run_id and sid != session_id for row_id, sid, *_ in seen):
-                raise ValueError(_RUN_ID_CONFLICT)
-            rows = {row_id: _StoredRow(*row) for row_id, sid, *row in seen if sid == session_id}
-            now, stored = int(time()), rows.get(run_id)
+            now, stored = int(time()), None
             if removed:
                 saved = _Saved(run_id, "removed", data.get("created_at") or now, now)
             else:
+                seen = records.fetchall()
+                if any(row_id == run_id and sid != session_id for row_id, sid, *_ in seen):
+                    raise ValueError(_RUN_ID_CONFLICT)
+                rows = {row_id: _StoredRow(*row) for row_id, sid, *row in seen if sid == session_id}
+                stored = rows.get(run_id)
                 saved, data, known = _prepare_run(data, stored, rows.get(parent), known, now, interrupted=interrupted)
-            usage = None if saved.outcome == "final" else usage
-            touched = usage is not None or (saved.moved and data["status"] not in _NON_VISIBLE)
-            updated_at = saved.updated_at if touched else None
+            snapshot, updated_at = saved.session_updates(usage, data["status"])
             requester = data.get("user_id") if saved.outcome == "written" and not has_requester else None
 
             def write_session() -> dict[str, Any] | None:
                 mirrored = _save_pg_session(db, names, session, session_exists, requester, state, updated_at)
-                if usage is not None:
-                    snapshot = {**usage, "created_at": saved.created_at, "updated_at": saved.updated_at}
+                if snapshot is not None:
                     _upsert_usage(db, names, session_id, run_id, snapshot)
                 return mirrored
 
@@ -700,6 +691,7 @@ class ConversationStore:
                 ):
                     assert db.store_id is not None
                     postgres._forget_store_id(key, db.store_id)
+                    return None
                 raise
             return not session_exists, saved, mirrored, current
 
@@ -724,15 +716,9 @@ class ConversationStore:
             created = ensure_session_row(connection, self.names, session)
             delete_runs_in_transaction(connection, self.names, [run_id], session_id=session_id)
             _adopt_requester(connection, self.names, session_id, data.get("user_id"))
-            _record_usage(
-                connection,
-                self.names,
-                session_id,
-                run_id,
-                usage,
-                created_at=data.get("created_at") or now,
-                updated_at=now,
-            )
+            snapshot = {**usage, "created_at": data.get("created_at") or now, "updated_at": now}
+            _upsert_usage(connection, self.names, session_id, run_id, snapshot)
+            _move_update_time(connection, self.names, session_id, now)
             return created, self._write_state(connection, session, created, state)
 
         created, stored = self.write_transaction(session_id, write)
@@ -1119,6 +1105,16 @@ class _Saved:
     moved: bool = False
     stored: AnyRunRecord | None = None
 
+    def session_updates(
+        self,
+        usage: dict[str, object] | None,
+        status: str,
+    ) -> tuple[dict[str, object] | None, int | None]:
+        """Return the usage snapshot and session update time due to this run save, if any."""
+        if usage is not None and self.outcome != "final":
+            return {**usage, "created_at": self.created_at, "updated_at": self.updated_at}, self.updated_at
+        return None, self.updated_at if self.moved and status not in _NON_VISIBLE else None
+
 
 @dataclass(frozen=True, slots=True)
 class _Rows:
@@ -1186,25 +1182,6 @@ def _mirror(session: ConversationSession, saved: _Saved) -> None:
     # A new list, so a reader of the old one is unaffected. Only the store assigns a session's runs and summary, and
     # async callers run its writes in the database's lane one at a time, so no write's assignment overtakes another's.
     session.runs = runs
-
-
-def _record_usage(
-    connection: Connection,
-    names: TableNames,
-    session_id: str,
-    run_id: str,
-    usage: dict[str, object],
-    *,
-    created_at: int,
-    updated_at: int,
-) -> None:
-    """Replace the run's usage snapshot, so a run saved again after a pause or at a checkpoint counts once.
-
-    The session's update time moves to the snapshot's, so background readers learn of the recorded usage.
-    """
-    snapshot = {**usage, "created_at": created_at, "updated_at": updated_at}
-    _upsert_usage(connection, names, session_id, run_id, snapshot)
-    _move_update_time(connection, names, session_id, updated_at)
 
 
 def _upsert_usage(
@@ -1393,6 +1370,7 @@ def _insert_pg_session(
     requester: str | None = None,
     state_rev: int = 0,
 ) -> dict[str, Any]:
+    # The caller holds the session advisory lock, so no other writer can insert this row.
     encoded = json.dumps(state)
     db.execute(
         f"INSERT INTO {db.table(names.sessions)} "  # noqa: S608
@@ -1430,7 +1408,7 @@ def _save_pg_session(
             names,
             session,
             session.metadata,
-            state if override else session.session_state,
+            state if state is not None else session.session_state,
             now if now is not None else (updated_at if updated_at is not None else session.created_at),
             requester=requester or None,
             state_rev=int(override),

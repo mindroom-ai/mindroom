@@ -6,7 +6,7 @@ import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Any, Literal, LiteralString, cast
 
 from mindroom.postgres_utils import (
@@ -256,6 +256,7 @@ class PostgresBackend:
         return store_id
 
     @staticmethod
+    @cache
     def pipeline_supported() -> bool:
         """Whether libpq supports queuing a batch before the next round trip."""
         from psycopg import Pipeline  # noqa: PLC0415 - optional postgres extra

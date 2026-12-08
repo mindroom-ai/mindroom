@@ -409,7 +409,21 @@ def test_pipelined_cross_session_collision_rolls_back_sequence_and_children(
     assert store.logged_runs(loser)[0].seq == 2
 
 
-@pytest.mark.parametrize("sqlstate", ["23514", "40P01", "40001"])
+def test_removed_run_takes_precedence_over_cross_session_collision(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
+    store = _store(tmp_path, conversation_database)
+    session, run = _session(), _run("same")
+    assert store.save_run(session, run, record_usage=False) == "written"
+    assert summary_rows.cut_at_event(store, session_id="s", scope_key=_OWNER.key, event_id="$same", match="answered")
+    assert store.save_run(_session("other"), _run("same", "other"), record_usage=False) == "written"
+    assert store.save_run(session, run, record_usage=False) == "removed"
+    assert session.runs == []
+    assert store.log_end() == 2
+
+
+@pytest.mark.parametrize("sqlstate", ["23514", "40P01", "40001", "23502"])
 def test_phase_two_error_does_not_poison_next_save(
     tmp_path: Path,
     pg_database: ResolvedStoreDatabase,
@@ -433,7 +447,8 @@ def test_phase_two_error_does_not_poison_next_save(
             if attempts == 1:
                 connection.execute("SELECT set_config('mindroom_test.sqlstate', ?, true)", (sqlstate,))
                 connection.execute(
-                    "DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = current_setting('mindroom_test.sqlstate'); END $$",
+                    "DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = current_setting('mindroom_test.sqlstate'), "
+                    "TABLE = 'ss_runs', COLUMN = 'seq'; END $$",
                 )
 
     monkeypatch.setattr(PostgresSession, "commit_pipeline", fail_once)
@@ -447,7 +462,7 @@ def test_phase_two_error_does_not_poison_next_save(
         assert store.log_end() == 0
         assert not store.has_session("s")
     assert store.save_run(session, run, record_usage=True) == "written"
-    assert attempts == 2
+    assert attempts == (1 if sqlstate == "23502" else 2)  # A missing seq falls back in the same call.
     assert store.log_end() == 1
     assert store.logged_runs("s")[0].run == session.runs[0]
 

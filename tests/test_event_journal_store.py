@@ -10033,6 +10033,37 @@ async def test_postgres_single_write_uses_no_savepoint(tmp_path: Path, postgres_
         await store.close()
 
 
+async def test_postgres_single_write_fails_if_callback_swallows_sql_error(postgres_journal_url: str) -> None:
+    """An aborted transaction cannot return success or publish its signals, even if its callback returns normally."""
+    from psycopg.errors import InFailedSqlTransaction, UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+    from mindroom.event_journal.postgres_backend import PostgresBackend  # noqa: PLC0415
+
+    published: list[object] = []
+    backend = PostgresBackend.open(postgres_journal_schema_url(postgres_journal_url), publish=published.extend)
+    try:
+        await backend.write(lambda tx: tx.execute("CREATE TABLE probe (n INTEGER PRIMARY KEY)"))
+
+        def insert(tx: Transaction) -> None:
+            tx.execute("INSERT INTO probe VALUES (1)")
+            tx.signal("inserted")
+
+        def swallow_error(tx: Transaction) -> None:
+            insert(tx)
+            with suppress(UniqueViolation):
+                tx.execute("INSERT INTO probe VALUES (1)")
+
+        with pytest.raises(InFailedSqlTransaction, match="current transaction is aborted"):
+            await backend.write(swallow_error)
+        assert published == []
+        assert await backend.read(lambda tx: tx.fetchall("SELECT n FROM probe")) == ()
+
+        await backend.write(insert)
+        assert published == ["inserted"]
+    finally:
+        await backend.close()
+
+
 @pytest.mark.parametrize("recovery", [False, True], ids=["pooled", "recovery"])
 async def test_postgres_read_modes_are_in_every_begin(
     tmp_path: Path,

@@ -216,6 +216,14 @@ class PostgresBackend:
         except BaseException:
             self._writer.rollback()
             raise
+        # A callback can swallow a SQL error; COMMIT would silently roll back its writes.
+        if self._writer.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+            self._writer.rollback()
+            return WriteOutcome(
+                error=psycopg.errors.InFailedSqlTransaction(
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                ),
+            )
         self._writer.commit()
         return WriteOutcome(result=result, signals=tuple(transaction.signals))
 
