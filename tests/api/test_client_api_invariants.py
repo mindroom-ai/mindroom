@@ -1,4 +1,4 @@
-"""Only the frozen client-session HTTP surface can be called over Olm."""
+"""Only the built-in client-session surface and admitted plugin HTTP routes can be called over Olm."""
 
 from __future__ import annotations
 
@@ -21,14 +21,14 @@ from mindroom.api.composer import ComposerLimiter
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from tests.api.test_plugin_room_agents import ALICE, CAROL, ROOM, _paths, _Room
+from tests.support.matrix_http import matrix_http_client, matrix_identity
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from fastapi.dependencies.models import Dependant
-    from starlette.types import ASGIApp, Receive, Scope, Send
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -63,6 +63,8 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("POST", f"{_AGENT}/terminals"),
         ("DELETE", f"{_AGENT}/terminals/{{terminal_id}}"),
         ("GET", "/api/plugins"),
+        ("GET", "/api/github/status"),
+        ("POST", "/api/github/request"),
     },
 )
 
@@ -83,8 +85,11 @@ def _uses_dashboard_auth(dependency: Dependant) -> bool:
 def test_exact_client_http_surface() -> None:
     """The Olm app is a subset, not a prefix filter or the dashboard app mounted separately."""
     client_app = main.client_api_app
-    assert len(client_app.routes) == 26
-    assert not any(isinstance(route, (Mount, APIWebSocketRoute)) for route in client_app.routes)
+    http_routes = [route for route in client_app.routes if isinstance(route, APIRoute)]
+    assert len(http_routes) == 28
+    assert [route.path for route in client_app.routes if isinstance(route, Mount)] == ["/api/plugins"]
+    assert not any(isinstance(route, APIWebSocketRoute) for route in client_app.routes)
+    assert len(client_app.routes) == len(http_routes) + 1
     assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= _operations(main.app)
     assert not any(_uses_dashboard_auth(route.dependant) for route in client_app.routes if isinstance(route, APIRoute))
     assert app_state(client_app) is app_state(main.app)
@@ -97,7 +102,7 @@ def test_exact_client_http_surface() -> None:
     [
         ("POST", "/api/rooms/%21r%3Aex/secret-requests/id"),
         ("PUT", "/api/github/token"),
-        ("POST", "/api/github/request"),
+        ("DELETE", "/api/github/token"),
         ("GET", "/api/plugins/example/hello"),
         ("POST", "/api/client-sessions"),
         ("GET", "/v1/desktop/owned-agents"),
@@ -116,37 +121,44 @@ def test_exact_client_http_surface() -> None:
     ],
 )
 def test_n12_excluded_routes(method: str, path: str) -> None:
-    """Even a valid Matrix identity cannot reach routes outside the frozen allowlist."""
-    response = _client(main.client_api_app, _identity(ALICE)).request(method, path, follow_redirects=False)
+    """Even a valid Matrix identity cannot reach routes outside the client HTTP surface."""
+    client = matrix_http_client(main.client_api_app, matrix_identity(ALICE))
+    response = client.request(method, path, follow_redirects=False)
     assert response.status_code == 404
     assert response.headers["cache-control"] == "no-store"
 
 
-def _identity(user_id: str) -> AuthenticatedMatrixUser:
-    return AuthenticatedMatrixUser(user_id, "DEVICE", "curve25519")
-
-
-def _client(app: ASGIApp, identity: object) -> TestClient:
-    async def scoped(scope: Scope, receive: Receive, send: Send) -> None:
-        scope[AUTHENTICATED_USER_SCOPE_KEY] = identity
-        await app(scope, receive, send)
-
-    return TestClient(scoped)
+def test_github_token_routes_on_main_still_require_bearer_sessions() -> None:
+    """Only direct routes handle token changes, and an internal identity alone never authorizes them."""
+    client = matrix_http_client(main.app, matrix_identity(ALICE))
+    assert client.put("/api/github/token", json={"token": "test-token"}).status_code == 401
+    assert client.delete("/api/github/token").status_code == 401
+    assert sorted(
+        (method, route.path)
+        for route in main.app.routes
+        if isinstance(route, APIRoute) and route.path.startswith("/api/github/")
+        for method in route.methods
+    ) == [
+        ("DELETE", "/api/github/token"),
+        ("GET", "/api/github/status"),
+        ("POST", "/api/github/request"),
+        ("PUT", "/api/github/token"),
+    ]
 
 
 @pytest.mark.parametrize("forgery", [ALICE, {"user_id": ALICE}])
 def test_scope_identity_rejects_non_instances(forgery: object) -> None:
     """Neither an asgi string/dict nor identity-like HTTP headers are accepted."""
+    client = matrix_http_client(main.client_api_app, forgery)
     for path in (
         "/api/plugins",
+        "/api/github/status",
         "/api/client/triggers",
         f"/api/rooms/{ROOM}/triggers",
         f"/api/rooms/{ROOM}/workspaces",
     ):
-        assert (
-            _client(main.client_api_app, forgery).get(path, headers={AUTHENTICATED_USER_SCOPE_KEY: ALICE}).status_code
-            == 401
-        )
+        response = client.get(path, headers={AUTHENTICATED_USER_SCOPE_KEY: ALICE})
+        assert response.status_code == 401
     assert (
         TestClient(main.client_api_app).get("/api/plugins", headers={AUTHENTICATED_USER_SCOPE_KEY: ALICE}).status_code
         == 401
@@ -161,17 +173,17 @@ def test_scope_identity_keeps_route_authorization_and_bearer_revocation(tmp_path
         ("coder",),
     )
     app = create_client_api_app(room.app)
-    alice = _client(app, _identity(ALICE))
+    alice = matrix_http_client(app, matrix_identity(ALICE))
     triggers = f"/api/rooms/{ROOM}/triggers"
     profile = f"/api/rooms/{ROOM}/agents/{room.ids['coder']}/profile"
     assert alice.get("/api/plugins").json()["plugins"] == []
     assert alice.get("/api/client/triggers").status_code == 200
     assert alice.get(triggers).status_code == 200
     assert alice.get(profile).status_code == 200
-    assert _client(app, _identity("@absent:localhost")).get(triggers).status_code == 403
-    assert _client(app, _identity(CAROL)).get(profile).status_code == 403
+    assert matrix_http_client(app, matrix_identity("@absent:localhost")).get(triggers).status_code == 403
+    assert matrix_http_client(app, matrix_identity(CAROL)).get(profile).status_code == 403
     room.app.include_router(router)
-    assert _client(room.app, _identity(ALICE)).delete("/api/client-sessions").status_code == 401
+    assert matrix_http_client(room.app, matrix_identity(ALICE)).delete("/api/client-sessions").status_code == 401
 
 
 def test_scope_identity_still_hits_shared_user_rate_limit(tmp_path: Path) -> None:
@@ -179,7 +191,7 @@ def test_scope_identity_still_hits_shared_user_rate_limit(tmp_path: Path) -> Non
     room = _Room(Config(administrators=[ALICE]), _paths(tmp_path), ())
     state = app_state(room.app)
     limiter = state.composer_limiter = ComposerLimiter()
-    alice = _client(create_client_api_app(room.app), _identity(ALICE))
+    alice = matrix_http_client(create_client_api_app(room.app), matrix_identity(ALICE))
     with ExitStack() as slots:
         slots.enter_context(limiter.slot(ALICE))
         slots.enter_context(limiter.slot(ALICE))

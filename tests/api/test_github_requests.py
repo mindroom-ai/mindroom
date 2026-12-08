@@ -19,6 +19,7 @@ from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, github_requests
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import client_session_store
 from mindroom.api.main import _RuntimeDashboardCorsMiddleware
 from mindroom.config.main import Config
@@ -35,6 +36,7 @@ from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials, serve_token_endpoint
+from tests.support.matrix_http import matrix_http_client, matrix_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -227,6 +229,35 @@ def test_both_routes_need_a_client_session(client: TestClient, github: GitHubPee
     assert ask(client, {}).status_code == 401
     assert ask(client, {"Authorization": "Bearer nope"}).status_code == 401
     assert github.requests == []
+
+
+def test_github_proxy_accepts_matrix_identity(app: FastAPI, paths: RuntimePaths, github: GitHubPeer) -> None:
+    """The Matrix app uses the authenticated user's stored connection without a bearer session or its own pool."""
+    connect(paths, ALICE)
+    client_app = create_client_api_app(app)
+    alice = matrix_http_client(client_app, matrix_identity(ALICE))
+    status = alice.get("/api/github/status")
+    assert status.status_code == 200
+    assert status.json() == {"connected": True, "via": "app", "login": "alice-gh"}
+    assert status.headers["cache-control"] == "no-store"
+    assert github.requests == []
+
+    response = ask(alice, {})
+    assert response.status_code == 200
+    assert response.json() == {"status": 200, "body": {"ok": True}, "headers": {}}
+    assert response.headers["cache-control"] == "no-store"
+    (upstream,) = github.requests
+    assert upstream.headers["Authorization"] == f"Bearer {ALICE_TOKEN}"
+    assert github.clients[0].is_closed
+
+    bob = matrix_http_client(client_app, matrix_identity(BOB))
+    assert bob.get("/api/github/status").json() == {"connected": False}
+    assert ask(bob, {}).status_code == 409
+    assert ask(TestClient(client_app), {}).status_code == 401
+    malformed = ask(alice, {}, rejected_key="not echoed")
+    assert malformed.status_code == 422
+    assert malformed.json() == {"error": "github_request_invalid"}
+    assert github.requests == [upstream]
 
 
 def test_status_reports_the_users_own_connection_and_login(

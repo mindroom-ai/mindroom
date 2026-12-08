@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
     from types import ModuleType
 
+    from fastapi.routing import APIRoute
     from starlette.requests import HTTPConnection
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -1211,6 +1212,7 @@ def _plugin_routes_app(module: ModuleType, *, kind: str) -> PluginRoutesApp:
     from fastapi import APIRouter, FastAPI, WebSocket, status  # noqa: PLC0415
     from fastapi.exceptions import RequestValidationError  # noqa: PLC0415
     from fastapi.responses import JSONResponse  # noqa: PLC0415
+    from fastapi.routing import APIRoute  # noqa: PLC0415
 
     from mindroom.http_validation import validation_error_response  # noqa: PLC0415
 
@@ -1238,9 +1240,10 @@ def _plugin_routes_app(module: ModuleType, *, kind: str) -> PluginRoutesApp:
     except Exception as error:  # FastAPI refuses some routers only here, such as one with a route at "".
         msg = f"Plugin router cannot be served: {error}"
         raise plugin_imports.PluginValidationError(msg) from error
-    # The app's error handling without the app itself, which would make itself ``request.app``: plugin routes keep
-    # the main app there, and with it the client sessions and room membership that ``mindroom.plugin_http`` reads.
-    return PluginRoutesApp(app.build_middleware_stack())
+    # Only after include_router do the routes' dependency trees include router-wide guards.
+    http_routes = tuple(route for route in app.routes if isinstance(route, APIRoute)) if kind == "routes" else ()
+    # Use the stack, not the app, to keep the outer app and its client sessions and membership on ``request.app``.
+    return PluginRoutesApp(app.build_middleware_stack(), http_routes, exception_handlers)
 
 
 @dataclass(eq=False)
@@ -1248,8 +1251,22 @@ class PluginRoutesApp:
     """One plugin's routes or origin app, which tracks its open websockets so a reload that replaces it can close them."""
 
     app: ASGIApp
+    _http_routes: tuple[APIRoute, ...]
+    _exception_handlers: dict[Any, Any]
     # Closes one open websocket each.
     _closers: set[Callable[[], Awaitable[None]]] = field(default_factory=set, init=False)
+
+    def build_http_subset(self, is_allowed: Callable[[APIRoute], bool]) -> ASGIApp | None:
+        """Build a stack for the admitted routes with the same handlers, leaving ``request.app`` untouched."""
+        routes = [route for route in self._http_routes if is_allowed(route)]
+        if not routes:
+            return None
+
+        from fastapi import FastAPI  # noqa: PLC0415 - keep FastAPI out of slim entry points
+
+        subset = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, exception_handlers=self._exception_handlers)
+        subset.router.routes.extend(routes)
+        return subset.build_middleware_stack()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve one request or websocket, tracking a websocket until it ends."""

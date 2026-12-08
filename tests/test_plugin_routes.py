@@ -6,6 +6,7 @@ import json
 import os
 import threading
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import aiohttp
@@ -17,6 +18,7 @@ from starlette.testclient import WebSocketDenialResponse
 
 from mindroom.api import config_lifecycle, main
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import ClientSessionStore, client_session_store
 from mindroom.api.listener import serve_listener
 from mindroom.api.plugin_routes import FramedWebsocketDenials, mount_plugin_routes
@@ -28,6 +30,7 @@ from mindroom.plugin_check import check_plugin
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError
 from mindroom.tool_system.plugins import dispose_plugins, prepare_plugins, publish_plugins, refresh_plugins
 from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
@@ -127,6 +130,84 @@ router = APIRouter()
 async def stream(websocket: WebSocket) -> None:
     async with client_stream(websocket):
         await websocket.send_text("hello")
+"""
+
+
+MATRIX_ROUTES = """
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, WebSocket
+
+from mindroom.api.auth import verify_user
+from mindroom.plugin_http import (
+    ClientUser, RoomMessenger, RoomReader, plugin_context, require_client_user,
+    require_platform_administrator, require_room_member, require_room_messenger, require_room_reader,
+)
+from mindroom.tool_system.plugins import PluginInactiveError
+
+router = APIRouter()
+room = APIRouter(prefix="/rooms/{room_id}", dependencies=[Depends(require_room_member)])
+
+
+@router.get("/client/{number}")
+async def client(request: Request, number: int, user: Annotated[ClientUser, Depends(require_client_user)]) -> dict:
+    context = plugin_context(request)
+    return {"app": request.app.title, "plugin": context.plugin_name, "user": user.user_id, "number": number}
+
+
+async def wrapped(user: Annotated[ClientUser, Depends(require_client_user)]) -> ClientUser:
+    return user
+
+
+@router.get("/wrapped")
+async def client_wrapper(user: Annotated[ClientUser, Depends(wrapped)]) -> str:
+    return user.user_id
+
+
+@room.get("/joined")
+async def joined(room_id: str) -> str:
+    return room_id
+
+
+router.include_router(room)
+
+
+@router.get("/rooms/{room_id}/reader")
+async def read(reader: Annotated[RoomReader, Depends(require_room_reader)]) -> dict:
+    return dict(reader.members)
+
+
+@router.get("/rooms/{room_id}/messenger")
+async def messenger(messenger: Annotated[RoomMessenger, Depends(require_room_messenger)]) -> str:
+    return messenger.user.user_id
+
+
+@router.get("/inactive", dependencies=[Depends(require_client_user)])
+async def inactive(request: Request) -> None:
+    raise PluginInactiveError(plugin_context(request).plugin_name)
+
+
+async def custom_auth(x_identity: Annotated[str | None, Header()] = None) -> None:
+    if x_identity is None:
+        raise HTTPException(401)
+
+
+async def dashboard(_: Annotated[object, Depends(verify_user)]) -> None:
+    pass
+
+
+@router.get("/public")
+@router.get("/custom", dependencies=[Depends(custom_auth)])
+@router.get("/admin-only", dependencies=[Depends(require_platform_administrator)])
+@router.get("/admin", dependencies=[Depends(require_platform_administrator), Depends(require_client_user)])
+@router.get("/dashboard", dependencies=[Depends(require_client_user), Depends(dashboard)])
+async def excluded() -> str:
+    return "direct only"
+
+
+@router.websocket("/stream", dependencies=[Depends(require_client_user)])
+async def stream(websocket: WebSocket) -> None:
+    await websocket.accept()
 """
 
 
@@ -408,6 +489,101 @@ def test_reload_serves_new_router(tmp_path: Path) -> None:
     publish_test_plugins(config, runtime_paths)
 
     assert client.get("/api/plugins/demo/ping").json() == {"pong": 2}
+
+
+@pytest.fixture
+def matrix_plugin_app(tmp_path: Path) -> FastAPI:
+    """Publish one mixed-auth router, a WebSocket-only plugin and an origin-only plugin."""
+    _write_plugin(tmp_path, MATRIX_ROUTES)
+    _write_plugin(tmp_path, STREAM_ROUTES, name="websocket")
+    origin = _write_plugin(tmp_path, None, name="origin", origin_module="origin.py")
+    (origin / "origin.py").write_text(MATRIX_ROUTES, encoding="utf-8")
+    config, paths = _config(tmp_path, "demo", "websocket", "origin")
+    publish_test_plugins(config, paths)
+    api_app = _app(config, paths)
+
+    async def room_members(room_id: str) -> dict[str, str]:
+        return {ALICE: "Alice"} if room_id == ROOM else {}
+
+    state = ensure_app_state(api_app)
+    state.room_members = room_members
+    # Binding a reader requires these callbacks, but creating it must not read more than membership.
+    state.room_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
+    return create_client_api_app(api_app)
+
+
+def test_matrix_http_admits_client_dependencies(matrix_plugin_app: FastAPI) -> None:
+    """Resolved router and wrapper dependencies work on the Matrix app and enforce normal user and room checks."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    absent = matrix_http_client(matrix_plugin_app, matrix_identity("@absent:example.org"))
+    anonymous = TestClient(matrix_plugin_app)
+    base = "/api/plugins/demo"
+    room = quote(ROOM, safe="")
+    for path, expected in {
+        "client/3": {"app": matrix_plugin_app.title, "plugin": "demo", "user": ALICE, "number": 3},
+        "wrapped": ALICE,
+        f"rooms/{room}/joined": ROOM,
+        f"rooms/{room}/reader": {ALICE: "Alice"},
+        f"rooms/{room}/messenger": ALICE,
+    }.items():
+        url = f"{base}/{path}"
+        response = alice.get(url)
+        assert response.status_code == 200, (path, response.text)
+        assert response.json() == expected
+        assert response.headers["cache-control"] == "no-store"
+        assert anonymous.get(url).status_code == 401
+        if path.startswith("rooms/"):
+            assert absent.get(url).status_code == 403
+
+    invalid = alice.get(f"{base}/client/not-an-int")
+    assert invalid.status_code == 422
+    assert "input" not in invalid.json()["detail"][0]
+    inactive = alice.get(f"{base}/inactive")
+    assert inactive.status_code == 503
+    assert "'demo' is not active" in inactive.json()["detail"]
+
+
+def test_matrix_http_hides_excluded_plugin_routes(matrix_plugin_app: FastAPI) -> None:
+    """Only admitted HTTP routes are dispatched, even in a plugin with working client routes."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    for path in (
+        "demo/public",
+        "demo/custom",
+        "demo/admin-only",
+        "demo/admin",
+        "demo/dashboard",
+        "demo/stream",
+        "websocket/stream",
+        "origin/client/3",
+        "missing/wrapped",
+    ):
+        response = alice.get(f"/api/plugins/{path}", follow_redirects=False)
+        assert response.status_code == 404, (path, response.text)
+        assert response.json() == {"detail": "Not Found"}
+        assert response.headers["cache-control"] == "no-store"
+    with pytest.raises(WebSocketDenialResponse) as denied, alice.websocket_connect("/api/plugins/demo/stream"):
+        pytest.fail("The Matrix HTTP plugin mount accepted a websocket")
+    assert denied.value.status_code == 404
+    assert denied.value.headers["cache-control"] == "no-store"
+
+
+def test_matrix_http_plugin_routes_follow_reload(matrix_plugin_app: FastAPI, tmp_path: Path) -> None:
+    """A cached subset from the previous publication neither serves old routes nor hides new ones."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    base = "/api/plugins/demo"
+    assert alice.get(f"{base}/wrapped").json() == ALICE
+    assert alice.get(f"{base}/reloaded").status_code == 404
+
+    _write_plugin(tmp_path, MATRIX_ROUTES.replace('"/wrapped"', '"/reloaded"'))
+    snapshot = config_lifecycle.require_api_state(matrix_plugin_app).snapshot
+    assert snapshot.runtime_config is not None
+    publish_test_plugins(snapshot.runtime_config, snapshot.runtime_paths)
+
+    removed = alice.get(f"{base}/wrapped")
+    assert removed.status_code == 404
+    assert removed.json() == {"detail": "Not Found"}
+    assert removed.headers["cache-control"] == "no-store"
+    assert alice.get(f"{base}/reloaded").json() == ALICE
 
 
 def test_plugin_route_generates_urls_to_its_own_routes(tmp_path: Path) -> None:
