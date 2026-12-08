@@ -250,7 +250,7 @@ jobs:
         with:
           name: tia-shard-${{ matrix.shard_index }}
           path: ${{ runner.temp }}/tia-shard-${{ matrix.shard_index }}/*.json
-          retention-days: 1
+          retention-days: 7
           overwrite: true
           if-no-files-found: error
 

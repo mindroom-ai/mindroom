@@ -308,23 +308,27 @@ def test_runtime_imports_only_propagate_one_hop(tmp_path: Path) -> None:
 
 
 def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) -> None:
-    """Parse PEP 696 source and match real modules with both constants and functions."""
+    """Parse PEP 696 source and follow real imports and fixture patch targets."""
     headless = "tests/test_headless.py"
     emoji = "tests/test_command_with_emoji.py"
+    api = "tests/api/test_connections_auth.py"
     constants = "src/mindroom/constants.py"
     team = "src/mindroom/_headless_team.py"
+    sandbox_runner = "src/mindroom/api/sandbox_runner.py"
     files = {
         headless: _row("src/mindroom/headless.py"),
         emoji: _row("src/mindroom/commands/parsing.py"),
+        api: _row("tests/api/conftest.py"),
         "tests/test_ci_test_shards.py": _row(constants),
     }
     tia_map = tmp_path / "tia.json.gz"
     _map(tia_map, _git(ROOT, "rev-parse", "HEAD"), files)
     cached = pytest_plan._read_map(tia_map)["files"]
     reverse = pytest_plan._reverse(cached, set(cached), "executed")
-    matched = pytest_plan._python_tests(ROOT, {team, constants}, set(cached), reverse)
+    matched = pytest_plan._python_tests(ROOT, {team, constants, sandbox_runner}, set(cached), reverse)
     assert headless in matched[team]
     assert emoji in matched[constants]
+    assert api in matched[sandbox_runner]
 
 
 def test_changed_runnable_tests_also_select_their_consumers(tmp_path: Path) -> None:
@@ -508,8 +512,8 @@ def test_malformed_python_fixture_falls_back_to_full_plan(tmp_path: Path) -> Non
     assert _selected(outputs) == [test]
 
 
-def test_tia_shard_upload_replaces_artifacts_on_workflow_reruns() -> None:
-    """GitHub reuses the workflow run ID when all jobs are rerun."""
+def test_tia_shard_upload_supports_workflow_reruns() -> None:
+    """Reruns reuse the run ID and may need reports from earlier attempts."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/pytest.yml").read_text())
     [upload] = [
         step["with"]
@@ -517,6 +521,7 @@ def test_tia_shard_upload_replaces_artifacts_on_workflow_reruns() -> None:
         if step.get("uses", "").startswith("actions/upload-artifact@") and step["with"]["name"].startswith("tia-shard-")
     ]
     assert upload["overwrite"] is True
+    assert upload["retention-days"] == 7
 
 
 def test_314_runs_for_a_targeted_tool_test(tmp_path: Path) -> None:
@@ -651,6 +656,35 @@ def _probe_serial(root: Path, *args: str) -> dict:
         timeout=20,
     )
     return json.loads((output / "master.json").read_text())
+
+
+def test_warm_dotted_patch_target_selects_autouse_fixture_consumers(tmp_path: Path) -> None:
+    """A fixture can patch an already loaded module without executing code from it."""
+    target, conftest = "src/pkg/target.py", "tests/sub/conftest.py"
+    warmer, consumer = "tests/sub/test_warmer.py", "tests/sub/test_consumer.py"
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            target: "LIMIT = 5\n",
+            conftest: """
+                import pytest
+
+                @pytest.fixture(autouse=True)
+                def patch_limit(monkeypatch):
+                    monkeypatch.setattr("pkg.target.LIMIT", 10)
+            """,
+            warmer: "from pkg import target\ndef test_limit(): assert target.LIMIT == 10\n",
+            consumer: "def test_no_direct_import(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, warmer, consumer)
+    assert target in report[warmer]["executed"]
+    assert conftest in report[consumer]["executed"]
+    assert target not in report[consumer]["executed"]
+
+    selected, _ = pytest_plan._select(tmp_path, {target}, {warmer, consumer}, report)
+    assert selected == {warmer, consumer}
 
 
 def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> list[str]:
