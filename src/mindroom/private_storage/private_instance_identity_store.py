@@ -78,12 +78,18 @@ class PrivateInstanceListing:
     """Private instances found by a scan, with I/O failures that require a retry."""
 
     instances: tuple[PrivateInstance, ...]
-    errors: tuple[Exception, ...] = ()
+    directory_errors: tuple[OSError, ...] = ()
+    owner_errors: tuple[PrivateInstanceIdentityError | OSError, ...] = ()
+
+    @property
+    def errors(self) -> tuple[Exception, ...]:
+        """Return all failures that require retrying requester discovery."""
+        return self.directory_errors + self.owner_errors
 
     @property
     def complete(self) -> bool:
         """Return whether the scan finished without an I/O failure."""
-        return not self.errors
+        return not (self.directory_errors or self.owner_errors)
 
 
 def private_instances_for_agent(
@@ -111,25 +117,30 @@ def scan_private_instances_for_agent(
     except (FileNotFoundError, NotADirectoryError):
         return PrivateInstanceListing(())
     except OSError as exc:
-        return PrivateInstanceListing((), (exc,))
+        return PrivateInstanceListing((), directory_errors=(exc,))
 
     instances: list[PrivateInstance] = []
-    errors: list[Exception] = []
+    directory_errors: list[OSError] = []
+    owner_errors: list[PrivateInstanceIdentityError | OSError] = []
     for scope_root in scope_roots:
         if scope_root.name in OS_NOISE_ENTRY_NAMES:
             continue
         for state_root in _instance_state_roots(scope_root, names):
             if isinstance(state_root, OSError):
-                errors.append(state_root)
+                directory_errors.append(state_root)
                 continue
             try:
                 requester_id = _instance_requester(trusted_base_path, scope_root, worker_scope)
             except (PrivateInstanceIdentityError, OSError) as exc:
                 if _is_record_io_error(exc):
-                    errors.append(exc)
+                    owner_errors.append(exc)
                 requester_id = None
             instances.append(PrivateInstance(state_root, requester_id))
-    return PrivateInstanceListing(tuple(sorted(instances, key=lambda instance: instance.state_root)), tuple(errors))
+    return PrivateInstanceListing(
+        tuple(sorted(instances, key=lambda instance: instance.state_root)),
+        directory_errors=tuple(directory_errors),
+        owner_errors=tuple(owner_errors),
+    )
 
 
 def _instance_state_roots(scope_root: Path, names: set[str]) -> Iterator[Path | OSError]:
@@ -234,10 +245,17 @@ def ensure_private_instance_identity(
         # LEGACY_COMPAT: Private scope records without the primary's copy below `tracking/`.
         # Legacy format: only `private_instances/<scope>/.mindroom-private-instance.json`, which the static-runner sidecar can write.
         # Last legacy release: v2026.10.52; replacement: v2026.10.53 also keeps a copy at `tracking/private_instances/<scope>/.mindroom-private-instance.json`.
-        # Handling: the requester's next turn copies its matching record; until then the thread exporter gives that instance no target and clears its export tree.
-        # Coverage: tests/test_private_instance_identity.py::test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote.
-        if not _primary_record_path(trusted_base_path, scope_root).exists():
-            _write_record(_primary_record_path(trusted_base_path, scope_root), identity)
+        # Handling: the requester's next materialization copies its matching record. Until then, exports are cleared
+        # and auto-flush cannot discover the scope; the backfill prompts auto-flush to look again.
+        # Coverage: tests/test_private_instance_identity.py::test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote
+        # and tests/test_memory_auto_flush.py::test_workspace_owner_backfill_flushes_existing_turns_for_all_agents_in_that_scope.
+        primary_record = _primary_record_path(trusted_base_path, scope_root)
+        if not primary_record.exists():
+            # Keep registry imports free of session storage.
+            from mindroom.session_storage.activity import PrivateOwnerBackfill, notify_session_activity  # noqa: PLC0415
+
+            _write_record(primary_record, identity)
+            notify_session_activity(PrivateOwnerBackfill(trusted_base_path))
         return identity
 
     trusted_scope_root = _trusted_scope_root(trusted_base_path, scope_root, create=True)

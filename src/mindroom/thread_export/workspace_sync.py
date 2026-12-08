@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
-from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import scan_private_instances_for_agent
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.runtime_shutdown import gather_shutdown_phase
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportSource, ThreadExportTarget
@@ -38,9 +38,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.matrix.identity import MatrixID
+    from mindroom.private_storage.private_instance_identity_store import PrivateInstance
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.thread_export.execution import ExportedThreads
     from mindroom.thread_export.models import ThreadExportGroup, ThreadExportStats
+    from mindroom.tool_system.worker_routing import WorkerScope
 
 __all__ = ["WorkspaceThreadExportDeps", "WorkspaceThreadExportRunner"]
 
@@ -438,7 +440,7 @@ def _enabled_export_dirs(
         if private is None:
             output_dirs.append(_shared_export_dir(runtime_paths, agent_name))
             continue
-        for instance in private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per):
+        for instance in _workspace_private_instances(runtime_paths, agent_name, private.per):
             output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.state_root)
             if output_dir is not None:
                 output_dirs.append(output_dir)
@@ -464,6 +466,19 @@ def _shared_export_dir(runtime_paths: RuntimePaths, agent_name: str) -> Path:
     return agent_workspace_root_path(runtime_paths.storage_root, agent_name) / _WORKSPACE_EXPORT_DIRNAME
 
 
+def _workspace_private_instances(
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    worker_scope: WorkerScope,
+) -> tuple[PrivateInstance, ...]:
+    """Require a complete directory list; unreadable owner records still count as ownerless roots."""
+    listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, worker_scope)
+    if listing.directory_errors:
+        # Let the runner retain the pass so the next trigger retries cleanup and overlap validation.
+        raise listing.directory_errors[0]
+    return listing.instances
+
+
 def _private_targets(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -479,7 +494,7 @@ def _private_targets(
     private = config.agents[agent_name].private
     assert private is not None
     targets: list[ThreadExportTarget] = []
-    for instance in private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per):
+    for instance in _workspace_private_instances(runtime_paths, agent_name, private.per):
         output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.state_root)
         if output_dir is None:
             logger.warning(
@@ -558,7 +573,7 @@ def _clear_disabled_agent_exports(
         if agent_config.private is None:
             _clear_export_tree(runtime_paths, _shared_export_dir(runtime_paths, agent_name))
             continue
-        for instance in private_instances_for_agent(runtime_paths.storage_root, agent_name, agent_config.private.per):
+        for instance in _workspace_private_instances(runtime_paths, agent_name, agent_config.private.per):
             output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.state_root)
             if output_dir is not None:
                 _clear_export_tree(runtime_paths, output_dir)

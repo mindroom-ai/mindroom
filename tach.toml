@@ -156,6 +156,7 @@ path = "mindroom.private_storage.private_instance_identity_store"
 depends_on = [
     "mindroom.json_utils",
     "mindroom.path_confinement",
+    "mindroom.session_storage.activity",
     "mindroom.tool_system.worker_routing",
     "mindroom.durable_write",
     "mindroom.file_locks",
@@ -1278,7 +1279,12 @@ visibility = [
 [[modules]]
 path = "mindroom.session_storage.activity"
 depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.memory.auto_flush", "mindroom.session_storage.agent_storage", "mindroom.session_storage.store"]
+visibility = [
+    "mindroom.memory.auto_flush",
+    "mindroom.private_storage.private_instance_identity_store",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.store",
+]
 
 [[modules]]
 path = "mindroom.helper_usage"

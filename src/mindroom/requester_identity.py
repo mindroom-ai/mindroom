@@ -344,7 +344,7 @@ def discover_agent_instances(
         try:
             listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
         except OSError as exc:
-            listing = PrivateInstanceListing((), (exc,))
+            listing = PrivateInstanceListing((), directory_errors=(exc,))
         if not listing.complete:
             incomplete_agents.add(agent_name)
             logger.warning(

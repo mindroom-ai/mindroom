@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -38,8 +39,7 @@ from tests.conftest import bind_runtime_paths, runtime_paths_for, swap_fleet_bot
 from tests.thread_export_helpers import write_thread_export_matrix_state
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import Iterator, Sequence
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
@@ -597,6 +597,46 @@ def _private_config(tmp_path: Path, *, scope: str = "owner_and_agent") -> Config
             ),
         },
     )
+
+
+@pytest.mark.parametrize("failure", ["namespace", "scope", "owner"])
+async def test_disabled_private_export_cleanup_retries_directory_errors_not_owner_errors(
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    """A reload's cleanup stays pending if a directory is unreadable, but does not need the owner record."""
+    config = _private_config(tmp_path)
+    paths = runtime_paths_for(config)
+    state_root = _materialize_private_instance(config, paths, "@alice:localhost")
+    stale_thread = _write_owned_export(state_root / "secret_data" / _WORKSPACE_EXPORT_DIRNAME)
+    config.agents["secret"].thread_exports = None
+    runner = _runner(config, {})
+    runner.queue_full_pass()
+
+    blocked = state_root.parent.parent if failure == "namespace" else state_root.parent
+    original_iterdir = Path.iterdir
+
+    def denied(path: Path) -> Iterator[Path]:
+        if path == blocked:
+            msg = "private directory cannot be listed"
+            raise PermissionError(msg)
+        return original_iterdir(path)
+
+    fault = (
+        patch(
+            "mindroom.private_storage.private_instance_identity_store.load_private_instance_record_payload",
+            side_effect=PermissionError("owner record unreadable"),
+        )
+        if failure == "owner"
+        else patch.object(Path, "iterdir", denied)
+    )
+    with fault:
+        await runner._run_pass_once()
+    assert stale_thread.exists() == (failure != "owner")
+
+    runner.mark_room_activity("!lobby:localhost")
+    await runner._run_pass_once()
+    assert not stale_thread.exists()
 
 
 async def test_private_agent_gets_one_owner_scoped_target_per_validated_instance(tmp_path: Path) -> None:

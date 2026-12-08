@@ -55,7 +55,7 @@ from mindroom.private_storage.private_instance_identity_store import is_recorded
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_storage.activity import subscribe_session_activity
+from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
@@ -485,6 +485,7 @@ class _MemoryAutoFlushWorker:
     _undiscovered_agents: dict[str, set[str | None]] = field(default_factory=dict, init=False)
     _pending: dict[_Target, float] = field(default_factory=dict, init=False)
     _pending_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _private_owners_changed: bool = field(default=False, init=False)
     _last_start: _Target | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -492,7 +493,12 @@ class _MemoryAutoFlushWorker:
         self._storage_root = self.runtime_paths.storage_root.expanduser().resolve()
         self._unsubscribe = subscribe_session_activity(self._on_activity)
 
-    def _on_activity(self, event: SessionActivity) -> None:
+    def _on_activity(self, event: SessionActivity | PrivateOwnerBackfill) -> None:
+        if isinstance(event, PrivateOwnerBackfill):
+            if event.storage_root == self._storage_root:
+                with self._pending_lock:
+                    self._private_owners_changed = True
+            return
         scope = event.scope
         if scope.storage_root == self._storage_root and scope.owner.kind == "agent":
             self._enqueue((scope.owner.scope_id, scope.requester_id), 0.0)
@@ -530,6 +536,14 @@ class _MemoryAutoFlushWorker:
             await self._prune_pending(config)
             self._undiscovered_agents = {name: set() for name in agent_names}
             self._fingerprint = fingerprint
+        with self._pending_lock:
+            private_owners_changed = self._private_owners_changed
+            self._private_owners_changed = False
+        if private_owners_changed:
+            # One backfilled owner record can make several agents' old sessions discoverable without a run save.
+            for name in _file_memory_agents(config):
+                if config.agents[name].private is not None:
+                    self._undiscovered_agents[name] = set()
         if self._undiscovered_agents:
             await self._reconcile(config)
 

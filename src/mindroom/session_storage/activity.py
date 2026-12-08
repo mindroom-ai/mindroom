@@ -1,4 +1,4 @@
-"""In-process notifications of committed conversation activity, independent of the storage backend."""
+"""Backend-independent notifications of committed conversation activity and newly verifiable stores."""
 
 from __future__ import annotations
 
@@ -16,7 +16,13 @@ if TYPE_CHECKING:
 
     from mindroom.history.types import HistoryScope
 
-__all__ = ["SessionActivity", "SessionActivityScope", "notify_session_activity", "subscribe_session_activity"]
+__all__ = [
+    "PrivateOwnerBackfill",
+    "SessionActivity",
+    "SessionActivityScope",
+    "notify_session_activity",
+    "subscribe_session_activity",
+]
 
 logger = get_logger(__name__)
 
@@ -38,7 +44,14 @@ class SessionActivity:
     session_id: str
 
 
-type _Listener = Callable[[SessionActivity], None]
+@dataclass(frozen=True)
+class PrivateOwnerBackfill:
+    """A recovered primary owner record can expose existing stores, potentially for several agents."""
+
+    storage_root: Path
+
+
+type _Listener = Callable[[SessionActivity | PrivateOwnerBackfill], None]
 _listeners: dict[object, ReferenceType[_Listener]] = {}
 _lock = Lock()
 
@@ -58,11 +71,10 @@ def subscribe_session_activity(callback: _Listener) -> Callable[[], None]:
     return unsubscribe
 
 
-def notify_session_activity(scope: SessionActivityScope, session_id: str) -> None:
-    """Publish a committed write without holding the subscriber lock or failing the writer."""
+def notify_session_activity(event: SessionActivity | PrivateOwnerBackfill) -> None:
+    """Publish a durable change without holding the subscriber lock or failing the writer."""
     with _lock:
         listeners = tuple(_listeners.values())
-    event = SessionActivity(scope, session_id)
     for listener in listeners:
         if (callback := listener()) is not None:
             try:

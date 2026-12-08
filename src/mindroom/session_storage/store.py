@@ -45,7 +45,7 @@ from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
-from mindroom.session_storage.activity import notify_session_activity
+from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import (
@@ -444,7 +444,7 @@ class ConversationStore:
                 written.pop(data["run_id"], None)
                 raise
         if self.activity_scope is not None and saved.outcome == "written":
-            notify_session_activity(self.activity_scope, session.session_id)
+            notify_session_activity(SessionActivity(self.activity_scope, session.session_id))
         _record_stored_state(session, stored)
         _mirror(session, saved)
         if created is not None:

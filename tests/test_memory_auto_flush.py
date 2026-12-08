@@ -37,6 +37,7 @@ from mindroom.memory import auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import LoggedRun
@@ -380,6 +381,36 @@ async def test_a_write_does_not_schedule_an_unverified_private_instance(tmp_path
         await worker._run_cycle(config)
     open_store.assert_not_called()
     assert not extractor.calls
+
+
+@pytest.mark.asyncio
+async def test_workspace_owner_backfill_flushes_existing_turns_for_all_agents_in_that_scope(
+    tmp_path: Path,
+    extractor: _Extractor,
+) -> None:
+    """A workspace-only access verifies the shared owner record without saving a turn."""
+    config, clock = _private_config(tmp_path), _Clock()
+    config.agents["peer"] = config.agents["mind"].model_copy(update={"display_name": "Peer"})
+    (await _started(config, clock))._unsubscribe()
+    paths = runtime_paths_for(config)
+    alice = _requester(config, ALICE)
+    worker_key = resolve_worker_key("user", alice, agent_name="mind")
+    assert worker_key is not None
+    scope_root = private_instance_scope_root_path(tmp_path, worker_key)
+    for agent in config.agents:
+        session = _thread(agent)
+        _seed(config, session, [_run(agent, session, T0 + 10)], agent=agent, identity=_requester(config, ALICE, agent))
+    (tmp_path / "tracking" / scope_root.relative_to(tmp_path) / ".mindroom-private-instance.json").unlink()
+
+    worker = _worker(config, clock)
+    await worker._run_cycle(config)
+    assert not extractor.calls
+
+    resolve_agent_runtime("mind", config, paths, alice, create=True)
+    await worker._run_cycle(config)
+    await worker._run_cycle(config)
+
+    assert extractor.lines() == [_lines("mind"), _lines("peer")]
 
 
 @pytest.mark.asyncio
