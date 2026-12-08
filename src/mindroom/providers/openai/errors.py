@@ -127,7 +127,7 @@ def _error_fields(
     fields = cast("Mapping[str, Any]", body)
     message, raw_code, raw_type = fields.get("message"), fields.get("code"), fields.get("type")
     text = message if isinstance(message, str) else None
-    code = str(raw_code) if raw_code is not None else None
+    code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
     error_type = raw_type if isinstance(raw_type, str) else None
     stream_code = None
     if openrouter and text == _OPENROUTER_PROVIDER_ERROR:

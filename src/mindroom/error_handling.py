@@ -56,6 +56,10 @@ logger = get_logger(__name__)
 _USER_REDACTED = "[redacted]"
 _STALL_DURATION_RE = re.compile(r"\bfor\s+(\d+(?:\.\d+)?)s\b")
 # Credential redaction can mask the scheme while leaving the destination after ://.
+_QUOTA_MARKDOWN_LINK_RE = re.compile(
+    rf"""\[([^\]\r\n]+)\]\(\s*(?:https?|{re.escape(_USER_REDACTED)})://[^\s<>"'`)]*\s*\)""",
+    re.IGNORECASE,
+)
 _QUOTA_URL_RE = re.compile(rf"""(?:https?|{re.escape(_USER_REDACTED)})://[^\s<>"'`]*""", re.IGNORECASE)
 # Bound exception-derived fields in ``io.mindroom.ai_run.error`` so oversized provider errors
 # cannot push Matrix edit payloads (duplicated into top-level and ``m.new_content``) over the 64 KiB limit.
@@ -193,28 +197,35 @@ def _truncate_error_text(text: str, max_chars: int) -> str:
     return f"{text[: max_chars - 1].rstrip()}…"
 
 
-def _extract_quota_json_detail(raw_error: str) -> tuple[bool, str, str | None]:
-    """Identify JSON envelopes and select only their display message and code."""
-    stripped = raw_error.strip()
+def _parse_json_envelope(text: str) -> tuple[bool, Any]:
+    """Distinguish JSON objects and arrays from prose, including envelopes too large or deep to decode."""
+    stripped = text.strip()
     if (stripped[:1], stripped[-1:]) not in {("{", "}"), ("[", "]")}:
-        return False, "", None
+        return False, None
     try:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
-        return False, "", None
+        return False, None
     except (ValueError, RecursionError):
         # Keep potential envelopes private even when the decoder hits a size or depth limit.
-        return True, "", None
-    if isinstance(parsed, dict):
-        detail = parsed.get("detail")
-        if isinstance(detail, str) and detail.strip():
-            return True, detail, None
-        if isinstance(detail, dict):
-            msg = detail.get("message")
-            raw_code = detail.get("code")
-            code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
-            return True, msg if isinstance(msg, str) else "", code
-    return isinstance(parsed, dict | list), "", None
+        return True, None
+    return isinstance(parsed, dict | list), parsed
+
+
+def _extract_quota_json_detail(raw_error: str) -> tuple[bool, str, str | None]:
+    """Identify JSON envelopes and select only their display message and code."""
+    is_json, parsed = _parse_json_envelope(raw_error)
+    if not isinstance(parsed, dict):
+        return is_json, "", None
+    detail = parsed.get("detail")
+    code = None
+    if isinstance(detail, dict):
+        raw_code = detail.get("code")
+        code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
+        detail = detail.get("message")
+    if not isinstance(detail, str) or not detail.strip() or _parse_json_envelope(detail)[0]:
+        detail = ""
+    return True, detail, code
 
 
 def _quota_error_detail(error: ProviderError, safe_error: str, *, raw_error: str) -> str:
@@ -228,6 +239,7 @@ def _quota_error_detail(error: ProviderError, safe_error: str, *, raw_error: str
         )
     else:
         detail = safe_error.strip()
+    detail = _QUOTA_MARKDOWN_LINK_RE.sub(r"\1", detail)
     if _QUOTA_URL_RE.search(detail):
         detail = " ".join(_QUOTA_URL_RE.sub("", detail).split())
 
@@ -465,18 +477,24 @@ def describe_reply_error(
         title = "Reply failed"
         summary = safe_summary
 
-    detail_in_summary = safe_error in summary if kind == "quota_exhausted" else safe_error == summary
     return _ReplyErrorInfo(
         kind=kind,
         title=title,
         summary=summary,
-        detail=None if detail_in_summary else safe_error or None,
+        detail=None if not safe_error or safe_error == summary else safe_error,
         code=code,
         status_code=status_code,
         provider=resolved_provider,
         retryable=retryable,
         action=action,
     )
+
+
+def _safe_error_repr(error: Exception) -> str:
+    """Redact single-string exception args before ``repr`` escapes backslashes."""
+    if len(error.args) == 1 and isinstance(error.args[0], str):
+        return f"{type(error).__name__}({redact_sensitive_text(error.args[0])!r})"
+    return redact_sensitive_text(repr(error))
 
 
 def log_reply_error(
@@ -497,7 +515,7 @@ def log_reply_error(
         "agent_error",
         agent=agent_name or "agent",
         error_type=type(error).__name__,
-        error=repr(error),
+        error=_safe_error_repr(error),
         error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,

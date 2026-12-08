@@ -38,7 +38,7 @@ from anthropic.types.beta import (
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, WarmCacheUnavailableError
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     Capabilities,
@@ -772,9 +772,9 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
 
     The Vertex client mints its Google access token inside the request. An ``error`` event inside the stream arrives
     with the stream's committed 200 status, so it is classified without a status. The body's error type and
-    ``details.error_code`` name the failure for the classifier, and the error keeps the SDK's text, which repeats the
-    whole body. The SDK finds a client's credentials only when it sends, so a client without any fails then, as the
-    missing key it is.
+    ``details.error_code`` name the failure for the classifier, which sees the SDK's text with the whole body.
+    Quota failures keep just the body's message when present. The SDK finds a client's credentials only when it
+    sends, so a client without any fails then, as the missing key it is.
     """
     if isinstance(error, TypeError) and str(error).startswith(_NO_CREDENTIALS_ERROR):
         return missing_api_key_error(PROVIDER_ENV_KEYS["anthropic"], provider=provider)
@@ -782,7 +782,7 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
         return failure
     if isinstance(error, anthropic.APIStatusError):
         body = _ErrorBody.of(error.body)
-        return classify_provider_error(
+        failure = classify_provider_error(
             error.message,
             provider=provider,
             status_code=None if error.status_code == _COMMITTED_STREAM_STATUS else error.status_code,
@@ -790,6 +790,17 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
             error_type=body.type,
             retry_after_seconds=retry_after_seconds(error.response.headers),
         )
+        if failure.code == QUOTA_EXHAUSTED and body.message:
+            return ProviderError(
+                body.message,
+                provider=provider,
+                status_code=failure.status_code,
+                code=QUOTA_EXHAUSTED,
+                provider_code=failure.provider_code,
+                retry_after_seconds=failure.retry_after_seconds,
+                explicit_rejection=failure.explicit_rejection,
+            )
+        return failure
     if isinstance(error, anthropic.APIError):
         return ProviderError(str(error), provider=provider)
     raise error
