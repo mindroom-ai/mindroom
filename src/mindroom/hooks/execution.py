@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.background_tasks import create_background_task
+from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import owner_matrix_id
 from mindroom.judgment.observation import bind_judgment_observer
@@ -22,7 +23,6 @@ from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
-from mindroom.workflow_runs.limits import validate_max_cost_usd
 
 from .context import (
     AgentLifecycleContext,

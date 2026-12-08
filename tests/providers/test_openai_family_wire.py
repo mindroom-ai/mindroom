@@ -26,6 +26,7 @@ from openai.types.chat import ChatCompletionChunk
 from openai.types.responses import (
     ResponseOutputItemAddedEvent,
     ResponseReasoningSummaryTextDeltaEvent,
+    ResponseStreamEvent,
     ResponseToolSearchOutputItem,
 )
 from pydantic import BaseModel
@@ -89,12 +90,12 @@ from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatStream, ChatWire
+from mindroom.providers.openai.chat_wire import ChatStream, ChatWire, is_empty_keepalive_chunk
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, borrow_codex_key
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.providers.openai.responses_wire import ResponsesStream
+from mindroom.providers.openai.responses_wire import ResponsesStream, is_heartbeat_event
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.pipeline.media import _ANSWERED_AUDIO_MARKER, _FALLBACK_MARKER
@@ -581,6 +582,44 @@ def _openrouter_choice_chunk(
             "choices": [choice],
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("payload", "keepalive"),
+    [
+        (_chunk(), True),
+        (_chunk({}), True),
+        (_chunk({"role": "assistant", "content": ""}), True),
+        (_chunk({"content": "Pack a coat."}), False),
+        (_chunk({"refusal": "Cannot comply"}), False),
+        (_chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}), False),
+        (_chunk({"function_call": {"name": "lookup"}}), False),
+        (_chunk({"function_call": {"name": "", "arguments": ""}}), True),
+        (_chunk({"reasoning": "Plan."}), False),
+        (_chunk({"reasoning_content": ""}), True),
+        (_chunk({"reasoning_details": [{"type": "reasoning.text", "text": "Plan."}]}), False),
+        (_chunk(choices=[{"index": 0, "delta": {}}, {"index": 1, "delta": {"content": "Plan."}}]), False),
+        (_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}), False),
+        (_chunk(x_groq={"usage": _USAGE}), False),
+        (_chunk(usage=_USAGE), False),
+        (_chunk({}, finish_reason="stop"), False),
+        (_openrouter_choice_chunk({}, native_finish_reason="RECITATION"), False),
+    ],
+)
+def test_only_empty_chat_chunks_are_keepalives(payload: dict[str, Any], keepalive: bool) -> None:
+    """A choice's progress, usage, and finish reasons make otherwise empty chunks semantic."""
+    assert is_empty_keepalive_chunk(ChatCompletionChunk.model_validate(payload["data"])) is keepalive
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_skips_null_choices_keepalive(tmp_path: Path) -> None:
+    reply = _chat_reply(_chunk(choices=None), _chunk({"content": "Pack a coat."}, finish_reason="stop"))
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await _turn(built, ModelRequest(messages=[_user()]))
+
+    assert (turn.content, turn.stop_reason) == ("Pack a coat.", "end")
+    assert len(built.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -2334,6 +2373,40 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
 
 
 # --- Responses lifecycle --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fields", "heartbeat"),
+    [
+        ({}, True),
+        ({"type": None}, True),
+        ({"type": 123}, True),
+        ({"type": ""}, True),
+        ({"type": "keepalive"}, True),
+        ({"type": "response.keepalive"}, True),
+        ({"type": "proxy.status"}, True),
+        ({"type": "response.output_text.delta"}, False),
+        ({"type": "response.function_call_arguments.delta"}, False),
+        ({"type": "response.reasoning_summary_text.delta"}, False),
+        ({"type": "response.reasoning_text.delta"}, False),
+        ({"type": "response.output_item.added"}, False),
+        ({"type": "response.output_item.done"}, False),
+        ({"type": "response.web_search_call.searching"}, False),
+        ({"type": "response.code_interpreter_call.interpreting"}, False),
+        ({"type": "response.file_search_call.in_progress"}, False),
+        ({"type": "response.mcp_call.in_progress"}, False),
+        ({"type": "response.compaction.in_progress"}, False),
+        ({"type": "response.completed"}, False),
+        ({"type": "response.incomplete"}, False),
+        ({"type": "response.failed"}, False),
+        ({"type": "error"}, False),
+    ],
+)
+def test_responses_heartbeats_are_not_response_activity(fields: dict[str, Any], heartbeat: bool) -> None:
+    """The SDK can decode unrecognized or untyped frames, alongside semantic events and errors."""
+    event = openai._models.construct_type(type_=ResponseStreamEvent, value=fields)
+
+    assert is_heartbeat_event(event) is heartbeat
 
 
 @pytest.mark.asyncio

@@ -201,7 +201,7 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
     ctx.client.room_get_event.side_effect = lambda *_: nio.RoomGetEventResponse.from_dict(_member(_USER, 30))
     ctx.client.room_messages.return_value = nio.RoomMessagesResponse(
         ctx.room_id,
-        [nio.Event.parse_event(_raw_event(origin_server_ts=ts, event_id=f"$t-{ts}")) for ts in (22, 15)],
+        [nio.Event.parse_event(_raw_event(origin_server_ts=ts, event_id=f"$t-{ts}")) for ts in (22, 20, 15)],
         "",
         None,
     )
@@ -209,7 +209,7 @@ async def test_public_history_does_not_walk_members_until_a_pre_change_event(vis
     with tool_runtime_context(ctx):
         first = json.loads(await tool.matrix_message("read", thread_id="room"))
         ctx.client.room_get_event.assert_not_awaited()
-        assert [event["event_id"] for event in first["messages"]] == ["$t-15", "$t-22"]
+        assert [event["event_id"] for event in first["messages"]] == ["$t-15", "$t-20", "$t-22"]
         if visibility is not None:
             state[0]["origin_server_ts"] = 20
             second = json.loads(await tool.matrix_message("read", thread_id="room"))

@@ -75,7 +75,7 @@ Pass `storage` explicitly if you need to keep history or workspace files, or use
 | `failed` | Whether `stop_reason` is `"error"`. For invalid structured output, `text` is still the original reply. |
 | `tool_calls` | How many tool calls the lead and, for `run_team()`, the configured members made in the final attempt; delegated subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
-| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
+| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"max_cost_usd"`, `"interrupted"`, or `"error"`. |
 | `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
 | `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
 | `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
@@ -217,10 +217,14 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, goal=None, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
 `goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+`HeadlessSession(max_cost_usd=...)` caps known spend across its sends, including subagents and workflow nodes.
+`child_budget_fraction` (greater than 0 and at most 1, default `0.75`) is the share available for child work; the rest is reserved for the lead.
+An individual `send(max_cost_usd=..., child_budget_fraction=...)` can apply its own cap and child share without replenishing the session budget.
+Cost limits are checked between model requests using known prices, so an in-flight request can overshoot and unpriced requests do not count toward the limit.
 
 To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
 It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.

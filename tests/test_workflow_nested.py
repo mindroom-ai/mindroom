@@ -19,6 +19,8 @@ import pytest_asyncio
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.models import ModelPricing
 from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError, ScriptToolBroker
 from mindroom.script_runs.models import ScriptCallState, ScriptRunState
@@ -26,7 +28,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
+from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
@@ -317,6 +319,9 @@ async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack)
     assert (inner["cost_usd"], outer["cost_usd"]) == (pytest.approx(0.30), pytest.approx(0.50))
     assert (outer["attempt_cost_usd"], outer["input_tokens"]) == (pytest.approx(0.50), 500_000)
     assert stack.store.usage_summary(parent).totals["cost_usd"] == pytest.approx(0.20)
+    agent = delegation_child(stack.node_job("@0"))
+    assert agent is not None
+    assert agent.subagents_cost_usd is None  # The nested workflow is not an agent receipt.
     # The nested run is part of the attempt that started it: the next attempt of the outer run has spent nothing.
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(parent)
@@ -325,6 +330,119 @@ async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack)
     # The run inside ended long ago for the retention pass, and its outer run lives: what it spent stays counted.
     assert stack.store.prune("9999-01-01T00:00:00Z") == 0
     assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+async def test_schema_retry_counts_nested_workflow_spend_in_explicit_node_cap(stack: WorkflowStack) -> None:
+    """A wrong final answer cannot buy a correction after its own and nested spend reach the node cap."""
+    await stack.start()
+    parent = stack.run_id
+    model = stack.child_script(
+        calls(_START, metrics=usage(20_000, 0)),
+        answer("inside", usage(50_000, 0)),
+        answer("wrong", usage(40_000, 0)),
+        answer('{"would": "match"}'),
+    )
+    receipt = await stack.submit("@0", "agent", {**_PROMPT, "schema": {"type": "object"}, "max_cost_usd": 0.10})
+    child = await _nested(stack, parent)
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work inside"}) == "inside"
+    await stack.finish_attempt(result="Nested work done")
+
+    stack.run_id = parent
+    settled = await stack.settled(receipt)
+    assert settled.error is not None
+    assert "cost-limited agent's final answer" in str(settled.error.get("message"))
+    assert len(model.requests) == 3
+    assert stack.store.usage_summary(parent).totals["cost_usd"] == pytest.approx(0.06)
+    assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.11)
+
+
+@pytest.mark.asyncio
+async def test_resume_inside_outer_workflow_counts_nested_spend_once(stack: WorkflowStack) -> None:
+    """A node can resume its nested run without receiving a second copy of its spend."""
+    await stack.start()
+    parent = stack.run_id
+    model = stack.child_script(calls(_START, metrics=usage(50_000, 0)), answer("first", usage(300_000, 0)))
+    receipt = await stack.submit("@0", "agent", _PROMPT)
+    child = await _nested(stack, parent)
+    resume = tool_call("workflow_write", "c2", action="resume", run_id=child.run_id, rerun=["n1"])
+    model.turns.extend(
+        [
+            calls(resume, metrics=usage(50_000, 0)),
+            answer("second", usage(200_000, 0)),
+            answer("done", usage(100_000, 0)),
+        ],
+    )
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work"}) == "first"
+    await stack.finish_attempt(result="initial report")
+    await stack.until(lambda: stack.store.get_run(child.run_id).attempt == 2)
+    assert await stack.result("@0", "agent", {"prompt": "Work"}) == "second"
+    await stack.finish_attempt(result="resumed report")
+
+    stack.run_id = parent
+    assert (await stack.settled(receipt)).result == "done"
+    assert "resumed report" in str(model.requests[-1].messages[-1].content)
+    inner = run_usage(stack.store, child.run_id)
+    assert (inner["cost_usd"], inner["attempt_cost_usd"]) == (pytest.approx(0.50), pytest.approx(0.20))
+    assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.70)
+    assert stack.store.usage_summary(parent).totals["cost_usd"] == pytest.approx(0.20)
+
+
+@pytest.mark.asyncio
+async def test_independent_resume_receives_only_new_spend_from_formerly_nested_run(stack: WorkflowStack) -> None:
+    """A standalone caller of resume gets the new attempt's receipt, despite its original nesting in storage."""
+    await stack.start()
+    parent = stack.run_id
+    stack.child_script(calls(_START), answer("inside", usage(300_000, 0)), answer("done"))
+    receipt = await stack.submit("@0", "agent", _PROMPT)
+    nested = await _nested(stack, parent)
+    stack.run_id = nested.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work"}, {"name": "work"}) == "inside"
+    await stack.finish_attempt(result="nested")
+    stack.run_id = parent
+    assert (await stack.settled(receipt)).result == "done"
+    await stack.finish_attempt(result="parent")
+
+    stack.child_script(answer("new spend", usage(200_000, 0)))
+    cost = SubagentCost()
+    async with asyncio.TaskGroup() as group:
+        with receiving_subagent_cost(cost):
+            report = group.create_task(
+                stack.call("workflow_write", depth=1, action="resume", run_id=nested.run_id, rerun=["n1"]),
+            )
+        await stack.until(lambda: report.done() or stack.store.get_run(nested.run_id).attempt == 2)
+        stack.run_id = nested.run_id
+        assert await stack.result("@0", "agent", {"prompt": "Work"}, {"name": "work"}) == "new spend"
+        await stack.finish_attempt(result="resumed")
+
+    assert "resumed" in report.result()
+    run = stack.store.get_run(nested.run_id)
+    assert (run.parent_run_id, run.state, run.result) == (parent, WorkflowRunState.COMPLETED, "resumed")
+    assert cost.receipts == {run.budget_scope_key: pytest.approx(0.20)}
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_workflow_attempt_without_known_spend_records_only_unknown_cost(
+    stack: WorkflowStack,
+    unknown: bool,
+) -> None:
+    """Zero known spend isn't a receipt; an unpriced attempt still leaves evidence of incomplete cost."""
+    await stack.start()
+    run = stack.store.get_run(stack.run_id)
+    if unknown:
+        stack.store.add_usage(run.run_id, "@0", 1, 1, run.attempt, {"cost_unknown": True}, epoch=run.epoch)
+    await stack.finish_attempt(result="done")
+    run = stack.store.get_run(run.run_id)
+    cost = SubagentCost()
+    with receiving_subagent_cost(cost):
+        await receive_workflow_attempt_cost(stack.store, run, nested=False)
+    assert cost.usd is None
+    assert cost.unknown is unknown
+    assert cost.received == ({run.budget_scope_key} if unknown else set())
 
 
 @pytest.mark.asyncio

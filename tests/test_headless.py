@@ -29,7 +29,7 @@ from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import File
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, TurnCompleted, complete
+from mindroom.llm.provider import ModelIdentity, ModelRequest, TurnCompleted, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.providers import model_http_client
@@ -37,7 +37,8 @@ from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
 from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.output_files import current_tool_workdir
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.budget_helpers import COUNT_SCHEMA, priced_model
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
@@ -1348,3 +1349,322 @@ async def test_headers_not_sent_to_other_hosts(tmp_path: Path, monkeypatch: pyte
     assert (download.url.host, download.headers.get("x-run")) == ("media.example", None)
     assert [request.headers.get("x-run") for request in wire.requests] == ["lead"]
     headers.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", ["valid", "invalid", "partial"])
+async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
+    """An accepted final answer still needs validation; a tool-batch cutoff is not a final answer."""
+    config = _config()
+    config["models"]["default"] = priced_model()
+    text = '{"count":2}' if output == "valid" else '{"count":"draft"}'
+    metrics = usage(100_000, 0)
+    turn = (
+        calls(tool_call("run_shell_command", "work", args="echo 2"), content=text, metrics=metrics)
+        if output == "partial"
+        else answer(text, metrics)
+    )
+    model = ScriptedModel([turn], identity=ModelIdentity(id="scripted", provider="OpenAI"))
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=COUNT_SCHEMA)
+
+    assert result.text == text
+    assert result.model_calls == 1
+    if output == "invalid":
+        assert (result.failed, result.completed, result.stop_reason) == (True, False, "error")
+        assert result.error is not None
+        assert result.error.type == "invalid_structured_output"
+        assert result.parsed is None
+    else:
+        assert (result.completed, result.stop_reason) == (True, "max_cost_usd")
+        assert result.parsed == ({"count": 2} if output == "valid" else None)
+
+
+@pytest.mark.asyncio
+async def test_structured_reply_at_cost_cap_ignores_earlier_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At the cost cap, parse the final answer without losing the earlier streamed text."""
+    config = _config()
+    config["models"]["default"] = priced_model()
+    draft = '```json\n{"count": 1}\n```'
+    final = '{"count": 2}'
+    metrics = usage(50_000, 0)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "work", args="echo 2"), content=draft, metrics=metrics),
+            answer(final, metrics),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=COUNT_SCHEMA)
+
+    assert (result.stop_reason, result.model_calls, result.tool_calls) == ("max_cost_usd", 2, 1)
+    assert result.parsed == {"count": 2}
+    assert result.text == f"{draft}\n\n{final}"
+
+
+@pytest.mark.asyncio
+async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent siblings get tool-free wrap-ups; a follow-up cannot run after spending their pool."""
+    config = _config(delegate_to=["a", "b"])
+    config["models"] = {"default": priced_model(), "a": priced_model("a"), "b": priced_model("b")}
+    config["agents"].update({name: {"display_name": name, "model": name, "tools": ["shell"]} for name in ("a", "b")})
+    marker = tmp_path / "wrap-up-tool-ran"
+    meet = asyncio.Barrier(2)
+    left_wrap = asyncio.Event()
+
+    async def siblings_admitted() -> None:
+        async with asyncio.timeout(5):
+            await meet.wait()
+
+    async def left_wrapping() -> None:
+        left_wrap.set()
+
+    left = ScriptedModel(
+        [
+            [
+                Await(siblings_admitted),
+                *calls(tool_call("run_shell_command", "left", args="printf left"), metrics=usage(380_000, 0)),
+            ],
+            [
+                Await(left_wrapping),
+                *calls(
+                    tool_call("run_shell_command", "wrap", args=f"echo ran > {shlex.quote(str(marker))}"),
+                    content="left partial",
+                    metrics=usage(40_000, 0),
+                ),
+            ],
+        ],
+        identity=ModelIdentity(id="a", provider="OpenAI"),
+    )
+    right = ScriptedModel(
+        [
+            [
+                Await(siblings_admitted),
+                Await(left_wrap.wait),
+                # Even before left's wrap-up is charged, the siblings have spent their shared pool.
+                *calls(tool_call("run_shell_command", "right", args="printf right"), metrics=usage(380_000, 0)),
+            ],
+            answer("right partial", usage(10_000, 0)),
+        ],
+        identity=ModelIdentity(id="b", provider="OpenAI"),
+    )
+    lead = ScriptedModel(
+        [
+            calls(
+                *(
+                    tool_call("run_subagent", name, agent_name=name, task="Investigate", title="Investigate task")
+                    for name in ("a", "b")
+                ),
+                metrics=usage(20_000, 0),
+            ),
+            calls(tool_call("continue_subagent", "follow", subagent_id="a" * 32, message="More")),
+            answer("Combined findings", usage(100_000, 0)),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "a": left, "b": right})
+
+    result = await run_turn(config, agent="coder", prompt="Investigate", max_cost_usd=1)
+
+    assert (result.stop_reason, result.text) == ("completed", "Combined findings")
+    assert len(left.requests) == len(right.requests) == 2
+    assert "run_shell_command" in offered_tools(left.requests[0])
+    assert not marker.exists()
+    for request in (left.requests[1], right.requests[1]):
+        assert not request.tools
+        assert "synthesize your partial findings" in _sent(request, "user")
+    assert "left partial" in _sent(lead.requests[1], "tool")
+    refusal = _last_tool_result(lead.requests[-1])
+    assert "budget_stopped" in refusal
+    assert "synthesize now" in refusal
+    status = result.run_metadata["run_cost_budget"]
+    assert status["child_spend_usd"] == pytest.approx(0.81)
+    assert status["run_spend_usd"] == pytest.approx(0.93)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standalone_child", [False, True])
+async def test_child_request_is_charged_before_grandchild_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    standalone_child: bool,
+) -> None:
+    """A completed request cannot spend the pool and then start another agent from its tool batch."""
+    config = _config(delegate_to=["child"])
+    config["models"] = {name: priced_model(name) for name in ("default", "child", "grandchild")}
+    config["agents"].update(
+        child={"display_name": "Child", "model": "child", "delegate_to": ["grandchild"]},
+        grandchild={"display_name": "Grandchild", "model": "grandchild"},
+    )
+    lead = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "child",
+                    agent_name="child",
+                    task="Look",
+                    max_cost_usd=0.1 if standalone_child else None,
+                ),
+                metrics=usage(50_000, 0),
+            ),
+            answer("Synthesized", usage(30_000, 0)),
+        ],
+        identity=ModelIdentity(id="default", provider="OpenAI"),
+    )
+    child = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "grandchild", agent_name="grandchild", task="Look"),
+                metrics=usage(110_000 if standalone_child else 800_000, 0),
+            ),
+            answer("Partial findings"),
+        ],
+        identity=ModelIdentity(id="child", provider="OpenAI"),
+    )
+    grandchild = ScriptedModel(
+        [answer("Grandchild answer", usage(200_000, 0))],
+        identity=ModelIdentity(id="grandchild", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "child": child, "grandchild": grandchild})
+
+    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=None if standalone_child else 1)
+
+    assert not grandchild.requests
+    assert (result.stop_reason, result.text) == ("completed", "Synthesized")
+    if standalone_child:
+        assert len(child.requests) == 1
+        assert json.loads(_last_tool_result(lead.requests[-1]))["budget_stopped"]["child_spend_usd"] == pytest.approx(
+            0.11,
+        )
+        return
+    refusal = json.loads(_last_tool_result(child.requests[-1]))["budget_stopped"]
+    assert refusal["child_spend_usd"] == pytest.approx(0.8)
+    assert refusal["run_remaining_usd"] == pytest.approx(0.15)
+    assert "synthesize now" in refusal["guidance"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tokens", "wraps"), [(95_000, True), (100_000, False)])
+async def test_standalone_child_wraps_only_below_its_hard_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+    wraps: bool,
+) -> None:
+    """An uncapped lead's $0.10 child can synthesize tool-free at $0.095 but cannot request again at $0.10."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["worker"] = priced_model("worker")
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", task="Look", model="worker", max_cost_usd=0.10)), answer("Done")],
+    )
+    worker = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "probe", args="echo probe"), metrics=usage(tokens, 0)),
+            answer("Partial"),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look")).text == "Done"
+
+    assert [bool(request.tools) for request in worker.requests] == ([True, False] if wraps else [True])
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(tokens / 1_000_000)
+    assert ("Partial" in report["result"]) is wraps
+
+
+@pytest.mark.asyncio
+async def test_session_and_per_send_cost_limits_both_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final text is kept at the cap, and a spent session cannot launch another model request."""
+    model = ScriptedModel(
+        [answer("First", usage(200_000, 0)), answer("Second", usage(300_000, 0))],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession.from_agent(model=priced_model(), max_cost_usd=0.5) as session:
+        first = await session.send("First", max_cost_usd=0.1)
+        second = await session.send("Second", max_cost_usd=1)
+        stopped = await session.send("Do not start")
+
+    assert (first.text, first.stop_reason) == ("First", "max_cost_usd")
+    assert (second.text, second.stop_reason) == ("Second", "max_cost_usd")
+    assert (stopped.stop_reason, stopped.model_calls) == ("max_cost_usd", 0)
+    assert stopped.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(0.5)
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_fraction", "send_limit", "send_fraction"),
+    [(0.75, None, 0.1), (0.1, None, 1.0), (0.75, 10, 0.1)],
+)
+async def test_send_fraction_applies_under_the_session_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    session_fraction: float,
+    send_limit: float | None,
+    send_fraction: float,
+) -> None:
+    """A send can tighten the child reserve, but neither a larger cap nor a larger fraction loosens it."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["default"] = priced_model()
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", task="Look")),
+            calls(tool_call("run_shell_command", "work", args="echo work"), metrics=usage(250_000, 0)),
+            answer("Child findings"),
+            answer("Final synthesis"),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(
+        config,
+        agent="coder",
+        max_cost_usd=1,
+        child_budget_fraction=session_fraction,
+    ) as session:
+        result = await session.send("Go", max_cost_usd=send_limit, child_budget_fraction=send_fraction)
+
+    assert not model.requests[2].tools
+    assert result.text == "Final synthesis"
+    assert "budget_stopped" in _last_tool_result(model.requests[-1])
+
+
+@pytest.mark.asyncio
+async def test_unpriced_model_warns_and_reports_unknown_spend(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A budget does not crash unpriced mock models or report their cost as known."""
+    _install(monkeypatch, "Unpriced answer")
+    result = await run_turn(_config(), agent="coder", prompt="Hi", max_cost_usd=1)
+    assert result.text == "Unpriced answer"
+    assert result.run_metadata["run_cost_budget"]["cost_unknown"] is True
+    assert "headless_cost_budget_unpriced_model" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_budget_hard_stops_child_without_spending_a_wrap_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lead's tool-request charge counts before delegation; at 90% there is no wrap-up."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["default"] = priced_model()
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", task="Look", max_cost_usd=0.01), metrics=usage(890_000, 0)),
+            calls(tool_call("run_shell_command", "probe", args="echo probe"), metrics=usage(20_000, 0)),
+            answer("Synthesized", usage(20_000, 0)),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=1)
+
+    assert (result.stop_reason, result.text, result.model_calls) == ("completed", "Synthesized", 2)
+    assert len(model.requests) == 3
+    assert "budget_stopped" in _last_tool_result(model.requests[-1])
+    assert "synthesize now" in _last_tool_result(model.requests[-1])

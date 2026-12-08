@@ -1177,6 +1177,7 @@ async def _run_subagent_job_with_restarts(
     worker_tools: tuple[str, ...] = (),
     while_stopped: Callable[[AgentBot], None] | None = None,
     while_stalled: Callable[[AgentBot, ToolJobRuntime], Awaitable[None]] | None = None,
+    max_cost_usd: float | None = None,
 ) -> tuple[AgentBot, Any, dict[str, Any]]:
     """Run one background subagent job through ``restarts`` restarts, wait for ``expected_status``, and collect it.
 
@@ -1208,7 +1209,14 @@ async def _run_subagent_job_with_restarts(
             bot,
             [
                 calls(
-                    tool_call("run_subagent", "deleg-1", agent_name="worker", task="Investigate", background_after=0),
+                    tool_call(
+                        "run_subagent",
+                        "deleg-1",
+                        agent_name="worker",
+                        task="Investigate",
+                        background_after=0,
+                        max_cost_usd=max_cost_usd,
+                    ),
                     metrics=_REQ_USAGE,
                 ),
                 answer("Started worker.", metrics=_REQ_USAGE),
@@ -1460,6 +1468,74 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
     assert recorded_calls[1][0] == "@user:localhost"
     assert recorded_calls[1][1] == pytest.approx(3.6)
     assert recorded_calls[1][2] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cap", "status"), [(3.0, "completed"), (1.2, "interrupted")])
+async def test_restart_preserves_the_remaining_explicit_child_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: float,
+    status: str,
+) -> None:
+    """Automatic continuation debits the initial spend once and won't restart an exhausted child."""
+    turns = [calls(tool_call("stall", "first"), metrics=_REQ_USAGE)]
+    if status == "completed":
+        turns.extend([calls(tool_call("stall", "second"), metrics=_REQ_USAGE), answer("Worker finished.")])
+    else:
+        turns.append(answer("This request must not start."))
+    _, ended, _ = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_turns=turns,
+        restarts=2 if status == "completed" else 1,
+        expected_status=status,
+        start_source="$start-cost-capped-subagent",
+        collect_source="$collect-cost-capped-subagent",
+        max_cost_usd=cap,
+    )
+    child = delegation_child(ended)
+    if status == "interrupted":
+        assert len(turns) == 1
+        assert child.previous_delegation_id is None
+    else:
+        assert child.max_cost_usd == pytest.approx(0.6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("new_receipt", "status"), [(0.25, "completed"), (0.65, "failed")])
+async def test_restarted_subagent_approval_only_charges_receipts_from_the_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    new_receipt: float,
+    status: str,
+) -> None:
+    """The restarted job's $1.80 remaining cap excludes the original $1.20 request."""
+    turns = [
+        calls(tool_call("stall", "first"), metrics=_REQ_USAGE),
+        calls(tool_call("charge_subagent", "new", usd=new_receipt)),
+        calls(tool_call("checked", "approve"), metrics=_REQ_USAGE),
+        answer("Worker finished.", metrics=usage(20_000, 0)),
+    ]
+    _, ended, _ = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_turns=turns,
+        restarts=1,
+        expected_status=status,
+        start_source="$start-cost-capped-approved-subagent",
+        collect_source="$collect-cost-capped-approved-subagent",
+        max_cost_usd=3.0,
+    )
+    assert CostProbeTools.received_when_checked == pytest.approx(1.2 + new_receipt)
+    child = delegation_child(ended)
+    assert child.max_cost_usd == pytest.approx(1.8)
+    if status == "completed":
+        assert not turns
+        assert child.cost_usd == pytest.approx(2.6 + new_receipt)
+    else:
+        assert len(turns) == 1
+        assert child.budget_stopped
 
 
 @pytest.mark.asyncio

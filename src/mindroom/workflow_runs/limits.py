@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import chain
 from operator import itemgetter
-from sys import float_info
 from typing import TYPE_CHECKING, Any
 
+from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
@@ -29,11 +31,11 @@ __all__ = [
     "ceiling",
     "duration_seconds",
     "fits_ceiling",
-    "limit_reached",
+    "receive_workflow_attempt_cost",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
-    "validate_max_cost_usd",
+    "workflow_cost_limit",
 ]
 
 _OVER_BUDGET = "Stopped at the cost limit (${spent} of ${limit})."
@@ -127,6 +129,14 @@ def run_usage(
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
     return _run_usage(store, run, summary, _child_usage(store, run_id))
+
+
+async def receive_workflow_attempt_cost(store: WorkflowRunStore, run: WorkflowRun, *, nested: bool) -> None:
+    """Give an inline caller the latest attempt's spend, apart from nested work already in its usage tree."""
+    if not nested and run.script_run_id is not None:
+        usage = await asyncio.to_thread(run_usage, store, run.run_id)
+        if usage["attempt_cost_usd"] or usage["cost_unknown"]:
+            receive_subagent_cost(run.budget_scope_key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
 
 
 def _child_usage(store: WorkflowRunStore, run_id: str) -> Iterator[_ChildUsage]:
@@ -343,14 +353,12 @@ def duration_seconds(started_at: str | None, ended_at: str | None) -> float | No
     return round(max(0.0, (end - start).total_seconds()), 3)
 
 
-def validate_max_cost_usd(value: object) -> float | None:
-    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= float_info.max:
-        msg = "max_cost_usd must be a positive amount in USD."
-        raise WorkflowRunStoreError(msg)
-    return float(value)
+def workflow_cost_limit(value: object) -> float | None:
+    """Validate a workflow cap, reporting invalid input as a workflow error."""
+    try:
+        return validate_max_cost_usd(value)
+    except ValueError as exc:
+        raise WorkflowRunStoreError(str(exc)) from exc
 
 
 def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:
@@ -363,11 +371,6 @@ def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:
                 return _OVER_BUDGET.format(spent=usd(spent), limit=usd(current.max_cost_usd))
         current = store.get_run(current.parent_run_id) if current.parent_run_id is not None else None
     return None
-
-
-def limit_reached(spent: float, limit: float) -> bool:
-    """Return whether *spent* has reached *limit*, tolerating binary float drift on summed turn costs."""
-    return spent >= limit or math.isclose(spent, limit, rel_tol=1e-9, abs_tol=0.0)
 
 
 def usd(amount: float) -> str:

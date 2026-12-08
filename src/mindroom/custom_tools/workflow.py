@@ -12,10 +12,16 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from mindroom.budgets.limits import limit_reached
+from mindroom.budgets.run_budget import (
+    current_run_cost_budget,
+    workflow_budget_reporting,
+    workflow_budget_stopped,
+)
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools._model_catalog import format_model_catalog
-from mindroom.delegation.lifecycle import running_child_id, running_child_run
+from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
@@ -44,6 +50,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     with_derived_turn_restrictions,
 )
+from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
@@ -52,10 +59,10 @@ from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     ceiling,
     duration_seconds,
-    limit_reached,
+    receive_workflow_attempt_cost,
     run_usage,
     run_usage_with_breakdown,
-    validate_max_cost_usd,
+    workflow_cost_limit,
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
@@ -75,6 +82,7 @@ from mindroom.workflow_runs.start import (
     start_workflow_hooks,
     workflow_jobs_enabled,
     workflow_limits,
+    workflow_resource_profiles_available,
 )
 from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
@@ -229,12 +237,26 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             large_run_notice_usd=large_run_notice_usd,
         )
         self._authoring_context = (runtime_config, agent_name, current_room_id, runtime_paths)
+        self._resource_profiles = (
+            runtime_config is not None
+            and runtime_paths is not None
+            and workflow_resource_profiles_available(runtime_config, runtime_paths)
+        )
         super().__init__(name="workflow")
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """List model choices in the source parameter, outside Claude Code's tool description limit."""
         config = self._authoring_context[0]
-        if function.name != _WORKFLOW_WRITE or config is None or not config.models:
+        if function.name != _WORKFLOW_WRITE:
+            return function
+        if not self._resource_profiles:
+            properties = {k: v for k, v in function.parameters["properties"].items() if k != "resource_profile"}
+            function = replace(
+                function,
+                description=(function.description or "").replace("`resource_profile`, ", ""),
+                parameters=closed_parameters(self.workflow_write, {**function.parameters, "properties": properties}),
+            )
+        if config is None or not config.models:
             return function
         properties = function.parameters["properties"]
         source = properties["source"]
@@ -303,22 +325,33 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         """Start, cancel, resume, or save durable background Python workflows."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
-        if validated in ("start", "resume") and (context := _headless_context()) is not None:
-            host = context.authority.workflow_host
-            assert host is not None
-            resume = partial(self._reopen_headless, arguments) if validated == "resume" else None
-            return await host.execute(context, arguments, self.limits, resume)
-        if validated == "start":
-            return await self._start(arguments)
+        if validated in ("start", "resume"):
+            with workflow_budget_reporting():
+                return await self._run_write(validated, arguments)
         if validated == "cancel":
             assert run_id is not None
             return await self._cancel(run_id)
-        if validated == "resume":
-            return await self._resume(arguments)
         assert run_id is not None
         assert name is not None
         with _storage() as (store, owner):
             return await self._save(owner, _owned(store, owner, run_id), name, description)
+
+    async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
+        budget = current_run_cost_budget()
+        if budget is not None and budget.children_exhausted:
+            raise WorkflowRunStoreError(budget.child_refusal())
+        if (context := _headless_context()) is not None:
+            host = context.authority.workflow_host
+            assert host is not None
+            resume = partial(self._reopen_headless, arguments) if action == "resume" else None
+            report = await host.execute(context, arguments, self.limits, resume)
+            if budget is not None:
+                payload = json.loads(report)
+                if workflow_budget_stopped(payload["run_id"]):
+                    payload["budget_stopped"] = budget.format_budget_status(stopped=True)
+                    return json.dumps(payload, ensure_ascii=False)
+            return report
+        return await (self._start(arguments) if action == "start" else self._resume(arguments))
 
     async def _start(self, arguments: dict[str, Any]) -> str:
         engine, context = _waiting_runtime()
@@ -334,7 +367,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
             op = partial(reserve_workflow, self.limits, engine, context, origin, arguments, outer=outer, source=text)
-        return await engine.delivery(await engine.attend(origin, op, context, self.limits))
+        return await _inline_delivery(
+            engine,
+            await engine.attend(origin, op, context, self.limits),
+            nested=outer is not None,
+        )
 
     async def _help(self) -> str:
         config, agent_name, room_id, paths = self._authoring_context
@@ -488,7 +525,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
-        return await engine.delivery(await engine.attend(origin, reopen, context, self.limits))
+        outer = _outer_call()
+        resumed = await engine.attend(origin, reopen, context, self.limits)
+        nested = _inside_workflow_tree(engine.store, resumed, None if outer is None else outer[0])
+        return await _inline_delivery(engine, resumed, nested=nested)
 
     async def _reopen_headless(
         self,
@@ -580,7 +620,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             run = await reserve_workflow(self.limits, engine, context, job_id, arguments, job_id=job_id)
 
             async def refused() -> bool:
-                return await asyncio.to_thread(engine.store.delete_intent, run.run_id, job_id, run.epoch)
+                deleted = await asyncio.to_thread(engine.store.delete_intent, run.run_id, job_id, run.epoch)
+                if deleted:
+                    engine.unbind_run_budget(run.run_id)
+                return deleted
         except ValueError as exc:
             return str(exc)
         return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused)
@@ -598,7 +641,13 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         reopened = await engine.reopen(
             child.run_id,
             context,
-            max_cost_usd=validate_max_cost_usd(arguments.get("max_cost_usd")),
+            max_cost_usd=await _resume_cost_limit(
+                engine,
+                child,
+                workflow_cost_limit(arguments.get("max_cost_usd")),
+                context.config,
+                nested=True,
+            ),
             limits=self.limits,
             owner=origin,
             epoch=child.epoch,
@@ -606,6 +655,64 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         )
         await engine.nest(reopened)
         return reopened
+
+
+def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str | None) -> bool:
+    """Tell whether the caller's workflow already includes the resumed run's usage in its tree."""
+    if outer_run_id is None:
+        return False
+    seen = {run.run_id}
+    parent_id = run.parent_run_id
+    while parent_id is not None and parent_id not in seen:
+        try:
+            parent = store.get_run(parent_id)
+        except WorkflowRunNotFoundError:
+            return False
+        if parent_id == outer_run_id:
+            return True
+        seen.add(parent_id)
+        parent_id = parent.parent_run_id
+    return False
+
+
+async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: bool) -> str:
+    report = await engine.delivery(run)
+    await receive_workflow_attempt_cost(engine.store, run, nested=nested)
+    budget = current_run_cost_budget()
+    if budget is None or not workflow_budget_stopped(run.run_id):
+        return report
+    return json.dumps(
+        {
+            "run_id": run.run_id,
+            "status": run.state.value,
+            "report": report,
+            "budget_stopped": budget.format_budget_status(stopped=True),
+        },
+        ensure_ascii=False,
+    )
+
+
+async def _resume_cost_limit(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    requested: float | None,
+    config: Config,
+    *,
+    nested: bool = False,
+) -> float | None:
+    budget, remaining = budget_for_child_admission(config, parent_workflow_id=run.parent_run_id if nested else None)
+    if budget is None:
+        return requested
+    if remaining <= 0:
+        raise WorkflowRunStoreError(budget.child_refusal())
+    if nested:
+        return requested
+    already = (await asyncio.to_thread(run_usage, engine.store, run.run_id))["cost_usd"]
+    remaining = min(remaining, budget.remaining_child_usd)
+    if remaining <= 0:
+        raise WorkflowRunStoreError(budget.child_refusal())
+    effective = run.max_cost_usd if requested is None else requested
+    return already + remaining if effective is None else min(effective, already + remaining)
 
 
 def _resumable_child(
@@ -663,12 +770,13 @@ async def _resumption(
     call, took it before, and the write that takes a run refuses it a second time.
     """
     source, path, rerun = arguments.get("source"), arguments.get("path"), arguments.get("rerun") or ()
-    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
+    max_cost = workflow_cost_limit(arguments.get("max_cost_usd"))
     if source is not None and path is not None:
         raise WorkflowRunStoreError(_AT_MOST_ONE_SOURCE)
     run = _owned(engine.store, context, str(arguments.get("run_id")))
     if accepted is not None or owner in (run.owner, *run.claims):
         return run, accepted or {}
+    max_cost = await _resume_cost_limit(engine, run, max_cost, context.config)
     engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost)
     delivered = ("absent", "stopped", "ended")
     if run.job_id is not None and workflow_job_standing(context.runtime_paths, run.job_id) not in delivered:
@@ -844,6 +952,7 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
     run = engine.store.get_run(str(job.adapter.get("workflow")))
     if run.owner == job.job_id and run.state in TERMINAL_RUN_STATES:
         return await _workflow_job_outcome(engine, run)
+    await engine.ensure_run_budget(run)
     limits = workflow_limits(context, run.agent_name)
     return _run_job(engine, run, job.job_id, context, limits, resume=job.adapter.get("resume"))
 
