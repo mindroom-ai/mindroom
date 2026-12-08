@@ -544,7 +544,7 @@ class _MemoryAutoFlushWorker:
         if not targets:
             return
         if state is None:
-            state = await self._load_pass_state(plan, now, targets=targets)
+            state = await self._load_pass_state(plan, now)
         budget = settings.batch.max_sessions_per_cycle
         for target in targets:
             if budget <= 0 or self._superseded(plan):
@@ -552,25 +552,15 @@ class _MemoryAutoFlushWorker:
             limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
             budget -= await self._process_target(plan, target, state, now, limit)
 
-    async def _load_pass_state(
-        self,
-        plan: _FlushPlan,
-        now: float,
-        *,
-        targets: list[_Target] | None = None,
-    ) -> _FlushState:
+    async def _load_pass_state(self, plan: _FlushPlan, now: float) -> _FlushState:
         # The load can reset and write progress, so shutdown must drain it just like a checkpoint.
         state = await run_blocking_until_complete(self._load_state, now)
-        if targets is not None and all(name in state["agents"] for name, _ in targets):
-            return state
         # An agent first seen after the start, such as one switched to file memory, starts one pass interval before it
         # was seen, so its older history is never flushed. Its private instances share that start, so an instance keeps
         # all its turns however late it is first listed.
-        new_agents = [name for name in plan.agents if name not in state["agents"]]
-        start = max(state["started_at"], int(now) - plan.config.memory.auto_flush.flush_interval_seconds)
-        for name in new_agents:
-            state["agents"][name] = start
-        if new_agents:
+        if new_agents := [name for name in plan.agents if name not in state["agents"]]:
+            start = max(state["started_at"], int(now) - plan.config.memory.auto_flush.flush_interval_seconds)
+            state["agents"].update(dict.fromkeys(new_agents, start))
             await self._persist(state)
         return state
 
@@ -708,7 +698,7 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         conversation: DueConversation,
         *,
-        memory_cache: _ScopeMemoryCache | None = None,
+        memory_cache: _ScopeMemoryCache,
     ) -> int:
         """Flush the oldest new turns of one conversation and return how much of the pass budget that spent."""
         config = plan.config
@@ -740,7 +730,7 @@ class _MemoryAutoFlushWorker:
         batch: list[LoggedRun] = []
         try:
             if pending:
-                memories = await (memory_cache or _ScopeMemoryCache()).get(scope, config, self.runtime_paths)
+                memories = await memory_cache.get(scope, config, self.runtime_paths)
                 if self._superseded(plan):
                     return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
@@ -756,7 +746,6 @@ class _MemoryAutoFlushWorker:
                 agent=scope.agent_name,
                 session_id=session_id,
             )
-            batch = _next_batch(fresh, settings)[0]
         except AIPolicyError:
             return 0
         except Exception as exc:
@@ -777,7 +766,8 @@ class _MemoryAutoFlushWorker:
                 agent=scope.agent_name,
                 session_id=session_id,
             )
-            batch = _next_batch(fresh, settings)[0]
+            if not batch:
+                batch = _next_batch(fresh, settings)[0]
         _record_progress(entry, pending, fresh, batch, conversation.updated_at)
         await self._persist(state)
         return 1

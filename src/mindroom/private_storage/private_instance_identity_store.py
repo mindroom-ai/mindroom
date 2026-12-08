@@ -89,7 +89,7 @@ class PrivateInstanceListing:
     @property
     def complete(self) -> bool:
         """Return whether the scan finished without an I/O failure."""
-        return not (self.directory_errors or self.owner_errors)
+        return not self.errors
 
 
 def private_instances_for_agent(
@@ -97,8 +97,11 @@ def private_instances_for_agent(
     agent_name: str,
     worker_scope: WorkerScope,
 ) -> tuple[PrivateInstance, ...]:
-    """Return the private-instance roots found for one agent, sorted by path."""
-    return scan_private_instances_for_agent(base_storage_path, agent_name, worker_scope).instances
+    """Return the private-instance roots, sorted by path, or raise if directory traversal was incomplete."""
+    listing = scan_private_instances_for_agent(base_storage_path, agent_name, worker_scope)
+    if listing.directory_errors:
+        raise listing.directory_errors[0]
+    return listing.instances
 
 
 def scan_private_instances_for_agent(

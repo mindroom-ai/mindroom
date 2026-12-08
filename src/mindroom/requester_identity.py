@@ -16,11 +16,7 @@ from mindroom.matrix.identity import (
 )
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
-from mindroom.private_storage.private_instance_identity_store import (
-    PrivateInstanceListing,
-    private_instances_for_agent,
-    scan_private_instances_for_agent,
-)
+from mindroom.private_storage.private_instance_identity_store import scan_private_instances_for_agent
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -304,20 +300,7 @@ def agent_instances(
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
     """
-    instances: list[tuple[str, str | None]] = []
-    for agent_name in agent_names:
-        private = config.get_agent(agent_name).private
-        if private is None:
-            instances.append((agent_name, None))
-            continue
-        try:
-            records = private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
-        except OSError as exc:
-            logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))
-            continue
-        requesters = _verified_requesters(records, config, runtime_paths)
-        instances.extend((agent_name, requester) for requester in requesters)
-    return instances
+    return discover_agent_instances(config, runtime_paths, agent_names).instances
 
 
 @dataclass(frozen=True)
@@ -341,17 +324,14 @@ def discover_agent_instances(
         if private is None:
             instances.append((agent_name, None))
             continue
-        try:
-            listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
-        except OSError as exc:
-            listing = PrivateInstanceListing((), directory_errors=(exc,))
-        if not listing.complete:
+        listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+        if errors := listing.errors:
             incomplete_agents.add(agent_name)
             logger.warning(
                 "Private instance listing is incomplete",
                 agent=agent_name,
-                failures=len(listing.errors),
-                error=str(listing.errors[0]),
+                failures=len(errors),
+                error=str(errors[0]),
             )
         requesters = _verified_requesters(listing.instances, config, runtime_paths)
         instances.extend((agent_name, requester) for requester in requesters)

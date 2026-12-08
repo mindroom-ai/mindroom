@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -67,7 +68,7 @@ from tests.providers.gemini_ollama_support import gemini_sse
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
-    from os import stat_result
+    from collections.abc import Iterator
     from pathlib import Path
 
     import httpx
@@ -254,6 +255,23 @@ def _general_notes(tmp_path: Path) -> list[str]:
 def _entry(tmp_path: Path, session_id: str) -> dict[str, object]:
     state = json.loads((tmp_path / "tracking" / "memory_auto_flush.json").read_text(encoding="utf-8"))
     return next(conversations[session_id] for conversations in state["scopes"].values() if session_id in conversations)
+
+
+@contextmanager
+def _deny_path_operation(
+    blocked: Path,
+    operation: str = "lstat",
+    message: str = "owner record could not be read",
+) -> Iterator[None]:
+    original = getattr(type(blocked), operation)
+
+    def denied(path: Path, **kwargs: object) -> object:
+        if path == blocked:
+            raise PermissionError(message)
+        return original(path, **kwargs)
+
+    with patch.object(type(blocked), operation, denied):
+        yield
 
 
 @pytest.fixture
@@ -446,19 +464,12 @@ async def test_private_scope_retries_owner_read_error(tmp_path: Path, extractor:
     assert worker_key is not None
     relative_scope = private_instance_scope_root_path(tmp_path, worker_key).relative_to(tmp_path)
     owner_record = tmp_path / "tracking" / relative_scope / ".mindroom-private-instance.json"
-    original_lstat = type(owner_record).lstat
-
-    def unreadable_owner(path: Path) -> stat_result:
-        if path == owner_record:
-            msg = "owner record could not be read"
-            raise PermissionError(msg)
-        return original_lstat(path)
 
     with (
         patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
         patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
     ):
-        with patch.object(type(owner_record), "lstat", unreadable_owner):
+        with _deny_path_operation(owner_record):
             await worker._run_cycle()
             await worker._run_cycle()
         open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
@@ -895,16 +906,9 @@ async def test_startup_migrates_healthy_private_cursor_despite_unreadable_siblin
     progress = tmp_path / "tracking" / "memory_auto_flush.json"
     progress.write_text(json.dumps({"scopes": {bob_state: {session: {"marker": [T0, "old"]}}}}), encoding="utf-8")
     owner_record = progress.parent / alice_scope / ".mindroom-private-instance.json"
-    original_lstat = type(owner_record).lstat
-
-    def unreadable_owner(path: Path) -> stat_result:
-        if path == owner_record:
-            msg = "owner record could not be read"
-            raise PermissionError(msg)
-        return original_lstat(path)
 
     blockers: list[str] = []
-    with patch.object(type(owner_record), "lstat", unreadable_owner):
+    with _deny_path_operation(owner_record):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
 
     assert _entry(tmp_path, session) == {"updated_at": 0, "seq": 1, "failures": 0, "failing_since": 0, "retry_at": 0}
@@ -1520,31 +1524,6 @@ async def test_cancelling_the_worker_mid_extraction_loses_nothing(
 
 
 @pytest.mark.asyncio
-async def test_private_discovery_retries_if_scanner_raises(tmp_path: Path, extractor: _Extractor) -> None:
-    """An unexpected scanner I/O exception is logged and discovery retries without a write."""
-    config, clock = _private_config(tmp_path), _Clock()
-    (await _started(config, clock))._unsubscribe()
-    session = _thread("private")
-    _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=_requester(config, ALICE))
-    worker = _worker(config, clock)
-    with (
-        patch.object(requester_identity, "scan_private_instances_for_agent", side_effect=PermissionError("denied")),
-        capture_logs() as logs,
-    ):
-        await worker._run_cycle()
-    assert extractor.calls == []
-    assert any(
-        log["event"] == "Private instance listing is incomplete"
-        and log["agent"] == "mind"
-        and log["log_level"] == "warning"
-        for log in logs
-    )
-
-    await worker._run_cycle()
-    assert extractor.lines() == [_lines("r1")]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("level", "operation"),
     [("namespace", "lstat"), ("instance", "lstat"), ("instance", "iterdir"), ("agent", "lstat")],
@@ -1570,17 +1549,10 @@ async def test_private_discovery_retries_directory_errors(
     assert worker_key is not None
     scope_root = private_instance_scope_root_path(tmp_path, worker_key)
     unreadable = {"namespace": scope_root.parent, "instance": scope_root, "agent": scope_root / "mind"}[level]
-    original = getattr(type(unreadable), operation)
-
-    def denied(path: Path, **kwargs: object) -> object:
-        if path == unreadable:
-            msg = "private directory could not be checked"
-            raise PermissionError(msg)
-        return original(path, **kwargs)
 
     healthy_instances = [] if level == "namespace" else [("mind", BOB)]
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        with patch.object(type(unreadable), operation, denied):
+        with _deny_path_operation(unreadable, operation, "private directory could not be checked"):
             # Best-effort callers such as automations must also keep the healthy requester.
             assert requester_identity.agent_instances(config, runtime_paths_for(config), ["mind"]) == healthy_instances
             await worker._run_cycle()
@@ -1931,6 +1903,45 @@ async def test_a_refused_extraction_is_given_up_at_once_and_the_next_turns_flush
     extractor.error = None
     await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
+    assert len(_general_notes(tmp_path)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [True, False], ids=["refusal", "stale-failure"])
+async def test_increasing_the_batch_limit_during_extraction_does_not_skip_unattempted_turns(
+    tmp_path: Path,
+    extractor: _Extractor,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+) -> None:
+    """Giving up on an extraction advances only past the turns it saw, even after an in-place reload."""
+    config = _config(tmp_path, stale_ttl_seconds=3600, extractor={"max_messages_per_flush": 2})
+    clock = _Clock()
+    worker = await _started(config, clock)
+    session = _thread("t1")
+    _seed(config, session, [_run("r1", session, T0 + 10), _run("r2", session, T0 + 11)])
+    if refused:
+        extractor.error = ModelSafeguardRefusal(provider="Synthetic", usage=MessageMetrics())
+    else:
+        extractor.error = OSError("model unavailable")
+        await worker._run_cycle()
+        assert _entry(tmp_path, session)["failures"] == 1
+        clock.now += 3600
+
+    async def extract_and_reload(**kwargs: object) -> str | None:
+        config.memory.auto_flush.extractor.max_messages_per_flush = 4
+        _publish_worker_config(worker, config)
+        return await extractor(**kwargs)
+
+    with monkeypatch.context() as patch_extractor:
+        patch_extractor.setattr(auto_flush, "_extract_memory_summary", extract_and_reload)
+        await worker._run_cycle()
+
+    assert extractor.lines() == [_lines("r1")] * (1 if refused else 2)
+    assert _entry(tmp_path, session)["seq"] == 1
+    extractor.error = None
+    await worker._run_cycle()
+    assert extractor.lines()[-1] == _lines("r2")
     assert len(_general_notes(tmp_path)) == 1
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import stat
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.history.types import HistoryScope
@@ -45,13 +46,7 @@ if TYPE_CHECKING:
 _PREPARED: dict[Path, tuple[int, int] | None] = {}
 
 
-def create_state_storage(
-    storage_name: str,
-    state_root: Path,
-    owner: HistoryScope,
-    *,
-    activity_scope: SessionActivityScope | None = None,
-) -> ConversationStore:
+def create_state_storage(storage_name: str, state_root: Path, owner: HistoryScope) -> ConversationStore:
     """Open the conversation database ``<state_root>/sessions/<storage_name>.db`` that ``owner`` owns, converted first.
 
     ``owner`` is the agent, team scope, or system usage ledger every session in it belongs to. The first open of the
@@ -63,12 +58,12 @@ def create_state_storage(
     names = TableNames(storage_name)
     db_path = names.database_path(state_root)
     if (identity := _file_identity(db_path)) is not None and _PREPARED.get(db_path) == identity:
-        return ConversationStore(db_path, activity_scope=activity_scope)
+        return ConversationStore(db_path)
     with session_storage_preflight(state_root, names, timeout_seconds=BUSY_TIMEOUT_SECONDS):
         db_path.parent.mkdir(parents=True, exist_ok=True)
         prepare_conversation_database(db_path, names, owner)
         _PREPARED[db_path] = _file_identity(db_path)
-        return ConversationStore(db_path, activity_scope=activity_scope)
+        return ConversationStore(db_path)
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
@@ -82,19 +77,9 @@ def _file_identity(path: Path) -> tuple[int, int] | None:
     return database.st_dev, database.st_ino
 
 
-def create_agent_state_storage(
-    agent_name: str,
-    state_root: Path,
-    *,
-    activity_scope: SessionActivityScope | None = None,
-) -> ConversationStore:
+def create_agent_state_storage(agent_name: str, state_root: Path) -> ConversationStore:
     """Open agent ``agent_name``'s conversation database as ``create_state_storage`` does."""
-    return create_state_storage(
-        agent_name,
-        state_root,
-        HistoryScope(kind="agent", scope_id=agent_name),
-        activity_scope=activity_scope,
-    )
+    return create_state_storage(agent_name, state_root, HistoryScope(kind="agent", scope_id=agent_name))
 
 
 def prepare_conversation_database(path: Path, names: TableNames, owner: HistoryScope) -> None:
@@ -133,17 +118,12 @@ def create_session_storage(
     # A turn can read its session before it builds the agent, which is the other place this record is written.
     record_private_instance_owner(agent_name, resolved_storage.execution, runtime_paths)
     identity = resolved_storage.execution.execution_identity
-    return create_agent_state_storage(
-        agent_name,
-        resolved_storage.session_state_root,
-        activity_scope=SessionActivityScope(
-            storage_root=runtime_paths.storage_root.expanduser().resolve(),
-            owner=HistoryScope(kind="agent", scope_id=agent_name),
-            requester_id=identity.requester_id
-            if resolved_storage.execution.is_private and identity is not None
-            else None,
-        ),
+    scope = SessionActivityScope(
+        storage_root=runtime_paths.storage_root.expanduser().resolve(),
+        owner=HistoryScope(kind="agent", scope_id=agent_name),
+        requester_id=identity.requester_id if resolved_storage.execution.is_private and identity is not None else None,
     )
+    return replace(create_agent_state_storage(agent_name, resolved_storage.session_state_root), activity_scope=scope)
 
 
 def agent_session_database_path(

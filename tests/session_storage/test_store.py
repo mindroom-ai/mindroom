@@ -9,11 +9,13 @@ import asyncio
 import copy
 import json
 import sqlite3
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from textwrap import dedent
 from typing import TYPE_CHECKING, Any
 from weakref import ref
 
@@ -1803,6 +1805,62 @@ def test_activity_reports_committed_writes_and_isolates_listeners(store: Convers
     finally:
         unsubscribe_broken()  # Unsubscribing twice is safe, as is unsubscribing a dead listener.
         unsubscribe_listener()
+
+
+def test_activity_survives_listener_gc_during_subscribe_and_notify() -> None:
+    """Force GC at both allocation sites, in a child so a deadlock cannot wedge the suite."""
+    script = dedent("""
+        import gc
+        from pathlib import Path
+        from weakref import ref
+
+        from mindroom.session_storage import activity
+
+        class Listener:
+            def receive(self, event):
+                raise AssertionError("a dead listener must not receive an event")
+
+        def abandon_listener():
+            listener = Listener()
+            listener.cycle = listener
+            activity.subscribe_session_activity(listener.receive)
+            return ref(listener)
+
+        gc.disable()
+        first = abandon_listener()
+        seen = []
+
+        def receive(event):
+            seen.append(event)
+
+        def collect_during_ref(*args):
+            gc.collect()
+            assert first() is None
+            return ref(*args)
+
+        activity.ref = collect_during_ref
+        unsubscribe = activity.subscribe_session_activity(receive)
+        activity.ref = ref
+        second = abandon_listener()
+
+        def collect_during_snapshot(values):
+            items = iter(values)
+            head = next(items)
+            gc.collect()
+            assert second() is None
+            return (head, *items)
+
+        activity.tuple = collect_during_snapshot
+        event = activity.PrivateOwnerBackfill(Path("."))
+        activity.notify_session_activity(event)
+        del activity.tuple
+        assert seen == [event]
+        unsubscribe()
+        activity.notify_session_activity(event)
+        assert seen == [event]
+        assert not activity._listeners
+        """)
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
 
 
 def test_independent_usage_is_recorded_beside_the_runs(store: ConversationStore) -> None:

@@ -509,7 +509,7 @@ def test_private_instances_for_agent_with_unreadable_namespace(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
 ) -> None:
-    """A failed scan is incomplete; best-effort callers can still use the empty listing."""
+    """Complete listings raise on traversal errors; best-effort scans report the failure separately."""
     namespace = tmp_path / "private_instances"
     namespace.mkdir()
     original = getattr(Path, operation)
@@ -521,7 +521,8 @@ def test_private_instances_for_agent_with_unreadable_namespace(
         return original(path, **kwargs)
 
     monkeypatch.setattr(Path, operation, denied)
-    assert private_instances_for_agent(tmp_path, "secret", "user") == ()
+    with pytest.raises(PermissionError, match="private instances cannot be listed"):
+        private_instances_for_agent(tmp_path, "secret", "user")
     listing = scan_private_instances_for_agent(tmp_path, "secret", "user")
     assert listing.instances == ()
     assert not listing.complete

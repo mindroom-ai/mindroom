@@ -13,8 +13,9 @@ import aiohttp
 import nio
 import pytest
 import tiktoken
+from structlog.testing import capture_logs
 
-from mindroom import background_tasks, requester_identity
+from mindroom import background_tasks
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations import runner as runner_module
 from mindroom.automations.builtins import resolve_automation_definition
@@ -52,7 +53,7 @@ from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import persist_entity_accounts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from datetime import tzinfo
     from pathlib import Path
 
@@ -1286,11 +1287,25 @@ async def test_a_requester_whose_personal_room_record_is_unreadable_gets_no_prom
 @pytest.mark.asyncio
 async def test_private_instances_that_cannot_be_listed_skip_only_that_pass(tmp_path: Path) -> None:
     """A listing error leaves the schedule loop running, and the next pass schedules the instances again."""
-    _config, _paths, runner, bot, _roots = _private_setup(tmp_path, {ALICE: MEMORY})
+    _config, paths, runner, bot, _roots = _private_setup(tmp_path, {ALICE: MEMORY})
+    namespace = paths.storage_root / "private_instances"
+    original_iterdir = type(namespace).iterdir
+
+    def denied(path: Path) -> Iterator[Path]:
+        if path == namespace:
+            msg = "private directory cannot be listed"
+            raise PermissionError(msg)
+        return original_iterdir(path)
 
     await _tick(runner, NOON)
-    with patch.object(requester_identity, "private_instances_for_agent", side_effect=PermissionError("denied")):
+    with patch.object(type(namespace), "iterdir", denied), capture_logs() as logs:
         await _tick(runner, NOON + timedelta(minutes=1))
+    assert any(
+        log["log_level"] == "warning"
+        and log.get("agent") == "mind"
+        and log.get("error") == "private directory cannot be listed"
+        for log in logs
+    )
     await _tick(runner, NOON + timedelta(minutes=2))
     await _tick(runner, DAY_LATER)
 
