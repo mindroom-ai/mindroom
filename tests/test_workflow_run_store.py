@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -117,6 +118,7 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
             assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert connection.execute("PRAGMA cache_size").fetchone()[0] == -2_000  # SQLite default
             return connection
 
     main = take_connection()
@@ -130,6 +132,86 @@ def test_connections_are_reused_per_thread_and_closed_by_the_store(open_store: O
     for connection in (main, other):
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             connection.execute("SELECT 1")
+
+
+def test_get_run_reuses_a_decoded_run_without_sharing_mutable_payloads(open_store: OpenStore, tmp_path: Path) -> None:
+    """An unchanged run is selected once, and its cached JSON cannot be mutated by readers."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(args={"items": ["original"]}))
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            args = store.get_run(_RUN_A).args
+            assert isinstance(args, dict)
+            args["items"].append("edited")
+            assert store.get_run(_RUN_A).args == {"items": ["original"]}
+        finally:
+            connection.set_trace_callback(None)
+    assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 1
+
+
+def test_get_run_copies_deeply_nested_json(open_store: OpenStore, tmp_path: Path) -> None:
+    """A cacheable payload can nest more deeply than Python's recursion limit."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    depth = sys.getrecursionlimit() // 2 + 1
+    payload = '[{"child":' * depth + "1" + "}]" * depth
+    # Insert text directly to exercise the read path without the Python encoder's recursion limit.
+    with store.write_transaction() as connection:
+        connection.execute("UPDATE workflow_runs SET args_json = ? WHERE run_id = ?", (payload, _RUN_A))
+
+    first = store.get_run(_RUN_A).args
+    second = store.get_run(_RUN_A).args
+    for _ in range(depth):
+        assert isinstance(first, list)
+        assert isinstance(second, list)
+        assert first is not second
+        (first,), (second,) = first, second
+        assert isinstance(first, dict)
+        assert isinstance(second, dict)
+        assert first is not second
+        first, second = first["child"], second["child"]
+    assert first == second == 1
+
+
+def test_get_run_does_not_cache_large_reports(open_store: OpenStore, tmp_path: Path) -> None:
+    """Sequential reads of large saved reports do not accumulate decoded results in the cache."""
+    store = open_store(tmp_path / "w.sqlite3")
+    report = {"items": [{"count": 1}] * 16_384}
+    for run_id in (_RUN_A, _RUN_B):
+        run, _ = store.reserve_run(_run(run_id))
+        store.update_run(run_id, run.epoch, result=report, state=WorkflowRunState.COMPLETED)
+
+    queries: list[str] = []
+    with store.read_connection() as connection:
+        connection.set_trace_callback(queries.append)
+        try:
+            for run_id in (_RUN_A, _RUN_B, _RUN_A, _RUN_B):
+                assert store.get_run(run_id).result == report
+        finally:
+            connection.set_trace_callback(None)
+    assert sum("SELECT * FROM workflow_runs" in query for query in queries) == 4
+
+
+def test_get_run_observes_commits_and_respects_open_transactions(open_store: OpenStore, tmp_path: Path) -> None:
+    """A cached row never hides a write or leaks rolled-back state."""
+    store = open_store(tmp_path / "w.sqlite3")
+    other = open_store(store.database_path)
+    run, _ = store.reserve_run(_run())
+    assert store.get_run(_RUN_A) == run
+    committed = store.update_run(_RUN_A, run.epoch, title="local")
+    assert store.get_run(_RUN_A) == committed
+    committed = other.update_run(_RUN_A, committed.epoch, title="other connection")
+    assert store.get_run(_RUN_A) == committed
+    with store.write_transaction() as connection:
+        connection.execute("UPDATE workflow_runs SET title = 'uncommitted'")
+        assert store.get_run(_RUN_A).title == "uncommitted"
+        connection.rollback()
+    assert store.get_run(_RUN_A) == committed
+    store.close()
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        store.get_run(_RUN_A)
 
 
 def test_workflow_hot_path_indexes_are_available(open_store: OpenStore, tmp_path: Path) -> None:
@@ -186,6 +268,140 @@ def _saved(store: WorkflowRunStore, key: str = "@0", run_id: str = _RUN_A) -> Wo
     node = store.get_node(run_id, key)
     assert node is not None
     return node
+
+
+@contextmanager
+def _node_selects(store: WorkflowRunStore) -> Iterator[list[str]]:
+    queries: list[str] = []
+
+    def record(query: str) -> None:
+        if query.startswith("SELECT") and "FROM workflow_nodes" in query:
+            queries.append(query)
+
+    with store.read_connection() as connection:
+        connection.set_trace_callback(record)
+        try:
+            yield queries
+        finally:
+            connection.set_trace_callback(None)
+
+
+def test_node_by_id_reuses_decoded_rows_without_sharing_payloads(open_store: OpenStore, tmp_path: Path) -> None:
+    """Both the first read and cache hits must give callers independent mutable payloads."""
+    store, node = _store_with_node(open_store, tmp_path, result=[{"value": 1}], error={"items": []}, links={"id": "x"})
+    with _node_selects(store) as queries:
+        for _ in range(2):
+            found = store.node_by_id(_RUN_A, "n1")
+            assert found == node
+            assert found is not None
+            assert isinstance(found.result, list)
+            assert found.error is not None
+            found.request.clear()
+            found.result[0]["value"] = 2
+            found.error.clear()
+            found.links.clear()
+        assert store.node_by_id(_RUN_A, "n1") == node
+    assert len(queries) == 1
+
+
+def test_nodes_caches_each_projection_and_staleness_filter(open_store: OpenStore, tmp_path: Path) -> None:
+    """Every variant is selected once and returns a fresh list with independent JSON."""
+    store, node = _store_with_node(open_store, tmp_path, result=[1], links={"id": "x"})
+    stale = store.put_node(_node("@1", stale=True), 0)
+    with _node_selects(store) as queries:
+        for _ in range(2):
+            for light in (False, True):
+                for include_stale in (False, True):
+                    actual = store.nodes(_RUN_A, include_stale=include_stale, light=light)
+                    assert [item.seq for item in actual] == ([node.seq, stale.seq] if include_stale else [node.seq])
+                    assert actual[0].result == (None if light else node.result)
+                    assert actual[0].request == ({"op": None} if light else node.request)
+                    assert actual[0].links == node.links
+                    actual[0].request.clear()
+                    actual[0].links.clear()
+                    actual.clear()
+    assert len(queries) == len(set(queries)) == 4
+
+
+@pytest.mark.parametrize("single", [True, False], ids=["row", "aggregate-list"])
+def test_node_reads_skip_oversized_cache_entries(open_store: OpenStore, tmp_path: Path, single: bool) -> None:
+    """The list cap applies even if each node on its own is small enough to cache."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    request = {"text": "x" * ((65 if single else 54) * 1024)}
+    nodes = [store.put_node(_node(f"@{i}", request=request), 0) for i in range(1 if single else 5)]
+    with _node_selects(store) as queries:
+        for _ in range(2):
+            if single:
+                assert store.node_by_id(_RUN_A, "n1") == nodes[0]
+            else:
+                assert store.nodes(_RUN_A) == nodes
+    assert len(queries) == 2
+
+
+def test_node_by_id_observes_put_stamp_and_settlement(open_store: OpenStore, tmp_path: Path) -> None:
+    """A missing row is not cached and each local write replaces the previous view of a node."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    read = partial(store.node_by_id, _RUN_A, "n1")
+    with _node_selects(store) as queries:
+        for _ in range(2):
+            assert read() is None
+    assert len(queries) == 2
+    node = store.put_node(_node(), 0)
+    assert read() == node
+    assert store.update_node(_RUN_A, node.key, node.generation, 0, label="stamped")
+    assert read() == replace(node, label="stamped")
+    assert store.settle_node(_RUN_A, node.key, node.generation, 0, state=WorkflowNodeState.COMPLETED, result=1)
+    assert read() == _saved(store)
+    replacement = store.put_node(replace(node, generation=2), 0)
+    assert read() == replacement
+
+
+def test_node_reads_observe_external_commits_and_local_staleness(open_store: OpenStore, tmp_path: Path) -> None:
+    """A reader notices another connection's commits and local writes across all projections."""
+    store, node = _store_with_node(open_store, tmp_path)
+    other = open_store(store.database_path)
+    assert store.node_by_id(_RUN_A, "n1") == node
+    assert store.nodes(_RUN_A) == [node]
+    assert other.update_node(_RUN_A, node.key, node.generation, 0, label="external")
+    additional = other.put_node(_node("@1", attempt=0), 0)
+    committed = replace(node, label="external")
+    assert store.node_by_id(_RUN_A, "n1") == committed
+    assert store.nodes(_RUN_A) == [committed, additional]
+    store.mark_stale(_RUN_A, 0)  # The run is still at attempt zero.
+    assert store.nodes(_RUN_A) == [additional]
+    assert store.nodes(_RUN_A, include_stale=True) == [replace(committed, stale=True), additional]
+
+
+def test_node_reads_bypass_cache_in_open_transactions(open_store: OpenStore, tmp_path: Path) -> None:
+    """See uncommitted state only while it exists, even without the store's explicit cache clearing."""
+    store, node = _store_with_node(open_store, tmp_path)
+
+    def read() -> tuple[WorkflowNode | None, list[WorkflowNode]]:
+        return store.node_by_id(_RUN_A, "n1"), store.nodes(_RUN_A)
+
+    assert read() == (node, [node])
+    with store.read_connection() as connection:
+        connection.execute("UPDATE workflow_nodes SET label = 'committed'")
+        committed = replace(node, label="committed")
+        assert read() == (committed, [committed])
+        connection.execute("BEGIN")
+        try:
+            connection.execute("UPDATE workflow_nodes SET label = 'uncommitted'")
+            uncommitted = replace(node, label="uncommitted")
+            with _node_selects(store) as queries:
+                for _ in range(2):
+                    assert read() == (uncommitted, [uncommitted])
+            assert len(queries) == 4
+        finally:
+            connection.rollback()
+    assert read() == (committed, [committed])
+    store.close()
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        store.node_by_id(_RUN_A, "n1")
+    with pytest.raises(WorkflowRunStoreError, match="closed"):
+        store.nodes(_RUN_A)
 
 
 def test_put_node_assigns_stable_sequence(open_store: OpenStore, tmp_path: Path) -> None:

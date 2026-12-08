@@ -310,10 +310,12 @@ def queued_notice_on_text_continuation(
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         decision = await hook(state, turn)
         context = _queued_message_notice_context.get()
-        if not isinstance(decision, ContinueText) or not state.can_request or context is None:
+        if not isinstance(decision, ContinueText) or context is None:
             return decision
         if told_to_pause(state.messages[:-1]):
             return StopText()
+        if not state.can_request:
+            return decision
         # Without a judge an owning reply yields at the accepted answer, rather than requesting another wrap-up.
         if (
             steering
@@ -323,14 +325,11 @@ def queued_notice_on_text_continuation(
         ):
             _end_for_follow_up(context)
             return StopText()
-        match await _waiting_decision(context, steering=steering):
-            case "end":
-                return StopText()
-            case "pause":
-                _append_queued_notice_if_needed(context, state.messages, notice_text)
-                return ContinueText()
-            case "continue":
-                return decision
+        waiting = await _waiting_decision(context, steering=steering)
+        if waiting == "pause":
+            _append_queued_notice_if_needed(context, state.messages, notice_text)
+            return ContinueText()
+        return StopText() if waiting == "end" else decision
 
     return continue_after_text
 

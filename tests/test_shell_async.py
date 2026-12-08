@@ -19,19 +19,25 @@ from unittest.mock import patch
 import pytest
 
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import RuntimePaths, resolve_runtime_paths, workspace_home_identity_env
+from mindroom.constants import (
+    REDACTION_MAX_TEXT_INPUT_CHARS,
+    RuntimePaths,
+    resolve_runtime_paths,
+    workspace_home_identity_env,
+)
 from mindroom.path_confinement import MAX_READ_BYTES, sweep_generated_output
+from mindroom.redaction import REDACTED
 from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.environment import _workspace_home_contract_env_from_process_env, shell_subprocess_env
 from mindroom.shell.output import (
     _CAPPED_STREAM_BURST_READS,
     _MAX_OUTPUT_BYTES,
+    _MAX_PROGRESS_REPORT_CHARS,
     ShellOutputBuffer,
     ShellOutputProgress,
     SpoolStream,
     _pace_capped_stream,
-    _progress_lines,
     drain_text_stream,
     format_auto_background_message,
 )
@@ -1196,7 +1202,8 @@ async def test_a_progress_meter_reports_only_its_latest_state(tmp_path: Path) ->
     with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0.1), tool_progress_reporter(reports.append):
         await entrypoint(["bash", "-c", command])
 
-    assert reports[0] == "fetching\n100%"
+    assert reports[0] == "fetching\n10%\r50%\r100%"
+    assert shown_progress(reports[0]) == "fetching\n100%"
 
 
 @pytest.mark.asyncio
@@ -1218,22 +1225,59 @@ async def test_a_running_commands_output_is_reported_whole(tmp_path: Path) -> No
     assert "A" * 56 not in shown_progress(reports[0])
 
 
-def test_the_stream_that_printed_last_ends_the_report() -> None:
-    """Warnings on stderr do not hide a build's newer progress on stdout, which the live view shows as the tail."""
+@pytest.mark.parametrize("size", ["small", "combined-oversized", "newest-oversized"])
+@pytest.mark.parametrize("stderr_last", [False, True], ids=["stdout-last", "stderr-last"])
+def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, stderr_last: bool) -> None:
+    """Neither stream is safe to show if its sibling or the combined report cannot be inspected."""
+    budget = REDACTION_MAX_TEXT_INPUT_CHARS
+    assert budget == _MAX_PROGRESS_REPORT_CHARS
     reports: list[str] = []
-    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
-
+    stdout, stderr = (ShellOutputBuffer(max_bytes=budget * 2) for _ in range(2))
+    out, err = "step 1/2", "warning: unused variable"
+    opaque_value = "opaque-example-passphrase"
+    if size == "combined-oversized":
+        out, err = "progress\n" * 4_000 + opaque_value, "warning\n" * 4_300 + "Password:"
+    elif size == "newest-oversized":
+        prompt = "\nPassword:"
+        if stderr_last:
+            # The Stderr heading alone makes this too large.
+            out, err = opaque_value, "x" * (budget - len(prompt)) + prompt
+        else:
+            out, err = "x" * budget + prompt, opaque_value
+    writes = [(stdout, out), (stderr, err)]
     with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
         progress = ShellOutputProgress(reports.append, stdout, stderr)
-        stderr.append("".join(f"warning: unused variable {index}\n" for index in range(80)))
-        stdout.append("step 1/2\n")
-        progress.poll()
-        stderr.append("error: link failed\n")
+        for buffer, text in writes if stderr_last else reversed(writes):
+            buffer.append(text)
         progress.poll()
 
-    assert reports[0].endswith("step 1/2")
-    assert reports[0].startswith("Stderr:\nwarning: unused variable 0")
-    assert reports[1].endswith("error: link failed")
+    assert not stdout.capped
+    assert not stderr.capped
+    [report] = reports
+    assert len(report) <= budget
+    if size != "small":
+        stdout_count = f"[stdout: {len(out)} bytes printed]"
+        stderr_count = f"[stderr: {len(err)} bytes printed]"
+        assert report == (f"{stdout_count}\n{stderr_count}" if stderr_last else f"{stderr_count}\n{stdout_count}")
+        assert opaque_value not in shown_progress(report)
+    else:
+        assert report == (f"{out}\nStderr:\n{err}" if stderr_last else f"Stderr:\n{err}\nStdout:\n{out}")
+
+
+@pytest.mark.parametrize("stderr_only", [False, True], ids=["stdout-only", "stderr-only"])
+def test_newlines_alone_do_not_add_a_stream_to_progress(*, stderr_only: bool) -> None:
+    """A blank stream by itself emits nothing and does not add a heading to its intact sibling."""
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        progress = ShellOutputProgress(reports.append, stdout, stderr)
+        stdout.append("\n")
+        stderr.append("\n")
+        progress.poll()
+        assert reports == []
+        (stderr if stderr_only else stdout).append("ready\n")
+        progress.poll()
+    assert reports == ["Stderr:\n\nready" if stderr_only else "\nready"]
 
 
 def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
@@ -1244,7 +1288,7 @@ def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
 
     with (
         patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0),
-        patch("mindroom.shell.output._progress_lines", wraps=_progress_lines) as read,
+        patch.object(ShellOutputBuffer, "text", autospec=True, side_effect=ShellOutputBuffer.text) as read,
     ):
         progress = ShellOutputProgress(reports.append, stdout, stderr)
         for _ in range(5):
@@ -1863,14 +1907,55 @@ def test_output_buffer_matches_naive_reference_trimming(
     assert buf.lines() == expected_lines
 
 
-def test_progress_lines_handles_plain_and_carriage_return_output() -> None:
-    """Plain output skips carriage-return splitting while redrawn lines still collapse to their last state."""
-    plain, redrawn = ShellOutputBuffer(), ShellOutputBuffer()
-    assert _progress_lines(plain) == ""
-    plain.append("line 1\nline 2\n\n")
-    redrawn.append("step 1\rstep 2\n10%\r50%\r100%\r\ndone\r\r\n")
-    assert _progress_lines(plain) == "line 1\nline 2"
-    assert _progress_lines(redrawn) == "step 2\n100%\ndone"
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param("API key: \rAPI_KEY: example-only-value", REDACTED, id="redrawn-api-key-label"),
+        pytest.param(
+            "fetching\n-----BEGIN PRIVATE KEY-----\rredrawn\nsecret body\n-----END PRIVATE KEY-----\nready",
+            REDACTED,
+            id="pem-opener-before-redraw",
+        ),
+    ],
+)
+def test_display_masks_credentials_across_shell_redraws(raw: str, expected: str) -> None:
+    """The shell passes the original frames to the display redactor so it can mask both kinds of redraw."""
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    stdout.append(raw)
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        ShellOutputProgress(reports.append, stdout, stderr).poll()
+    assert reports == [raw]
+    assert shown_progress(reports[0]) == expected
+
+
+@pytest.mark.parametrize("rotate_by", ["bytes", "lines"])
+def test_progress_withholds_whole_retained_lines_after_rotation(rotate_by: str) -> None:
+    """Even when no partial first line survives, a multiline credential opener may have rotated out."""
+    opener = "-----BEGIN PRIVATE KEY-----\n" if rotate_by == "bytes" else "password:\n"
+    body = "sensitive body\nmore secret\n"
+    limits = {"max_bytes": len(body)} if rotate_by == "bytes" else {"max_lines": 2}
+    stdout, stderr = ShellOutputBuffer(**limits), ShellOutputBuffer()
+    stdout.append(opener + body)
+    sibling = "opaque-example-passphrase\n"
+    stderr.append(sibling)
+    assert stdout.capped
+    assert not stdout.partial_head
+    assert stdout.text() == body
+
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        progress = ShellOutputProgress(reports.append, stdout, stderr)
+        progress.poll()
+        stdout.append(body)
+        progress.poll()
+
+    printed = len(opener + body)
+    stderr_count = f"[stderr: {len(sibling)} bytes printed]"
+    assert reports == [
+        f"[stdout: {printed} bytes printed]\n{stderr_count}",
+        f"{stderr_count}\n[stdout: {printed + len(body)} bytes printed]",
+    ]
 
 
 @pytest.mark.asyncio

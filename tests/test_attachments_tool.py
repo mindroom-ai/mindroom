@@ -48,13 +48,8 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_event,
-    make_latest_thread_event_id_mock,
-    make_relation_lookup,
-    patch_send_file_outcome,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
+from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:

@@ -49,7 +49,6 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
-from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext, tool_execution_scope
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
@@ -774,7 +773,9 @@ async def _job_outcome(
         if rec is None:
             if not (is_final and vetoed):
                 # Only the final run is the one the retained child snapshot actually describes.
-                usage.append((key, attempt, {"cost_usd": child.cost_usd if is_final else None, "cost_unknown": True}))
+                cost = child.cost_usd if is_final else None
+                mutation = {} if is_final else {"mutation_unknown": True}
+                usage.append((key, attempt, {"cost_usd": cost, "cost_unknown": True, **mutation}))
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
@@ -1025,12 +1026,7 @@ async def dispatch_agent(
         node = await launch_child(engine, run, node, run.epoch, timeout=timeout, follow_up=follow_up)
     except AgentNodeError as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.
-        error: dict[str, object] = {"kind": "refused", "message": str(exc)}
-        if not await engine.settle_node(node, run.epoch, state=WorkflowNodeState.FAILED, error=error) and not node.seq:
-            refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
-            await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-        engine.drop_slot(run.run_id, node.key)
-        return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
+        return await engine.refuse_dispatch(node, run.epoch, {"kind": "refused", "message": str(exc)})
     except BaseException:
         # The start failed in some other way, or the request was cancelled. A node that names its job already
         # is settled from that job, which ran nothing if it never started; the request itself fails, and the
@@ -1069,9 +1065,9 @@ async def _run_agent_node(engine: WorkflowEngine, run: WorkflowRun, node: Workfl
     """Wait for the job of an agent node and settle the node as its turn ended, then wake the run's waiters."""
     try:
         await settle_agent(engine, run, node, epoch)
-        await engine.release_slot(node.run_id, node.key)
+        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
-        engine.drop_slot(node.run_id, node.key)
+        engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
 
 
@@ -1126,9 +1122,11 @@ async def _settle_turn(
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
         child_outcome, usage, claim = _ChildOutcome("indeterminate", str(exc)), unreadable_turn_usage(node), None
-    # A further turn keeps whether an earlier one made a potentially mutating call.
+    # A further turn keeps whether an earlier one made or may have made a mutating call.
     turn = int(node.links.get("turn", 1))
-    made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)
+    made = bool(node.links.get("made")) or any(
+        used.get("mutating_tool_calls") or used.get("mutation_unknown") for _, _, used in usage
+    )
     further = None
     settled = False
     try:

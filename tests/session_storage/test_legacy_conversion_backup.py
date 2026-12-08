@@ -22,8 +22,8 @@ from mindroom.session_storage.legacy_conversion_backup import (
     write_conversion_backup,
 )
 from mindroom.session_storage.store import connect_conversation_database
-from tests.conftest import create_agno_2_sessions_db
 from tests.session_storage.goldens import GoldenStore, golden_stores
+from tests.support.sessions import create_agno_2_sessions_db
 
 if TYPE_CHECKING:
     from collections.abc import Callable

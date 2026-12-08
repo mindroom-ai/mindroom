@@ -91,21 +91,6 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    drain_coalescing,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    publish_hook_plugin,
-    publish_test_plugins,
-    test_runtime_paths,
-)
 from tests.contacts.test_tools import _setup as setup_without_contacts
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
@@ -113,6 +98,12 @@ from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.plugins import publish_hook_plugin, publish_test_plugins
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_dispatch_helpers import dispatch_test_turn, mentioned_voice_event

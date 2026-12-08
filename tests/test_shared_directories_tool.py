@@ -28,14 +28,14 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import resolve_unscoped_worker_key
 from mindroom.workers.backends._dedicated_worker_common import SharedDirectoryMount, plan_shared_directory_mounts
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids, persist_entity_accounts
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 

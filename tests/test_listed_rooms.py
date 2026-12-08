@@ -20,13 +20,8 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    make_matrix_client_mock,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 
 if TYPE_CHECKING:
     from collections.abc import Iterable

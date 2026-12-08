@@ -14,6 +14,9 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 import pytest
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -46,7 +49,7 @@ from mindroom.tool_jobs.runtime import (
     _parse_saved_jobs,
     is_workflow_node_job,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.tool_job_helpers import (
     backdate_job,
     intercept_job_saves,
@@ -192,6 +195,10 @@ async def test_reconcile_scales_with_live_jobs_and_skips_idle_cleared_rooms(
 
         bot = _bot("parent", {f"!r{i}:t" for i in range(room_n)})
         coord = job_coordinator(tmp_path, rt, bot)
+        config = Config()
+        coord.config_provider = lambda: config
+        coord.agent_reply_memberships = AgentReplyMembershipIndex()
+        coord.stable_config_snapshots = True
         ret_c, st_c, cnt_c = [], [], []
         o_ret, o_st, o_cnt = rt.retained_jobs, publication._job_state, publication._jobs_state_content
         monkeypatch.setattr(rt, "retained_jobs", lambda: (ret_c.append(1), o_ret())[1])
@@ -223,10 +230,114 @@ async def test_reconcile_scales_with_live_jobs_and_skips_idle_cleared_rooms(
         cnt_c.clear()
         bot.client.room_put_state.reset_mock()
         await coord._reconcile()
-        assert (len(ret_c), len(grants), len(st_c), bot.client.room_put_state.await_count) == (0, live_n, live_n, 0)
+        assert grants == []
+        assert (len(ret_c), len(st_c), bot.client.room_put_state.await_count) == (0, live_n, 0)
         assert cnt_c == [(live_n, True)]
     finally:
         gate.set()
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_revocation_rechecks_pending_new_and_changed_authority(tmp_path: Path) -> None:
+    """Only proven, still-current grants can skip revocation work on the next wakeup."""
+    config = Config()
+    grants: list[str] = []
+    decisions: dict[str, JobGrant] = {}
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        grants.append(job.job_id)
+        return decisions.get(job.job_id, "allowed")
+
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    rt = await tool_job_runtime(tmp_path, grant=grant)
+    coord = _coord(tmp_path, rt, lambda _: None, lambda: config)
+    coord.agent_reply_memberships = AgentReplyMembershipIndex()
+    coord.stable_config_snapshots = True
+    owner = job_owner()
+    try:
+        await _launch(rt, "steady", owner, blocked)
+        await _launch(rt, "pending", owner, blocked)
+        await _launch(rt, "desktop", owner, blocked, toolkit_name="desktop")
+        decisions["pending"] = "pending"
+        await coord._reconcile()
+
+        decisions["pending"] = "allowed"
+        await _launch(rt, "new", owner, blocked)
+        grants.clear()
+        await coord._reconcile()
+        assert grants == ["pending", "desktop", "new"]
+
+        await rt.save_adapter("new", authority={})
+        grants.clear()
+        await coord._reconcile()
+        assert grants == ["desktop", "new"]
+
+        config = config.model_copy()
+        grants.clear()
+        await coord._reconcile()
+        assert grants == ["steady", "pending", "desktop", "new"]
+
+        decisions["steady"] = "denied"
+        coord.agent_reply_memberships.forget_joined_rooms()
+        grants.clear()
+        await coord._reconcile()
+        assert grants[:4] == ["steady", "pending", "desktop", "new"]
+        await wait_for_status(rt, "steady", "cancelled")
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_revocation_cancels_removed_agent_job_when_matrix_state_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable snapshot input must not keep a formerly authorized job running."""
+    owner = job_owner()
+    config = Config(
+        agents={
+            owner.agent_name: AgentConfig(
+                display_name="Parent",
+                tools=["workflow"],
+                access=ResponderAccessConfig(users=["@alice:test"], current_room_members=False),
+            ),
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    coord = ToolJobRuntimeCoordinator(
+        paths,
+        lambda: config,
+        lambda _: None,
+        AgentReplyMembershipIndex(),
+        lambda: tool_job_journal(paths.storage_root),
+        stable_config_snapshots=True,
+    )
+    rt = await tool_job_runtime(tmp_path, grant=coord._grant)
+    coord._runtime = rt
+
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    try:
+        await _launch(rt, "job", owner, blocked, kind="workflow", toolkit_name="workflow")
+        await coord._reconcile()
+        entry = rt._entries["job"]
+        assert entry.revocation_epoch is not None
+        assert entry.job.status == "running"
+
+        unreadable_state = MagicMock(side_effect=OSError("unreadable state"))
+        monkeypatch.setattr(coord_module, "matrix_state_for_runtime", unreadable_state)
+        config = Config()
+        await coord._reconcile()
+
+        assert rt._revocation_snapshot == ()
+        assert entry.job.status in {"cancel_requested", "cancelled"}
+    finally:
         await rt.shutdown()
 
 

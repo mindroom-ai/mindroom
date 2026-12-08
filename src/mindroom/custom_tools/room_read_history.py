@@ -348,15 +348,23 @@ class RoomReadHistoryWindow:
                 del visible[key]
         return visible
 
-    async def allows_thread(self, thread_id: str, messages: Sequence[ResolvedVisibleMessage]) -> bool:
-        """Verify a complete thread before reading or replacing an aggregate summary."""
-        return await self._allows_thread(thread_id, messages, frozenset())
+    async def allows_thread(
+        self,
+        thread_id: str,
+        messages: Sequence[ResolvedVisibleMessage],
+        *,
+        allow_redacted_root: bool = False,
+    ) -> bool:
+        """Verify a complete thread, optionally accepting a visible redacted root for moves."""
+        return await self._allows_thread(thread_id, messages, frozenset(), allow_redacted_root=allow_redacted_root)
 
     async def _allows_thread(
         self,
         thread_id: str,
         messages: Sequence[ResolvedVisibleMessage],
         seen: frozenset[str],
+        *,
+        allow_redacted_root: bool = False,
     ) -> bool:
         if self.is_unrestricted:
             return True
@@ -365,7 +373,7 @@ class RoomReadHistoryWindow:
                 return False
         root = next((message for message in messages if message.event_id == thread_id), None)
         if root is None:
-            return False
+            return allow_redacted_root and await self._allows_redacted_root(thread_id)
         contents = [root.content]
         if root.edited_timestamp is not None:
             original = await self._original_root_content(thread_id)
@@ -383,6 +391,16 @@ class RoomReadHistoryWindow:
                 return False
         return True
 
+    async def _allows_redacted_root(self, thread_id: str) -> bool:
+        """Verify the root omitted by the projection without trying to recover its content."""
+        response = await self._fetch_event(thread_id)
+        return (
+            response is not None
+            and isinstance(response.event, nio.RedactedEvent)
+            and response.event.event_id == thread_id
+            and await self.allows_raw_event(response.event.source)
+        )
+
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
         source = await self._read_replacement_original(thread_id)
@@ -397,14 +415,15 @@ class RoomReadHistoryWindow:
         *,
         allow_redacted: bool = False,
     ) -> dict[str, Any] | None:
-        client = self._context.client
+        response = await self._fetch_event(event_id)
+        return None if response is None else self._readable_event_source(response, allow_redacted=allow_redacted)
+
+    async def _fetch_event(self, event_id: str) -> nio.RoomGetEventResponse | None:
         try:
-            response = await client.room_get_event(self._room_id, event_id)
+            response = await self._context.client.room_get_event(self._room_id, event_id)
         except Exception:
             return None
-        if not isinstance(response, nio.RoomGetEventResponse):
-            return None
-        return self._readable_event_source(response, allow_redacted=allow_redacted)
+        return response if isinstance(response, nio.RoomGetEventResponse) else None
 
     def _readable_event_source(
         self,

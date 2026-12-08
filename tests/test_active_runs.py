@@ -47,8 +47,10 @@ from mindroom.voice import ingress as voice_ingress_module
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
 from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import TEST_PASSWORD, test_runtime_paths, unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _config, _envelope, _plain_request, _target
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

@@ -62,7 +62,7 @@ from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instan
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
+from mindroom.tool_system.progress import LatestProgress, shown_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
@@ -585,6 +585,8 @@ class _JobWait:
 @dataclass
 class _Entry:
     job: BackgroundJob
+    # Only an allowed revocation check stamps an entry; pending and denied checks always retry.
+    revocation_epoch: object | None = None
     control: JobControl = field(init=False)
     task: asyncio.Task[None] | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -599,8 +601,8 @@ class _Entry:
     stopped_outcome: BackgroundOutcome | None = None
     # The one in-flight cancellation drain; a cancel and revocation do not await it, so a done callback logs its failure.
     drain: asyncio.Task[BackgroundJob] | None = None
-    # The latest progress its running tool reported, which snapshots of the running job carry.
-    progress: str | None = None
+    # The running tool's latest bounded raw report; snapshots redact it and terminal outcomes discard it.
+    progress: LatestProgress | None = None
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
     approval_cards_open: bool = False
@@ -624,6 +626,16 @@ class _Entry:
             self.claim = JobClaim(uuid4().hex)
             return self.claim
         return self.claim if self.claim == claim else None
+
+
+def _copy_display_job(job: BackgroundJob, raw_progress: str | None) -> BackgroundJob:
+    """Deep-copy the captured job with a redacted tail, never carrying progress onto a terminal job."""
+    progress = (
+        shown_progress(raw_progress, limit=2_000)
+        if job.status not in TERMINAL_STATUSES and raw_progress is not None
+        else None
+    )
+    return deepcopy(replace(job, progress=progress))
 
 
 def _entry_waiting_on(entry: _Entry) -> JobWaitingOn | None:
@@ -836,6 +848,8 @@ class ToolJobRuntime:
         # Jobs are keyed by their recipient, room, thread, and requester.
         self._by_conversation: dict[tuple[str, str | None, str | None, str | None], dict[str, _Entry]] = {}
         self._live: dict[str, _Entry] = {}
+        self._revocation_snapshot: tuple[object, ...] = ()
+        self._revocation_epoch = object()
         self._claimed: set[str] = set()
         self._follow_up_candidates: dict[ConversationKey, dict[str, _Entry]] = {}
         self._follow_up_revisions: dict[ConversationKey, int] = {}
@@ -980,9 +994,14 @@ class ToolJobRuntime:
     ) -> None:
         previous = entry.job
         entry.job, entry.saved, entry.unsaved_payload = job, saved, payload
-        if saved and job.status in TERMINAL_STATUSES:
-            # A durable terminal outcome ends execution; drop what only running work needed.
-            entry.cancel, entry.task = None, None
+        if job.status in TERMINAL_STATUSES:
+            if (slot := entry.progress) is not None:
+                slot.seal()
+                slot.take()
+                entry.progress = None
+            if saved:
+                # A durable terminal outcome ends execution; drop what only running work needed.
+                entry.cancel, entry.task = None, None
         if job.job_id in self._entries:
             self._sync_indexes(entry, previous)
         entry.notify_changed()
@@ -1166,6 +1185,8 @@ class ToolJobRuntime:
                 job.adapter.update(snapshot.adapter)
             elif patch:
                 job.adapter.update(patch)
+            if adapter is not None or adapter_patch:
+                entry.revocation_epoch = None
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1642,19 +1663,9 @@ class ToolJobRuntime:
             if entry.job.status not in TERMINAL_STATUSES:
                 await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
-    async def _run(self, entry: _Entry, operation: _Operation) -> None:  # noqa: C901
+    async def _run(self, entry: _Entry, operation: _Operation) -> None:
+        slot = entry.progress = LatestProgress()
         outcome = None
-        returned = False
-        loop = asyncio.get_running_loop()
-
-        def record_progress(text: str) -> None:
-            # A thread that outlives the call cannot report for it.
-            if not returned:
-                entry.progress = cap_progress(text)
-
-        def report_progress(text: str) -> None:
-            loop.call_soon_threadsafe(record_progress, text)
-
         try:
             try:
                 with (
@@ -1663,7 +1674,6 @@ class ToolJobRuntime:
                     # The job is not part of an approval continuation that starts it: a run the job resumes with
                     # approvals of its own never reads that continuation's receipt.
                     without_approval_receipt(),
-                    tool_progress_reporter(report_progress, forward=True),
                     # The reply span that started the job may end first; the job owns its calls' outcome.
                     recording_tool_calls(None),
                     job_control_context(entry.control),
@@ -1671,12 +1681,10 @@ class ToolJobRuntime:
                     bind_shell_background_scope(None),
                     # A run the job makes is told of no newer message: the reply that waits for the job is.
                     queued_message_signal_context(None),
+                    tool_progress_reporter(slot.report, forward=True),
                 ):
-                    try:
-                        async with execution_resources():
-                            outcome = await operation()
-                    finally:
-                        returned = True
+                    async with execution_resources():
+                        outcome = await operation()
             except Exception as error:
                 outcome = BackgroundOutcome("failed", failure_text(error))
             except asyncio.CancelledError:
@@ -1687,6 +1695,8 @@ class ToolJobRuntime:
                     raise
                 # The operation raised cancellation itself; settle it so waiters and delivery see an outcome.
                 outcome = BackgroundOutcome("cancelled", _CANCELLED_REASON)
+            finally:
+                slot.seal()
             async with self._lock:
                 if not entry.control.cancelled and entry.job.status not in TERMINAL_STATUSES:
                     try:
@@ -1697,17 +1707,20 @@ class ToolJobRuntime:
                             job_id=entry.job.job_id,
                         )
         finally:
+            if outcome is None and entry.progress is slot:
+                slot.take()
+                entry.progress = None
             # Runtime-owned cancellation and shutdown settle with this outcome; external teardown leaves it to recovery.
             if entry.control.cancelled:
                 entry.stopped_outcome = outcome
 
     @staticmethod
     async def _snapshot(entry: _Entry) -> BackgroundJob:
-        """Copy a job's metadata, with the latest progress while it runs."""
-        job = await run_blocking_until_complete(deepcopy, entry.job)
-        if entry.progress is None or job.status in TERMINAL_STATUSES:
-            return job
-        return replace(job, progress=entry.progress)
+        """Copy a job's metadata, with its latest redacted progress while it runs."""
+        job, slot = entry.job, entry.progress
+        raw_progress = None if slot is None else slot.read()
+        snapshot = replace(job, adapter=job.adapter.copy())
+        return await run_blocking_until_complete(_copy_display_job, snapshot, raw_progress)
 
     async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
         job = await self._snapshot(entry)
@@ -1771,7 +1784,7 @@ class ToolJobRuntime:
         if not 1 <= limit <= 100 or offset < 0:
             msg = "Job listing requires a limit from 1 to 100 and a non-negative offset."
             raise ValueError(msg)
-        hot_active: list[BackgroundJob] = []
+        hot_active: list[tuple[BackgroundJob, str | None]] = []
         hot_terminal: list[BackgroundJob] = []
         async with self._lock:
             self._ensure_open()
@@ -1783,13 +1796,14 @@ class ToolJobRuntime:
                 if _returned_inline(entry) or is_workflow_node_job(entry.job) or not self._visible(entry, owner, depth):
                     continue
                 job = entry.job
-                ended = job.status in TERMINAL_STATUSES
-                progress = entry.progress if not ended and entry.progress is not None else job.progress
                 # Adapter patches replace top-level keys; copy those now and deep-copy only the final page.
-                snapshot = replace(job, adapter=job.adapter.copy(), progress=progress)
-                (hot_terminal if ended else hot_active).append(snapshot)
+                snapshot = replace(job, adapter=job.adapter.copy())
+                if job.status in TERMINAL_STATUSES:
+                    hot_terminal.append(snapshot)
+                else:
+                    hot_active.append((snapshot, None if entry.progress is None else entry.progress.read()))
         end = offset + limit
-        hot_active.sort(key=lambda job: (-tool_job_updated_at_us(job.updated_at), job.job_id))
+        hot_active.sort(key=lambda item: (-tool_job_updated_at_us(item[0].updated_at), item[0].job_id))
         ordered = hot_active
         if len(hot_active) < end:
             needed = end - len(hot_active)
@@ -1802,9 +1816,9 @@ class ToolJobRuntime:
                 raise
             self._ensure_open()
             terminal.sort(key=lambda item: (-item[0], item[1].job_id))
-            ordered = [*hot_active, *(job for _, job in terminal)]
+            ordered = [*hot_active, *((job, None) for _, job in terminal)]
         page = ordered[offset:end]
-        return await asyncio.to_thread(lambda: deepcopy(page))
+        return await asyncio.to_thread(lambda: [_copy_display_job(job, raw) for job, raw in page])
 
     async def wait(
         self,
@@ -1992,15 +2006,34 @@ class ToolJobRuntime:
                 await self._request_cancel(entry)
             return await self._snapshot(entry)
 
-    async def cancel_revoked(self) -> None:
+    async def cancel_revoked(
+        self,
+        *,
+        grant_snapshot: Callable[[], tuple[object, ...]] | None = None,
+        cache_allowed: Callable[[BackgroundJob], bool] = lambda _job: True,
+    ) -> None:
         """Withdraw execution whose grant is proven revoked, retaining owned cleanup; a failed job retries next pass."""
         async with self._lock:
             self._ensure_open(accepting=True)
-            revoked = [
-                entry
-                for entry in self._live.values()
-                if entry.job.status not in TERMINAL_STATUSES and self._grant(entry.job) == "denied"
-            ]
+            if not self._live:
+                return
+            # Read the live authority after acquiring the lock, not before waiting for a concurrent job save.
+            snapshot = grant_snapshot() if grant_snapshot is not None else ()
+            if len(snapshot) != len(self._revocation_snapshot) or any(
+                a is not b for a, b in zip(snapshot, self._revocation_snapshot, strict=True)
+            ):
+                self._revocation_snapshot = snapshot
+                self._revocation_epoch = object()
+            epoch = self._revocation_epoch if snapshot else None
+            revoked = []
+            for entry in self._live.values():
+                if entry.job.status in TERMINAL_STATUSES or (epoch is not None and entry.revocation_epoch is epoch):
+                    continue
+                grant = self._grant(entry.job)
+                if grant == "denied":
+                    revoked.append(entry)
+                elif grant == "allowed" and epoch is not None and cache_allowed(entry.job):
+                    entry.revocation_epoch = epoch
             for entry in revoked:
                 # One failed job must not block the rest; it retries on the next pass.
                 try:

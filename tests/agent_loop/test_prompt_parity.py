@@ -37,8 +37,9 @@ from tests.agno_parity.prompt_scenarios import (
     record_scenario,
     regenerated_golden,
 )
-from tests.conftest import bind_runtime_paths, install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

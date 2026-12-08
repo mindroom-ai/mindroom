@@ -23,8 +23,8 @@ from mindroom.dispatch_source import (
 )
 from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import IngressFacts, source_disposition_for
-from tests.conftest import drain_coalescing
 from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import _SOURCE, _dispatch_room_message, _turn
 
 if TYPE_CHECKING:

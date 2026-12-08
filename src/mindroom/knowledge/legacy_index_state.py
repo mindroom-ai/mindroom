@@ -38,6 +38,7 @@ from mindroom.knowledge.vector_store import (
     list_collection_names,
 )
 from mindroom.logging_config import get_logger
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -219,16 +220,20 @@ def _directories(root: Path, pending: list[str]) -> list[Path]:
         pending.append(f"knowledge_index_state: cannot list {root}")
         logger.warning("knowledge_index_state_scan_failed", path=str(root), error=str(error))
         return []
-    return [child for child in children if stat.S_ISDIR(_mode(child, pending))]
+    return [
+        child for child in children if child.name not in OS_NOISE_ENTRY_NAMES and stat.S_ISDIR(_mode(child, pending))
+    ]
 
 
 def _migrate_knowledge_index_state(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     pending = [] if blockers is None else blockers
     root = runtime_paths.storage_root / "knowledge_db"
     bases = _directories(root, pending)
-    if root / "private" in bases:
-        for namespace in _directories(root / "private", pending):
+    private = root / "private"
+    if private in bases:
+        for namespace in _directories(private, pending):
             bases.extend(_directories(namespace / "knowledge_db", pending))
+        bases.remove(private)
     for storage in sorted(bases):
         if not stat.S_ISREG(_mode(storage / _LEGACY_STATE_FILE, pending)):
             continue

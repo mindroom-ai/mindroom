@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -109,7 +109,6 @@ from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -117,6 +116,7 @@ from tests.delegation_helpers import (
     direct_failure_text,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
 from tests.tool_job_helpers import tool_job_journal
@@ -1411,8 +1411,11 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
     monkeypatch.setitem(_K8S_ENV, "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES", str(preserves_inodes))
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+    async with AsyncExitStack() as cleanup:
+        stack = cleanup.enter_context(workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()))
         _enable_sandbox_on_stack(stack, user_scope=True)
+        await stack.open_jobs()  # All sandbox entry points need the stack's execution authorizer.
+        cleanup.push_async_callback(stack.close)
         cfg, paths = stack.context.config, stack.context.runtime_paths
         backend, apps, _ = _backend(
             runtime_paths=paths,
@@ -1446,12 +1449,10 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
             if not preserves_inodes:
                 assert "runtimeClassPreservesInodes=true" in direct_failure_text(result)
                 assert seen == apps.created_bodies == []
-                await stack.engine.close()
                 return
             assert isinstance(result, str)
             assert "child-ok" in result
         else:
-            await stack.open_jobs()
             await stack.start()
             if entry == "agent":
                 assert await stack.result("@0", "agent", {"prompt": "Run checks", "mount_dir": "repo"}) == "child-ok"
@@ -1466,10 +1467,6 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
         (body,) = apps.created_bodies
         mounts = body["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
         assert [m["subPath"] for m in mounts if m.get("subPath", "").startswith("agents/")] == seen
-        if entry == "delegate":
-            await stack.engine.close()
-        else:
-            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -2009,7 +2006,7 @@ async def _start_sandbox_child_job_coordinator(
 
 
 @pytest.mark.asyncio
-async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
+async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # noqa: PLR0915 - reuse the same live sandbox across revocations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2108,7 +2105,21 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
                 )
                 assert still_ok.succeeded, still_ok.error
                 assert still_ok.value == "ran:read_file"
-                assert len(worker_requests) == 3
+                request_count = len(worker_requests)
+                assert request_count == 3
+
+                # Revoke only the caller's grant to run this dedicated worker.
+                without_dedicated_worker = revoked_cfg.model_copy(deep=True)
+                without_dedicated_worker.agents[caller_identity.agent_name].dedicated_subagent_workers = False
+                config_box[0] = without_dedicated_worker
+                refused_read = await run_tool_call(
+                    child_build.spec.functions["read_file"],
+                    {"path": "notes.txt"},
+                    replace(call_ctx, call_id="call-4"),
+                    middleware=agent_tool_middleware(child_build),
+                )
+                assert isinstance(refused_read.error, JobAccessError)
+                assert len(worker_requests) == request_count
     finally:
         await coordinator.stop()
 

@@ -46,22 +46,19 @@ from mindroom.tool_system.plugins import config_plugins
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    delivered_matrix_event,
-    install_bots,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
-    start_call_manager,
-    test_runtime_paths,
-)
 from tests.journal_helpers import membership_position
 from tests.journal_membership_helpers import admit_room_membership
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths
+from tests.support.delivery import delivered_matrix_event, start_call_manager
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -249,29 +246,35 @@ async def test_turn_recovery_cleans_ledger_after_reading_unsettled_sources(tmp_p
         side_effect=lambda: (call_order.append("unsettled"), unsettled_source_event_ids)[1],
     )
     bot._turn_store.cleanup = AsyncMock(side_effect=lambda **_kwargs: call_order.append("cleanup"))
+    bot._reply_runtime.forget_finished = AsyncMock(side_effect=lambda: call_order.append("forget"))
 
     await bot.recover_pending_turn_journal_events()
+    await bot.recover_pending_turn_journal_events()
 
-    assert call_order == ["recover", "unsettled", "cleanup"]
-    bot._journal_dispatcher.drain_once.assert_awaited_once_with()
+    assert call_order == ["recover", "unsettled", "cleanup", "forget", "recover"]
     bot._turn_store.cleanup.assert_awaited_once_with(
         unsettled_source_event_ids=unsettled_source_event_ids,
     )
 
 
 @pytest.mark.asyncio
-async def test_turn_recovery_propagates_post_recovery_cleanup_failure(tmp_path: Path) -> None:
-    """Ledger pruning failure must remain visible to the orchestrator retry owner."""
+async def test_turn_recovery_retries_failed_startup_cleanup(tmp_path: Path) -> None:
+    """A cleanup that fails must remain visible to recovery and be retried before the gate closes."""
     bot = _agent_bot(tmp_path)
     bot._journal_dispatcher.drain_once = AsyncMock(return_value=0)
     bot._journal_dispatcher.unsettled_event_ids = AsyncMock(return_value=frozenset())
-    bot._turn_store.cleanup = AsyncMock(side_effect=OSError("disk unavailable"))
+    bot._turn_store.cleanup = AsyncMock()
+    bot._reply_runtime.forget_finished = AsyncMock(side_effect=[OSError("disk unavailable"), 0, 0])
 
     with pytest.raises(OSError, match="disk unavailable"):
         await bot.recover_pending_turn_journal_events()
 
-    bot._journal_dispatcher.drain_once.assert_awaited_once_with()
-    bot._turn_store.cleanup.assert_awaited_once_with(unsettled_source_event_ids=frozenset())
+    await bot.recover_pending_turn_journal_events()
+    await bot.recover_pending_turn_journal_events()
+
+    assert bot._journal_dispatcher.drain_once.await_count == 3
+    assert bot._turn_store.cleanup.await_count == 2
+    assert bot._reply_runtime.forget_finished.await_count == 2
 
 
 @pytest.mark.asyncio

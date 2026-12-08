@@ -32,8 +32,8 @@ from mindroom.config.yaml_includes import (
 )
 from mindroom.constants import resolve_runtime_paths
 from mindroom.orchestrator import _watch_config_task
-from tests.conftest import make_config_reload_lifecycle
 from tests.file_watcher_helpers import record_watcher_scans
+from tests.support.config_reload import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable

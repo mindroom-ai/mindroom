@@ -5,17 +5,80 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
+from .types import RoomStateEvent
+
 if TYPE_CHECKING:
     import nio
 
-    from .types import HookRoomStatePutter, HookRoomStateQuerier
+    from .types import HookRoomStateEventsQuerier, HookRoomStatePutter, HookRoomStateQuerier
 
 __all__ = [
+    "build_hook_room_state_events_querier",
     "build_hook_room_state_putter",
     "build_hook_room_state_querier",
+    "chain_hook_room_state_events_queriers",
     "chain_hook_room_state_putters",
     "chain_hook_room_state_queriers",
 ]
+
+
+async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> list[dict[str, Any]] | None:
+    """Return the room's raw state events, or None on a Matrix error response."""
+    import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
+
+    resp = await client.room_get_state(room_id)
+    return None if isinstance(resp, nio.RoomGetStateError) else resp.events
+
+
+async def _query_hook_room_state_events(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_type: str,
+) -> dict[str, RoomStateEvent] | None:
+    """Read matching state events and keep metadata separate from plugin-writable content."""
+    raw_events = await _fetch_room_state(client, room_id)
+    if raw_events is None:
+        return None
+    events = {}
+    for ev in raw_events:
+        if (
+            isinstance(ev, dict)
+            and ev.get("type") == event_type
+            and isinstance(state_key := ev.get("state_key"), str)
+            and isinstance(sender := ev.get("sender"), str)
+            and isinstance(content := ev.get("content"), dict)
+        ):
+            event_id = ev.get("event_id")
+            ts = ev.get("origin_server_ts")
+            events[state_key] = RoomStateEvent(
+                event_type=event_type,
+                state_key=state_key,
+                sender=sender,
+                content=content,
+                event_id=event_id if isinstance(event_id, str) else None,
+                origin_server_ts=ts if isinstance(ts, int) and not isinstance(ts, bool) else None,
+            )
+    return events
+
+
+def build_hook_room_state_events_querier(client: nio.AsyncClient) -> HookRoomStateEventsQuerier:
+    """Return a state event querier bound to one Matrix client."""
+    return partial(_query_hook_room_state_events, client)
+
+
+def chain_hook_room_state_events_queriers(
+    client: nio.AsyncClient,
+    fallback: HookRoomStateEventsQuerier,
+) -> HookRoomStateEventsQuerier:
+    """Query the client's state first; fall back only on a Matrix error response."""
+
+    async def query(room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None:
+        result = await _query_hook_room_state_events(client, room_id, event_type)
+        if result is not None:
+            return result
+        return await fallback(room_id, event_type)
+
+    return query
 
 
 async def _query_hook_room_state(
@@ -25,20 +88,18 @@ async def _query_hook_room_state(
     state_key: str | None = None,
 ) -> dict[str, Any] | None:
     """Query Matrix room state with hook adapter semantics."""
-    # Imported when a live client queries state so the tool-registry import
-    # chain stays free of the nio matrix-client import (#1436).
-    import nio  # noqa: PLC0415
-
     if state_key is not None:
+        import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
+
         resp = await client.room_get_state_event(room_id, event_type, state_key)
         if isinstance(resp, nio.RoomGetStateEventError):
             return None
         return resp.content
 
-    resp = await client.room_get_state(room_id)
-    if isinstance(resp, nio.RoomGetStateError):
+    events = await _fetch_room_state(client, room_id)
+    if events is None:
         return None
-    return {ev["state_key"]: ev["content"] for ev in resp.events if ev.get("type") == event_type}
+    return {ev["state_key"]: ev["content"] for ev in events if ev.get("type") == event_type}
 
 
 def build_hook_room_state_querier(
@@ -98,11 +159,10 @@ def chain_hook_room_state_queriers(
                 return resp.content
             if resp.status_code == "M_NOT_FOUND" and room_id in client.rooms:
                 return None
-            return await fallback(room_id, event_type, state_key)
-
-        result = await _query_hook_room_state(client, room_id, event_type, None)
-        if result is not None:
-            return result
+        else:
+            result = await _query_hook_room_state(client, room_id, event_type, None)
+            if result is not None:
+                return result
         return await fallback(room_id, event_type, state_key)
 
     return _query

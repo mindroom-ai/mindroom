@@ -84,7 +84,13 @@ from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import job_owns_execution
-from mindroom.tool_jobs.execution import JobActor, approval_can_run_as_job, assembled_job_tools, with_job_admission
+from mindroom.tool_jobs.execution import (
+    JobActor,
+    approval_can_run_as_job,
+    assembled_job_tools,
+    bind_inline_call_authority,
+    with_job_admission,
+)
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
@@ -2258,17 +2264,14 @@ def _create_sandbox_agent(
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
     # Sandboxed children omit JobTools, so their calls stay inline while retaining per-call authorization checks.
+    tools = assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name), sandboxed=True)
     tool_jobs = (
-        JobActor(
-            name=agent_name,
-            team=False,
-            depth=delegation_depth,
-            tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
-            inline_only=True,
-        )
+        JobActor(name=agent_name, team=False, depth=delegation_depth, tools=tools, inline_only=True)
         if background_tool_jobs_enabled(config, runtime_paths)
         else None
     )
+    # Detached calls never enter job admission, even on an instance with jobs enabled.
+    middleware = (bind_inline_call_authority(tools), *tool_assembly.tool_middleware)
     return AgentBuild(
         model_name=model.model_name,
         spec=spec,
@@ -2279,7 +2282,7 @@ def _create_sandbox_agent(
             overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
         ),
         history_settings=agent.history_settings,
-        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
+        tool_policy=bind_live_tools(spec.model_functions, middleware),
         tool_jobs=tool_jobs,
         surface=surface,
         tool_hook_registry=plugins.hooks,

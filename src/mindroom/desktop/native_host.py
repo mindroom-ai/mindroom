@@ -24,6 +24,7 @@ from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
     check_controller_binding,
     controller_journal_key,
+    retire_offline_controller,
 )
 from mindroom.desktop.local_dashboard import local_dashboard_configuration
 from mindroom.desktop.login_method import DesktopLoginMethod
@@ -62,7 +63,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
-    from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.browser_contract import NativeBrowserProvider
+    from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.session import DesktopMatrixSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -147,6 +149,7 @@ class _NativeDesktopHost:
         self._extension_start_lock = asyncio.Lock()
         self._slots = DesktopAccountSlots(runtime_paths)
         self._approval_interlock = DesktopApprovalInterlock()
+        self._cdp_instances: dict[str, CDPTargetClassifications] = {}
         self._stop_all_epoch = 0
         self._host_lock_fd: int | None = None
         self._config_mutations = 0
@@ -471,6 +474,8 @@ class _NativeDesktopHost:
             {"expected_revision", "controller", "allowed_requester_ids", "allowed_agent_names"},
         )
         with self._host_lock_guard():
+            if slot.stop_task is not None:
+                raise NativeProtocolError("invalid_request", "The desktop bridge is stopping.")
             slot.refresh_config()
             expected_revision = _required_int(parameters, "expected_revision", minimum=0)
             entry = NativeControllerEntry.from_payload(
@@ -510,8 +515,19 @@ class _NativeDesktopHost:
                         recovery="Check that the controller device exists and matches the pinned key, then retry.",
                         retryable=True,
                     ) from exc
+            # Stop may have finished while verification was awaiting the old runtime.
+            if slot.stop_task is not None or slot.runtime is not runtime:
+                raise NativeProtocolError("invalid_request", "The desktop bridge is stopping.")
+            if runtime is not None:
+                runtime.require_controller_upsert_allowed()
+            key = controller_journal_key(entry.controller)
+            if _find_controller(current, key) is None:
+                if runtime is None:
+                    retire_offline_controller(slot.runtime_paths.storage_root, key)
+                else:
+                    runtime.retire_controller(key)
             saved = _save_slot_config(slot, updated, expected_revision)
-            if runtime is not None and slot.runtime is runtime:
+            if runtime is not None:
                 runtime.update_controllers(saved)
         slot.last_error = None
         self._slots.accounts[slot.account_key] = slot
@@ -529,11 +545,11 @@ class _NativeDesktopHost:
             updated = current.with_removed_controller(entry.controller)
             saved = _save_slot_config(slot, updated, expected_revision)
             runtime = slot.runtime
+            if runtime is None or runtime.update_controllers(saved) is None:
+                retire_offline_controller(slot.runtime_paths.storage_root, removed_key)
             if not saved.controllers:
                 slot.pairing_state = "unpaired"
                 await self._stop_slots([slot])
-            elif runtime is not None:
-                runtime.update_controllers(saved)
         slot.last_error = None
 
     async def _pair_account(self, slot: DesktopAccountSlot, parameters: dict[str, object]) -> dict[str, object]:
@@ -713,6 +729,7 @@ class _NativeDesktopHost:
                         slot.runtime_paths,
                         config,
                         extension_hub=self._extension_hub,
+                        cdp_instances=self._cdp_instances,
                         approval_interlock=self._approval_interlock,
                     )
                 )
@@ -989,10 +1006,12 @@ class _NativeBridgeRuntime:
         *,
         extension_hub: BrowserExtensionHub | None = None,
         approval_interlock: DesktopApprovalInterlock | None = None,
+        cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     ) -> None:
         self._runtime_paths, self._config = runtime_paths, config
         self._deps = deps
         self._extension_hub = extension_hub
+        self._cdp_instances = cdp_instances
         self._approval_interlock = approval_interlock
         self._session: DesktopBridgeSession | None = None
         self._opened_session: dict[str, str] = {}
@@ -1021,6 +1040,7 @@ class _NativeBridgeRuntime:
             runtime_paths=self._runtime_paths,
             http_headers=http_headers,
             extension_hub=self._extension_hub,
+            cdp_instances=self._cdp_instances,
             approval_interlock=self._approval_interlock,
             deps=self._deps,
         )
@@ -1128,14 +1148,27 @@ class _NativeBridgeRuntime:
         return self._required_bridge().kill_local_shell_handle(handle)
 
     async def verify_controller(self, entry: NativeControllerEntry) -> None:
-        """Verify one pinned controller device on this running Matrix client."""
-        await self._required_session().verify_controller(entry.controller)
+        """Verify one pinned controller device if a Matrix client is still running."""
+        if (session := self._live_session()) is not None:
+            await session.verify_controller(entry.controller)
 
-    def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
-        """Hot-reload live bridge controllers from saved config without restarting the session."""
-        session = self._required_session()
+    def require_controller_upsert_allowed(self) -> None:
+        """Check the bridge fence after verification, before changing saved state."""
+        if (session := self._live_session()) is not None:
+            session.bridge.require_controller_upsert_allowed()
+
+    def retire_controller(self, controller_key: str) -> None:
+        """Retire residual work before publishing a new pairing of this pin."""
+        if (session := self._live_session()) is not None:
+            session.bridge.retire_controller(controller_key)
+        else:
+            retire_offline_controller(self._runtime_paths.storage_root, controller_key)
+
+    def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object] | None:
+        """Hot-reload live controllers, or return None once the journal is no longer open."""
         self._config = config
-        return session.update_controllers(config)
+        session = self._live_session()
+        return session.update_controllers(config) if session is not None else None
 
     # The coordinator calls these methods through NativeBridgeRuntimeProtocol.
     async def pair_controller(self, controller: PinnedMatrixDevice, *, code: str) -> dict[str, str]:  # privata: ignore
@@ -1152,12 +1185,12 @@ class _NativeBridgeRuntime:
         }
 
     async def connect_browser(self) -> None:  # privata: ignore
-        """Connect the configured installed-profile extension."""
-        await self._required_browser().execute("start", {})
+        """Connect the configured local browser integration."""
+        await self._required_browser().connect_locally()
 
     async def disconnect_browser(self) -> None:  # privata: ignore
-        """Disconnect the installed-profile extension without stopping Matrix."""
-        await self._required_browser().execute("stop", {})
+        """Disconnect the configured local browser integration without stopping Matrix."""
+        await self._required_browser().disconnect_locally()
 
     def _live_session(self) -> DesktopBridgeSession | None:
         return self._session if self._session is not None and self._session.live else None
@@ -1171,7 +1204,7 @@ class _NativeBridgeRuntime:
     def _required_bridge(self) -> DesktopBridge:
         return self._required_session().bridge
 
-    def _required_browser(self) -> BrowserProvider:
+    def _required_browser(self) -> NativeBrowserProvider:
         session = self._live_session()
         if session is None or session.browser is None:
             raise ValueError("Browser integration is not configured.")

@@ -27,6 +27,7 @@ from mindroom.knowledge_graph.usage import current_usage_target
 from mindroom.llm.provider import RequestOverrides
 from mindroom.providers import registry as provider_registry
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import live_config_context
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -89,29 +90,30 @@ class MindRoomLLMClient(LLMClient):
         return await run_on_loop(self._runtime_loop, self._extract(messages, response_model))
 
     async def _extract(self, messages: list[Message], response_model: type[BaseModel] | None) -> dict[str, Any]:
-        config = self._config_provider()
-        model_name = config.knowledge_graph.model
-        if model_name is None:
-            msg = "knowledge_graph.model is not set"
-            raise ValueError(msg)
-        target = current_usage_target()
-        identity = target.execution_identity if target is not None else None
-        provider = provider_registry.build_model_provider(
-            config,
-            self._runtime_paths,
-            model_name,
-            execution_identity=identity,
-            purpose="memory",
-        )
-        system = "\n\n".join(message.content for message in messages if message.role == "system")
-        response = await complete_prompt(
-            provider,
-            "\n\n".join(message.content for message in messages if message.role != "system"),
-            instructions=(system,) if system else (),
-            schema=response_model,
-            overrides=RequestOverrides(prompt_cache_ttl="5m"),
-            run_id=uuid4().hex,
-        )
+        with live_config_context(self._config_provider):
+            config = self._config_provider()
+            model_name = config.knowledge_graph.model
+            if model_name is None:
+                msg = "knowledge_graph.model is not set"
+                raise ValueError(msg)
+            target = current_usage_target()
+            identity = target.execution_identity if target is not None else None
+            provider = provider_registry.build_model_provider(
+                config,
+                self._runtime_paths,
+                model_name,
+                execution_identity=identity,
+                purpose="memory",
+            )
+            system = "\n\n".join(message.content for message in messages if message.role == "system")
+            response = await complete_prompt(
+                provider,
+                "\n\n".join(message.content for message in messages if message.role != "system"),
+                instructions=(system,) if system else (),
+                schema=response_model,
+                overrides=RequestOverrides(prompt_cache_ttl="5m"),
+                run_id=uuid4().hex,
+            )
         if target is not None:
             await record_helper_usage(
                 response.usage,
@@ -203,6 +205,8 @@ class MindRoomEmbedder(EmbedderClient):
 
         async def embed_one(text: str) -> list[float]:
             async with slots:
+                if self._check_policy is not None:
+                    self._check_policy()
                 return (await embedder.aembed([text], purpose="query"))[0]
 
         return list(await asyncio.gather(*(embed_one(text) for text in input_data_list)))

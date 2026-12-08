@@ -68,6 +68,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
     PromptCachePolicy,
 )
 from mindroom.llm.provider import (
@@ -96,7 +97,6 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import delete_runs, install_model_providers, seed_session
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -116,6 +116,8 @@ from tests.providers.gemini_ollama_support import build_adapter as build_gemini_
 from tests.providers.gemini_ollama_support import runtime_paths_for
 from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, write_cli_logins
+from tests.support.sessions import delete_runs, seed_session
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -481,14 +483,21 @@ async def test_request_compaction_summary_warns_on_usage_error_and_propagates_ti
         ("openai", "deepseek", "deepseek-chat", {}, None, ELASTIC_PROMPT_CACHE),
         ("openai", "openai", "gpt-5", {}, "responses", ELASTIC_PROMPT_CACHE),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "chat_completions", None),
-        ("openai", "openai", "gpt-5", {"prompt_cache_retention": "24h"}, "responses", PromptCachePolicy.fixed(86400)),
+        (
+            "openai",
+            "openai",
+            "gpt-5",
+            {"prompt_cache_retention": "24h"},
+            "responses",
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
         (
             "openai",
             "openai",
             "gpt-5",
             {"prompt_cache_retention": "24h"},
             "chat_completions",
-            PromptCachePolicy.fixed(86400),
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
         ),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "responses", None),
         ("claude_code", "claude_code", "claude-sonnet-5", {}, None, None),

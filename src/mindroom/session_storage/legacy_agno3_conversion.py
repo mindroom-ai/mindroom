@@ -33,6 +33,7 @@ from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 from mindroom.requester_identity import agent_execution_instances
 from mindroom.session_storage.codec import decode_json, run_kind
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
@@ -313,7 +314,11 @@ def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
     try:
         if not stat.S_ISDIR(_path_mode(root)):
             return []
-        return [child for child in sorted(root.iterdir()) if stat.S_ISDIR(_path_mode(child))]
+        return [
+            child
+            for child in sorted(root.iterdir())
+            if child.name not in OS_NOISE_ENTRY_NAMES and stat.S_ISDIR(_path_mode(child))
+        ]
     except OSError as error:
         # Worker code can make a state directory unlistable; skip the stores beneath it instead of stopping startup.
         if blockers is not None:

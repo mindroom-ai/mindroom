@@ -48,10 +48,11 @@ from tests.atlassian_test_support import (
     tool_context,
     worker_target,
 )
-from tests.conftest import install_model_providers, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.oauth_test_utils import serve_token_endpoint
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

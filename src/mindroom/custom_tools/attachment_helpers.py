@@ -316,6 +316,7 @@ async def resolve_current_room_thread_root(
     thread_id: str | None,
     *,
     allow_standalone_root: bool = False,
+    read_event_info: Callable[[str], Awaitable[EventInfo | None]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Return the root of one thread in the current room, or why none resolves.
 
@@ -332,5 +333,6 @@ async def resolve_current_room_thread_root(
         thread_id=thread_id,
         fail_closed_on_normalization_error=True,
         allow_standalone_root=allow_standalone_root,
+        read_event_info=read_event_info,
     )
     return target.canonical_thread_id, target.error

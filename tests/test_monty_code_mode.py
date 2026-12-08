@@ -104,9 +104,9 @@ from tests.access_schema_support import joined_members_response, member_event, r
 from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

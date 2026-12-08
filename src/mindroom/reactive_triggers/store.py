@@ -60,6 +60,17 @@ _SCHEMA_VERSION = 6
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
+_RETIRED_TRIGGER = """(
+    (enabled = 0 AND disabled_reason IN ('once_consumed', 'pr_closed'))
+    OR (enabled = 1 AND expires_at IS NOT NULL AND expires_at <= ?)
+)"""
+_RETIRED_AT = "CASE WHEN enabled = 1 THEN expires_at ELSE updated_at END"
+# Deleting a trigger cascades to its firings and notices; preserve retained history and outstanding notices.
+_SAFE_TO_PRUNE_TRIGGER = """
+    NOT EXISTS (SELECT 1 FROM trigger_firings WHERE trigger_id = reactive_triggers.trigger_id)
+    AND NOT EXISTS (SELECT 1 FROM trigger_health_notices WHERE trigger_id = reactive_triggers.trigger_id
+                    AND (failure_sent_at IS NULL OR recovered_at IS NOT NULL))
+"""
 type _PrDue = tuple[ReactiveTriggerRecord, GitHubPRCheckpoint | None]
 type _ScriptCheckDue = tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]
 _ONE_HOUR_SECONDS = 3600.0
@@ -84,7 +95,7 @@ class ReactiveTriggerDuplicateError(ReactiveTriggerStoreError):
 
 
 class ReactiveTriggerLimitError(ReactiveTriggerStoreError):
-    """Raised when creating a trigger would exceed the owner's configured quota."""
+    """Raised when adding an active trigger would exceed the owner's configured quota."""
 
 
 @contextmanager
@@ -261,15 +272,14 @@ class ReactiveTriggerStore:
                 msg = f"Reactive trigger already exists: {record.trigger_id}"
                 raise ReactiveTriggerDuplicateError(msg)
 
-            _check_owner_quota(conn, record.owner_user_id, max_per_owner)
-            if record.source.source_type == "github_pr":
-                _check_pr_quota(conn, record.owner_user_id, max_github_pr_per_owner, record.created_at)
-            if (
-                record.source.source_type == "script_check"
-                and record.enabled
-                and (record.expires_at is None or record.expires_at > record.created_at)
-            ):
-                _check_script_check_quota(conn, record.owner_user_id, max_script_check_per_owner, record.created_at)
+            owner, now = record.owner_user_id, record.created_at
+            is_active = record.enabled and (record.expires_at is None or record.expires_at > now)
+            if is_active:
+                _check_owner_quota(conn, owner, max_per_owner, now)
+                if record.source.source_type == "github_pr":
+                    _check_pr_quota(conn, owner, max_github_pr_per_owner, now)
+                if record.source.source_type == "script_check":
+                    _check_script_check_quota(conn, owner, max_script_check_per_owner, now)
 
             _insert_trigger_row(conn, record)
 
@@ -383,31 +393,34 @@ class ReactiveTriggerStore:
         expected_rule_uid: str | None = None,
         authorize: Callable[[ReactiveTriggerRecord], None] | None = None,
         update_enabled: bool = False,
+        refresh_state_on_reenable: bool = False,
+        refreshed_tag_present: bool | None = None,
         max_per_owner: int | None = None,
         max_github_pr_per_owner: int | None = None,
         max_script_check_per_owner: int | None = None,
     ) -> ReactiveTriggerRecord | None:
-        """Atomically update mutable rule fields while preserving rule_uid, stats, cursors, and checkpoints.
+        """Atomically update mutable rule fields, preserving rule_uid and stats.
 
         When ``update_enabled`` is False (default), the live row's ``enabled`` and ``disabled_reason`` are
         preserved inside the SQLite transaction (and synced into ``spec_json``) so concurrent disablement
         such as a ``once=True`` firing cannot be accidentally overwritten.
+        When requested, refresh the source cursor or checkpoint in the same transaction as reactivation.
         """
         with self._write_transaction() as conn:
             existing = conn.execute(
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (record.trigger_id,),
             ).fetchone()
-            if existing is None:
+            if existing is None or (expected_rule_uid is not None and str(existing["rule_uid"]) != expected_rule_uid):
                 return None
             live_uid = str(existing["rule_uid"])
-            if expected_rule_uid is not None and live_uid != expected_rule_uid:
-                return None
             live = _authorized_record_from_row(existing, authorize)
             if live is None:
                 return None
             effective_enabled = record.enabled if update_enabled else live.enabled
-            effective_disabled_reason = record.disabled_reason if update_enabled else live.disabled_reason
+            pause_reason = "pr_closed" if live.disabled_reason == "pr_closed" else "manual"
+            requested_reason = record.disabled_reason if record.enabled else pause_reason
+            effective_disabled_reason = requested_reason if update_enabled else live.disabled_reason
             persisted = record.model_copy(
                 update={
                     "rule_uid": live_uid,
@@ -418,14 +431,15 @@ class ReactiveTriggerStore:
                 },
             )
             ts, ex_exp, owner = persisted.updated_at, existing["expires_at"], str(existing["owner_user_id"])
-            if existing["disabled_reason"] == "pr_closed" and persisted.disabled_reason != "pr_closed":
-                _check_owner_quota(conn, owner, max_per_owner, persisted.trigger_id)
             was_on = live.enabled and (ex_exp is None or float(ex_exp) > ts)
             now_on = persisted.enabled and (persisted.expires_at is None or persisted.expires_at > ts)
-            if str(existing["source_type"]) == "github_pr" and not was_on and now_on:
-                _check_pr_quota(conn, owner, max_github_pr_per_owner, ts, persisted.trigger_id)
-            if str(existing["source_type"]) == "script_check" and not was_on and now_on:
-                _check_script_check_quota(conn, owner, max_script_check_per_owner, ts, persisted.trigger_id)
+            reenabling = not was_on and now_on
+            if reenabling:
+                _check_owner_quota(conn, owner, max_per_owner, ts, persisted.trigger_id)
+                if existing["source_type"] == "github_pr":
+                    _check_pr_quota(conn, owner, max_github_pr_per_owner, ts, persisted.trigger_id)
+                if existing["source_type"] == "script_check":
+                    _check_script_check_quota(conn, owner, max_script_check_per_owner, ts, persisted.trigger_id)
             cursor = conn.execute(
                 """
                 UPDATE reactive_triggers
@@ -454,14 +468,23 @@ class ReactiveTriggerStore:
             )
             if cursor.rowcount == 0:
                 return None
-            reenabling = not was_on and now_on
             old, new = live.source, persisted.source
+            refreshing_state = refresh_state_on_reenable and reenabling
+            if refreshing_state:
+                _refresh_state_on_reenable(
+                    conn,
+                    old.source_type,
+                    persisted.trigger_id,
+                    now=ts,
+                    refreshed_tag_present=refreshed_tag_present,
+                )
             script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
-            if (live.enabled and not persisted.enabled) or (reenabling and not script_check):
+            manually_disabling = update_enabled and not persisted.enabled and persisted.disabled_reason == "manual"
+            if manually_disabling or (live.enabled and not persisted.enabled) or (reenabling and not script_check):
                 _clear_trigger_health(
                     conn,
                     persisted.trigger_id,
-                    reset_github_pr=reenabling and isinstance(old, GitHubPRSourceSpec),
+                    reset_github_pr=reenabling and not refreshing_state and isinstance(old, GitHubPRSourceSpec),
                 )
             if isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec):
                 _sync_script_check_checkpoint_on_update(
@@ -485,11 +508,13 @@ class ReactiveTriggerStore:
         *,
         expected_rule_uid: str | None = None,
         authorize: Callable[[ReactiveTriggerRecord], None] | None = None,
+        refresh_state_on_reenable: bool = False,
+        refreshed_tag_present: bool | None = None,
         max_per_owner: int | None = None,
         max_github_pr_per_owner: int | None = None,
         max_script_check_per_owner: int | None = None,
     ) -> ReactiveTriggerRecord | None:
-        """Enable or disable a reactive trigger and return the updated record, or None if missing/replaced."""
+        """Enable or disable a trigger, optionally refreshing source state in the activation transaction."""
         now = time.time()
         with self._write_transaction() as conn:
             ex_q = "SELECT * FROM reactive_triggers WHERE trigger_id = ?"
@@ -500,23 +525,37 @@ class ReactiveTriggerStore:
             if live is None:
                 return None
             owner = str(ex["owner_user_id"])
+            source_type = live.source.source_type
             reason = None if enabled else ("pr_closed" if ex["disabled_reason"] == "pr_closed" else "manual")
-            if enabled and ex["disabled_reason"] == "pr_closed":
-                _check_owner_quota(conn, owner, max_per_owner, trigger_id)
             unexp = ex["expires_at"] is None or float(ex["expires_at"]) > now
             reenabling = enabled and not live.enabled
-            if reenabling and str(ex["source_type"]) == "github_pr" and unexp:
-                _check_pr_quota(conn, owner, max_github_pr_per_owner, now, trigger_id)
-            if reenabling and str(ex["source_type"]) == "script_check" and unexp:
-                _check_script_check_quota(conn, owner, max_script_check_per_owner, now, trigger_id)
+            if reenabling and unexp:
+                _check_owner_quota(conn, owner, max_per_owner, now, trigger_id)
+                if source_type == "github_pr":
+                    _check_pr_quota(conn, owner, max_github_pr_per_owner, now, trigger_id)
+                if source_type == "script_check":
+                    _check_script_check_quota(conn, owner, max_script_check_per_owner, now, trigger_id)
             u_q = "UPDATE reactive_triggers SET enabled=?,disabled_reason=?,updated_at=? WHERE trigger_id=? AND rule_uid=?"
             cursor = conn.execute(u_q, (int(enabled), reason, now, trigger_id, str(ex["rule_uid"])))
             if cursor.rowcount == 0:
                 return None
-            if reenabling and str(ex["source_type"]) == "script_check":
+            refreshing_state = refresh_state_on_reenable and reenabling and unexp
+            if refreshing_state:
+                _refresh_state_on_reenable(
+                    conn,
+                    source_type,
+                    trigger_id,
+                    now=now,
+                    refreshed_tag_present=refreshed_tag_present,
+                )
+            if reenabling and source_type == "script_check":
                 _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
             elif live.enabled != enabled or (not enabled and reason == "manual"):
-                _clear_trigger_health(conn, trigger_id, reset_github_pr=reenabling and ex["source_type"] == "github_pr")
+                _clear_trigger_health(
+                    conn,
+                    trigger_id,
+                    reset_github_pr=reenabling and not refreshing_state and source_type == "github_pr",
+                )
             row = conn.execute(
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (trigger_id,),
@@ -678,12 +717,20 @@ class ReactiveTriggerStore:
             return int(conn.execute(sql, (now, now, *ids)).rowcount)
 
     def nudge_idle_webhook_github_pr_checkpoints(self, *, now: float) -> int:
-        """Schedule a catch-up poll for idle webhook watches without replacing pending polls or backoff."""
+        """Schedule catch-up for idle or healthy suite-gated webhook watches without replacing due polls or backoff."""
         with self._write_transaction() as conn:
             cursor = conn.execute(
                 """
                 UPDATE github_pr_checkpoints AS cp SET next_poll_at = ?, updated_at = ?
-                WHERE cp.next_poll_at IS NULL AND cp.seeded = 1 AND EXISTS (
+                WHERE cp.seeded = 1 AND CASE WHEN json_valid(cp.checkpoint_json) THEN
+                    cp.next_poll_at IS NULL OR (
+                        cp.next_poll_at > ?
+                        AND COALESCE(json_extract(cp.checkpoint_json, '$.consecutive_errors'), 0) = 0
+                        AND json_extract(cp.checkpoint_json, '$.state.ci_suite_gate_poll_at') IS NOT NULL
+                        AND ABS(cp.next_poll_at -
+                                CAST(json_extract(cp.checkpoint_json, '$.state.ci_suite_gate_poll_at') AS REAL)) < 1e-6
+                    )
+                END AND EXISTS (
                     SELECT 1 FROM reactive_triggers rt WHERE rt.trigger_id = cp.trigger_id
                     AND rt.source_type = 'github_pr' AND rt.enabled = 1
                     AND (rt.expires_at IS NULL OR rt.expires_at > ?)
@@ -694,7 +741,7 @@ class ReactiveTriggerStore:
                     END
                 )
                 """,
-                (now, now, now),
+                (now, now, now, now),
             )
             return int(cursor.rowcount)
 
@@ -764,8 +811,8 @@ class ReactiveTriggerStore:
                 live is not None
                 and live.next_poll_at is not None
                 and poll_started_at is not None
-                and cp.next_poll_at is None
                 and live.next_poll_at > poll_started_at
+                and (cp.next_poll_at is None or live.next_poll_at < cp.next_poll_at)
             ):
                 cp.next_poll_at = live.next_poll_at
             _upsert_github_pr_checkpoint(conn, trigger_id, cp)
@@ -1619,7 +1666,7 @@ class ReactiveTriggerStore:
         thread_key_ttl_seconds: float = THREAD_KEY_TTL_SECONDS,
         now: float | None = None,
     ) -> int:
-        """Prune old firings, expired thread bindings and notices; return the deleted firing count."""
+        """Prune old firings and retired rules, stale bindings and notices; return the deleted firing count."""
         current_time = time.time() if now is None else now
         cutoff = current_time - retention_seconds
         thread_key_cutoff = current_time - thread_key_ttl_seconds
@@ -1633,10 +1680,16 @@ class ReactiveTriggerStore:
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
+            # As in the delivery service, discard expired notices; only unexpired retired rules can be pinned.
             conn.execute(
                 "DELETE FROM trigger_health_notices WHERE trigger_id IN ("
                 "SELECT trigger_id FROM reactive_triggers WHERE expires_at IS NOT NULL AND expires_at <= ?)",
                 (current_time,),
+            )
+            conn.execute(
+                f"DELETE FROM reactive_triggers WHERE {_RETIRED_TRIGGER} AND {_RETIRED_AT} < ? "  # noqa: S608
+                f"AND {_SAFE_TO_PRUNE_TRIGGER}",
+                (current_time, cutoff),
             )
             return cursor.rowcount
 
@@ -1851,6 +1904,29 @@ def _source_index_fields(record: ReactiveTriggerRecord) -> tuple[str | None, str
     return None, None
 
 
+def _refresh_state_on_reenable(
+    conn: sqlite3.Connection,
+    source_type: SourceType,
+    trigger_id: str,
+    *,
+    now: float,
+    refreshed_tag_present: bool | None,
+) -> None:
+    if source_type == "room_message":
+        cursor = RoomCursor(created_ts=int(now * 1000), logical_event_id="")
+        _upsert_room_cursor(conn, trigger_id, cursor, updated_at=now)
+    elif source_type == "thread_tag" and refreshed_tag_present is not None:
+        _upsert_thread_checkpoint(
+            conn,
+            trigger_id,
+            tag_present=refreshed_tag_present,
+            state_event_id=None,
+            updated_at=now,
+        )
+    elif source_type == "github_pr":
+        _upsert_github_pr_checkpoint(conn, trigger_id, GitHubPRCheckpoint(next_poll_at=now, updated_at=now))
+
+
 def _upsert_room_cursor(
     conn: sqlite3.Connection,
     trigger_id: str,
@@ -2009,19 +2085,33 @@ def _firing_from_row(row: sqlite3.Row) -> FiringRecord:
     )
 
 
-def _check_owner_quota(conn: sqlite3.Connection, owner: str, limit: int | None, skip: str = "") -> None:
-    q = "SELECT COUNT(*) FROM reactive_triggers WHERE owner_user_id=? AND (disabled_reason IS NULL OR disabled_reason!='pr_closed') AND trigger_id!=?"
-    if limit is not None and int(conn.execute(q, (owner, skip)).fetchone()[0]) >= limit:
+def _active_quota_reached(
+    conn: sqlite3.Connection,
+    owner: str,
+    limit: int | None,
+    now: float,
+    skip: str,
+    *,
+    source_type: SourceType | None = None,
+) -> bool:
+    sql = (
+        "SELECT COUNT(*) FROM reactive_triggers WHERE owner_user_id=? AND enabled=1 "
+        "AND (expires_at IS NULL OR expires_at>?) AND trigger_id!=? AND (? IS NULL OR source_type=?)"
+    )
+    return (
+        limit is not None
+        and int(conn.execute(sql, (owner, now, skip, source_type, source_type)).fetchone()[0]) >= limit
+    )
+
+
+def _check_owner_quota(conn: sqlite3.Connection, owner: str, limit: int | None, now: float, skip: str = "") -> None:
+    if _active_quota_reached(conn, owner, limit, now, skip):
         msg = f"Owner {owner} reached reactive trigger limit ({limit})"
         raise ReactiveTriggerLimitError(msg)
 
 
 def _check_pr_quota(conn: sqlite3.Connection, owner: str, limit: int | None, now: float, skip: str = "") -> None:
-    sql = (
-        "SELECT COUNT(*) FROM reactive_triggers WHERE owner_user_id=? AND source_type='github_pr' "
-        "AND enabled=1 AND (expires_at IS NULL OR expires_at>?) AND trigger_id!=?"
-    )
-    if limit is not None and int(conn.execute(sql, (owner, now, skip)).fetchone()[0]) >= limit:
+    if _active_quota_reached(conn, owner, limit, now, skip, source_type="github_pr"):
         msg = f"Owner {owner} reached GitHub PR watch limit ({limit})"
         raise ReactiveTriggerLimitError(msg)
 
@@ -2033,11 +2123,7 @@ def _check_script_check_quota(
     now: float,
     skip: str = "",
 ) -> None:
-    sql = (
-        "SELECT COUNT(*) FROM reactive_triggers WHERE owner_user_id=? AND source_type='script_check' "
-        "AND enabled=1 AND (expires_at IS NULL OR expires_at>?) AND trigger_id!=?"
-    )
-    if limit is not None and int(conn.execute(sql, (owner, now, skip)).fetchone()[0]) >= limit:
+    if _active_quota_reached(conn, owner, limit, now, skip, source_type="script_check"):
         msg = f"Owner {owner} reached script_check trigger limit ({limit})"
         raise ReactiveTriggerLimitError(msg)
 

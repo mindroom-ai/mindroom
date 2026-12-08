@@ -258,7 +258,7 @@ Every run with a provider request also has its usage row in `<table>_usage`.
 
 ### Files
 
-- `legacy_agno3/storage/<store>.sql`: `iterdump` of each database; restore it with `sqlite3` `executescript`, as `tests.conftest.create_agno_2_sessions_db` does.
+- `legacy_agno3/storage/<store>.sql`: `iterdump` of each database; restore it with `sqlite3` `executescript`, as `tests.support.sessions.create_agno_2_sessions_db` does.
 - `legacy_agno3/storage/stores.json`: each store's database path under the storage root and its sessions with their stored session type.
   The database `<name>.db` holds the sessions table `<name>_sessions`.
   Open a restored store with `create_state_storage(name, <storage root>/<path without sessions/<name>.db>, owner)`, `owner` being the agent or team scope its sessions name.

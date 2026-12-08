@@ -96,15 +96,6 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelectionsDeps,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    prepare_history_for_run_for_test,
-    seed_session,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -118,6 +109,15 @@ from tests.providers.anthropic_family_support import claude_message, native_sett
 from tests.providers.golden_support import Wire
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _plain_request
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
@@ -490,7 +490,6 @@ def test_reenabled_compaction_inherits_idle_unless_explicitly_disabled(
     [
         ("anthropic", {"extended_cache_time": False}, 240, 204),
         ("anthropic", {"extended_cache_time": True}, 3300, 3000),
-        ("codex", {"prompt_cache_retention": "24h"}, 86_100, 85_800),
         ("ollama", {}, 240, 204),
     ],
 )
@@ -517,6 +516,8 @@ def test_default_window_tracks_warm_not_cold_ttl(
     "model",
     [
         ModelConfig(provider="openai", id="test-model"),
+        ModelConfig(provider="openai", id="test-model", extra_kwargs={"prompt_cache_retention": "24h"}),
+        ModelConfig(provider="codex", id="test-model", extra_kwargs={"prompt_cache_retention": "24h"}),
         ModelConfig(provider="openrouter", id="google/gemini-4-neon"),
         ModelConfig(provider="google", id="gemini-4-neon"),
         ModelConfig(provider="ollama", id="test-model", extra_kwargs={"keep_alive": -1}),

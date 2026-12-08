@@ -33,8 +33,9 @@ from mindroom.matrix.state import MatrixState, resolve_room_aliases
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from tests.access_schema_support import joined_members_response
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 

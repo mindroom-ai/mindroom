@@ -36,7 +36,7 @@ from mindroom.tool_system.tool_hooks import (
     track_sync_tool_completion,
 )
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_system import agno_parity_support as support
 
 if TYPE_CHECKING:

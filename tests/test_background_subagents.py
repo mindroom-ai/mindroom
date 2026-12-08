@@ -33,7 +33,7 @@ from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from tests.agent_tool_helpers import detached_policy, toolkit_offers
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     admit_delegation_job,

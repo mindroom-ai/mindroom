@@ -58,7 +58,7 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
-from tests.conftest import legacy_default_store_client
+from tests.support.delivery import legacy_default_store_client
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -1625,6 +1625,35 @@ async def test_send_custom_headers_stops_at_redirect_boundary(*, loop: bool) -> 
 
     assert visited == ["/start", *(["/next"] * (5 if loop else 1))]
     assert not foreign_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locations", "reason"),
+    [
+        (["https://other.example.org/"], "redirected outside its origin"),
+        (["/next"] * 6, "exceeded the redirect limit"),
+    ],
+    ids=["foreign-origin", "loop"],
+)
+async def test_send_same_origin_only_releases_refused_redirects(locations: list[str], reason: str) -> None:
+    """Follow relative redirects within the limit, but release any refused response and fail permanently."""
+    base_url = "https://matrix.example.org"
+    redirects = [
+        Mock(spec=aiohttp.ClientResponse, status=307, url=URL(base_url), headers={"Location": location})
+        for location in locations
+    ]
+    request = AsyncMock(side_effect=redirects)
+    client = MindRoomAsyncClient(base_url, "")
+    client.same_origin_redirects_only = True
+    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+
+    with pytest.raises(PermanentMatrixStartupError, match=rf"{reason}.*MATRIX_HOMESERVER.*canonical homeserver URL"):
+        await client.send("POST", "/start", data="{}")
+
+    assert request.await_count == len(redirects)
+    for redirect in redirects:
+        redirect.release.assert_called_once_with()
 
 
 @pytest.mark.asyncio

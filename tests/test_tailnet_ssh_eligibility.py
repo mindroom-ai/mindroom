@@ -17,7 +17,7 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import ToolRegistry, builtin_tool_registry, plugin_module_registrations
 from mindroom.workers.backends._dedicated_worker_common import tailnet_ssh_marked
 from mindroom.workers.runtime import _build_worker_launch_config
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

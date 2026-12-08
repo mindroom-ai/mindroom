@@ -128,10 +128,11 @@ def _bundled_browser_extension_dir() -> Path:
     raise FileNotFoundError(msg)
 
 
-def _read_inspection_file(path: Path) -> bytes:
+def _read_inspection_file(path: Path, *, dir_fd: int | None = None) -> bytes:
     # These paths are user-owned; never block on a FIFO or read unbounded input.
     limit = 65_536
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags) if dir_fd is None else os.open(path, flags | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             msg = "Not a regular file."
@@ -146,8 +147,8 @@ def _read_inspection_file(path: Path) -> bytes:
     return raw
 
 
-def _read_manifest(path: Path) -> dict[str, object]:
-    manifest = json.loads(_read_inspection_file(path))
+def _read_manifest(path: Path, *, dir_fd: int | None = None) -> dict[str, object]:
+    manifest = json.loads(_read_inspection_file(path, dir_fd=dir_fd))
     if not isinstance(manifest, dict):
         msg = "Manifest is not a JSON object."
         raise ValueError(msg)  # noqa: TRY004 - malformed file contents, not the caller's type
@@ -178,6 +179,19 @@ def _version_tuple(version: str | None) -> tuple[int, ...]:
         return ()
     parts = tuple(map(int, version.strip().split(".")))
     return parts if all(part <= 65_535 for part in parts) else ()
+
+
+def _mv3_version(manifest: dict[str, object]) -> str | None:
+    manifest_version = manifest.get("manifest_version")
+    name = manifest.get("name")
+    version = manifest.get("version")
+    if type(manifest_version) is not int or manifest_version != 3:
+        return None
+    if not isinstance(name, str) or not name.strip() or not isinstance(version, str):
+        return None
+    # Chrome requires the raw spelling to be canonical, unlike the running-version comparison.
+    parts = _version_tuple(version)
+    return version if any(parts) and version == ".".join(map(str, parts)) else None
 
 
 def is_extension_version_outdated(running_version: str | None, bundled_version: str | None) -> bool:
@@ -257,6 +271,33 @@ def _build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = 
     return output_path
 
 
+def _validate_extension_destination(path: Path) -> None:
+    msg = f"Refusing to replace {path}: expected an empty directory or an existing MindRoom extension."
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        return  # Replace the link itself; never inspect its referent.
+    if not stat.S_ISDIR(mode):
+        raise ValueError(msg)
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(fd) as entries:
+                if next(entries, None) is None:
+                    return
+            manifest = _read_manifest(Path("manifest.json"), dir_fd=fd)
+        finally:
+            os.close(fd)
+        if _mv3_version(manifest) is not None and _manifest_extension_id(manifest) == MINDROOM_BROWSER_EXTENSION_ID:
+            return
+    except (OSError, RecursionError, ValueError):
+        pass
+    raise ValueError(msg)
+
+
 def _sync_browser_extension_dir(
     dest_dir: Path | None = None,
     *,
@@ -275,6 +316,7 @@ def _sync_browser_extension_dir(
 
     dest = _default_user_extension_dir() if dest_dir is None else dest_dir.expanduser()
     target = dest.parent.resolve() / dest.name  # Replace a destination symlink, not its referent.
+    _validate_extension_destination(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.parent / f".{target.name}.staging-{uuid4().hex[:8]}"
     backup = target.parent / f".{target.name}.backup-{uuid4().hex[:8]}"
@@ -286,21 +328,20 @@ def _sync_browser_extension_dir(
         if target.exists() or target.is_symlink():
             target.rename(backup)
             moved_old = True
+            _validate_extension_destination(backup)  # Validate the moved entry, not what was present before staging.
         staging.rename(target)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
-        if moved_old and (backup.exists() or backup.is_symlink()):
-            if not (target.exists() or target.is_symlink()):
-                backup.rename(target)
-            elif backup.is_symlink():
-                backup.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(backup, ignore_errors=True)
+        if moved_old and not (target.exists() or target.is_symlink()):
+            backup.rename(target)
+        # If another entry obstructs rollback, leave the backup intact.
         raise
-    if backup.is_symlink():
-        backup.unlink(missing_ok=True)
-    elif moved_old:
-        shutil.rmtree(backup, ignore_errors=True)
+    if moved_old:
+        _validate_extension_destination(backup)
+        if backup.is_symlink():
+            backup.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
     return target
 
 
@@ -308,10 +349,9 @@ def _installed_browser_extension_version() -> str | None:
     """Read the version staged in the default unpacked directory, without modifying it."""
     try:
         manifest = _read_manifest(_default_user_extension_dir() / "manifest.json")
-        if manifest.get("manifest_version") != 3 or _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
+        if _manifest_extension_id(manifest) != MINDROOM_BROWSER_EXTENSION_ID:
             return None
-        version = _manifest_version(manifest)
-        return version if _version_tuple(version) else None
+        return _mv3_version(manifest)
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -470,8 +510,7 @@ def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> Bro
     extension_error: _InspectionError | None = None
     try:
         manifest = _read_manifest(extension_dir / "manifest.json")
-        raw_version = _manifest_version(manifest)
-        installed_version = raw_version if _version_tuple(raw_version) else None
+        installed_version = _mv3_version(manifest)
         installed_extension_id = _manifest_extension_id(manifest)
         id_matches = installed_extension_id == MINDROOM_BROWSER_EXTENSION_ID
         if not id_matches:
@@ -479,7 +518,7 @@ def _inspect_extension_copy(extension_dir: Path, source_dir: Path | None) -> Bro
                 "code": "extension_id_mismatch",
                 "message": "The unpacked extension ID does not match MindRoom's.",
             }
-        elif manifest.get("manifest_version") != 3 or installed_version is None:
+        elif installed_version is None:
             extension_error = {
                 "code": "invalid_extension_manifest",
                 "message": "Expected a versioned Manifest V3 extension.",

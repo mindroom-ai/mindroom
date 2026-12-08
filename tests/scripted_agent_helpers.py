@@ -20,8 +20,8 @@ from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_function import ToolOutcome
-from tests.conftest import preserved_builtin_tools
 from tests.fakes.scripted_model import Await
+from tests.support.plugins import preserved_builtin_tools
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator

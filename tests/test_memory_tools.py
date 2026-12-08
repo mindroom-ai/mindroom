@@ -21,7 +21,7 @@ from mindroom.memory.functions import search_agent_memories
 from mindroom.memory.shared import MemoryNotFoundError, MemorySearchOutcome
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
-from tests.conftest import bind_runtime_paths, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

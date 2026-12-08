@@ -23,7 +23,8 @@ from mindroom.knowledge.read_protocol import SOURCE_DIGEST_KEY, SOURCE_MTIME_NS_
 from mindroom.knowledge.refresh_worker import _refresh_knowledge_binding
 from mindroom.knowledge.registry import published_index_storage_path
 from mindroom.knowledge.vector_store import CollectionMeta, StoredRow
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence

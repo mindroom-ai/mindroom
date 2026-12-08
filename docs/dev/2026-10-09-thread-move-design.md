@@ -12,6 +12,7 @@ Success means the moved thread reads like the original in the target room, the a
 - Matrix cannot move events: an event's room is part of its signed hash, so a "move" is always a copy plus a pointer.
 - Copies must never trigger agent replies while they are posted.
 - Requester authorization follows the existing cross-room tool rule: a human requester joined to the target room and allowed to address the acting agent there.
+- The tool enforces the requester's room history visibility: it refuses the move unless the requester can read the entire source thread.
 - The feature must stay small: no new storage, no durable move journal, no changes to session storage.
 
 ## Decisions
@@ -42,7 +43,8 @@ A relay names the Matrix poster, not the person a post speaks for, and copies th
 
 - No durable move journal exists, so a crash mid-copy leaves a partial copy and an untouched source thread.
 - Messages posted in the source thread after the move starts are not copied.
-- Only messages and tags move; per-thread model choices, agent modes, todos, scheduled tasks, external triggers, pending approvals, and attachment records stay with the source thread.
+- Only messages are copied. Tags stay on the source thread so the moving agent does not republish another sender's tag under the requester's name. The move posts a link on the source thread and marks it resolved, ending any active snooze.
+- Per-thread model choices, agent modes, todos, scheduled tasks, external triggers, pending approvals, and attachment records stay with the source thread.
 - Images, files, and videos are registered again as attachments when agents read the new thread; voice recordings keep their transcript, but MindRoom registers audio as an attachment only when it arrives through voice handling, so agents cannot open a copied recording.
 - Copies have new timestamps, edits are flattened to their latest revision, and reactions and in-thread reply targets are not copied.
 - Router-posted copies do not count as people in a thread, so until two people have posted in the moved thread, agents treat it as a one-person thread and may answer untagged messages.

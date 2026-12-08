@@ -36,12 +36,13 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.approval_continuation_helpers import RECEIPT_CALLS
-from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import _make_config, compact_runs
 from tests.providers.golden_support import Wire, pipeline_provider, sse_response
 from tests.providers.openai_family_support import openai_family_adapter
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.test_agent_turn_runtime import _Reply, _respond, probe  # noqa: F401 - ``probe`` is a fixture
 from tests.test_agent_turn_runtime import _reply as _scripted_reply
 from tests.test_approval_turn_continuation import (

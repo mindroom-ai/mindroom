@@ -44,7 +44,7 @@ from mindroom.turn_restrictions import (
 )
 from mindroom.turns.dispatch import _PreparedTextDispatch
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import parsed_route
+from tests.support.delivery import parsed_route
 from tests.test_routing_regression import _router_readiness_event, _selective_router_recovery_runtime
 from tests.test_turns_focused import _thread_upload_event
 

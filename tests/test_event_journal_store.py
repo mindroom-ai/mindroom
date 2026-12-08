@@ -107,7 +107,6 @@ from mindroom.turn_restrictions import (
 )
 from tests.approval_card_helpers import card_is_terminal, pending_card, resolve_card_event, terminal_edit
 from tests.approval_continuation_helpers import advance_continuation, approval_continuation, claim_continuation
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_journal_schema_url
 from tests.journal_helpers import PlanRecorder, membership_position, record_room_history_recovery, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import (
@@ -117,6 +116,8 @@ from tests.reply_span_helpers import (
     reply_span,
     seed_finished_reply,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.postgres import postgres_journal_schema_url
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -9382,6 +9383,64 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
     against is a real connection being taken away from a real statement, and a
     faked worker has no connection to take away.
     """
+
+    async def test_default_pool_bounds_worker_threads_under_backlog(self) -> None:
+        """Blocked journal statements cannot make the pool grow with the backlog."""
+        offload = ThreadOffload()
+        release = threading.Event()
+        work = [offload.submit(release.wait) for _ in range(16)]
+        try:
+            assert len(offload._executor._threads) <= 8
+        finally:
+            release.set()
+            await offload.drain()
+            offload.shutdown()
+        assert all(future.result() for future in work)
+
+    async def test_sqlite_connections_use_role_specific_page_caches(self, tmp_path: Path) -> None:
+        """Writers keep full durability and readers keep a smaller page cache per worker."""
+        backend = SqliteBackend.open(tmp_path / "page-caches.db", publish=ApprovalSignals().publish)
+
+        def settings(transaction: Transaction) -> tuple[str | int, ...]:
+            return tuple(
+                transaction.fetchall(f"PRAGMA {pragma}")[0][0]
+                for pragma in ("cache_size", "synchronous", "journal_mode", "foreign_keys", "busy_timeout")
+            )
+
+        try:
+            assert await backend.write(settings) == (-65536, 2, "wal", 1, 10_000)
+            assert await backend.read(settings) == (-16384, 1, "wal", 1, 10_000)
+            assert await backend.recovery_read(settings) == (-16384, 1, "wal", 1, 10_000)
+        finally:
+            await backend.close()
+
+    async def test_sqlite_write_commits_while_all_reader_workers_are_busy(self, tmp_path: Path) -> None:
+        """A read burst cannot make a journal batch wait for a free worker."""
+        backend = SqliteBackend.open(tmp_path / "busy-readers.db", publish=ApprovalSignals().publish)
+        reader_workers = 8
+        all_reading = threading.Barrier(reader_workers + 1)
+        release = threading.Event()
+
+        def read(transaction: Transaction) -> None:
+            transaction.fetchall("SELECT 1 FROM room_membership LIMIT 1")
+            all_reading.wait(SETTLE_TIMEOUT_SECONDS)
+            release.wait()
+
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                for _ in range(reader_workers):
+                    tasks.create_task(backend.read(read))
+                try:
+                    await asyncio.to_thread(all_reading.wait, SETTLE_TIMEOUT_SECONDS)
+                    writing = tasks.create_task(
+                        backend.write(lambda tx: tx.execute(_INSERT_MEMBERSHIP, ("agent@alice", ROOM, 1))),
+                    )
+                    finished, _ = await asyncio.wait({writing}, timeout=SETTLE_TIMEOUT_SECONDS)
+                finally:
+                    release.set()
+            assert writing in finished, "the write waited for a reader worker to become free"
+        finally:
+            await backend.close()
 
     async def test_finished_statement_is_released_before_its_completion_is_reported(self) -> None:
         """A worker thread that has not yet dropped its work item keeps nothing the statement used.

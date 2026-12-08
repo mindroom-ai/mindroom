@@ -17,7 +17,7 @@ from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunStatus
 from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     import builtins

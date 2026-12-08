@@ -52,7 +52,7 @@ from mindroom.reactive_triggers.store import (
 from mindroom.script_runs import manager as script_manager_module
 from mindroom.script_runs.models import ScriptRunRecord
 from mindroom.script_runs.store import ScriptRunStore, mint_script_capability
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -34,7 +34,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_delegation_audit import _child, _config, _identity, _record_dir, _start
 from tests.usage_helpers import usage_rows
 

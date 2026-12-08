@@ -32,7 +32,7 @@ from mindroom.session_storage.store import (
     watch_session_row,
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
-from tests.conftest import delete_runs, seed_session_row, seed_session_state, stored_session_state
+from tests.support.sessions import delete_runs, seed_session_row, seed_session_state, stored_session_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable

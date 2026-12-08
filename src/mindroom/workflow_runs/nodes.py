@@ -125,6 +125,7 @@ __all__ = [
     "saved_source",
     "set_status",
     "settle_from_handle",
+    "sleep_remaining",
     "start_gated",
     "submit_node",
 ]
@@ -368,6 +369,9 @@ async def _resolve_saved(
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
         return saved, None, receipt(await asked(engine, run, saved, epoch))
+    if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
+        # This wait never started. Replay must pass admission again, not attach to a question or timer.
+        return saved, None, None
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
         # Reconciling a matching agent can start a schema-correction job before the node is restamped.
@@ -436,13 +440,14 @@ async def _reuse_saved(
         **extra,
     )
     if action == "raise_indeterminate":
+        await engine.check_budget(run)
         return replace(receipt(saved), state=WorkflowNodeState.FAILED)
     if action == "attach":
         if saved.kind == "ask":
             await asked(engine, run, saved, epoch)
         elif saved.kind != "sleep":
             wait_for_agent(engine, run, replace(saved, label=label), epoch)
-        elif _sleep_remaining(saved) <= 0:
+        elif sleep_remaining(saved) <= 0:
             return receipt(await _wake_sleep(engine, saved, epoch))
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
@@ -703,7 +708,8 @@ def _sleep_deadline(args: dict[str, object], started_at: str) -> datetime:
     raise WorkflowRunStoreError(msg)
 
 
-def _sleep_remaining(node: WorkflowNode) -> float:
+def sleep_remaining(node: WorkflowNode) -> float:
+    """Return seconds to a saved timer's deadline; nonpositive means it is due."""
     return (datetime.fromisoformat(node.links["wake_at"]) - datetime.now(UTC)).total_seconds()
 
 
@@ -761,6 +767,9 @@ async def _save_immediate(
             node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": str(exc)})
         else:
             if not done:
+                if await engine.check_budget(run):
+                    queued = replace(node, state=WorkflowNodeState.QUEUED, waiting_on=None)
+                    return receipt(await asyncio.to_thread(engine.store.put_node, queued, epoch, dirty_after=True))
                 waiting = replace(node, state=WorkflowNodeState.WAITING, waiting_on="peer", ended_at=None)
                 wait_node = await asyncio.to_thread(engine.store.put_node, waiting, epoch, dirty_after=True)
                 engine.spawn(run.run_id, wait_inbox(engine, run, wait_node, epoch, valid_wait_seconds(value)))
@@ -981,18 +990,7 @@ async def _dispatch_tool(
                 refusal_message = str(exc)
         if refusal_message is not None:
             error: dict[str, object] = {"kind": "failed", "message": refusal_message}
-            settled = await engine.settle_node(
-                node,
-                run.epoch,
-                state=WorkflowNodeState.FAILED,
-                error=error,
-                dirty_after=same_as is not None,
-            )
-            if not settled and not node.seq:
-                refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
-                await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-            engine.drop_slot(run.run_id, node.key)
-            return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
+            return await engine.refuse_dispatch(node, run.epoch, error, dirty_after=same_as is not None)
         if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
     call_id = _broker_call_id(node)
@@ -1099,9 +1097,9 @@ async def _run_tool_node(
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
             engine.wake_node(node.run_id, f"n{node.seq}")
-        await engine.release_slot(node.run_id, node.key)
+        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
-        engine.drop_slot(node.run_id, node.key)
+        engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
 
 
@@ -1229,7 +1227,7 @@ async def reconcile(  # noqa: C901
     try:
         await settle_agent(engine, run, node, epoch, block=False)
         if not stop:
-            await engine.check_budget(engine.store.get_run(run.run_id))
+            await engine.check_budget(engine.store.get_run(run.run_id), settled_key=node.key)
     except ScriptRuntimeUnavailableError:
         if not stop:
             # The lock is not held while access resolves: the script's SDK asks again, and a Stop gets in.
@@ -1264,7 +1262,7 @@ async def node_receipt(
             saved = node_by_id(engine, run_id, node_id)
             remaining = deadline - loop.time()
             if saved.kind == "sleep" and saved.state is WorkflowNodeState.WAITING and not engine.is_stopping(run_id):
-                timer = _sleep_remaining(saved)
+                timer = sleep_remaining(saved)
                 if timer <= 0:
                     return receipt(await _wake_sleep(engine, saved, run.epoch))
                 timeout = min(remaining, timer)
@@ -1317,7 +1315,17 @@ async def finish(engine: WorkflowEngine, attempt: ScriptRunRecord, *, result: ob
     Also for a run that shows `waiting`: a call an earlier attempt left with a person, which this attempt's
     script did not reach, takes nothing from the report of the attempt the run serves.
     """
-    run = await _current_run(engine, attempt)
-    report = partial(engine.store.update_run, run.run_id, run.epoch, when=SERVED_RUN_STATES)
+    run_id = _attempt_run_id(attempt)
+    async with engine.condition(run_id):
+        run = _served_run(engine, attempt, run_id)
+        reason = await engine.budget_stop_for_report(run)
+        if reason is not None and not engine.is_stopping(run_id) and await engine.defer_budget_stop(run):
+            raise ScriptRuntimeUnavailableError(_STOPPING)
+    epoch = run.epoch
+    if reason is not None:
+        # Revoke durably before telling the script to exit, even if a budget stop is already scheduled.
+        await engine.cancel(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
+        raise SupersededAttemptError(reason)
+    report = partial(engine.store.update_run, run_id, epoch, when=SERVED_RUN_STATES)
     await asyncio.to_thread(report, result=result, error=error, finished_at=utc_timestamp())
-    engine.spawn(run.run_id, _observe_exit(engine, run.run_id, attempt.run_id))
+    engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))

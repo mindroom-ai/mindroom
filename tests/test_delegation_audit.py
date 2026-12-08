@@ -44,8 +44,9 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import record_store_threads, test_runtime_paths
 from tests.fakes.scripted_model import tool_call
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import record_store_threads
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

@@ -38,6 +38,7 @@ from mindroom.matrix.health import (
     mark_matrix_sync_loop_started,
     mark_matrix_sync_success,
 )
+from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
@@ -147,6 +148,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
+    from mindroom.matrix.client_session import MindRoomAsyncClient
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting
@@ -272,6 +274,7 @@ class AgentBot:
     _last_delivery_recovery_crashed: bool
     _delivery_projection_busy_prompt_rooms: frozenset[str]
     _delivery_recovery_task: asyncio.Task[None] | None
+    _initial_handled_turn_cleanup_done: bool
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
 
@@ -343,6 +346,7 @@ class AgentBot:
         self._last_delivery_recovery_crashed = False
         self._delivery_projection_busy_prompt_rooms = frozenset()
         self._delivery_recovery_task = None
+        self._initial_handled_turn_cleanup_done = False
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
             1.0 + random.random()  # noqa: S311
@@ -1379,11 +1383,13 @@ class AgentBot:
 
     def _server_state_content(self, config: Config) -> dict[str, object]:
         """Return the server state this entity publishes under ``config``."""
+        client = self.client
         return server_state_content(
             self.agent_name,
             config,
             self.runtime_paths,
             api_enabled=self.orchestrator.api_enabled,
+            matrix_http_device_id=client.device_id if client is not None and client.olm is not None else None,
         )
 
     async def refresh_server_state(self, previous_config: Config) -> None:
@@ -1436,6 +1442,11 @@ class AgentBot:
     def observes_room_members(self) -> bool:
         """Return whether this bot's receive loop has caught up, so its account observes room members."""
         return self.orchestrator.agent_reply_membership_sync.observer_is_open(self.matrix_id.full_id)
+
+    @property
+    def can_receive_matrix_http(self) -> bool:
+        """Return whether this bot is eligible for room-scoped Matrix HTTP discovery."""
+        return self.running and self.accepting_work and self.observes_room_members
 
     @property
     def call_manager(self) -> CallManager | None:
@@ -1861,7 +1872,7 @@ class AgentBot:
         elif not self._calls_full_reconcile_pending:
             self._call_rooms_reconcile_pending.add(room_id)
 
-    async def _open_owned_matrix_client(self) -> nio.AsyncClient:
+    async def _open_owned_matrix_client(self) -> MindRoomAsyncClient:
         """Acquire and retain the bot's exclusive ingestion/client ownership."""
         opened = await login_agent_owned_session(
             constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
@@ -1933,8 +1944,6 @@ class AgentBot:
             await self._turn_store.warm()
             # This bot instance now owns its replies; spans of earlier instances can no longer write.
             await self._take_over_replies()
-            client = self.client
-            assert client is not None
 
             # Persist correctness-critical source events; keep ID-less auxiliary inputs best-effort.
             client.add_event_callback(
@@ -1984,6 +1993,7 @@ class AgentBot:
                 answers_in_room=answers_in_room,
                 callback_wrapper=callback_wrapper,
             )
+            self._register_matrix_http_receiver(client)
             register_provider_usage_receiver(
                 client=client,
                 runtime_paths=self.runtime_paths,
@@ -2011,6 +2021,18 @@ class AgentBot:
         except BaseException:
             await self._close_owned_matrix_after_start_failure()
             raise
+
+    def _register_matrix_http_receiver(self, client: MindRoomAsyncClient) -> None:
+        client.on_matrix_http_event = MatrixHttpReceiver(
+            client=client,
+            runtime_paths=self.runtime_paths,
+            answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
+            # Addressed RPCs can arrive before the first sync frame settles.
+            target_getter=lambda: (
+                self.orchestrator.matrix_http_target if self.running and self.accepting_work else None
+            ),
+            start_task=partial(self.create_owned_task, name="matrix_http"),
+        ).receive
 
     async def _open_approval_recovery_client(self) -> None:
         """Open only the original Matrix sender needed to recover a frozen FINAL."""
@@ -2066,7 +2088,9 @@ class AgentBot:
         """Drain fleet-dependent turn replay after the responder startup pass."""
         self.release_pending_turn_journal_replay()
         await self._journal_dispatcher.drain_once()
-        await self._cleanup_handled_turns()
+        if not self._initial_handled_turn_cleanup_done:
+            await self._cleanup_handled_turns()
+            self._initial_handled_turn_cleanup_done = True
 
     async def _cleanup_handled_turns(self) -> None:
         """Apply handled-turn retention to every source dispatch no longer owns."""

@@ -17,6 +17,7 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.command_parameters import (
     optional_int_parameter,
     optional_str_parameter,
+    required_str_parameter,
 )
 from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.protocol import (
@@ -30,7 +31,7 @@ from mindroom.desktop.protocol import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mindroom.desktop.accessibility import AccessibilityState
+    from mindroom.desktop.accessibility import AccessibilityState, InputDestination
     from mindroom.desktop.os_safety import AppAccessRefusal
     from mindroom.desktop.protocol import DesktopAction, DesktopCommand
     from mindroom.desktop.provider import DesktopProvider
@@ -52,8 +53,7 @@ async def execute_semantic_control(
     provider: DesktopProvider,
     command: DesktopCommand,
     *,
-    app_id: str,
-    state_id: str,
+    destination: InputDestination,
     allow_value_change: bool = False,
     is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
@@ -79,18 +79,17 @@ async def execute_semantic_control(
         _drop_default_click_options(args)
     elif command.action in {"set_value", "select_text"}:
         args["allow_value_change"] = allow_value_change
-    await asyncio.to_thread(executor, app_id=app_id, state_id=state_id, is_interrupted=is_interrupted, **args)
+    await asyncio.to_thread(executor, destination=destination, is_interrupted=is_interrupted, **args)
 
 
 async def execute_fallback_control(
     provider: DesktopProvider,
     command: DesktopCommand,
     *,
-    app_id: str,
-    state_id: str,
-    allow_window_fallback: bool = False,
+    destination: InputDestination,
     allow_value_change: bool = False,
     is_interrupted: Callable[[], bool] | None = None,
+    deadline_monotonic: float | None = None,
 ) -> None:
     """Run one pointer, text, paste, scroll, or key-chord input against the observed app state."""
     action = command.action
@@ -118,12 +117,13 @@ async def execute_fallback_control(
         _drop_default_click_options(args)
     elif action == "paste":
         args["fmt"] = args.pop("format")
+        args["deadline_monotonic"] = deadline_monotonic
     if action in {"type_text", "paste"}:
         args["allow_value_change"] = allow_value_change
     args["is_interrupted"] = is_interrupted
-    if allow_window_fallback and "element_index" not in args:
-        args["allow_window_fallback"] = True
-    await asyncio.to_thread(executor, app_id=app_id, state_id=state_id, **args)
+    if "element_index" in args and destination.validation == "same_window":
+        destination = replace(destination, validation="fresh_state")
+    await asyncio.to_thread(executor, destination=destination, **args)
 
 
 def _raise_if_interrupted(is_interrupted: Callable[[], bool] | None) -> None:
@@ -220,18 +220,16 @@ async def execute_batch_step(
     provider: DesktopProvider,
     command: DesktopCommand,
     *,
-    app_id: str,
     step_action: str,
     step_parameters: dict[str, object],
-    state_id: str | None = None,
-    allow_window_fallback: bool = False,
+    destination: InputDestination | None = None,
     prior_mutated: bool = False,
     allow_value_change: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     is_interrupted: Callable[[], bool] | None = None,
     monotonic_clock: Callable[[], float] = time.monotonic,
     deadline_monotonic: float | None = None,
-    pinned_window_id: int | None = None,
+    wait_window_id: int | None = None,
     check_wait: Callable[[], AppAccessRefusal | str | None] | None = None,
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, wait_for, or bounded wait."""
@@ -243,9 +241,9 @@ async def execute_batch_step(
     if step_action == "wait_for":
         await _execute_batch_wait_for(
             provider,
-            app_id=app_id,
+            app_id=required_str_parameter(command.parameters, "app"),
             step_parameters=step_parameters,
-            pinned_window_id=pinned_window_id,
+            pinned_window_id=wait_window_id,
             sleep=sleep,
             monotonic_clock=monotonic_clock,
             deadline_monotonic=deadline_monotonic,
@@ -253,18 +251,17 @@ async def execute_batch_step(
             check_wait=check_wait,
         )
         return
-    assert state_id is not None
+    assert destination is not None
     step_command = replace(
         command,
         action=cast("DesktopAction", step_action),
-        parameters={"app": app_id, "state_id": state_id, **step_parameters},
+        parameters=step_parameters,
     )
     if step_action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
         await execute_semantic_control(
             provider,
             step_command,
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             allow_value_change=allow_value_change,
             is_interrupted=is_interrupted,
         )
@@ -272,13 +269,13 @@ async def execute_batch_step(
     # After an earlier step mutates the AX tree, untargeted keyboard input may still bind to the pinned
     # window (PID/window_id/bounds + normalized chord), while coordinate fallbacks never relax _fresh_state.
     untargeted_keyboard = step_action in {"keypress", "paste", "type_text"} and "element_index" not in step_parameters
-    effective_window_fallback = allow_window_fallback or (prior_mutated and untargeted_keyboard)
+    if prior_mutated and untargeted_keyboard and not destination.is_screen:
+        destination = replace(destination, validation="same_window")
     await execute_fallback_control(
         provider,
         step_command,
-        app_id=app_id,
-        state_id=state_id,
-        allow_window_fallback=effective_window_fallback,
+        destination=destination,
         allow_value_change=allow_value_change,
         is_interrupted=is_interrupted,
+        deadline_monotonic=deadline_monotonic,
     )

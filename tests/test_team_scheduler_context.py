@@ -27,18 +27,18 @@ from mindroom.streaming import StreamCompletion
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
     bind_runtime_paths,
-    install_runtime_journal_support,
     make_matrix_client_mock,
-    message_origin,
-    patch_response_runner_module,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

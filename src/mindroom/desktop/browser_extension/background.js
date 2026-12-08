@@ -97,7 +97,14 @@ function tabSummary(tab) {
     tabId: tab.id, windowId: tab.windowId, active: Boolean(tab.active),
     url, title: tab.title || "", attachable: isAttachableUrl(url), attached: attachedTabs.has(tab.id),
     agentCreated: agentCreatedTabs.has(tab.id),
+    agentPopup: agentCreatedTabs.get(tab.id)?.popup === true,
   };
+}
+
+function requireExplicitlyAttachableTab(tab) {
+  if (agentCreatedTabs.get(tab.id)?.popup) throw new Error("MindRoom cannot attach to a refused popup.");
+  const url = tab.url || tab.pendingUrl || "";
+  if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
 }
 
 function isAgentOwnedTab(tabId) {
@@ -107,6 +114,7 @@ function isAgentOwnedTab(tabId) {
 function tabOwnershipSnapshot() {
   return {
     agentCreatedTabs: Array.from(agentCreatedTabs.keys()),
+    agentPopupTabs: Array.from(agentCreatedTabs, ([id, owner]) => owner.popup ? id : null).filter((id) => id !== null),
     userKeptTabs: Array.from(userKeptTabs),
     agentTabGroupIds: Array.from(agentTabGroupIds.entries()),
   };
@@ -158,9 +166,10 @@ function ensureOwnershipLoaded() {
         if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
         else if (!agentCreatedTabs.has(id)) userKeptTabs.add(id);
       }
+      const popupIds = new Set(Array.isArray(saved.agentPopupTabs) ? saved.agentPopupTabs : []);
       for (const id of Array.isArray(saved.agentCreatedTabs) ? saved.agentCreatedTabs : []) {
         if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
-        else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, Symbol());
+        else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, { popup: popupIds.has(id) });
       }
       for (const entry of Array.isArray(saved.agentTabGroupIds) ? saved.agentTabGroupIds : []) {
         const [id, gid] = Array.isArray(entry) ? entry : [];
@@ -468,7 +477,7 @@ function requireAttachmentEpoch(epoch, work) {
 async function attachTabDebugger(tabId, epoch = attachmentEpoch) {
   requireAttachmentEpoch(epoch);
   // A subsequent attachment supersedes any predecessor's removal candidate, even if it detaches again.
-  if (agentCreatedTabs.has(tabId)) agentCreatedTabs.set(tabId, Symbol());
+  if (agentCreatedTabs.has(tabId)) agentCreatedTabs.set(tabId, { ...agentCreatedTabs.get(tabId) });
   const pending = pendingAttachments.get(tabId);
   if (pending) {
     if (!pending.retired) return pending.result;
@@ -562,7 +571,7 @@ async function handleRpc(method, params = {}) {
       if (!isAttachableUrl(url)) throw new Error(`Cannot create a tab with restricted browser URL: ${url}`);
       const tab = await chrome.tabs.create({ url, active: params.active === true });
       if (typeof tab.id !== "number") throw new Error("Failed to create browser tab.");
-      agentCreatedTabs.set(tab.id, Symbol());
+      agentCreatedTabs.set(tab.id, { popup: false });
       agentTabGroupIds.delete(tab.id);
       userKeptTabs.delete(tab.id);
       persistTabOwnership();
@@ -573,8 +582,7 @@ async function handleRpc(method, params = {}) {
     }
     case "tabs.attach": {
       const tab = await chrome.tabs.get(params.tabId);
-      const url = tab.url || tab.pendingUrl || "";
-      if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
+      requireExplicitlyAttachableTab(tab);
       const targetInfo = await attachTabDebugger(params.tabId, epoch);
       return { tabId: params.tabId, targetInfo, agentCreated: agentCreatedTabs.has(params.tabId) };
     }
@@ -708,9 +716,10 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   const url = tab.url || tab.pendingUrl || "";
   const attachableOpener = epoch === attachmentEpoch && !paused && typeof tab.openerTabId === "number" && attachedTabs.has(tab.openerTabId);
   const canAttachPopup = attachableOpener && (!url || isAttachableUrl(url));
-  const fromAgentTab = canAttachPopup && agentCreatedTabs.has(tab.openerTabId);
+  // Ownership is independent of permissions to attach, group, or close the popup right now.
+  const fromAgentTab = isAgentOwnedTab(tab.openerTabId);
   if (fromAgentTab) {
-    agentCreatedTabs.set(tab.id, Symbol());
+    agentCreatedTabs.set(tab.id, { popup: true });
     agentTabGroupIds.delete(tab.id);
     userKeptTabs.delete(tab.id);
     persistTabOwnership();
@@ -830,9 +839,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (paused) throw new Error("Resume MindRoom Browser Control before attaching a tab.");
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!activeTab || typeof activeTab.id !== "number") throw new Error("No active tab found.");
-        if (!isAttachableUrl(activeTab.url || activeTab.pendingUrl || "")) {
-          throw new Error("This page cannot be attached.");
-        }
+        requireExplicitlyAttachableTab(activeTab);
         const targetInfo = await attachTabDebugger(activeTab.id, epoch);
         requireAttachmentEpoch(epoch);
         sendMessage({

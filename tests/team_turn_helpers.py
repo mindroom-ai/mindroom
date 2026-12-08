@@ -37,16 +37,15 @@ from tests.access_schema_support import with_current_room_member_access, with_re
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.turn_model_helpers import team_member_models
 
 if TYPE_CHECKING:

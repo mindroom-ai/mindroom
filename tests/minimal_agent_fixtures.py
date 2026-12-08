@@ -24,10 +24,11 @@ from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.metadata import get_tool_by_name
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence

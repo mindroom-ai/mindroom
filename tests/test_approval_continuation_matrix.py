@@ -52,11 +52,12 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import message_origin, unwrap_extracted_collaborator
 from tests.contacts.test_store import _record as _contact_record
 from tests.identity_helpers import persist_entity_accounts
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping

@@ -6,7 +6,7 @@ import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack, contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
@@ -20,7 +20,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOu
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.api_socket_holder import borrow_listening_sockets
-from mindroom.api.app_state import EmbeddedRuntime
+from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
@@ -35,6 +35,7 @@ from mindroom.background_tasks import (
     SupervisedLoop,
     create_background_task,
     run_blocking_until_complete,
+    run_coroutine_until_complete,
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
@@ -54,9 +55,10 @@ from mindroom.external_triggers.heartbeat import ExternalTriggerHeartbeatMonitor
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import freeze_startup_heap, start_heap_tasks
 from mindroom.hooks.context import ConfigReloadedContext, HookBindings, service_hook_bindings
-from mindroom.hooks.execution import emit, service_bot_ready_emission
+from mindroom.hooks.execution import emit, has_service_bot_ready_hooks, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
+from mindroom.http_pool import runtime_http_pool
 from mindroom.integrations import bind_integrations, unbind_integrations
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
@@ -64,6 +66,7 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
 from mindroom.matrix.health import reset_matrix_sync_health
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user
@@ -155,13 +158,13 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
-from .room_steward import membership_observers, room_poster, room_steward
+from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -186,7 +189,9 @@ __all__ = ["main"]
 logger = get_logger(__name__)
 
 
-_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = 5.0
+_MATRIX_HTTP_DRAIN_SECONDS = 5.0
+# Leave time for lifespan shutdown after the concurrent HTTP drains.
+_EMBEDDED_API_SHUTDOWN_GRACE_SECONDS = _MATRIX_HTTP_DRAIN_SECONDS + 5.0
 _EVENT_JOURNAL_CHECK_SECONDS = 30.0
 _FIRST_SYNC_POLL_SECONDS = 0.05
 
@@ -242,10 +247,13 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         shutdown_requested: asyncio.Event,
         *,
         on_started: Callable[[str, int], Awaitable[None]] | None = None,
+        on_stopping: Callable[[asyncio.Event], Coroutine[object, object, None]] | None = None,
     ) -> None:
         super().__init__(config)
         self._shutdown_requested = shutdown_requested
+        self._force_exit_requested = asyncio.Event()
         self._on_started = on_started
+        self._on_stopping = on_stopping
         self.received_signal_name: str | None = None
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
@@ -262,12 +270,21 @@ class _SignalAwareUvicornServer(uvicorn.Server):
             await self._on_started(bound_host, bound_port)
         logger.info("embedded_api_server_started", host=bound_host, port=bound_port)
 
+    async def _wait_tasks_to_complete(self) -> None:
+        # Uvicorn has already fenced the listeners and accepted connections.
+        # Wait for both carriers here, before it shuts down the shared app lifespan.
+        async with asyncio.TaskGroup() as drains:
+            if self._on_stopping is not None:
+                drains.create_task(self._on_stopping(self._force_exit_requested))
+            await super()._wait_tasks_to_complete()
+
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         """Surface a signal as the runtime's shutdown request; a SIGINT during shutdown forces exit, as in Uvicorn."""
         del frame
         signal_number = int(sig)
         if self._shutdown_requested.is_set() and signal_number == int(signal.SIGINT):
             self.force_exit = True
+            self._force_exit_requested.set()
         # A signal handler can interrupt a log write, which is not reentrant, so it
         # only records the signal; the serve loop's exit log reports it.
         self.received_signal_name = _signal_name(signal_number)
@@ -298,6 +315,7 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
     on_session_poisoned: Callable[[str], None] | None = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
@@ -472,6 +490,7 @@ class _MultiAgentOrchestrator:
             journal_provider=self.event_journal_store,
             entity_unavailable=self.fleet.is_disabled,
             workflow_engine=lambda: self._workflow_runtime.engine,
+            stable_config_snapshots=True,
         )
         self._thread_export_runner = WorkspaceThreadExportRunner(
             WorkspaceThreadExportDeps(
@@ -1146,6 +1165,10 @@ class _MultiAgentOrchestrator:
         """Return the bot that does one room's shared invisible work now."""
         return room_steward(self.agent_bots, room_id)
 
+    def http_room_steward(self, room_id: str) -> AgentBot | None:
+        """Return the room's Matrix HTTP discovery peer, independently of the room's other duties."""
+        return http_room_steward(self.agent_bots, room_id, self.runtime_paths)
+
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:
         """Return the bot that posts in one room where no agent answers, for a retry only its first sender."""
         return room_poster(self.agent_bots, room_id, sender)
@@ -1301,15 +1324,10 @@ class _MultiAgentOrchestrator:
             log_startup_phase_finished("start_matrix_sync_loops", phase_started)
             first_sync_deadline = self._first_sync_deadline()
 
-            # Publish semantic callbacks once every started bot's first own sync
-            # settled, or its deadline passed, and this gate has waited up to 10 s for room-backed
-            # reply grants to be rebuilt from Matrix; sources that need a grant
-            # not yet rebuilt stay pending and replay once the refresh publishes. Room setup
-            # keeps running in the background: a grant room it has not joined
-            # or created yet stays pending, and its sources replay after setup
-            # refreshes the grants.
             # Scheduled before the wait, which a reload may run in: replacing a bot ends its retry.
             self.fleet.schedule_retries(start_results.retryable_entities)
+            # Only room-backed reply grants gate global publication on first sync and a bounded refresh.
+            # Room setup stays detached; sources that still need a grant replay when that grant is published.
             if self.agent_reply_memberships.needs_refresh(config):
                 set_runtime_starting("Waiting for the first Matrix sync")
                 if not await self._wait_for_first_syncs(
@@ -1319,8 +1337,7 @@ class _MultiAgentOrchestrator:
                 ):
                     return
 
-            # The wait above holds no apply lock; a replacement that began during it finishes before this, and
-            # none begins until startup acknowledged, reopened admission and captured the service's ready hooks.
+            # The wait above holds no apply lock; a replacement that began during it finishes before publication.
             async with apply_lock:
                 if runtime_shutdown_event.is_set():
                     return
@@ -1340,13 +1357,67 @@ class _MultiAgentOrchestrator:
                 set_runtime_ready()
                 self._runtime_ready_event.set()
                 self.turn_recovery.schedule()
-                emit_service_bot_ready = service_bot_ready_emission(self)
+                defer_service_bot_ready = has_service_bot_ready_hooks(self.hook_registry) and any(
+                    not bot.first_sync_complete for bot in maintenance_bots
+                )
+                emit_service_bot_ready = None if defer_service_bot_ready else service_bot_ready_emission(self)
+
+        if defer_service_bot_ready:
+            # Readiness and recovery need not wait for the room list service hooks receive.
+            emit_service_bot_ready = await self._capture_service_bot_ready_after_first_syncs(
+                runtime_shutdown_event,
+                apply_lock,
+                deadline=first_sync_deadline,
+            )
+
         # Stay alive until explicit shutdown. Hot reload replaces the fleet's sync
         # tasks, so awaiting the initial task generation would let a
         # config-triggered restart look like normal orchestrator completion.
         if emit_service_bot_ready is not None and not runtime_shutdown_event.is_set():
             await emit_service_bot_ready()
         await runtime_shutdown_event.wait()
+
+    async def _capture_service_bot_ready_after_first_syncs(
+        self,
+        runtime_shutdown_event: asyncio.Event,
+        apply_lock: asyncio.Lock,
+        *,
+        deadline: float,
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Capture service readiness for the live fleet, rechecking for replacements within the startup deadline."""
+        emission: Callable[[], Awaitable[None]] | None = None
+
+        async def wait_and_capture() -> None:
+            nonlocal emission
+            try:
+                while True:
+                    async with apply_lock:
+                        if runtime_shutdown_event.is_set() or not has_service_bot_ready_hooks(self.hook_registry):
+                            return
+                        unsynced = [
+                            bot
+                            for bot in self._running_bots_for_entities(self.agent_bots)
+                            if not bot.first_sync_complete
+                        ]
+                        # Match the poller's predicate so a NaN deadline ends both waits.
+                        timed_out = bool(unsynced) and not (time.monotonic() < deadline)
+                        if not unsynced or timed_out:
+                            if timed_out:
+                                logger.warning(
+                                    "service_bot_ready_first_sync_timeout",
+                                    unsynced_count=len(unsynced),
+                                    unsynced_bots=sorted(bot.agent_name for bot in unsynced),
+                                )
+                            emission = service_bot_ready_emission(self)
+                            return
+                    await self._wait_for_bots_first_sync(unsynced, deadline)
+            except Exception:
+                # The startup waiter drains task exceptions, so log the failure here.
+                logger.exception("service_bot_ready_capture_failed")
+
+        if not await self._wait_for_startup_step(runtime_shutdown_event, wait_and_capture()):
+            return None
+        return emission
 
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)
@@ -1368,27 +1439,38 @@ class _MultiAgentOrchestrator:
         *,
         deadline: float | None = None,
     ) -> bool:
-        """Keep semantic dispatch parked until every started bot synced once or stopped; False when shutdown wins.
+        """Wait for first sync and a bounded room-backed grant refresh; return False if shutdown interrupts either.
 
-        A bot still unsynced at the first-sync deadline, however often its receive loop restarted, is left behind,
-        not observing: its rooms' grants stay closed until its own loop syncs.
+        First-sync waiting ends when bots have synced, stopped, or reached the deadline. Grants that still need
+        an unsynced bot stay closed until it syncs and a later refresh publishes them.
         """
+        if not await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self._wait_for_bots_first_sync(started_bots, deadline),
+        ):
+            return False
+        # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
+        return await self._wait_for_startup_step(
+            runtime_shutdown_event,
+            self.agent_reply_membership_sync.refresh_if_needed(self.config, self.refresh_agent_reply_memberships),
+        )
 
-        async def bots_synced_and_grants_rebuilt() -> None:
-            await self._wait_for_bots_first_sync(started_bots, deadline)
-            # Sync frames only request the rebuild; startup publication alone waits for it, at most 10 s.
-            await self.agent_reply_membership_sync.refresh_if_needed(self.config, self.refresh_agent_reply_memberships)
-
-        ready_wait = asyncio.create_task(bots_synced_and_grants_rebuilt())
+    @staticmethod
+    async def _wait_for_startup_step(
+        runtime_shutdown_event: asyncio.Event,
+        step: Coroutine[object, object, None],
+    ) -> bool:
+        """Let shutdown interrupt a startup step and drain both waiters before returning."""
+        ready_wait = asyncio.create_task(step)
         shutdown_wait = asyncio.create_task(runtime_shutdown_event.wait())
         try:
-            done, _pending = await asyncio.wait({ready_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED)
-            return shutdown_wait not in done
+            await asyncio.wait({ready_wait, shutdown_wait}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (ready_wait, shutdown_wait):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(ready_wait, shutdown_wait, return_exceptions=True)
+        return not runtime_shutdown_event.is_set()
 
     async def _refresh_running_bots(self, previous_config: Config) -> None:
         """Let each bot this reload keeps running show its presence and server state under the published config."""
@@ -1841,10 +1923,14 @@ async def _run_api_server(  # noqa: PLR0915
         ws="websockets-sansio",
     )
 
+    target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
+    holder_watcher: asyncio.Task[None] | None = None
+
     async def on_started(bound_host: str, bound_port: int) -> None:
         nonlocal holder_watcher
         gateway_url = await optional_script_gateway_url(runtime_paths, host=bound_host, port=bound_port)
         script_runtime.bind_api(gateway_url)
+        orchestrator.matrix_http_target = target
         if borrowed is not None:
             # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
             holder_watcher = asyncio.create_task(
@@ -1852,10 +1938,13 @@ async def _run_api_server(  # noqa: PLR0915
                 name="api_socket_holder_watch",
             )
 
-    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
+    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
+        orchestrator.matrix_http_target = None
+        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
+
+    server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started, on_stopping=drain_matrix_http)
     logger.info("embedded_api_server_starting", **api_server.log_context())
     borrowed = None
-    holder_watcher = None
     stack = ExitStack()
     try:
         if api_socket_holder is not None:
@@ -1897,10 +1986,14 @@ async def _run_api_server(  # noqa: PLR0915
                     log_level=log_level,
                 ),
             ):
-                if borrowed is not None:
-                    await server.serve(sockets=borrowed.sockets)
-                else:
-                    await server.serve()
+                try:
+                    if borrowed is not None:
+                        await server.serve(sockets=borrowed.sockets)
+                    else:
+                        await server.serve()
+                finally:
+                    # An aborted serve may not reach Uvicorn's shutdown hook. A finished drain is a no-op here.
+                    await drain_matrix_http()
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
@@ -2255,8 +2348,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     shutdown_wait_task: asyncio.Task[bool] | None = None
     api_task: asyncio.Task[None] | None = None
     stall_detector: EventLoopStallDetector | None = None
-    # Holds the binding of the applied config as the one source dedicated workers launch from.
-    worker_launch_binding = ExitStack()
+    runtime_lifetime = AsyncExitStack()
 
     def request_poisoned_session_shutdown(agent_name: str) -> None:
         nonlocal poisoned_session_agent
@@ -2266,6 +2358,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
             shutdown_requested.set()
 
     try:
+        await runtime_lifetime.enter_async_context(runtime_http_pool.connections())
         # Drop any stale worker manager before startup work builds the active runtime.
         reset_primary_worker_manager()
 
@@ -2321,9 +2414,12 @@ async def _run_runtime(  # noqa: C901, PLR0915
         # Bound before the API and the bots start, and kept until the worker manager has shut down; a reload that
         # is still applying, or failed partway, never reaches a worker launch. Until startup records its config as
         # applied, workers launch from the config it loaded, which no older config precedes.
-        worker_launch_binding.enter_context(
+        runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
+        # The API may serve sandboxed calls while startup is still waiting for Matrix.
+        orchestrator._tool_job_runtime.publish_authorizer()
+        runtime_lifetime.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
@@ -2394,7 +2490,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 shutdown_was_requested=shutdown_was_requested,
             )
         finally:
-            worker_launch_binding.close()
+            await run_coroutine_until_complete(runtime_lifetime.aclose())
     if journal_lost.is_set():
         # Exiting with a failure lets a supervisor that restarts only on failure bring the runtime back.
         msg = "MindRoom stopped because it lost its event journal's lock session or one of its database connections"

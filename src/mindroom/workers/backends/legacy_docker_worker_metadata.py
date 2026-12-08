@@ -8,6 +8,7 @@ import os
 from typing import TYPE_CHECKING
 
 from mindroom.durable_write import write_json_file_durable
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 from mindroom.tool_system.worker_routing import worker_dir_name
 from mindroom.workers.worker_retirement import open_worker_state_root, read_worker_identity_record
 
@@ -44,7 +45,11 @@ def _legacy_docker_worker_keys(workers_root: Path, *, control_root: Path, blocke
         return []
     worker_keys: list[str] = []
     with os.scandir(workers_root) as entries:
-        candidates = sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+        candidates = sorted(
+            entry.name
+            for entry in entries
+            if entry.name not in OS_NOISE_ENTRY_NAMES and entry.is_dir(follow_symlinks=False)
+        )
     for worker_name in candidates:
         if os.path.lexists(control_root / worker_name / "metadata" / "worker.json"):
             continue

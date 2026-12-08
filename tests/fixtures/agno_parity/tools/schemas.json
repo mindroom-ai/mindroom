@@ -2432,7 +2432,7 @@
     "functions": [
       {
         "name": "browserbase",
-        "description": "Control a remote Browserbase headless browser session.\n- `navigate`: Open `url` (optional `connect_url`).\n- `get_page_content`: Return current page text or HTML (optional `connect_url`).\n- `close_session`: Close and clean up the active browser session.",
+        "description": "Control a remote Browserbase headless browser session.\n- `navigate`: Open `url`.\n- `get_page_content`: Return current page text or HTML.\n- `close_session`: Close and clean up the active browser session.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2445,9 +2445,6 @@
               ]
             },
             "url": {
-              "type": "string"
-            },
-            "connect_url": {
               "type": "string"
             },
             "mindroom_output_path": {
@@ -2471,7 +2468,7 @@
       },
       {
         "name": "browserbase_screenshot",
-        "description": "Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`, optional `connect_url`).",
+        "description": "Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2480,9 +2477,6 @@
             },
             "full_page": {
               "type": "boolean"
-            },
-            "connect_url": {
-              "type": "string"
             },
             "mindroom_output_path": {
               "anyOf": [
@@ -13139,7 +13133,7 @@
     "functions": [
       {
         "name": "move_thread",
-        "description": "Move the current or specified thread in the current room into another room.\nCopies the thread's messages into a new thread in the target room and copies its tags.\nThe original thread gets a link to the copy and is marked resolved.",
+        "description": "Move the current or specified thread in the current room into another room.\nCopies the thread's messages into a new thread in the target room without copying its tags.\nPosts a link to the copy in the original thread, marks it resolved, and ends any active snooze there.",
         "parameters": {
           "type": "object",
           "properties": {

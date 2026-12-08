@@ -76,19 +76,10 @@ from tests.agent_loop import helpers as loop
 from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    approval_manager_for_test,
-    gc_paused,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    install_model_providers,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for, test_runtime_paths
 from tests.scheduling_helpers import (
     joined_member_state,
     run_once_task,
@@ -96,6 +87,13 @@ from tests.scheduling_helpers import (
     scheduling_bot,
 )
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import (
+    approval_manager_for_test,
+    handle_card_response_for_test,
+    initialize_approval_store_for_test,
+)
+from tests.support.common import gc_paused
+from tests.support.turn_mocks import install_model_providers
 from tests.test_scheduler_tool import _bind_runtime_paths, _make_context
 from tests.test_tool_hooks import _plugin
 from tests.tool_approval_helpers import (

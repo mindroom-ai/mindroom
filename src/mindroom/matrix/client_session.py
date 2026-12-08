@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from uuid import uuid4
 
 import aiohttp
 import nio
 from nio.client.async_client import client_session
-from nio.client.base_client import logged_in_async
+from nio.client.base_client import _SyncItem, logged_in_async
+from nio.durable.codec import freeze_event
 from nio.store.database import DefaultStore, SqliteStore
 from yarl import URL
 
@@ -27,11 +30,12 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.history_visibility import is_valid_history_state
+from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -40,6 +44,34 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
+_SCOPED_TO_DEVICE_PREFIX = "mindroom-scoped-"
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopedToDeviceSend:
+    client: MindRoomAsyncClient
+    tx_id: str
+    authorize: Callable[[], bool]
+
+
+_SCOPED_TO_DEVICE_SEND: ContextVar[_ScopedToDeviceSend | None] = ContextVar("matrix_scoped_to_device", default=None)
+
+
+class _RetiredScopedResponse:
+    """Local acknowledgment consumed only by nio's durable HTTP transport."""
+
+    status = 200
+
+    @property
+    def content(self) -> _RetiredScopedResponse:
+        return self
+
+    async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
+        yield b"{}"
+
+    def release(self) -> None:
+        pass
+
 
 _SAME_ORIGIN_REDIRECT_LIMIT = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -57,6 +89,10 @@ _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
 
 class PermanentMatrixStartupError(PermanentStartupError):
     """Raised for Matrix startup failures that should not be retried."""
+
+
+class MatrixToDeviceSendAbortedError(RuntimeError):
+    """The live authorization of an encrypted to-device message changed."""
 
 
 class _MatrixTransportShutdownError(RuntimeError):
@@ -153,8 +189,40 @@ def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
+    same_origin_redirects_only = False
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
+    cross_signed_device_id: str | None = None
+    on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
+
+    def _iter_to_device(self, response: nio.Response) -> Iterator[_SyncItem]:
+        # In pinned nio, durable sync consumes this iterator inside its synchronous
+        # crypto transaction. Never yield a clear RPC to the record freezer (even
+        # for malformed or unauthenticated RPCs); raw sync retains only the Olm
+        # ciphertext for encrypted events. Dispatch best-effort after the commit.
+        durable = self._durable_session
+        # Nio calls this hook only with its sync response variants.
+        for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
+            event = item.event
+            if (
+                durable is None
+                or not isinstance(event, nio.UnknownToDeviceEvent)
+                or event.type not in {HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE}
+            ):
+                yield item
+            elif self.on_matrix_http_event is not None and isinstance(event, nio.AuthenticatedToDeviceEvent):
+                asyncio.get_running_loop().call_soon(self._deliver_matrix_http_event, event)
+
+    def _deliver_matrix_http_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
+        durable = self._durable_session
+        # A failed commit poisons the session before the loop can run this callback.
+        if (
+            durable is not None
+            and not durable.poisoned
+            and not durable.closing
+            and self.on_matrix_http_event is not None
+        ):
+            self.on_matrix_http_event(event)
 
     @property
     def config(self) -> nio.AsyncClientConfig:
@@ -172,6 +240,50 @@ class MindRoomAsyncClient(nio.AsyncClient):
         """Return whether orderly shutdown permanently closed new transport."""
         return self._process_shutdown_transport_fenced
 
+    @contextmanager
+    def scoped_to_device_send(
+        self,
+        authorize: Callable[[], bool],
+        *,
+        delivery_digest: str | None = None,
+    ) -> Iterator[str]:
+        """Bind live authorization to one encrypted transaction, including exact retries."""
+        scope = _ScopedToDeviceSend(self, f"{_SCOPED_TO_DEVICE_PREFIX}{delivery_digest or uuid4()}", authorize)
+        token = _SCOPED_TO_DEVICE_SEND.set(scope)
+        try:
+            yield scope.tx_id
+        finally:
+            _SCOPED_TO_DEVICE_SEND.reset(token)
+
+    def _scoped_to_device(self, tx_id: str) -> _ScopedToDeviceSend | None:
+        scope = _SCOPED_TO_DEVICE_SEND.get()
+        return scope if scope is not None and scope.client is self and scope.tx_id == tx_id else None
+
+    def retire_pending_encrypted_to_device(self, expected_tx_id: str | None = None) -> None:
+        """Retire a denied transaction, or any retained pinned ciphertext on desktop-store open."""
+        if (session := self._durable_session) is not None:
+            outbound = session._outbound
+            if (pending := outbound.crypto._pending()) is None:
+                return
+            request = pending[0]
+            matches = (
+                outbound.crypto.encrypted_fingerprint() is not None
+                if expected_tx_id is None
+                else request.request_id == expected_tx_id
+            )
+            if not matches:
+                return
+            # Consume the request as nio would on acknowledgment, without rewinding Olm.
+            with outbound.transaction():
+                _, observations = outbound.crypto.apply(request, {})
+                if observations:
+                    session._publish_records(
+                        tuple(freeze_event(_SyncItem("to_device", event)) for event in observations),
+                    )
+            session._changed.set()
+        elif self._pending_encrypted_to_device is not None and self._pending_encrypted_to_device[0] == expected_tx_id:
+            self._pending_encrypted_to_device = None
+
     async def send(
         self,
         method: str,
@@ -184,13 +296,19 @@ class MindRoomAsyncClient(nio.AsyncClient):
         """Prepare dynamic request headers before every transport attempt and bound ``timeout=0`` requests."""
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
+        endpoint, _, tx_id = path.partition("?")[0].rpartition("/")
+        scoped = method.upper() == "PUT" and endpoint.endswith("/sendToDevice/m.room.encrypted")
+        scoped_tx_id = tx_id if scoped and tx_id.startswith(_SCOPED_TO_DEVICE_PREFIX) else None
+        if scoped_tx_id and self._durable_session and self._scoped_to_device(scoped_tx_id) is None:
+            # A durable drain that doesn't own this scope retires the request in nio's own transaction.
+            return cast("aiohttp.ClientResponse", _RetiredScopedResponse())
         custom_headers = self.config.custom_headers
         if isinstance(custom_headers, _AsyncRequestHeaders):
             await custom_headers.prepare()
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
-        # aiohttp keeps custom headers (including machine credentials) on cross-origin redirects.
-        allow_redirects = not custom_headers
+        # aiohttp can replay custom headers and request bodies on cross-origin redirects.
+        allow_redirects = not (custom_headers or self.same_origin_redirects_only or scoped_tx_id is not None)
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
         bound = self.config.request_timeout
         no_total_timeout = timeout == 0 and not isinstance(timeout, bool) and bound > 0
@@ -209,6 +327,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                     trace_context=trace_context,
                     request_timeout=request_timeout,
                     allow_redirects=allow_redirects,
+                    scoped_tx_id=scoped_tx_id,
                 )
             else:
                 response = await super().send(method, path, data, headers, trace_context, timeout)
@@ -219,7 +338,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         return response
 
     @client_session
-    async def _send_with_transport_policy(
+    async def _send_with_transport_policy(  # noqa: C901 - enforce transport policy on each bounded redirect
         self,
         method: str,
         path: str,
@@ -229,6 +348,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         trace_context: object,
         request_timeout: aiohttp.ClientTimeout,
         allow_redirects: bool,
+        scoped_tx_id: str | None,
     ) -> aiohttp.ClientResponse:
         """Send with explicit timeout and redirect policy rather than nio defaults."""
         assert self.client_session is not None
@@ -243,6 +363,21 @@ class MindRoomAsyncClient(nio.AsyncClient):
         # aiohttp treats a nonpositive or absent total as unbounded.
         deadline = monotonic() + total if total is not None and total > 0 else None
         hop_timeout = request_timeout
+
+        async def authorize_attempt(
+            req: aiohttp.ClientRequest,
+            send: aiohttp.ClientHandlerType,
+        ) -> aiohttp.ClientResponse:
+            # Aiohttp can also retry a disconnected PUT inside request(), after our redirect check.
+            if self._process_shutdown_transport_fenced:
+                raise _MatrixTransportShutdownError
+            assert scoped_tx_id is not None
+            scope = self._scoped_to_device(scoped_tx_id)
+            if scope is None or not scope.authorize():
+                self.retire_pending_encrypted_to_device(scoped_tx_id)
+                raise MatrixToDeviceSendAbortedError
+            return await send(req)
+
         while True:
             if deadline is not None:
                 remaining = deadline - monotonic()
@@ -265,12 +400,15 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 trace_request_ctx=trace_context,
                 timeout=hop_timeout,
                 allow_redirects=allow_redirects,
+                middlewares=(authorize_attempt,) if scoped_tx_id is not None else None,
             )
-            if allow_redirects or not remaining_redirects or response.status not in _REDIRECT_STATUSES:
+            if allow_redirects or response.status not in _REDIRECT_STATUSES:
                 return response
-            target = _same_origin_redirect(response.url, response.headers.get("Location"))
+            target = (
+                _same_origin_redirect(response.url, response.headers.get("Location")) if remaining_redirects else None
+            )
             if target is None:
-                return response
+                return self._refuse_redirect(response, limit_exceeded=not remaining_redirects)
             if response.status == 303 and method not in {"GET", "HEAD", "POST"}:
                 return response  # Do not turn a Matrix PUT or DELETE into a GET.
             if response.status in _POST_REDIRECT_TO_GET_STATUSES and method == "POST":
@@ -285,6 +423,19 @@ class MindRoomAsyncClient(nio.AsyncClient):
             response.release()
             url = target
             remaining_redirects -= 1
+
+    def _refuse_redirect(self, response: aiohttp.ClientResponse, *, limit_exceeded: bool) -> aiohttp.ClientResponse:
+        """Keep the response for custom-header clients; fail permanently for strict registration."""
+        if not self.same_origin_redirects_only:
+            return response
+        response.release()
+        reason = (
+            "exceeded the redirect limit"
+            if limit_exceeded
+            else "redirected outside its origin or returned an invalid redirect"
+        )
+        msg = f"Matrix homeserver {reason}. Configure MATRIX_HOMESERVER with the canonical homeserver URL."
+        raise matrix_startup_error(msg, permanent=True)
 
     @logged_in_async
     async def room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
@@ -427,7 +578,7 @@ def create_matrix_http_client(
     user_id: str,
     *,
     http_headers: Mapping[str, str] | None = None,
-) -> nio.AsyncClient:
+) -> MindRoomAsyncClient:
     """Create an HTTP-only client that cannot open the managed crypto store."""
     runtime_paths = require_runtime_paths_arg(runtime_paths)
     client = MindRoomAsyncClient(
@@ -446,9 +597,12 @@ async def matrix_client(
     homeserver: str,
     runtime_paths: RuntimePaths,
     user_id: str,
+    *,
+    same_origin_redirects_only: bool = False,
 ) -> AsyncGenerator[nio.AsyncClient]:
     """Open an HTTP-only Matrix client for one account and close it afterwards."""
     client = create_matrix_http_client(homeserver, runtime_paths, user_id)
+    client.same_origin_redirects_only = same_origin_redirects_only
     try:
         yield client
     finally:
@@ -474,6 +628,7 @@ async def login_flows(
 
 
 __all__ = [
+    "MatrixToDeviceSendAbortedError",
     "MindRoomAsyncClient",
     "PermanentMatrixStartupError",
     "create_matrix_http_client",

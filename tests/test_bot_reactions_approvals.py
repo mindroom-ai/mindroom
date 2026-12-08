@@ -62,28 +62,27 @@ from tests.bot_helpers import (
 from tests.bot_helpers import (
     dispatch_reaction_durably as _dispatch_reaction,
 )
-from tests.conftest import (
-    activate_interactive_prompt,
-    approval_transport_for_test,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    install_relation_lookup,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    record_turn_answered,
-    replace_interactive_selection_handlers,
-    replace_reaction_dispatcher_deps,
-    replace_turn_deps,
-    request_envelope,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import ReportTools, ScriptedAgents, registered_report_tool, respond
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
 from tests.room_settings_helpers import set_room_thread_mode_override
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
+from tests.support.approvals import (
+    approval_transport_for_test,
+    handle_card_response_for_test,
+    initialize_approval_store_for_test,
+)
+from tests.support.delivery import install_relation_lookup
+from tests.support.turn_deps import (
+    replace_interactive_selection_handlers,
+    replace_reaction_dispatcher_deps,
+    replace_turn_deps,
+    unwrap_extracted_collaborator,
+)
+from tests.support.turn_inputs import activate_interactive_prompt, make_ingress_facts, request_envelope
+from tests.support.turn_mocks import record_turn_answered
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -1130,7 +1129,9 @@ class TestAgentBot(AgentBotTestBase):
         await asyncio.wait_for(preparation_started.wait(), timeout=1.0)
         assert bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
-        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=0.01) is False
+        # This checks reservation release, not millisecond shutdown latency.
+        # Allow cancellation and the SQLite recovery proof to finish.
+        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=1.0) is False
         assert not bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
     @pytest.mark.asyncio

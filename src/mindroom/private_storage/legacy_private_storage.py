@@ -35,6 +35,7 @@ from mindroom.constants import tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 from mindroom.private_storage.legacy_private_storage_aliases import (
     historical_private_instance_worker_key,
     load_private_instance_legacy_alias,
@@ -196,7 +197,7 @@ def _scopes(root: Path) -> list[Path]:
     namespace = root / "private_instances"
     if _directory(namespace) is None:
         return []
-    return sorted(namespace.iterdir())
+    return sorted(child for child in namespace.iterdir() if child.name not in OS_NOISE_ENTRY_NAMES)
 
 
 def _fresh_intent(scope: Path, owner: PrivateInstanceIdentity, roots: tuple[Path, Path]) -> _Intent:

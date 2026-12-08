@@ -15,7 +15,8 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, start_call_manager
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import start_call_manager
 from tests.test_bot_ready_hook import (
     _FRESH_SEMANTIC_FACTS,
     _REPLAY_FACTS,

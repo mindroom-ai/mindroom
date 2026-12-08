@@ -1740,7 +1740,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MATRIX_HOMESERVER` | Matrix homeserver URL; use the default URL for hosted pairing or your own URL for self-hosting | `https://mindroom.chat` |
 | `MATRIX_SERVER_NAME` | Server name for federation | _(derived from homeserver)_ |
 | `MATRIX_SSL_VERIFY` | Set to `false` for a dev or self-signed homeserver; it covers `MATRIX_HOMESERVER` and its MatrixRTC voice-call requests, never the provisioning service or other homeservers (see [TLS Trust](https://docs.mindroom.chat/matrix/#tls-trust)) | `true` |
-| `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver | _(unset)_ |
+| `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver. MindRoom sends a token loaded from `.env` only to the `MATRIX_HOMESERVER` configured there (or its default); to use a different homeserver, export `MATRIX_REGISTRATION_TOKEN` in the process environment or update `.env`. | _(unset)_ |
 | `MATRIX_REGISTRATION_SHARED_SECRET`, `MATRIX_REGISTRATION_SHARED_SECRET_FILE` | Synapse shared registration secret, or a file containing it, for creating managed agent accounts without pairing | _(unset)_ |
 | `MATRIX_MANAGED_ACCOUNT_AUTH` | `password` or `appservice` authentication for accounts MindRoom creates and operates (see [Agent Users](https://docs.mindroom.chat/matrix/#agent-users)) | `password` |
 | `MATRIX_APPSERVICE_TOKEN`, `MATRIX_APPSERVICE_TOKEN_FILE` | Application-service token, or a file containing it, used when `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` | _(unset)_ |
@@ -2343,6 +2343,9 @@ models:
 MindRoom's own model clients, except `google`, `ollama`, and `synthetic`, verify an HTTPS endpoint's certificate against the operating system's trust store, as do downloads of media that tools return as URLs, OpenAI embeddings, avatar generation, and the OpenAI speech requests of voice calls and outgoing voice messages, so a private CA installed in that store is trusted.
 Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` in the process environment replaces that store, so the file or directory must hold the public CAs too, for example the system CA bundle with the private CA appended.
 An `SSL_CERT_DIR` must be a hashed directory, as `c_rehash` or `openssl rehash` creates.
+
+If the primary runtime uses an outbound proxy for media downloads, configure that proxy to refuse private and other non-public addresses.
+MindRoom checks each destination before passing its hostname to the proxy, but the proxy resolves it again when connecting.
 
 Azure, Bedrock, Codex, and Kimi examples are in their own sections below.
 Claude Fable 5.2 uses `claude-fable-5-2` on Anthropic and Vertex AI and `anthropic/claude-fable-5.2` on `provider: openrouter`.
@@ -4043,9 +4046,9 @@ The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch
 ### Idle compaction
 
 After a reply, MindRoom can summarize a large Matrix conversation in the background by reusing the reply's warm prompt cache on the same model.
-By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches, OpenAI or Codex with `prompt_cache_retention: "24h"`, or Ollama with its default or a positive `keep_alive`.
+By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches or Ollama with its default or a positive `keep_alive`.
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
-Routes with elastic or implicit cache lifetimes, such as Gemini or default OpenAI, are skipped unless you set `idle_seconds` explicitly.
+Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
 Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
 It has no cold-summary fallback.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
@@ -10795,7 +10798,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
 - `action="start"` takes exactly one of `source` (inline Python), `path` (a file in the agent's workspace), or `name` (a saved workflow under `workflows/<name>.py`) and returns `{job_id, run_id, status, title}` at once.
   `description` explains the goal on the run card and defaults to the first non-empty line of the script's module docstring.
   The report reaches the agent through the [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) of the run, in full; a failed run delivers the last 4 KiB of the script's output and traceback.
-  `max_cost_usd` stops the run as `interrupted` at that cost so it can be resumed with a higher limit; see [Cost Limit](#cost-limit).
+  `max_cost_usd` limits when the run can start new work; see [Cost Limit](#cost-limit).
   Start and edited resume compile the resolved Python before changing a run or launching a worker, reporting syntax errors and obvious `main(args)` mistakes without executing the script.
 - `action="help"` returns the `mindroom.workflow` SDK guide and the available agents, models, and saved workflows.
 - `action="get"` returns status, attempt, timestamps, cost limit, remaining working time, usage, waiting and failed calls, and the calls `nodes` selects: `active`, `failed`, or `all`.
@@ -10868,6 +10871,9 @@ def main(args):
 - `ask_user(question, options=None)` asks the run's requester in the thread and returns the answer; see [Questions](#questions).
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
+  `.output` is combined formatted text: stdout then `Stderr:` on exit 0, `Exit code N` then `Output:` and `Stderr:` sections on non-zero exit, or `Stopped after Ns.` followed by any output sections on timeout.
+  Empty streams are omitted, and tail notices may appear.
+  Redirect stderr in the command (`2>/tmp/err.log` or `2>/dev/null`) when you need clean stdout on success.
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
 - `tool("kit.fn", **arguments)` calls another tool of the agent and returns its result; `tool("kit", "fn", **arguments)` is equivalent.
@@ -11206,13 +11212,14 @@ A script can start agents and runs through `tool()` as well.
 
 ### Cost Limit
 
-Nothing caps what a run costs unless its start names a limit: `workflow_write(action="start", ..., max_cost_usd=5)`.
+Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)`.
 
-- When `cost_usd`, the sum over every attempt and every run inside the run, reaches the limit, no further call starts.
-  Calls that already run finish, and once nothing of the run is working any more, the run ends `interrupted` with `Stopped at the cost limit ($X of $Y).` on its card and in its delivered report.
+- When `cost_usd`, the sum over every attempt and every run inside the run, reaches the limit, no new work or blocking wait can start.
+  Active calls finish, and if all calls settled successfully, the script can still format and return its report.
+  If a call was refused at the limit or the calls did not all settle successfully, the run ends `interrupted` once its active calls have finished, with `Stopped at the cost limit ($X of $Y).` on its card and in its delivered report.
   An amount under a cent is written with up to six decimal places.
 - A nested run is under its ancestors' limits too: before starting new work, it checks every ancestor run that has a `max_cost_usd`.
-  Once an ancestor is over its limit, the nested run starts no new call, lets its running calls finish, and ends `interrupted` with that reason, and the parent then stops at its limit.
+  At an ancestor's limit, a nested run whose calls all settled successfully can still return its report to the parent, but neither can start more work under that limit.
 - To continue a run stopped at its cost limit, call `workflow_write(action="resume", run_id=..., max_cost_usd=...)` with a limit above what the run has spent, or click Resume on the run's card.
   Resume replays from stored results as any resume does; saved answers cost nothing, while calls that run again add to `cost_usd`, and an interrupted nested child continues under the parent's raised limit.
   Calling `workflow_write(action="resume", ...)` on a run that has reached its limit without a higher `max_cost_usd` is refused with `Run <id> has already spent $<spent> (limit $<limit>). Pass max_cost_usd above $<spent> to resume it.`
@@ -11295,7 +11302,10 @@ def main(args):
   `foreach(items, fn, max_concurrent=4)` and `parallel(fns, max_concurrent=4)` hold one fan-out to fewer.
   The script itself works on at most 256 items of one fan-out at a time, whatever the limit.
 - When calls fail, the others still finish, and then the fan-out raises `PartialFailure`.
-  Its `.ok` holds the results that succeeded, in order; `.results` has one entry per position, with `None` where the call failed; `.errors` maps each failed position to its exception; `.items` holds the items of a `foreach`.
+  Its `.ok` holds the results that succeeded, in input order.
+  `.results` has one entry per position, with `None` where the call failed; since `None` can also be a successful result, check `i in e.errors` to identify failures.
+  `.errors` is a `dict[int, BaseException]` keyed by 0-based position for failures only; iterate `for i, exc in e.errors.items()`, not `zip(e.items, e.errors)`.
+  `.items` is the original `foreach()` input list in input order, including failed positions, or `None` for `parallel()`.
   Its message names the failures, for example `2 of 5 calls failed: [1] AgentError(failed): ...; [3] KeyError: 'x'`.
   A `PartialFailure` that the script does not catch fails the run.
 - An exception of the script's own code inside a function, such as a `KeyError`, fails only that item, and the run shows it as a failed call of kind `error` where it happened.
@@ -11342,7 +11352,7 @@ A call that may have written (a tool that raised, an agent that made tool calls)
   Each item of a `foreach` and each function of a `parallel` is a sequence of its own, so one item that runs again leaves the other items alone; the calls after that fan-out run again.
 - A `cached=False` call always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
   That also holds when the call's arguments were edited, as long as no call before it ran again and `rerun` does not name it.
-- A call that ended `indeterminate` raises `ToolError` with kind `indeterminate` on every attempt, whatever its arguments are now.
+- A call that ended `indeterminate` raises a `WorkflowError` with `kind="indeterminate"` on every attempt, whatever its arguments are now (`AgentError` for agent turns, `ToolError` for tools).
   Check its effect, then name it in `rerun`, for example `workflow_write(action="resume", run_id=..., rerun=["n4"])`, to run it again; `workflow_read(action="get", run_id=..., nodes="failed")` lists the IDs.
   Only an ID exactly as listed names a call; any other is refused with `Run <id> has no call x1.` and nothing changes.
 - `source` or `path` replaces the script before the attempt starts; give at most one.
@@ -12084,7 +12094,8 @@ In extension mode, `tabs` lists open tabs without attaching the debugger, while 
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease.
 **Pause** in the extension toolbar detaches debugger sessions and blocks agents from closing or activating tabs, even during disconnect cleanup.
-Agent-owned tabs stay open and can continue running without the debugger request guards, which resume when the debugger reattaches.
+Agent-owned tabs stay open and can continue running without the debugger request guards while detached.
+When the debugger reattaches, MindRoom restores the guards only on agent-owned tabs it can verify are safe to resume.
 While paused, agents can list tabs only if the helper already has an active browser connection.
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.
@@ -12092,9 +12103,17 @@ A timeout in the desktop app does not confirm that detachment has completed.
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
 That includes HTTP redirect hops, except hops inside cross-site iframes in **Local CDP** mode, and service-worker and shared-worker registration is blocked in those tabs.
-If `open` or `navigate` still ends on a blocked destination, MindRoom blanks the tab and returns an error instead of its title or content.
-A popup's first load, including every redirect it follows, can run before the popup's request checks are active in either mode, and opening it with `noopener` does not change that.
-When MindRoom adopts an agent-owned popup that has landed on a blocked destination, it blanks the tab, though its requests have already been sent.
+In **Local CDP** mode, MindRoom refuses and closes popups that Chromium identifies as coming from an agent-owned tab.
+Chromium can omit the opener for tabs opened by Ctrl-clicking a link, so those tabs can appear as user tabs.
+If `open` or `navigate` still ends on a blocked destination, MindRoom returns an error instead of its title or content.
+It attempts to blank the tab and hides it from later reads if that fails.
+If the driver times out before confirming a commit, MindRoom hides the tab rather than navigating it again.
+MindRoom refuses newly observed agent-owned popups, even on allowed destinations, without exposing their documents or reopening their URLs.
+Refusing popups created while their opener is detached, including during **Pause**, requires extension 1.3.5 or later.
+Older extensions may report those popups as user tabs, making them visible to MindRoom.
+In either mode, a popup's initial requests and redirects may already have been sent before MindRoom can refuse it, even with `noopener`.
+A refused popup may remain open if MindRoom cannot close it.
+Use `open` for a fresh guarded tab if a previous tab cannot safely resume or a popup was refused.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 
@@ -13102,7 +13121,10 @@ PostgreSQL URLs require an explicit host (including Unix-socket `?host=...`), us
 ## [`postgres`]
 
 `postgres` provides `postgres_inspect(action, table=None, query=None)` (actions `show_tables`, `describe_table`, `summarize_table`, `inspect_query`), `postgres_run_query()`, and `postgres_export_table_to_path()`.
-The connection is read-only, so queries cannot modify the database.
+`postgres` runs each query as a single statement inside a read-only transaction that it rolls back, blocking multi-statement batches and transaction or session control statements.
+Use a database-enforced read-only PostgreSQL role for privilege isolation; the toolkit's read-only transaction is not a substitute for database permissions.
+If you supply a psycopg connection directly, commit or roll back any open transaction before calling the toolkit.
+The `postgres` extra bundles a compatible libpq client library; if you use a system libpq instead, use version 14 or newer.
 `postgres_inspect(action="inspect_query", ...)` runs `EXPLAIN`, which is a cheap check before a large `postgres_run_query()`.
 `postgres_export_table_to_path()` writes a table as CSV to a path on the machine running MindRoom.
 
@@ -14086,7 +14108,7 @@ agents:
 
 ### [`browserbase`]
 
-`browserbase` exposes `browserbase(action, ...)` (`navigate`, `get_page_content`, `close_session`) and `browserbase_screenshot(path, full_page=True, connect_url=None)` against a hosted Browserbase session that it creates automatically.
+`browserbase` exposes `browserbase(action, ...)` (`navigate`, `get_page_content`, `close_session`) and `browserbase_screenshot(path, full_page=True)` against a hosted Browserbase session that it creates automatically.
 It still needs local Playwright to connect to the remote browser.
 It requires an API key and project ID.
 Use it when you need remote navigation, screenshots, and page reads without the full action set of `browser`.
@@ -15045,8 +15067,8 @@ agents:
 `thread_move` lets an agent move a thread from the current room into another room, for example to file a conversation under the room of the project it belongs to.
 It is not in starter configs or default tool sets.
 
-Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the thread into a new thread in the target room and copies its tags.
-The original thread gets a `Moved to <link>` notice and is marked `resolved`.
+Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the messages into a new thread in the target room, without copying any tags.
+The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there. Other tags stay on the original thread.
 Without `thread_id`, it moves the active thread.
 
 The agent doing the move re-posts every message, so the agents in the thread continue the conversation in the new thread with its earlier messages as context.
@@ -15061,6 +15083,7 @@ agents:
 ```
 
 A move is refused when the requester is not joined to the target room, when the agent doing the move is not in it, when the original room is end-to-end encrypted and the target room is not, or when the thread cannot be read in full.
+The whole source thread must be readable under the requester's room history visibility, even if the agent can see more.
 Copies have new timestamps and keep only the latest edit of each message.
 Reactions, notices such as thread summaries, and replies still being written are not copied.
 Earlier tool-call results, per-thread model choices, agent modes, todos, scheduled tasks, and pending approvals stay with the original thread.
@@ -20048,6 +20071,8 @@ Events older than the current `m.room.history_visibility` state event use the co
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
+`thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
+It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
 
 ## Protecting the primary from worker code
 
@@ -20353,6 +20378,9 @@ The workspace is the agent's `HOME`, so they hide the credentials that page list
 The agent profile route `GET /api/rooms/<room_id>/agents/<agent_user_id>/profile` takes the same sessions and admits through `RoomReader.agent()` on every request, so a contact room opens none; it answers the agent's role, the model its turns in the room run, and a catalog of the toolkits its config gives its Matrix turns there, leaving out one whose authored settings switch off every function. The catalog is not what a turn for the caller would build: the route builds no toolkit and asks no MCP server, so approval rules, stored settings and construction may still hide functions. Every admitted caller sees each toolkit's registry name, display name, description and category and an MCP server's configured ID, text an operator may write for display, never a toolkit's settings, credentials or environment, or an MCP server's address or headers.
 The [secret request route](https://docs.mindroom.chat/deployment/egress-broker/#asking-in-chat) `POST /api/rooms/<room_id>/secret-requests/<request_id>` takes the same sessions through `require_room_member` and answers only the person the agent asked, for a request registered in that room, once, while it is pending; under the config the API serves when the answer arrives, it checks again that the caller may manage the agent's Agent Keys, that the agent still keeps the caller's keys in the store the card was made for, and that the service still takes a user's key and has the hosts the card showed, and it writes the key only into that store, never into a scope the agent moved to.
 The key never appears in a response, a log line, or a Matrix event.
+Secret submission and GitHub credential routes are direct HTTP only.
+The Matrix HTTP carrier dispatches decrypted Olm requests in memory after the crypto commit, without journaling the clear envelope, so dictation and call-speech audio and sidecar keys are not written to disk by MindRoom.
+The homeserver may retain encrypted audio sidecars.
 The change stream rechecks `agent()` every 15 seconds under the config served then, closing once the workspace is no longer open to the caller or its `root` moved; it registers no watch by path, but scans the workspace by opening every folder from the root without following a link, as the file routes do, and reports only what those scans saw, so a link planted or swapped in the workspace never makes the primary look at or report anything outside it.
 `require_room_messenger` makes the same check, and its `RoomMessenger` posts only as a MindRoom account, never from a person's account: `notice()` is an `m.notice` naming no requester, and `relay()` names the session's own user, never one a request names, as original sender, so each agent it wakes authorizes that user, after checking again just before sending that the session is live and the user is joined and may send `m.room.message`.
 A relay mentions only agents and teams joined to the room, and both refuse content keys under `com.mindroom.`, `io.mindroom.`, MindRoom Chat's `chat.mindroom.`, or a namespace another loaded plugin reserves and the posting plugin does not, at any depth, and Matrix's own top-level keys, such as `body`, `m.relates_to`, and `m.new_content`, so neither a route nor its client can claim a requester, hide whom a relay is for, edit another message, or forge another plugin's card through content.
@@ -20941,8 +20969,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.58 adds the optional `tool_choice` parameter to `complete_prompt`.
-It also adds `stop_reason`, the provider's normalized stop reason, and `fallback_model`, the alias of the fallback model that answered, to `HelperResult`.
+Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.
@@ -23332,6 +23359,7 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   `agents` cannot be set with this scope.
 - `"service"` runs the hook once per MindRoom process and is accepted only on `bot:ready` and `config:reloaded`.
   A service-scoped `bot:ready` hook runs once when MindRoom has started, not once per agent, and its `ctx.rooms` lists every configured room and `ctx.joined_room_ids` every room an agent, a team, or MindRoom's own account is in.
+  It waits for the bots' first sync, up to the startup sync timeout, and may run after `config:reloaded` if the config changes while bots are still syncing.
   Its `ctx.entity_name` and `ctx.entity_type` are both `"router"`.
   `agents` cannot be set with this scope.
 
@@ -23935,9 +23963,12 @@ ResponseResult(
 
 ### Sending messages
 
-**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
+**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True, requester_id=None)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
 
-- For contexts that come from a message, the original human or configured bot-account requester is carried along, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- Message, tool, schedule, reaction, approval, and compaction hooks preserve the requester already attached to their context, when present, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- A hook without an existing requester can pass the Matrix user ID of a human or configured bot account as `requester_id`, for example when resuming work for a requester it previously authenticated.
+  Passing a different requester when the context already has one raises `ValueError`.
+  Caller-supplied `ORIGINAL_SENDER_KEY` (`com.mindroom.original_sender`) is ignored both in `extra_content` and in a Matrix edit's `m.new_content`.
 - In `schedule:fired`, omitting `thread_id` posts to `ctx.thread_id`, while an explicit `thread_id=None` posts at room level.
 - A plain send triggers agents only when it would as a normal message, for example when it mentions an agent.
 - `@name` mentions of agents and teams in `text` mention them, unless `mentions` lists the Matrix user IDs of everyone the message mentions.
@@ -23955,10 +23986,15 @@ ResponseResult(
 With a `state_key`, it returns that event's content `dict`, or `None` when the event is missing or Matrix returns an error.
 Without one, it returns a `{state_key: content}` dict for every event of that type, or `None` on a Matrix error.
 
+**`await ctx.query_room_state_events(room_id, event_type)`** returns `{state_key: RoomStateEvent}` for the current events of that type, `{}` if none match, or `None` if the state could not be read.
+Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix sender reported by the homeserver, not a value from `content`, and its `event_id` and `origin_server_ts` are optional.
+
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 
-Both return `None` or `False` when no Matrix client is available.
-When the current bot gets a Matrix error, MindRoom retries the call as the MindRoom account with the highest power level in the room.
+Reads return `None` and writes return `False` when no Matrix client is available.
+Bot and service contexts can use the room steward, the MindRoom account with the highest power level in the room.
+If a bot's own client gets a Matrix error, MindRoom retries through the steward, except that a keyed `query_room_state` returns `None` on `M_NOT_FOUND` in a room the bot has joined.
+`schedule:fired` uses only its bound Matrix client and does not retry through the steward.
 Network errors raise in the hook.
 
 **`await ctx.get_latest_agent_message_snapshot(room_id, sender, *, thread_id=None)`** returns the latest visible message from `sender` in the given thread, with `content` and `origin_server_ts`.
@@ -24112,7 +24148,7 @@ triggers:
 | `max_body_bytes` | int | `262144` | 1024 to 262144 | Cap on any direct trigger's body limit. |
 | `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused, unexpired callbacks. |
 | `callback_ttl_seconds` | int | `86400` (24 hours) | 60 to 2592000 | Lifetime of a newly minted callback, in seconds. |
-| `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Reactive trigger rules one owner may hold. |
+| `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Maximum active (enabled, unexpired) reactive triggers per owner. |
 | `max_fires_per_hour` | int | `60` | 1 to 600 | Cap on the per-rule `max_fires_per_hour` rate limit for reactive triggers. |
 | `admin_users` | list of Matrix IDs | `[]` | | Trigger-only administrators. |
 | `event_sources` | mapping | `{}` | Keys matching `^[A-Za-z0-9_-]{1,64}$` | Named [shared external event sources](#shared-external-event-sources) served at `POST /api/event-sources/{source_id}`. |
@@ -24361,7 +24397,10 @@ If the selected alias is removed, including `default` for a rule that inherits i
 - **`max_fires_per_hour`**: counts `claimed` and `delivered` firings over the trailing hour; capped by `triggers.max_fires_per_hour`.
 - **`cooldown_seconds`**: minimum elapsed time since `last_fired_at` before the next claim succeeds.
 - **`expires_in_hours`**: sets an absolute Unix expiry timestamp after which the rule stops matching and firing.
+- Disabled and expired rules do not count toward the active trigger cap, but making them active again requires a free slot.
 - Finished firing records older than 30 days are pruned periodically.
+- Consumed one-shot rules, closed PR watches, and expired rules are eligible for periodic pruning after 30 days of retirement, once their firing history has aged out.
+- Manually disabled rules are kept.
 
 ## Shared External Event Sources
 
@@ -24622,14 +24661,18 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 - **Delivery modes (`delivery_mode`):**
   - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
     Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
-    On service startup or restart, idle webhook-backed watches make one ETag catch-up check to recover changes from webhooks missed during downtime; config hot reload does not trigger this check.
+    On startup or restart, webhook-backed watches that are idle or waiting for a Check Suite make one ETag catch-up check for missed webhooks; watches in error or rate-limit backoff keep their schedule.
+    Config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
     Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **Draft-only default:** New polled watches default to `draft_only=True`; watches backed by a configured webhook default to `False`. Both accept an explicit override. To use `silent=True` on a polled watch, pass `draft_only=False`. The default prompt asks for a summary and either a draft for human review or confirmation before any action not already explicitly authorized.
 - **Existing watches:** Watches keep their saved settings until updated. To enable draft-only mode on an existing watch, run `triggers_write(action="update", trigger_id=..., draft_only=True)`, pass `silent=False` if the watch is silent, and update any action-oriented saved prompt.
-- **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
+- **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when all runs pass and no active Check Suite is pending); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
+  During a rerun, an active Check Suite can keep `ci.status` at `"pending"` even when `pending_checks` is `0`, because that count measures Check Runs, not suites.
+  An untouched third-party Check Suite that sits `queued` with zero runs and no prior runs for that SHA does not block `ci_passing`.
+  Webhook-backed watches temporarily poll for completion when an active suite holds up an otherwise all-green result.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
 - **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
@@ -25088,6 +25131,7 @@ print(result.text)
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) instead of standard mode. |
+| `goal` | Set `True` to run the turn in [goal mode](#goal-mode); defaults to `False`. |
 | `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` to use the agent's configured [`max_model_calls_per_turn`](https://docs.mindroom.chat/configuration/agents/#configuration-options), which is unlimited by default. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
@@ -25128,6 +25172,14 @@ For multiple turns without a config, use `HeadlessSession.from_agent()` to [keep
 Pass `instructions` as a string or a sequence of strings and grant only the `tools` or in-process `toolkits` the agent needs.
 Memory and default tools are disabled, and local shell execution is not opted in.
 
+## Goal mode
+
+Pass `goal=True` to `run_turn()`, `run_agent()`, `HeadlessSession(...)`, or `HeadlessSession.from_agent()` for a task that needs work across multiple model requests.
+Progress text does not end the turn: the agent should call `complete_goal` when it achieves the goal or is genuinely blocked, then give its final response.
+Each goal turn needs its own completion, even when it reuses a conversation.
+If `max_model_calls` prevents another request, `stop_reason` is `"max_model_calls"`; if the tool budget leaves no room for another goal step after a text reply, the turn ends as `"completed"` even without `complete_goal`.
+`run_workflow()` is separate and does not accept `goal`.
+
 ## Stream events and validate the answer
 
 `run_turn()`, `run_agent()`, `run_team()`, and `session.send()` take an optional `on_event` callback.
@@ -25138,6 +25190,7 @@ Do not call `send()` or `close()` on the same session from a callback.
 Await the result for the terminal text and status; there are no terminal stream events.
 
 Pass `schema=` as a JSON Schema mapping or a Pydantic `BaseModel` subclass to validate the final answer.
+If the reply contains prose before the JSON (such as goal progress), it must end with a fenced `json` block.
 MindRoom checks the schema before starting the turn, keeps the original prompt in history, and streams only raw events, never partial parsed values.
 For a completed answer that does not match, `error.type` is `"invalid_structured_output"`; the raw text and usage remain available and no retry is made.
 Budget stops, interruptions, and provider errors are not validated.
@@ -25182,6 +25235,7 @@ async def review(config, proposal: str):
 ```
 
 The request limit and structured schema apply to the leader, and shared `request_headers` callbacks identify the team, not individual roster members.
+With `run_team(..., goal=True)`, only the leader gets goal instructions and `complete_goal`; members run normally.
 Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
 
@@ -25239,7 +25293,8 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, goal=None, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
 
@@ -25385,7 +25440,8 @@ Use `run_subagent(..., minimal=True)` to run an eligible child in minimal mode, 
 
 ## Minimal mode
 
-With `minimal=True`, the lead sees only Bash and uses `mindroom-agent` inside Bash to call its tools over a private loopback listener.
+With `minimal=True`, the lead uses `mindroom-agent` inside Bash to call its tools over a private loopback listener.
+It sees only Bash directly, plus `complete_goal` when `goal=True`.
 The lead and any minimal subagent each need a local `shell` with `run_shell_command` enabled and `defaults.allow_shell_without_worker: true`.
 An OS-sandboxed or approval-gated shell cannot run in headless minimal mode.
 

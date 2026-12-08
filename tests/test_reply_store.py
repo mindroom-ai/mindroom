@@ -52,6 +52,7 @@ from mindroom.stop import SpanRegistry
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from tests import test_event_journal_store as journal_tests
+from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs, paused_for_approval, reply_shown_for_approval
 from tests.test_event_journal_store import ROOM, admit, text
@@ -1644,6 +1645,16 @@ async def test_retention_chooses_replies_on_a_read_and_keeps_one_written_since(
     assert await principal.replies.forget_finished(before_ns=1_000) == 0
     monkeypatch.undo()
     assert await principal.replies.load(reply.reply_id) is not None
+
+
+async def test_retention_seeks_only_finished_replies_older_than_the_cutoff(tmp_path: Path) -> None:
+    """Choosing replies for retention must not visit recent finished reply rows."""
+    with sqlite_plan_database(tmp_path / "retention-plan.db") as database:
+        (plan,) = PlanRecorder(database).record(
+            lambda tx: reply_messages.forgettable_replies(tx, PRINCIPAL, before_ns=1000),
+        )
+
+    assert "SEARCH reply USING INDEX reply_messages_finished_updated (principal_id=? AND updated_at_ns<?)" in plan, plan
 
 
 async def test_retention_rechecks_a_chosen_reply_by_its_key() -> None:

@@ -26,9 +26,9 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
 )
-from tests.conftest import bound_worker_launch_config
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.scripted_agent_helpers import raising
+from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_workflow_local_integration import LocalWorkflowStack
 from tests.workflow_helpers import workflow_stack
 

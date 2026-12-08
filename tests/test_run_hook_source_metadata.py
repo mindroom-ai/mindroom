@@ -13,8 +13,9 @@ from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_MET
 from mindroom.message_target import MessageTarget
 from mindroom.turn_origin import TurnIntent
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import patch_response_runner_module, unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

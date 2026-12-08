@@ -42,8 +42,9 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry, factory_origin
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
-from tests.conftest import replace_test_tool_factory, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import replace_test_tool_factory
 from tests.test_mcp_toolkit import _oauth_server_config
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,

@@ -63,6 +63,7 @@ from mindroom.history.session_context import scope_session_database_path
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.registry import HookRegistryState
+from mindroom.http_pool import runtime_http_pool
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -70,6 +71,7 @@ from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
@@ -393,17 +395,18 @@ _MODEL_CONNECTION_LEASES: Counter[asyncio.AbstractEventLoop] = Counter()
 
 
 @asynccontextmanager
-async def _headless_model_connections() -> AsyncIterator[None]:
-    """Keep model connections open until the last headless invocation on this loop ends."""
-    loop = asyncio.get_running_loop()
-    _MODEL_CONNECTION_LEASES[loop] += 1
-    try:
-        yield
-    finally:
-        _MODEL_CONNECTION_LEASES[loop] -= 1
-        if not _MODEL_CONNECTION_LEASES[loop]:
-            del _MODEL_CONNECTION_LEASES[loop]
-            await aclose_model_http_client()
+async def _headless_http_connections() -> AsyncIterator[None]:
+    """Keep HTTP connections open until the last headless invocation on this loop ends."""
+    async with runtime_http_pool.connections():
+        loop = asyncio.get_running_loop()
+        _MODEL_CONNECTION_LEASES[loop] += 1
+        try:
+            yield
+        finally:
+            _MODEL_CONNECTION_LEASES[loop] -= 1
+            if not _MODEL_CONNECTION_LEASES[loop]:
+                del _MODEL_CONNECTION_LEASES[loop]
+                await aclose_model_http_client()
 
 
 @asynccontextmanager
@@ -502,6 +505,12 @@ def _headers_scope(
 def _validate_model_call_limit(limit: int | None) -> None:
     if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 1):
         raise HeadlessConfigError(["max_model_calls must be an integer >= 1 or None"])
+
+
+def _validate_goal(goal: object, *, allow_none: bool = False) -> None:
+    if not isinstance(goal, bool) and not (allow_none and goal is None):
+        expected = "a bool or None" if allow_none else "a bool"
+        raise HeadlessConfigError([f"goal must be {expected}"])
 
 
 def _validate_approval(handler: ApprovalHandler | None, timeout: float | None, *, minimal: bool = False) -> None:
@@ -628,7 +637,7 @@ async def _open_session(
         reachable = reachable_agents(config, name)
         tools = plugins.tools
         mcp = await stack.enter_async_context(_headless_mcp_scope(config, paths, reachable, tools))
-        await stack.enter_async_context(_headless_model_connections())
+        await stack.enter_async_context(_headless_http_connections())
         if storage is None:
             await stack.enter_async_context(temporary_storage_live_sessions(paths.storage_root))
         return _OpenSession(stack.pop_all(), authority, identity, workdir, tools, mcp, reachable)
@@ -679,6 +688,7 @@ class _RuntimeOptions(TypedDict, total=False):
     workdir: str | Path | None
     requester_id: str | None
     request_headers: RequestHeadersSpec | None
+    goal: bool
     max_model_calls: int | None
     on_approval: ApprovalHandler | None
     approval_timeout: float | None
@@ -689,6 +699,7 @@ class _AgentOptions(_RuntimeOptions, total=False):
 
 
 class _SendOptions(TypedDict, total=False):
+    goal: bool | None
     max_model_calls: int | None
     request_headers: RequestHeadersSpec | None
     on_event: EventHandler | None
@@ -738,11 +749,13 @@ class HeadlessSession:
         requester_id: str | None = None,
         request_headers: RequestHeadersSpec | None = None,
         minimal: bool = False,
+        goal: bool = False,
         max_model_calls: int | None = None,
         session_id: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
     ) -> None:
+        _validate_goal(goal)
         _validate_model_call_limit(max_model_calls)
         _validate_approval(on_approval, approval_timeout, minimal=minimal)
         self._session_id = _session_id(session_id)
@@ -762,6 +775,7 @@ class HeadlessSession:
             session_id=self._session_id,
         )
         self._minimal = minimal
+        self._goal = goal
         self._request_headers = request_headers
         self._max_model_calls = max_model_calls
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -787,6 +801,7 @@ class HeadlessSession:
         requester_id: str | None = None,
         request_headers: RequestHeadersSpec | None = None,
         minimal: bool = False,
+        goal: bool = False,
         max_model_calls: int | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
@@ -804,6 +819,7 @@ class HeadlessSession:
             requester_id=requester_id,
             request_headers=request_headers,
             minimal=minimal,
+            goal=goal,
             max_model_calls=max_model_calls,
             on_approval=on_approval,
             approval_timeout=approval_timeout,
@@ -915,6 +931,7 @@ class HeadlessSession:
         self,
         prompt: str,
         *,
+        goal: bool | None = None,
         max_model_calls: int | None = None,
         request_headers: RequestHeadersSpec | None = None,
         on_event: EventHandler | None = None,
@@ -926,6 +943,7 @@ class HeadlessSession:
         The observer runs in stream order and may be sync or async. Its errors abort the turn and propagate.
         Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
         """
+        _validate_goal(goal, allow_none=True)
         opened = self._require_open()
         if self._active is not None:
             msg = "HeadlessSession already has an active send"
@@ -934,6 +952,7 @@ class HeadlessSession:
         return await self._send(
             opened,
             prompt,
+            goal=goal,
             max_model_calls=max_model_calls,
             request_headers=request_headers,
             on_event=on_event,
@@ -946,6 +965,7 @@ class HeadlessSession:
         opened: _OpenSession,
         prompt: str,
         *,
+        goal: bool | None = None,
         max_model_calls: int | None = None,
         request_headers: RequestHeadersSpec | None = None,
         on_event: EventHandler | None,
@@ -955,6 +975,7 @@ class HeadlessSession:
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
+        effective_goal = self._goal if goal is None else goal
         limit = self._max_model_calls if max_model_calls is None else max_model_calls
         budget = ModelCallBudget(limit) if limit is not None else None
         effective_headers = self._request_headers if request_headers is None else request_headers
@@ -973,6 +994,7 @@ class HeadlessSession:
                 model_name=model.model_name,
                 prompt=prompt,
             )
+            owner_run = OwnerRun(OwnerRunOption.GOAL, f"headless:{turn.correlation_id}") if effective_goal else None
             if not workflow_problems(config, paths):
                 authority = replace(
                     authority,
@@ -993,6 +1015,7 @@ class HeadlessSession:
                         agent_mode="minimal" if self._minimal else "standard",
                         model_prompt=None if structured is None else structured.model_prompt,
                         preserve_raw_prompt=structured is not None,
+                        owner_run=owner_run,
                     ),
                     paths,
                     config,
@@ -1106,6 +1129,7 @@ async def run_turn(
     requester_id: str | None = None,
     request_headers: RequestHeadersSpec | None = None,
     minimal: bool = False,
+    goal: bool = False,
     max_model_calls: int | None = None,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
@@ -1130,6 +1154,7 @@ async def run_turn(
         requester_id=requester_id,
         request_headers=request_headers,
         minimal=minimal,
+        goal=goal,
         max_model_calls=max_model_calls,
         on_approval=on_approval,
         approval_timeout=approval_timeout,
@@ -1189,6 +1214,7 @@ async def run_agent(
     requester_id: str | None = None,
     request_headers: RequestHeadersSpec | None = None,
     minimal: bool = False,
+    goal: bool = False,
     max_model_calls: int | None = None,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
@@ -1212,6 +1238,7 @@ async def run_agent(
         requester_id=requester_id,
         request_headers=request_headers,
         minimal=minimal,
+        goal=goal,
         max_model_calls=max_model_calls,
         on_approval=on_approval,
         approval_timeout=approval_timeout,
@@ -1270,6 +1297,7 @@ async def run_team(
     workdir: str | Path | None = None,
     requester_id: str | None = None,
     request_headers: RequestHeadersSpec | None = None,
+    goal: bool = False,
     max_model_calls: int | None = None,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
@@ -1279,10 +1307,12 @@ async def run_team(
     session_id: str | None = None,
 ) -> HeadlessResult:
     """Run one configured team turn; the result's text is only the leader's answer, not the members' prose."""
+    _validate_goal(goal)
     _validate_model_call_limit(max_model_calls)
     _validate_approval(on_approval, approval_timeout)
     structured = _StructuredOutput.prepare(schema, prompt)
     session_id = _session_id(session_id)
+    owner_run = OwnerRun(OwnerRunOption.GOAL, f"headless:{uuid4().hex}") if goal else None
     opened = await _open_session(
         partial(
             validated_config,
@@ -1313,6 +1343,7 @@ async def run_team(
                 model_prompt=None if structured is None else structured.model_prompt,
                 observe=observer,
                 inline_tool_approval=opened.approval_plan(on_approval, approval_timeout, None),
+                owner_run=owner_run,
             )
         result = HeadlessResult(
             text=turn.text,
@@ -1424,7 +1455,7 @@ async def run_workflow(
         with detached_child_run_scope():
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
-                _headless_model_connections(),
+                _headless_http_connections(),
                 _headless_mcp_scope(validated, paths, reachable_agents(validated, agent), plugins.tools) as mcp,
             ):
                 with mcp_server_manager_scope(mcp):

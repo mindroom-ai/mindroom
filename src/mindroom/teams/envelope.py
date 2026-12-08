@@ -99,7 +99,7 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
-from mindroom.tool_system.runtime_context import detached_tool_scope
+from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 
@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.owner_run_options import OwnerRun
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
     from mindroom.run_storage import RunStorage
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.teams.runtime import TeamRunEvent, TeamUsageHook
     from mindroom.timing import DispatchPipelineTiming
+    from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TeamTurnModelSelection, TurnBudget
 
@@ -329,6 +331,8 @@ async def _build_detached_team(
     models: TeamTurnModelSelection,
     correlation_id: str | None = None,
     inline_tool_approval: InlineToolApproval | None = None,
+    owner_enrichment: str = "",
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build one configured team, whose members build on their first delegation.
 
@@ -360,6 +364,8 @@ async def _build_detached_team(
             model_name=models.team_model_name,
             configured_team_name=team_name,
             timezone=entity_timezone(config, team_name),
+            owner_enrichment=owner_enrichment,
+            owner_tool_offers=owner_tool_offers,
         ),
     )
 
@@ -378,6 +384,7 @@ async def detached_team_events(
     model_call_budget: ModelCallBudget | None = None,
     model_prompt: str | None = None,
     inline_tool_approval: InlineToolApproval | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> AsyncGenerator[TeamRunEvent]:
     """Prepare and stream one configured team's raw events outside Matrix; the caller serializes the session."""
     team_models = resolve_team_turn_models(
@@ -387,6 +394,7 @@ async def detached_team_events(
         config.teams[team_name].agents,
         budget,
     )
+    owner_effects = resolve_owner_run(owner_run)
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
     with detached_tool_scope(execution_identity):
         # Like the Matrix turn driver, finish the off-loop load even if cancelled before releasing the session.
@@ -421,6 +429,8 @@ async def detached_team_events(
                 models=team_models,
                 correlation_id=ctx.correlation_id,
                 inline_tool_approval=inline_tool_approval,
+                owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
+                owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
         logger.info(
@@ -434,6 +444,7 @@ async def detached_team_events(
             ctx,
             transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases),
             preserve_raw_prompt=model_prompt is not None,
+            owner_run=owner_run,
         )
         prepared = await _prepare_materialized_team_execution(
             ctx,
@@ -491,6 +502,7 @@ async def detached_team_events(
             compaction_lifecycle=None,
             turn_recorder=None,
             wait_for_connectivity=execution_channel(execution_identity) == "matrix",
+            continue_after_text=owner_effects.continue_after_text,
             model_call_budget=model_call_budget,
         )
         return leader.start(
@@ -1118,8 +1130,17 @@ def team_response_stream(
     """
     config = spec.orchestrator.config
     assert config is not None
+
+    @contextmanager
+    def turn_scope() -> Iterator[None]:
+        with (
+            live_config_context(lambda: spec.orchestrator.config),
+            team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
+        ):
+            yield
+
     return context_bound_async_stream(
-        context_factory=lambda: team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
+        context_factory=turn_scope,
         stream_factory=lambda: _team_response_stream(spec, ctx, config, sinks),
     )
 

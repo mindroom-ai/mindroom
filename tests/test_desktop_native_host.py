@@ -16,7 +16,7 @@ import ssl
 import stat
 import sys
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
@@ -37,8 +37,10 @@ from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
+from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.command_journal import DesktopCommandJournal, DesktopCommandJournalError, controller_journal_key
+from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.media import download_encrypted_media
@@ -83,9 +85,8 @@ from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShell
 from mindroom.desktop.sso import _SsoCallbackHandler
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from mindroom.matrix.olm_to_device import OlmToDeviceError
+from mindroom.matrix.olm_to_device import OlmToDeviceError, OlmToDeviceSendAbortedError
 from mindroom.shell.process import ManagedProcess
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.desktop_helpers import (
     FailingSource,
     FakeMatrixOwner,
@@ -97,7 +98,9 @@ from tests.desktop_helpers import (
 )
 from tests.desktop_helpers import empty_selected_root as empty_selected_root  # noqa: PLC0414
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_bridge import _wait_until_gone
+from tests.test_desktop_local_browser import _FakeBrowser, _FakeContext, _FakePage, _FakePlaywrightManager
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
@@ -228,6 +231,12 @@ class FakeRuntime:
 
     async def verify_controller(self, entry: object) -> None:
         _ = entry
+
+    def require_controller_upsert_allowed(self) -> None:
+        pass
+
+    def retire_controller(self, _controller_key: str) -> None:
+        pass
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
         _ = config
@@ -1357,6 +1366,110 @@ async def test_runtime_starts_folder_and_shell_access_without_gui_provider(
 
 
 @pytest.mark.asyncio
+async def test_local_cdp_disconnect_does_not_reconnect_for_remote_observation(
+    bridge_transport: AsyncMock,
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native Disconnect is not an agent Stop; only native Connect lifts it."""
+    config = _folder_config(empty_selected_root).with_browser_config(
+        {"enabled": True, "mode": "cdp", "cdp_url": "ws://127.0.0.1:9222"},
+    )
+    page = _FakePage(url="https://example.org/user")
+    context = _FakeContext([page])
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    runtime = offline_runtime_session.runtime(runtime_paths(tmp_path), config)
+    await runtime.start()
+
+    async def observe(action: str, sequence: int, **params: object) -> DesktopResponse:
+        request_id = f"cdp-read-{sequence}"
+        await offline_runtime_session.bridge().on_to_device_event(
+            _bridge_event(
+                "browser_observe",
+                {"browser_action": action, "browser_parameters": params},
+                request_id=request_id,
+                sequence=sequence,
+            ),
+        )
+        return await _reply(bridge_transport, request_id)
+
+    try:
+        await runtime.connect_browser()
+        [tab] = (await observe("tabs", 1)).result["tabs"]
+        await runtime.disconnect_browser()
+        manager.cdp_browser = _FakeBrowser([context])
+        offline = await observe("tabs", 2)
+        assert offline.ok
+        assert offline.result["running"] is False
+        assert offline.result["tabs"] == []
+        assert not (await observe("snapshot", 3, targetId=tab["targetId"])).ok
+        assert len(manager.cdp_calls) == 1
+        assert not page.is_closed()
+        await runtime.connect_browser()
+        [tab] = (await observe("tabs", 4)).result["tabs"]
+        assert (await observe("snapshot", 5, targetId=tab["targetId"])).ok
+        assert len(manager.cdp_calls) == 2
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_access_restart_keeps_local_cdp_refusal(
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing the native provider cannot make a surviving quarantined Chrome tab readable."""
+    config = _folder_config(empty_selected_root).with_browser_config(
+        {"enabled": True, "mode": "cdp", "cdp_url": "ws://127.0.0.1:9222/devtools/browser/stable"},
+    )
+    _seed_config(tmp_path, config.to_payload())
+    page = _FakePage(url="https://example.org/user")
+    context = _FakeContext([page])
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    monkeypatch.setattr(
+        "mindroom.desktop.native_host._NativeBridgeRuntime",
+        partial(_NativeBridgeRuntime, deps=offline_runtime_session.deps),
+    )
+    host = _host(tmp_path)
+
+    async def commit_without_blanking(url: str, **_kwargs: object) -> None:
+        if url == "about:blank":
+            msg = "Could not blank the tab"
+            raise RuntimeError(msg)
+        page.url = "http://127.0.0.1/refused"
+
+    monkeypatch.setattr(page, "goto", commit_without_blanking)
+    try:
+        await host.handle(_request("start"))
+        await host.handle(_request("browser_connect"))
+        browser = cast("_LocalPlaywrightDesktopBrowser", offline_runtime_session.bridge().browser_provider)
+        [entry] = (await browser.execute("tabs", {})).payload["tabs"]
+        with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
+            await browser.execute(
+                "navigate",
+                {"targetId": entry["targetId"], "targetUrl": "https://93.184.216.34/redirect", "settleMs": 0},
+            )
+        await host.handle(_request("stop"))
+        manager.cdp_browser = _FakeBrowser([context])
+        await host.handle(_request("start"))
+        await host.handle(_request("browser_connect"))
+        replacement = cast("_LocalPlaywrightDesktopBrowser", offline_runtime_session.bridge().browser_provider)
+        assert replacement is not browser
+        inventory = await replacement.execute("tabs", {})
+        assert inventory.payload["tabs"] == []
+        assert not inventory.authoritative_empty_tabs
+        assert not page.is_closed()
+    finally:
+        await host.handle(_request("stop"))
+
+
+@pytest.mark.asyncio
 async def test_runtime_start_failure_releases_the_matrix_owner(
     offline_runtime_session: _OfflineMatrix,
     tmp_path: Path,
@@ -1749,18 +1862,12 @@ async def test_fault_status_reports_the_draining_action_until_the_bridge_has_sto
     """After a transport failure, the app sees the action still finishing, then the fault once it has drained."""
     entered, release = asyncio.Event(), asyncio.Event()
 
-    class HeldActionBridge(DesktopBridge):
-        async def _process(
-            self,
-            command: DesktopCommand,
-            command_fingerprint: str,
-            controller_key: str | None = None,
-        ) -> DesktopResponse | None:
-            entered.set()
-            await release.wait()
-            return await super()._process(command, command_fingerprint, controller_key)
+    async def hold_action(files: DesktopFilesystem | None, command: DesktopCommand) -> dict[str, object]:
+        entered.set()
+        await release.wait()
+        return await execute_file(files, command)
 
-    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", HeldActionBridge)
+    monkeypatch.setattr("mindroom.desktop.bridge.execute_file", hold_action)
     owner = offline_runtime_session.owner
     owner.source = source = FailingSource()
     runtime = offline_runtime_session.runtime(runtime_paths(tmp_path), _folder_config(empty_selected_root))
@@ -3039,11 +3146,13 @@ async def test_upsert_and_remove_controller_actions(
 
     # Hot-add controller 2 while running: verifies on Matrix, keeps controller 1's handle alive, routes to ctrl_2.
     fail_verify[0] = False
+    bridge._journal.queue_response(DesktopResponse("old", "old-session", True), key_2)
     live = _result_account(await host.handle(_upsert_request(4, ctrl_2)))
-    assert (verified, [entry["controller_key"] for entry in live["config"]["controllers"]]) == (
-        [ctrl_2],
-        [key_1, key_2],
-    )
+    assert (
+        verified,
+        [entry["controller_key"] for entry in live["config"]["controllers"]],
+        bridge._journal._pending_responses(key_2),
+    ) == ([ctrl_2], [key_1, key_2], [])
     assert [h["handle"] for h in _account_status(host)["shell"]["handles"]] == [handle_1]
     await bridge.on_to_device_event(_status_event(ctrl_2, "@bob:example.org", "helper"))
     await bridge._execute_pending(shell_starts=False)
@@ -3063,6 +3172,168 @@ async def test_upsert_and_remove_controller_actions(
         final["shell"]["ready"],
     ) == ([], None, False, None, "stopped", False)
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_fenced_upsert_does_not_save_pin_or_retire_residual_work(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    offline_runtime_session: _OfflineMatrix,
+) -> None:
+    """Fencing during verification must reject the upsert without durable side effects."""
+    _seed_config(tmp_path, _folder_config(empty_selected_root).to_payload())
+    host = _offline_host(tmp_path, offline_runtime_session)
+    path = native_config_path(_account_root(tmp_path))
+    before = path.read_bytes()
+    pin = PinnedMatrixDevice("@other:example.org", "OTHER", "key")
+    key = controller_journal_key(pin)
+    verify = AsyncMock(side_effect=lambda *_: offline_runtime_session.bridge().fence())
+    offline_runtime_session.deps = replace(offline_runtime_session.deps, verify_controller=verify)
+    try:
+        await host.handle(_request("start"))
+        journal = offline_runtime_session.bridge()._journal
+        response = DesktopResponse("old", "session", True)
+        journal.queue_response(response, key)
+        with pytest.raises(NativeProtocolError, match="stopping"):
+            await host.handle(_upsert_request(load_native_config(path).revision, pin))
+        assert (path.read_bytes(), [reply for _, reply in journal._pending_responses(key)]) == (before, [response])
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["already-stopping", "stops-during-verify", "stopped-during-verify"])
+async def test_upsert_does_not_cross_native_stop_tail(
+    tmp_path: Path,
+    empty_selected_root: Path,
+    offline_runtime_session: _OfflineMatrix,
+    when: str,
+) -> None:
+    """A Stop overtaking an upsert cannot let it write after the bridge relinquishes the journal."""
+    _seed_config(tmp_path, _folder_config(empty_selected_root).to_payload())
+    host = _offline_host(tmp_path, offline_runtime_session)
+    path = native_config_path(_account_root(tmp_path))
+    pin = PinnedMatrixDevice("@other:example.org", "OTHER", "key")
+    key = controller_journal_key(pin)
+    request = _upsert_request(load_native_config(path).revision, pin)
+    before = path.read_bytes()
+    verifying, verified = asyncio.Event(), asyncio.Event()
+    releasing, released = asyncio.Event(), asyncio.Event()
+
+    async def hold_verification(*_args: object) -> None:
+        verifying.set()
+        await verified.wait()
+
+    async def hold_resource_release() -> None:
+        releasing.set()
+        await released.wait()
+
+    async def reject_upsert() -> None:
+        with pytest.raises(NativeProtocolError, match="stopping"):
+            await host.handle(request)
+
+    offline_runtime_session.deps = replace(offline_runtime_session.deps, verify_controller=hold_verification)
+    try:
+        await host.handle(_request("start"))
+        session = host._slots.accounts[_ACCOUNT_KEY].runtime._required_session()
+        session._resources.push_async_callback(hold_resource_release)
+        reply = DesktopResponse("old", "session", True)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            try:
+                upsert = group.create_task(reject_upsert()) if when != "already-stopping" else None
+                if upsert is not None:
+                    await verifying.wait()
+                stop = group.create_task(host.handle(_request("stop")))
+                await releasing.wait()
+                assert not session.live
+                session.bridge._journal.queue_response(reply, key)
+                if when == "stopped-during-verify":
+                    released.set()
+                    await stop
+                verified.set()
+                await (reject_upsert() if upsert is None else upsert)
+            finally:
+                verified.set()
+                released.set()
+        assert path.read_bytes() == before
+        with closing(DesktopCommandJournal.load(session.bridge.journal_path)) as journal:
+            assert [response for _, response in journal._pending_responses(key)] == [reply]
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stop", "last-live", "stopped", "drained-runtime"])
+async def test_native_stop_and_unpair_settle_outbox_at_its_owner(  # noqa: PLR0915
+    bridge_transport: AsyncMock,
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Ordinary Stop flushes; unpair retires queued work and outcomes whether the journal is live or not."""
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
+    _seed_config(tmp_path, _folder_config(empty_selected_root).to_payload())
+    path = native_config_path(_account_root(tmp_path))
+    config = load_native_config(path)
+    host = _offline_host(tmp_path, offline_runtime_session)
+    controller = config.controller
+    key = controller_journal_key(controller)
+    command = DesktopCommand.from_content(
+        _status_event(controller, "@person:example.org", "assistant").source["content"],
+    )
+    finished = replace(command, request_id="finished", sequence=2)
+    response = DesktopResponse(finished.request_id, finished.session_id, True, {})
+    try:
+        await host.handle(_request("start"))
+        bridge = offline_runtime_session.bridge()
+        bridge._journal.admit(command, "queued", key)
+        bridge._journal.remember_response(finished, "finished", response, key)
+        if mode != "last-live":
+            bridge_transport.side_effect = (
+                [OlmToDeviceSendAbortedError("rescope"), None] if mode == "stop" else OlmToDeviceError("offline")
+            )
+            if mode == "drained-runtime":
+                await host._slots.accounts[_ACCOUNT_KEY].runtime._required_session().close()
+            else:
+                await host.handle(_request("stop"))
+            assert bridge_transport.await_count == (2 if mode == "stop" else 1)
+            assert bridge_transport.await_args.args[1] == controller
+            bridge_transport.reset_mock(side_effect=True)
+        if mode != "stop":
+            await host.handle(_request("remove_controller", expected_revision=config.revision, controller_key=key))
+            bridge_transport.assert_not_awaited()
+        with closing(DesktopCommandJournal.load(bridge.journal_path, controller_key=key)) as journal:
+            assert not journal.has_pending_responses()
+            assert journal.get(finished.request_id).response == response
+            receipt = journal.get(command.request_id)
+            assert receipt.command_fingerprint == "queued"
+            assert receipt.state == ("queued" if mode == "stop" else "completed")
+            if mode != "stop":
+                assert receipt.response.result["action_outcome"] == "not_sent"
+            if mode == "last-live":
+                # Recreate the residual outbox of a removal whose config was saved before retirement.
+                journal.queue_response(response)
+                residual = replace(command, request_id="residual", sequence=3)
+                journal.admit(residual, "residual")
+        if mode == "last-live":
+            await host.handle(_upsert_request(config.revision + 1, controller))
+            paired = load_native_config(path)
+            save_native_config(
+                path,
+                replace(config, revision=paired.revision, controllers=paired.controllers),
+                expected_revision=paired.revision,
+            )
+            await host.handle(_request("start"))
+            reopened = offline_runtime_session.bridge()
+            await reopened._execute_pending(shell_starts=False)
+            await reopened._deliver_pending()
+            bridge_transport.assert_not_awaited()
+            assert reopened._journal.get(residual.request_id, key).response.result["action_outcome"] == "not_sent"
+            assert reopened._journal.get(finished.request_id, key).response == response
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

@@ -49,8 +49,9 @@ from mindroom.skill_learning.validation import SkillEditError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
-from tests.conftest import install_model_providers, seed_session_row
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
+from tests.support.sessions import seed_session_row
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -222,6 +223,8 @@ async def test_large_context_reads_long_skill_and_support_files(
     support = [
         "Supporting evidence.\n" * 5_100 + f"Last rule in support file {index}.\n" for index in range(support_count)
     ]
+    credential_block = '```yaml\npassword: &shared "anchored-example"\ntoken: !standalone-example\n```\n'
+    support[0] = credential_block + support[0]
     for index, text in enumerate(support):
         (skill / f"support-{index}.md").write_text(text)
     replacement = _plan(_markdown(body="Last markdown rule."))
@@ -235,7 +238,11 @@ async def test_large_context_reads_long_skill_and_support_files(
     prompt = request.messages[-1].get_content_string()
     assert markdown.replace("PASSWORD=example", f"PASSWORD={REDACTED}") in prompt
     assert "PASSWORD=example" not in prompt
-    assert all(text in prompt for text in support)
+    masked_support = support[0].replace('&shared "anchored-example"', REDACTED).replace("!standalone-example", REDACTED)
+    assert masked_support in prompt
+    assert "anchored-example" not in prompt
+    assert "standalone-example" not in prompt
+    assert all(text in prompt for text in support[1:])
     assert (skill / "SKILL.md").read_text() == replacement.skill_md
 
 

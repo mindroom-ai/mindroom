@@ -7,6 +7,7 @@ import errno
 import hashlib
 import json
 import math
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -17,7 +18,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
-from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
@@ -55,11 +56,15 @@ from mindroom.session_storage.store import connect_by_name, open_prepared_conver
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import finalize_storage_format
-from mindroom.tool_system.worker_routing import agent_state_root_path, worker_dir_name, worker_root_path
-from tests.conftest import seed_session
+from mindroom.tool_system.worker_routing import (
+    agent_state_root_path,
+    build_requester_execution_identity,
+    worker_dir_name,
+    worker_root_path,
+)
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
-    import os
     from collections.abc import Iterator
 
     from mindroom.constants import RuntimePaths
@@ -399,6 +404,66 @@ def _seed_turns(storage: ConversationStore, session_id: str, *run_ids: str, matr
             ],
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "permission_error",
+    [
+        pytest.param("chmod", marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")),
+        "simulated",
+    ],
+)
+async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    permission_error: str,
+) -> None:
+    """An unreadable lost+found must not hide an owned instance from configured startup."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={"pal": AgentConfig(display_name="Pal", knowledge_graph=True, private=AgentPrivateConfig(per="user"))},
+        models={"graph": ModelConfig(provider="openai", id="test-model")},
+        knowledge_graph=KnowledgeGraphConfig(model="graph"),
+    )
+    identity = build_requester_execution_identity(
+        agent_name="pal",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+    )
+    store = create_session_storage("pal", config, paths, identity)  # Also records the owner.
+    _seed_turns(store, "history", "covered", "later")
+    [covered, _later] = matrix_turns(store, "history")
+    scope = graph_scope("pal", config, paths, identity)
+    progress = _write(
+        paths.storage_root / "knowledge_graph" / "ingestion" / f"{scope.graph_name}.json",
+        {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
+    )
+    noise = paths.storage_root / "private_instances" / "lost+found"
+    noise.mkdir()
+    if permission_error == "simulated":
+        iterdir = Path.iterdir
+
+        def deny_noise_scan(path: Path) -> Iterator[Path]:
+            if path == noise:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", deny_noise_scan)
+    else:
+        noise.chmod(0o000)
+
+    try:
+        pre = await prepare_runtime_storage(paths)
+        post = await prepare_configured_storage(paths, config)
+        cursor = json.loads(progress.read_bytes())["sessions"]["history"]["markers"]["conversation"]
+        [volume] = finalize_storage_format(paths, blockers=(*pre, *post))
+    finally:
+        if permission_error == "chmod":
+            noise.chmod(0o700)
+
+    assert (pre, post) == ((), ())
+    assert (cursor, volume.format_version) == ([covered.seq, RUN_DONE], 1)
+    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
 
 
 def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:

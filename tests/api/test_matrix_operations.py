@@ -109,6 +109,7 @@ class TestMatrixOperations:
         self,
         test_client: TestClient,
         entity_id: str,
+        aioresponse_factory: type[aioresponses],
     ) -> None:
         """Configured agents and teams expose their current saved-identity thumbnail."""
         if entity_id == "test_team":
@@ -121,7 +122,7 @@ class TestMatrixOperations:
             access_token=f"{entity_id}-token",
         )
 
-        with aioresponses() as matrix:
+        with aioresponse_factory() as matrix:
             matrix.get(
                 re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"),
                 payload={"avatar_url": "mxc://example.org/current-avatar"},
@@ -152,9 +153,10 @@ class TestMatrixOperations:
         self,
         test_client: TestClient,
         entity_id: str,
+        aioresponse_factory: type[aioresponses],
     ) -> None:
         """Unknown entities and configured entities without credentials remain unavailable."""
-        with aioresponses() as matrix:
+        with aioresponse_factory() as matrix:
             response = test_client.get(f"/api/matrix/agents/{entity_id}/avatar")
             assert not matrix.requests
         assert response.status_code == 404
@@ -177,6 +179,7 @@ class TestMatrixOperations:
         avatar_url: str,
         content_type: str | None,
         body: bytes | None,
+        aioresponse_factory: type[aioresponses],
     ) -> None:
         """Dashboard avatar reads keep the Connections MXC, MIME, and size limits."""
         runtime_paths = main._app_runtime_paths(main.app)
@@ -187,7 +190,7 @@ class TestMatrixOperations:
             access_token="avatar-token",  # noqa: S106
         )
 
-        with aioresponses() as matrix:
+        with aioresponse_factory() as matrix:
             matrix.get(
                 re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"),
                 payload={"avatar_url": avatar_url},
@@ -270,7 +273,11 @@ class TestMatrixOperations:
         assert response.status_code == expected
         matrix_client.close.assert_awaited_once_with()
 
-    def test_entity_avatar_maps_http_thumbnail_failure_without_matrix_errcode(self, test_client: TestClient) -> None:
+    def test_entity_avatar_maps_http_thumbnail_failure_without_matrix_errcode(
+        self,
+        test_client: TestClient,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """A real aiohttp 5xx thumbnail response is upstream failure even without a Matrix errcode."""
         runtime_paths = main._app_runtime_paths(main.app)
         _save_matrix_identity(
@@ -280,7 +287,7 @@ class TestMatrixOperations:
             access_token="avatar-token",  # noqa: S106
         )
 
-        with aioresponses() as matrix:
+        with aioresponse_factory() as matrix:
             matrix.get(
                 re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"),
                 payload={"avatar_url": "mxc://example.org/current-avatar"},
@@ -382,9 +389,13 @@ class TestMatrixOperations:
         assert response.json()["detail"] == "Room avatar is temporarily unavailable"
         client.close.assert_not_awaited()
 
-    def test_room_avatar_rejects_unconfigured_room_without_matrix_access(self, test_client: TestClient) -> None:
+    def test_room_avatar_rejects_unconfigured_room_without_matrix_access(
+        self,
+        test_client: TestClient,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """An arbitrary Matrix room ID cannot turn the dashboard into a room-media oracle."""
-        with aioresponses() as matrix:
+        with aioresponse_factory() as matrix:
             response = test_client.get(
                 "/api/matrix/rooms/avatar",
                 params={"room_id": "!private:example.org"},

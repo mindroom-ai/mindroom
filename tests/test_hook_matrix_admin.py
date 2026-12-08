@@ -21,14 +21,10 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path, load_invited
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import AgentMatrixUser
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

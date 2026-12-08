@@ -24,7 +24,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:

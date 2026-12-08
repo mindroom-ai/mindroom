@@ -29,12 +29,14 @@ from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, drain_coalescing, make_matrix_client_mock
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scripted_agent_helpers import stored_runs
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import (  # noqa: F401
     _ECHO_TOOL,
     _blocks,

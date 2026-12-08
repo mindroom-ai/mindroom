@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import stat
 import sys
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn
@@ -37,14 +40,21 @@ from mindroom.desktop.native_config import (
 )
 from mindroom.desktop.native_host import desktop_host_lock
 from mindroom.desktop.native_protocol import NativeProtocolError
+from mindroom.desktop.protocol import DesktopResponse
 from mindroom.desktop.provider import DesktopProviderError
-from mindroom.desktop.session import DesktopMatrixSession, DesktopSessionError, save_desktop_session
+from mindroom.desktop.session import (
+    DesktopMatrixSession,
+    DesktopSessionError,
+    desktop_session_path,
+    save_desktop_session,
+)
 from mindroom.desktop.shell import DesktopShellError
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.desktop_helpers import (
     SAVED_SESSION,
     FailingSource,
     FakeMatrixOwner,
+    _command,
     offline_session_deps,
     runtime_paths,
 )
@@ -479,6 +489,52 @@ def test_desktop_setup_validates_journal_and_allows_additional_controllers(
     assert native_config_path(tmp_path).exists() is accepted
 
 
+@pytest.mark.usefixtures("cli_runtime")
+def test_desktop_setup_retires_replaced_pin_and_residual_work_before_repair(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Replacing a pin retires work, and adding it back cannot revive residual deliveries."""
+    paths = runtime_paths(tmp_path)
+    save_desktop_session(desktop_session_path(paths), replace(SAVED_SESSION, user_id="@alice:example.org"))
+
+    def claim(**_kwargs: object) -> str:
+        with desktop_host_lock(tmp_path):  # Setup must not hold this lock during the network claim.
+            return "VERIFY123"
+
+    monkeypatch.setattr(desktop_cli, "_claim_pairing", claim)
+    config_path = native_config_path(tmp_path)
+    journal_path = desktop_journal_path(tmp_path)
+    command = _command("status")
+    reply = DesktopResponse("completed", command.session_id, True)
+    result = runner.invoke(desktop_app, _SETUP_ARGS)
+    assert result.exit_code == 0, result.output
+    controller = load_native_config(config_path).controller
+    key = controller_journal_key(controller)
+    with closing(DesktopCommandJournal.load(journal_path, controller_key=key)) as journal:
+        journal.admit(command, "queued")
+        journal.remember_response(replace(command, request_id=reply.request_id, sequence=2), "completed", reply)
+
+    result = runner.invoke(desktop_app, ["OTHER" if arg == controller.device_id else arg for arg in _SETUP_ARGS])
+    assert result.exit_code == 0, result.output
+    assert load_native_config(config_path).controller != controller
+    with closing(DesktopCommandJournal.load(journal_path, controller_key=key)) as journal:
+        assert not journal.has_pending_responses()
+        assert journal.get(command.request_id).response.result["action_outcome"] == "not_sent"
+        # Model residual work from an older CLI that wrote config without retiring the journal.
+        journal.queue_response(reply)
+        residual = replace(command, request_id="residual", sequence=3)
+        journal.admit(residual, "residual")
+
+    result = runner.invoke(desktop_app, _SETUP_ARGS)
+    assert result.exit_code == 0, result.output
+    assert load_native_config(config_path).controller == controller
+    with closing(DesktopCommandJournal.load(journal_path, controller_key=key)) as journal:
+        assert not journal.has_pending_responses()
+        assert journal.get(residual.request_id).response.result["action_outcome"] == "not_sent"
+        assert journal.get(reply.request_id).response == reply
+
+
 @pytest.mark.parametrize("shell_enabled", [False, True])
 @pytest.mark.usefixtures("cli_runtime")
 def test_desktop_setup_asks_for_access_while_only_a_browser_is_saved(
@@ -798,6 +854,110 @@ def _run_offline(
         shell_auto_approve_minutes=shell_auto_approve_minutes,
         deps=deps,
     )
+
+
+@pytest.mark.usefixtures("cli_runtime")
+@pytest.mark.parametrize("select_primary", [True, False], ids=["primary", "secondary"])
+def test_desktop_run_imports_legacy_journal_only_for_saved_primary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    empty_selected_root: Path,
+    *,
+    select_primary: bool,
+) -> None:
+    """Choosing a saved pin never assigns the primary pin's receipts or watermarks to another pin."""
+    config = replace(_run_config(roots=(empty_selected_root,)), revision=0)
+    primary = config.controllers[0]
+    secondary = replace(primary, controller=replace(primary.controller, device_id="SECONDARY"))
+    config = replace(config, controllers=(primary, secondary))
+    primary_key, secondary_key = (controller_journal_key(entry.controller) for entry in config.controllers)
+    save_native_config(native_config_path(tmp_path), config, expected_revision=0)
+    save_desktop_session(desktop_session_path(runtime_paths(tmp_path)), SAVED_SESSION)
+    journal_path = desktop_journal_path(tmp_path)
+    legacy = journal_path.with_name("command_journal.json")
+    stale = _command("status")
+    receipt = {"request_id": "legacy", "command_fingerprint": "a" * 64, "response": None}
+    watermark = {"session_id": stale.session_id, "sequence": stale.sequence + 1}
+    legacy.write_text(json.dumps({"v": 1, "entries": [receipt], "sequence_high_watermarks": [watermark]}))
+    legacy.chmod(0o600)
+
+    class StopAfterOpen(DesktopBridge):
+        async def run(self) -> None:
+            return
+
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", StopAfterOpen)
+    monkeypatch.setattr("mindroom.logging_config.setup_logging", lambda **_kwargs: None)
+    run_bridge = desktop_cli._run_bridge
+
+    def imported_keys(args: list[str]) -> set[str]:
+        monkeypatch.setattr(desktop_cli, "_run_bridge", partial(run_bridge, deps=_offline_run_deps(FakeMatrixOwner())))
+        result = runner.invoke(desktop_app, args)
+        assert "A desktop worker stopped unexpectedly" in result.output, (result.output, result.exception)
+        with closing(DesktopCommandJournal.load(journal_path)) as journal:
+            keys = (primary_key, secondary_key)
+            owners = {key for key in keys if journal.get("legacy", key) is not None}
+            assert owners == {key for key in keys if journal.sequence_error(stale, key) is not None}
+            return owners
+
+    args = _RUN_ARGS[:7]
+    args[args.index("--controller-device-id") + 1] = (primary if select_primary else secondary).controller.device_id
+    assert imported_keys(args) == ({primary_key} if select_primary else set())
+    assert imported_keys(["run"]) == {primary_key}
+
+
+@pytest.mark.usefixtures("cli_runtime")
+def test_temporary_controller_override_preserves_saved_work_without_retrying_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    empty_selected_root: Path,
+) -> None:
+    """Both executors and the sender leave the excluded saved pin alone, but still settle removed work."""
+    config = replace(_run_config(roots=(empty_selected_root,)), revision=0)
+    active = config.controllers[0]
+    saved = replace(active, controller=PinnedMatrixDevice("@saved:example.org", "SAVED", "saved-fp"))
+    saved_key = controller_journal_key(saved.controller)
+    removed_key = controller_journal_key(PinnedMatrixDevice("@removed:example.org", "REMOVED", "removed-fp"))
+    path = native_config_path(tmp_path)
+    persisted = save_native_config(path, replace(config, controllers=(active, saved)), expected_revision=0)
+    save_desktop_session(desktop_session_path(runtime_paths(tmp_path)), SAVED_SESSION)
+    command = _command("status")
+    shell = _command("run_shell", request_id="shell", sequence=2)
+    response = DesktopResponse("reply", command.session_id, True)
+    journal_path = desktop_journal_path(tmp_path)
+    with closing(DesktopCommandJournal.load(journal_path)) as journal:
+        for key in (saved_key, removed_key):
+            journal.admit(command, "queued", key)
+            journal.queue_response(response, key)
+        journal.admit(shell, "shell", saved_key)
+
+    class ProbeBridge(DesktopBridge):
+        async def run(self) -> None:
+            wait = self._response_available.wait
+
+            async def stop_when_idle() -> bool:
+                if not self._response_available.is_set():
+                    raise DesktopWorkerStoppedError
+                return await wait()
+
+            monkeypatch.setattr(self._response_available, "wait", stop_when_idle)
+            await self._execute_pending(shell_starts=True)
+            await self._execute_pending(shell_starts=False)
+            self._response_available.set()
+            async with asyncio.timeout(2):
+                await self._deliver_loop()
+
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ProbeBridge)
+    monkeypatch.setattr("mindroom.logging_config.setup_logging", lambda **_kwargs: None)
+    run_offline = partial(desktop_cli._run_bridge, deps=_offline_run_deps(FakeMatrixOwner()))
+    monkeypatch.setattr(desktop_cli, "_run_bridge", run_offline)
+    result = runner.invoke(desktop_app, _RUN_ARGS[:7])  # Select A, using its saved folder access.
+    assert "A desktop worker stopped unexpectedly" in result.output, (result.output, result.exception)
+    assert load_native_config(path) == persisted
+    with closing(DesktopCommandJournal.load(journal_path)) as journal:
+        assert [entry.command for entry in journal.queued(saved_key)] == [command, shell]
+        pending = [(key, reply) for _, key, reply in journal.pending_responses_with_controller()]
+        assert pending == [(saved_key, response)]
+        assert journal.get(command.request_id, removed_key).state == "completed"
 
 
 @pytest.mark.asyncio
@@ -1379,3 +1539,22 @@ def test_install_browser_extension_exits_nonzero_on_partial_registration(
     assert "Chrome:" in result.stderr
     assert "Chromium:" in result.stdout
     assert installable.is_file()
+
+
+@pytest.mark.parametrize("error_type", [ValueError, OSError])
+def test_install_browser_extension_reports_literal_stderr_without_success(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+) -> None:
+    """Validation and filesystem failures are rendered literally on stderr."""
+    message = "Cannot replace [bold]destination[/bold]"
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install.install_browser_extension",
+        MagicMock(side_effect=error_type(message)),
+    )
+
+    result = runner.invoke(desktop_app, ["install-browser-extension"])
+
+    assert result.exit_code == 1
+    assert result.stderr == f"Could not install browser extension: {message}\n"
+    assert result.stdout == ""

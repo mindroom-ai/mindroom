@@ -21,7 +21,7 @@ from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
-from tests.conftest import orchestrator_runtime_paths
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

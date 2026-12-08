@@ -26,8 +26,8 @@ from mindroom.matrix.personal_room_store import (
     personal_room_record_path,
     write_personal_room,
 )
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:

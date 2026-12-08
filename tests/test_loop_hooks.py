@@ -10,7 +10,7 @@ import pytest
 
 from mindroom import loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
-from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, PassText, StopText
+from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, ModelCallBudget, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_policy import agent_ai_policy_scope
@@ -66,10 +66,12 @@ from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import bind_runtime_paths, publish_hook_plugin, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_inputs import request_envelope
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
@@ -697,11 +699,16 @@ async def test_waiting_messages_intercept_only_proposed_prose_continuations(
             return StopText()
         return ContinueText(continuation_notice_message("Keep working"))
 
-    hooks = LoopHooks(continue_after_text=(queued_notice_on_text_continuation(propose, "Wrap up now", steering=True),))
+    # A wrap-up must finish cleanly even when it spends the last allowed request.
+    hooks = LoopHooks(
+        continue_after_text=(queued_notice_on_text_continuation(propose, "Wrap up now", steering=True),),
+        model_call_budget=ModelCallBudget(limit=2),
+    )
     messages = [Message(role="user", content="Work on the draft")]
     with queued_message_signal_context(queue, mid_turn_gate=gate):
-        await run_loop(spec(model), messages, hooks=hooks)
+        events, _ = await run_loop(spec(model), messages, hooks=hooks)
         assert reply_ended_for_follow_up() is ended
+    assert events[-1] == LoopEnded(paused=False)
     assert len(judged) == (1 if scenario in {"end", "pause"} else 0)
     assert [message.event_id for message in queue.pending_message_snapshot()] == ["$follow-up"]
     assert len(model.requests) == (2 if scenario in {"queue", "pause"} else 1)

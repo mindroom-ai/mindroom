@@ -92,20 +92,20 @@ from mindroom.turn_restrictions import (
     github_allowed_repos_digest,
     turn_restrictions_from_trusted_content,
 )
+from tests.access_schema_support import joined_member_state_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    _TEST_PROBE_PREFIX,
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.event_source_fakes import FakeEventSource, room_active_members
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.plugins import _TEST_PROBE_PREFIX, publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -216,6 +216,7 @@ def _bot(
 ) -> SimpleNamespace:
     client = AsyncMock()
     client.rooms = {room_id: SimpleNamespace(room_id=room_id) for room_id in joined_rooms}
+    client.room_get_state_event.side_effect = functools.partial(joined_member_state_response, joined_users=(_OWNER,))
     return SimpleNamespace(
         running=True,
         client=client,
@@ -1646,10 +1647,6 @@ async def test_queued_hmac_firing_cannot_gain_github_authority_after_source_relo
     assert firing.event.denied_capabilities == (AUTOMATION_WRITE_CAPABILITY,)
     env.config.triggers.event_sources["shared"] = github
     with (
-        patch(
-            "mindroom.reactive_triggers.dispatch.read_room_state",
-            new=AsyncMock(return_value=_room_state(_PRIVATE_ROOM, _OWNER)),
-        ),
         patch(
             "mindroom.reactive_triggers.dispatch.send_matrix_message",
             new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={})),

@@ -65,8 +65,9 @@ from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup, make_turn_context
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_mocks import make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 from tests.turn_model_helpers import team_member_models, turn_model
 

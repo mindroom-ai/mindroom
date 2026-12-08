@@ -19,7 +19,7 @@ from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.api.sandbox_runner_support import execute_call
-from tests.conftest import publish_test_plugins
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess

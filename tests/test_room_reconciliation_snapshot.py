@@ -11,7 +11,7 @@ from mindroom.matrix import client_room_admin, room_reconciliation
 from mindroom.matrix import rooms as matrix_rooms
 from mindroom.topic_generator import ensure_room_has_topic
 from tests.access_schema_support import membership_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 
 @pytest.mark.asyncio
@@ -90,6 +90,24 @@ async def test_snapshot_transport_failure_is_unavailable(error: Exception) -> No
     client = AsyncMock()
     client.room_get_state.side_effect = error
     assert await room_reconciliation.read_room_state(client, "!room:example.com") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("http_status", "expected"), [(404, False), (503, None)])
+async def test_member_state_not_found_requires_http_404(http_status: int, expected: bool | None) -> None:
+    """An unavailable homeserver cannot prove that a user is not joined."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    user_id = "@owner:example.com"
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError(
+        "not found",
+        "M_NOT_FOUND",
+        room_id=room_id,
+        http_status=http_status,
+    )
+
+    assert await room_reconciliation.read_room_member_joined(client, room_id, [user_id]) is expected
+    client.room_get_state_event.assert_awaited_once_with(room_id, "m.room.member", user_id)
 
 
 @pytest.mark.asyncio

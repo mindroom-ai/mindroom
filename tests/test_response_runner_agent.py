@@ -121,19 +121,6 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    delivered_matrix_event,
-    delivered_matrix_side_effect,
-    install_model_providers,
-    install_runtime_journal_support,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    seed_session,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_membership_helpers import admit_room_membership
@@ -148,7 +135,14 @@ from tests.response_runner_helpers import (
     stream_completion,
     streamed_answer,
 )
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.streaming_metadata_helpers import Homeserver, ai_run, stream_status
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin, request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_event_journal_store import admit
 from tests.test_sandbox_proxy import _FakeResponse, _static_worker_manager_lease, _StreamsFromPost
 from tests.threading_helpers import seed_thread_history
@@ -664,7 +658,7 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         install_direct_response_admission(bot)
-        from tests.conftest import make_matrix_client_mock  # noqa: PLC0415
+        from tests.runtime_fixture_helpers import make_matrix_client_mock  # noqa: PLC0415
 
         bot.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", mock_agent_user.user_id)

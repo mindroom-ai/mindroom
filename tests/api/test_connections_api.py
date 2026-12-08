@@ -14,7 +14,6 @@ import nio
 import pytest
 import yaml
 from aiohttp import ClientConnectionError
-from aioresponses import aioresponses
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -49,6 +48,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import httpx
+    from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
     from mindroom.oauth.providers import OAuthProvider, OAuthRuntimeEndpoints
@@ -218,12 +218,13 @@ def test_avatar_serves_current_matrix_thumbnail(
     content_type: str,
     body: bytes,
     expected: int,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Visible private and management-only shared agents use their saved Matrix identity."""
     state = MatrixState()
     state.add_account(f"agent_{agent_name}", "custom_bot", None, domain="example.org", access_token="avatar-token")  # noqa: S106
     save_matrix_state(state, shared_portal["paths"])
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(
             "http://localhost:8008/_matrix/client/v3/profile/@custom_bot:example.org",
             payload={"avatar_url": "mxc://example.org/current-avatar"},
@@ -254,12 +255,16 @@ def test_avatar_serves_current_matrix_thumbnail(
 
 
 @pytest.mark.parametrize("avatar_url", [None, "https://example.org/picture.png", "mxc://example.org/"])
-def test_avatar_without_image_is_204(portal: dict[str, Any], avatar_url: str | None) -> None:
+def test_avatar_without_image_is_204(
+    portal: dict[str, Any],
+    avatar_url: str | None,
+    aioresponse_factory: type[aioresponses],
+) -> None:
     """An absent or non-Matrix picture is "no avatar", never an arbitrary URL proxy, and never a 404 in the console."""
     state = MatrixState()
     state.add_account("agent_personal", "personal", None, domain="example.org", access_token="avatar-token")  # noqa: S106
     save_matrix_state(state, portal["paths"])
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(
             re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"),
             payload={"avatar_url": avatar_url},
@@ -313,9 +318,10 @@ def test_avatar_requires_visible_agent(
     user: str | None,
     agent_name: str,
     expected: int,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Signed-in access alone cannot reveal agents the user may not use, including private ones."""
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         response = shared_portal["client"].get(
             f"/api/connections/agents/{agent_name}/avatar",
             headers=shared_portal["headers"][user] if user else {},
@@ -373,13 +379,14 @@ def test_me_names_the_user_by_matrix_display_name(
     status: int,
     payload: dict[str, str],
     expected: str,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """The header greets the user by their Matrix display name, and by their localpart when the profile has none.
 
     With no owner account, the profile is read as a running agent.
     """
     _read_profiles_as_running_agent(portal, monkeypatch)
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(
             "http://localhost:8008/_matrix/client/v3/profile/@bob:example.org/displayname",
             status=status,
@@ -404,10 +411,11 @@ def test_me_falls_back_at_once_when_the_homeserver_fails(
     portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     failure: dict[str, Any],
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """A homeserver that is down or rate limiting gets one try, so the header links are not held up by retries."""
     _read_profiles_as_running_agent(portal, monkeypatch)
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"), repeat=True, **failure)
         started = time.monotonic()
         response = portal["client"].get("/api/connections/me", headers=portal["headers"]["bob"])

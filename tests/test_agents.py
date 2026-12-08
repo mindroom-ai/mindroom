@@ -104,10 +104,11 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, _copy_workspace_template, validate_workspace_template_dir
 from mindroom.workspaces import resolve_agent_workspace_from_state_path as resolve_workspace
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import publish_hook_plugin, register_test_tool, runtime_paths_for
 from tests.fakes.knowledge import published_index_lookup
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.plugins import publish_hook_plugin, register_test_tool
 from tests.tool_approval_helpers import gated_functions
 from tests.turn_model_helpers import turn_model
 
@@ -175,7 +176,7 @@ def _test_config() -> Config:
 
 def _bind_runtime_paths(config: Config, runtime_paths: RuntimePaths) -> Config:
     """Bind explicit RuntimePaths to a test config."""
-    from tests.conftest import bind_runtime_paths  # noqa: PLC0415
+    from tests.runtime_fixture_helpers import bind_runtime_paths  # noqa: PLC0415
 
     bound_config = bind_runtime_paths(config, runtime_paths)
     persist_entity_accounts(
@@ -5516,7 +5517,7 @@ def test_config_rejects_git_backed_private_knowledge_at_private_root() -> None:
 
 def test_config_rejects_git_backed_private_knowledge_overlapping_template_content(tmp_path: Path) -> None:
     """Git-backed private knowledge must not overlap any template-seeded subtree."""
-    from tests.conftest import bind_runtime_paths  # noqa: PLC0415
+    from tests.runtime_fixture_helpers import bind_runtime_paths  # noqa: PLC0415
 
     template_dir = tmp_path / "mind_template"
     (template_dir / "docs").mkdir(parents=True)

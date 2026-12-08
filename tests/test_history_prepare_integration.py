@@ -33,6 +33,7 @@ from mindroom.execution_preparation import (
     _PreparedExecutionContext,
     render_prepared_messages_text,
 )
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
@@ -49,19 +50,13 @@ from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
-from tests.conftest import (
-    bind_runtime_paths,
-    make_turn_context,
-    make_visible_message,
-    prepare_agent_and_prompt_for_test,
-    seed_session,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
@@ -76,6 +71,10 @@ from tests.history_helpers import (
 )
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.openai_family_support import responses_adapter
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import make_turn_context, make_visible_message
+from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -1365,6 +1364,42 @@ class _MemoryConversation:
         with self.memory_path.open("a", encoding="utf-8") as memory_file:
             memory_file.write(f"{fact}\n")
         os.utime(self.snapshot, (time.time() - idle_seconds,) * 2)
+
+
+@pytest.mark.asyncio
+async def test_memory_md_reload_after_compaction_preserves_active_goal_enrichment(
+    tmp_path: Path,
+    provider: _Provider,
+) -> None:
+    """Compaction refreshes file memory without changing the active goal's system enrichment."""
+    conversation = _MemoryConversation.start(tmp_path, provider)
+    # Keep each goal active without scripting the extra requests that pursue or complete it.
+    conversation.config.defaults.max_model_calls_per_turn = 1
+    objective = "Verify the report's totals."
+    owner = OwnerRun(OwnerRunOption.GOAL, "$goal", objective=objective)
+
+    first = await conversation.system_prompt_of_turn("First prompt", owner_run=owner)
+    assert "Fact one." in first
+    assert GOAL_INSTRUCTIONS in first
+    assert objective in first
+    with conversation.memory_path.open("a", encoding="utf-8") as memory_file:
+        memory_file.write("Fact two.\n")
+    assert await conversation.system_prompt_of_turn("Second prompt", owner_run=owner) == first
+
+    scope = _scope_context(conversation.config, conversation.runtime_paths)
+    session = scope.session
+    assert session is not None
+    scope.storage.update_metadata(session, with_force_compaction)
+    provider.model.turns.insert(0, answer("merged summary"))
+    compacted_turn = await conversation.system_prompt_of_turn("Third prompt", owner_run=owner)
+    assert any(is_compaction_summary(message) for message in provider.model.requests[-1].messages)
+    assert "Fact two." in compacted_turn
+    assert GOAL_INSTRUCTIONS in compacted_turn
+    assert objective in compacted_turn
+
+    with conversation.memory_path.open("a", encoding="utf-8") as memory_file:
+        memory_file.write("Fact three.\n")
+    assert await conversation.system_prompt_of_turn("Fourth prompt", owner_run=owner) == compacted_turn
 
 
 @pytest.mark.asyncio

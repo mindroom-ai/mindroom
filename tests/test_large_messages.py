@@ -61,7 +61,12 @@ from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.tool_system.events import tool_markers_out_of_text
-from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, make_matrix_client_mock, serve_media_download
+from tests.runtime_fixture_helpers import (
+    TEST_ACCESS_TOKEN,
+    FakeMediaResponse,
+    make_matrix_client_mock,
+    serve_media_download,
+)
 
 _SIDECAR_UPLOAD_FALLBACK_TEXT = _SIDECAR_UPLOAD_FALLBACK_INDICATOR.strip()
 

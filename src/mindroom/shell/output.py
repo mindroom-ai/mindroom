@@ -37,6 +37,8 @@ __all__ = [
 
 _MAX_OUTPUT_LINES = 10_000
 _MAX_OUTPUT_BYTES = 50 * 1024
+# Match the display redactor's scan budget without depending on the runtime here.
+_MAX_PROGRESS_REPORT_CHARS = 65_536
 _STREAM_READ_CHUNK_BYTES = 65536
 # Pause pipe reads briefly after each burst once an uncapped redirect is not active and the buffer is rotating.
 _CAPPED_STREAM_BURST_READS = 16
@@ -63,6 +65,7 @@ class ShellOutputBuffer:
     max_bytes: int = _MAX_OUTPUT_BYTES
     chunks: deque[_OutputChunk] = field(default_factory=deque)
     byte_count: int = 0
+    printed_bytes: int = 0
     retained_newlines: int = 0
     # Which caps dropped output, and every line the command printed, so a notice can say what was left out.
     bytes_capped: bool = False
@@ -89,6 +92,7 @@ class ShellOutputBuffer:
         self.open_line = not text.endswith("\n")
 
         encoded = text.encode("utf-8", errors="replace")
+        self.printed_bytes += len(encoded)
         if len(encoded) > self.max_bytes:
             self.chunks.clear()
             self.byte_count = 0
@@ -215,15 +219,8 @@ class ShellOutputBuffer:
         self.partial_head = False
 
 
-def _progress_lines(buffer: ShellOutputBuffer) -> str:
-    """Return what a running command printed so far, each line in the state it was redrawn to last.
-
-    It is reported whole, so whoever shows its tail can mask a credential whose label sits above the tail.
-    """
-    text = buffer.text().rstrip("\n")
-    if "\r" not in text:
-        return text
-    return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
+def _byte_count_report(buffer: ShellOutputBuffer, stream: str) -> str:
+    return f"[{stream}: {buffer.printed_bytes} bytes printed]" if buffer.printed_bytes else ""
 
 
 class ShellOutputProgress:
@@ -243,22 +240,27 @@ class ShellOutputProgress:
         self._due = time.monotonic() + _PROGRESS_INTERVAL_SECONDS
 
     def poll(self) -> None:
-        """Emit the latest combined progress snapshot when the throttle interval has elapsed and output changed."""
+        """Emit changed progress, showing raw combined output only when both streams are inspectable."""
         now = time.monotonic()
         last_appends = (self._stdout_buf.last_append, self._stderr_buf.last_append)
         if now < self._due or last_appends == self._last_appends:
             return
         self._due = now + _PROGRESS_INTERVAL_SECONDS
         self._last_appends = last_appends
-        text = _progress_lines(self._stdout_buf)
-        if errors := _progress_lines(self._stderr_buf):
-            # The stream that printed last ends the report, where the live view shows its tail.
-            if not text:
-                text = f"Stderr:\n{errors}"
-            elif self._stderr_buf.last_append > self._stdout_buf.last_append:
-                text = f"{text}\nStderr:\n{errors}"
-            else:
-                text = f"Stderr:\n{errors}\nStdout:\n{text}"
+        stdout, stderr = self._stdout_buf, self._stderr_buf
+        stderr_last = last_appends[1] > last_appends[0]
+        text = None
+        if not (stdout.capped or stderr.capped):
+            out, err = stdout.text().rstrip("\n"), stderr.text().rstrip("\n")
+            if err:
+                err = f"Stderr:\n{err}"
+                if out and not stderr_last:
+                    out = f"Stdout:\n{out}"
+            text = "\n".join(filter(None, (out, err) if stderr_last else (err, out)))
+        if text is None or len(text) > _MAX_PROGRESS_REPORT_CHARS:
+            # A withheld stream could have printed the credential label for the other stream.
+            out, err = _byte_count_report(stdout, "stdout"), _byte_count_report(stderr, "stderr")
+            text = "\n".join(filter(None, (out, err) if stderr_last else (err, out)))
         if text and text != self._sent:
             self._sent = text
             self._report(text)

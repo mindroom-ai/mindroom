@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Literal
 from mindroom import __version__
 from mindroom.constants import resolve_session_state_root
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
+from mindroom.path_confinement import (
+    OS_NOISE_ENTRY_NAMES,
+    open_directory_within_root,
+    read_regular_file_within_root,
+    write_file_within_root,
+)
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
@@ -45,19 +50,6 @@ UPGRADE_GUIDE_URL = "https://docs.mindroom.chat/deployment/upgrades/#storage-for
 
 _STAMP = Path("tracking") / STORAGE_FORMAT_FILENAME
 _PRIMARY_TRACKING_LOCKS = frozenset({"runtime.lock", "personal_agents.lock", "contacts.lock"})
-_OS_NOISE = frozenset(
-    {
-        "lost+found",
-        ".DS_Store",
-        ".Spotlight-V100",
-        ".Trashes",
-        ".fseventsd",
-        "Thumbs.db",
-        "desktop.ini",
-        ".keep",
-        ".gitkeep",
-    },
-)
 _UPGRADE_SENTINEL = ".mindroom-storage-upgrade.json"
 _PRIMARY_SENTINELS = ("matrix_state.yaml", "memory_flush_state.json", "memory_flush_state.json.tmp", _UPGRADE_SENTINEL)
 _PRIMARY_DIRS = (
@@ -190,7 +182,7 @@ def _entry_mode(parent_fd: int, name: str) -> int | None:
 
 
 def _non_noise_entries(directory: int) -> set[str]:
-    return set(os.listdir(directory)) - _OS_NOISE
+    return set(os.listdir(directory)) - OS_NOISE_ENTRY_NAMES
 
 
 def _dir_has_non_noise_entries(parent_fd: int, name: str, *, ignore: frozenset[str] = frozenset()) -> bool:

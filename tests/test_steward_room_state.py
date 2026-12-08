@@ -45,15 +45,11 @@ from mindroom.steward_duties import (
 )
 from tests.access_schema_support import member_event
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    install_bots,
-    install_runtime_journal_support,
-    make_config_reload_lifecycle,
-    published_config_load,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import install_bots, make_config_reload_lifecycle, published_config_load
+from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_bot_ready_hook import _validated_reported_membership_admission
 
 if TYPE_CHECKING:

@@ -85,14 +85,14 @@ from tests.access_schema_support import joined_members_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.api.test_plugin_room_readers import _bound, _client
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
-    parsed_route,
     runtime_paths_for,
 )
+from tests.support.delivery import parsed_route
 from tests.test_plugin_routes import _api_state, _signed_in
 
 if TYPE_CHECKING:

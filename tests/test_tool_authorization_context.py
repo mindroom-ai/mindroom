@@ -15,7 +15,12 @@ from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path

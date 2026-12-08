@@ -28,9 +28,9 @@ from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

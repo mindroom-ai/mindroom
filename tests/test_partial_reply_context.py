@@ -46,14 +46,10 @@ from mindroom.reply_presentation import (
 )
 from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
-from tests.conftest import (
-    bind_runtime_paths,
-    build_unseen_context_messages_for_test,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.history_helpers import stored_turn
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 
 _VISIBLE_MESSAGE_IDS = count(1)
 

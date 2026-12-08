@@ -223,6 +223,23 @@ class AccessibilityMenuShortcutDisabledError(AccessibilityError):
 
 
 @dataclass(frozen=True, slots=True)
+class InputDestination:
+    """An observed window (or primary screen) and the revalidation required before input."""
+
+    app_id: str
+    state_id: str
+    window_id: int | None = None
+    # Unlike window_id (the observed window), this is set only for explicitly pinned observations.
+    pinned_window_id: int | None = None
+    validation: Literal["fresh_state", "same_window"] = "fresh_state"
+
+    @property
+    def is_screen(self) -> bool:
+        """Distinguish screen input from window input, even when the window ID is unavailable."""
+        return self.app_id == PRIMARY_SCREEN_APP_ID
+
+
+@dataclass(frozen=True, slots=True)
 class DesktopRect:
     """One rectangle in logical desktop coordinates."""
 
@@ -455,6 +472,10 @@ class _KeyboardInputProgress:
     started: bool = False
 
 
+# None means AX could not supply a sample, not that focus was confirmed elsewhere.
+type EditorValueSample = tuple[object, str] | Literal["focus_changed"] | None
+
+
 @dataclass(frozen=True, slots=True)
 class KeyboardTarget:
     """One validated keyboard target and pre-input guard."""
@@ -468,8 +489,8 @@ class KeyboardTarget:
     element_reference: object | None = None
     recipient_focus_guard: Callable[[int], None] | None = None
     preflight_guard: Callable[[], None] | None = None
-    read_editor_value: Callable[[], tuple[object, str] | None] | None = None
-    read_recipient_editor_value: Callable[[int, int, object | None], tuple[object, str] | None] | None = None
+    read_editor_value: Callable[[object | None], EditorValueSample] | None = None
+    read_recipient_editor_value: Callable[[int, int, object | None], EditorValueSample] | None = None
     _progress: _KeyboardInputProgress = field(default_factory=_KeyboardInputProgress, repr=False, compare=False)
 
     @property
@@ -494,16 +515,16 @@ class KeyboardTarget:
         reader = None
         if window_id is not None:
             read_editor = self.read_recipient_editor_value
-            if read_editor is None or (editor := read_editor(pid, window_id, reference)) is None:
+            if read_editor is None or not isinstance(editor := read_editor(pid, window_id, reference), tuple):
                 raise AccessibilityError(_XPC_PASTE_TARGET_CHANGED)
             reference = editor[0]
-            reader = partial(read_editor, pid, window_id, reference)
+            reader = partial(read_editor, pid, window_id)
 
         def guard() -> None:
             self.guard()
             if check_focus is not None:
                 check_focus(pid)
-            if reader is not None and reader() is None:
+            if reader is not None and not isinstance(reader(reference), tuple):
                 raise AccessibilityError(_XPC_PASTE_TARGET_CHANGED)
 
         return replace(self, guard=guard, element_reference=reference, read_editor_value=reader)
@@ -664,23 +685,11 @@ class AccessibilityBackend(Protocol):
         """Revalidate state and bind capture to its exact local process."""
         ...
 
-    def prepare_fallback(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> AccessibilityCapture:
-        """Validate a fresh state, focus its app, and bind coordinate fallback to its process."""
+    def prepare_fallback(self, destination: InputDestination) -> AccessibilityCapture:
+        """Revalidate the destination and bind coordinate fallback to its observed process or screen."""
         ...
 
-    def prepare_keyboard(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> KeyboardTarget:
+    def prepare_keyboard(self, destination: InputDestination) -> KeyboardTarget:
         """Validate a fresh state and return a background keyboard target and pre-input guard."""
         ...
 
@@ -1299,16 +1308,17 @@ class _MacAccessibilityBackend:
             raise AccessibilityError(msg)
         return stored
 
-    def prepare_fallback(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> AccessibilityCapture:
+    def _revalidate_input(self, destination: InputDestination) -> _StoredMacState:
+        revalidate = (
+            self._current_window_state
+            if destination.validation == "same_window" and not destination.is_screen
+            else self._fresh_state
+        )
+        return revalidate(destination.app_id, destination.state_id)
+
+    def prepare_fallback(self, destination: InputDestination) -> AccessibilityCapture:
         """Revalidate exact state without activating and return the process/window target."""
-        revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
-        stored = revalidate(app_id, state_id)
+        stored = self._revalidate_input(destination)
         if stored.application is None:
             require_safe_app_access(PRIMARY_SCREEN_APP_ID)
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
@@ -1320,16 +1330,9 @@ class _MacAccessibilityBackend:
             input_window_id=self._discover_child_window_id(stored),
         )
 
-    def prepare_keyboard(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> KeyboardTarget:
+    def prepare_keyboard(self, destination: InputDestination) -> KeyboardTarget:
         """Revalidate a target without activating and return a guard to run before each keyboard input."""
-        revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
-        stored = revalidate(app_id, state_id)
+        stored = self._revalidate_input(destination)
         progress = _KeyboardInputProgress()
         application = stored.application
         if application is None:
@@ -1352,7 +1355,7 @@ class _MacAccessibilityBackend:
         def check_window() -> None:
             try:
                 resolved = self._resolve_window(
-                    app_id,
+                    destination.app_id,
                     expected_pid=expected_pid,
                     expected_window=expected_window,
                     expected_window_id=expected_window_id,
@@ -1584,11 +1587,11 @@ class _MacAccessibilityBackend:
             return bounds
 
         viewport = scroll_rects[0]
-        for rect in scroll_rects[1:]:
-            if (viewport := _intersect_rects(viewport, rect)) is None:
+        for rect in (*scroll_rects[1:], container):
+            overlap = _intersect_rects(viewport, rect)
+            if overlap is None:
                 return None
-        if (viewport := _intersect_rects(viewport, container)) is None:
-            return None
+            viewport = overlap
         if bounds is not None and (clipped := _intersect_rects(bounds, viewport)) is not None:
             return clipped
         # An offscreen document can use its viewport, but a hidden scroll area cannot use its parent's.
@@ -1876,9 +1879,7 @@ class _MacAccessibilityBackend:
             input_window_id=input_window_id,
             allow_xpc_panel=current.allow_xpc_panel,
             element_reference=reference,
-            read_editor_value=None
-            if app_reference is None
-            else partial(self._editor_value, app_reference, reference=reference),
+            read_editor_value=None if app_reference is None else partial(self._editor_value, app_reference),
             recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
             read_recipient_editor_value=self._recipient_editor_value,
             _progress=progress,
@@ -1931,35 +1932,42 @@ class _MacAccessibilityBackend:
             timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
         )
 
-    def _recipient_editor_value(self, pid: int, window_id: int, reference: object | None) -> tuple[object, str] | None:
+    def _recipient_editor_value(self, pid: int, window_id: int, reference: object | None) -> EditorValueSample:
         app_reference = self._services.AXUIElementCreateApplication(pid)
-        editor = self._editor_value(app_reference, reference=reference)
+        editor = self._editor_value(app_reference, reference)
+        if not isinstance(editor, tuple):
+            return editor
         window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
-        if (
-            editor is None
-            or window is None
-            or macos_skylight.ax_window_id(window) != window_id
-            or macos_skylight.ax_window_id(editor[0]) != window_id
-            or self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute) != editor[0]
-        ):
+        if window is None:
             return None
-        return editor
+        window_ids = (macos_skylight.ax_window_id(window), macos_skylight.ax_window_id(editor[0]))
+        if any(wid is not None and wid != window_id for wid in window_ids):
+            return "focus_changed"
+        if None in window_ids:
+            return None
+        focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
+        if focused is None:
+            return None
+        return editor if focused == editor[0] else "focus_changed"
 
     def _editor_value(
         self,
         app_reference: object,
+        reference: object | None,
         *,
-        reference: object | None = None,
         window: object | None = None,
-    ) -> tuple[object, str] | None:
-        if (
-            window is not None
-            and self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute) != window
-        ):
-            return None
+    ) -> EditorValueSample:
+        if window is not None:
+            focused_window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
+            if focused_window is None:
+                return None
+            if focused_window != window:
+                return "focus_changed"
         focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
-        if focused is None or (reference is not None and focused != reference):
+        if focused is None:
             return None
+        if reference is not None and focused != reference:
+            return "focus_changed"
         role = self._copy_attribute(focused, self._services.kAXRoleAttribute)
         subrole = self._copy_attribute(focused, self._services.kAXSubroleAttribute)
         if role not in _TEXT_FIELD_ROLES or subrole == "AXSecureTextField":
@@ -1977,7 +1985,12 @@ class _MacAccessibilityBackend:
         reference = target.element_reference
         if target.process_id != stored.application.processIdentifier():
             reader = target.read_editor_value
-            if not target.allow_xpc_panel or reference is None or reader is None or reader() is None:
+            if (
+                not target.allow_xpc_panel
+                or reference is None
+                or reader is None
+                or not isinstance(reader(reference), tuple)
+            ):
                 raise AccessibilityError(_XPC_PASTE_TARGET_CHANGED)
         elif target.allow_xpc_panel:
             return None
@@ -2415,8 +2428,8 @@ class _MacAccessibilityBackend:
     def _fresh_state(self, app_id: str, state_id: str) -> _StoredMacState:
         stored = self._stored_state(app_id, state_id)
         if app_id == PRIMARY_SCREEN_APP_ID:
-            current = _primary_screen_state(self._screen_size(), state_id=state_id)
-            if state_fingerprint(current) != stored.fingerprint:
+            screen_state = _primary_screen_state(self._screen_size(), state_id=state_id)
+            if state_fingerprint(screen_state) != stored.fingerprint:
                 self._states.pop(state_id, None)
                 msg = "Accessibility state changed; request get_app_state again before acting."
                 raise AccessibilityError(msg)
@@ -3563,26 +3576,13 @@ class _ScreenshotOnlyAccessibilityBackend:
         self._state = replace(_primary_screen_state(self._screen_size(), state_id=uuid4().hex), filtered=is_filtered)
         return self._state
 
-    def prepare_fallback(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> AccessibilityCapture:
+    def prepare_fallback(self, destination: InputDestination) -> AccessibilityCapture:
         """Validate that coordinate fallback still targets the latest screen geometry."""
-        del allow_window_fallback
-        return self.prepare_capture(app_id, state_id)
+        return self.prepare_capture(destination.app_id, destination.state_id)
 
-    def prepare_keyboard(
-        self,
-        app_id: str,
-        state_id: str,
-        *,
-        allow_window_fallback: bool = False,
-    ) -> KeyboardTarget:
+    def prepare_keyboard(self, destination: InputDestination) -> KeyboardTarget:
         """Validate that keyboard fallback still targets the latest screen geometry."""
-        self.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+        self.prepare_fallback(destination)
         progress = _KeyboardInputProgress()
         return KeyboardTarget(
             lambda: require_safe_app_access(PRIMARY_SCREEN_APP_ID, input_posted=progress.started),
@@ -3610,7 +3610,7 @@ class _ScreenshotOnlyAccessibilityBackend:
         element_index: int,
     ) -> ElementActionTarget:
         """Reject semantic element use when only pixels are available."""
-        self.prepare_fallback(app_id, state_id)
+        self.prepare_capture(app_id, state_id)
         msg = f"Accessibility elements are unavailable; element index {element_index} cannot be used."
         raise AccessibilityError(msg)
 
@@ -3754,13 +3754,13 @@ class _ScreenshotOnlyAccessibilityBackend:
             raise AccessibilityError(msg)
 
 
-def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str]) -> None:
-    """Require live app scope at an observation boundary without repeating OS probes."""
+def require_app_observation_access(app_id: str, allowed_app_ids: frozenset[str], *, check_screen: bool = False) -> None:
+    """Require live app scope and optionally check screen safety at an observation boundary."""
     if refusal := app_access_refusal(
         app_id,
         allowed_app_ids=allowed_app_ids,
         scope=command_app_scope() or "saved_apps",
-        check_screen=False,
+        check_screen=check_screen,
     ):
         raise AccessibilityError(refusal)
 
@@ -4296,7 +4296,9 @@ __all__ = [
     "DesktopAppScope",
     "DesktopRect",
     "DesktopWindowInfo",
+    "EditorValueSample",
     "ElementActionTarget",
+    "InputDestination",
     "KeyboardTarget",
     "app_access_refusal",
     "app_targetable",

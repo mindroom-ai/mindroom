@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests.conftest import ensure_docker_library_image
+from tests.support.postgres import ensure_docker_library_image
 from tests.test_helm_instance_worker_isolation import _init_container, _render_chart, _resource, _values_files
 
 if TYPE_CHECKING:

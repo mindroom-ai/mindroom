@@ -12,7 +12,7 @@ from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress, 
 from mindroom.matrix.event_info import EventInfo
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import TurnClaim
-from tests.conftest import make_ingress_facts
+from tests.support.turn_inputs import make_ingress_facts
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

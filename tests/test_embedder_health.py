@@ -37,8 +37,8 @@ from mindroom.embeddings.health_state import (
     reset_embedder_health_generation,
 )
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.knowledge_test_support import run_refresh_child_in_process
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

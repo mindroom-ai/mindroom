@@ -223,8 +223,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.58 adds the optional `tool_choice` parameter to `complete_prompt`.
-It also adds `stop_reason`, the provider's normalized stop reason, and `fallback_model`, the alias of the fallback model that answered, to `HelperResult`.
+Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](hooks.md#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](hooks.md#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](hooks.md#the-hook-decorator) instead.

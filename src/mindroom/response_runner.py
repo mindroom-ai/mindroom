@@ -156,7 +156,7 @@ from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_model import (
     ModelScope,
     TeamTurnModelSelection,
@@ -2161,13 +2161,15 @@ class ResponseRunner:
         if preparation is not None and preparation.on_model_response_selected is not None:
             await preparation.on_model_response_selected()
         if team is not None and preparation is not None and preparation.select_team_mode and request.prompt:
-            mode = await select_ad_hoc_team_mode(
-                request.prompt,
-                team.member_names,
-                self.deps.runtime.config,
-                self.deps.runtime_paths,
-                fallback_mode=TeamMode.COLLABORATE if preparation.dispatch.routed_team else TeamMode(team.team_mode),
-            )
+            fallback_mode = TeamMode.COLLABORATE if preparation.dispatch.routed_team else TeamMode(team.team_mode)
+            with live_config_context(lambda: self.deps.runtime.config):
+                mode = await select_ad_hoc_team_mode(
+                    request.prompt,
+                    team.member_names,
+                    self.deps.runtime.config,
+                    self.deps.runtime_paths,
+                    fallback_mode=fallback_mode,
+                )
             return replace(team, team_mode=mode.value)
         return team
 

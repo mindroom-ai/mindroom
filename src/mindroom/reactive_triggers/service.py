@@ -28,6 +28,7 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_sta
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
+    RoomOwnerAccess,
     check_reactive_source_access,
     check_reactive_target_access,
     check_room_source_owner_authorization,
@@ -336,10 +337,6 @@ class ReactiveTriggerService:
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
         await self._loop.stop()
-        if (poll_task := self._github_pr_poll_task) is not None:
-            self._github_pr_poll_task = None
-            poll_task.cancel()
-            await asyncio.gather(poll_task, return_exceptions=True)
         await self.stop_script_checks()
         self._restored_rooms.clear()
         self._refetch_waits.clear()
@@ -536,12 +533,16 @@ class ReactiveTriggerService:
 
     async def _run(self) -> None:
         """Poll trigger sources, drain due firings and health notices on wakeup, and prune hourly."""
-        self._running_loop = asyncio.get_running_loop()
         next_poll_at = 0.0
         next_github_pr_poll_at = 0.0
         next_script_check_poll_at = 0.0
         next_prune_at = time.monotonic() + _PRUNE_INTERVAL_SECONDS
-        try:
+        async with contextlib.AsyncExitStack() as stack:
+            if self._github_pr_poller is not None:
+                await stack.enter_async_context(self._github_pr_poller.connections())
+            # Drain any in-flight poll before the stack closes its client.
+            stack.push_async_callback(self._finish_poll_loop)
+            self._running_loop = asyncio.get_running_loop()
             await self._run_guarded(
                 self._reconcile_idle_webhook_github_pr_watches,
                 "Reactive trigger github_pr startup reconcile failed",
@@ -588,8 +589,13 @@ class ReactiveTriggerService:
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(wait_seconds):
                         await self._wake_event.wait()
-        finally:
-            self._running_loop = None
+
+    async def _finish_poll_loop(self) -> None:
+        self._running_loop = None
+        if (poll_task := self._github_pr_poll_task) is not None:
+            self._github_pr_poll_task = None
+            poll_task.cancel()
+            await asyncio.gather(poll_task, return_exceptions=True)
 
     async def _prune_old_firings(self) -> int:
         """Prune finished firing ledger rows older than retention."""
@@ -1503,7 +1509,7 @@ class ReactiveTriggerService:
             await self._run_store_update_safe(store.mark_skipped, firing.id, "disabled_or_expired")
             return False
 
-        room_states: dict[str, RoomStateSnapshot] = {}
+        room_states: dict[str, RoomOwnerAccess] = {}
         target_bot = self.bots().get(rule.target.agent)
         target_rejection = await check_reactive_target_access(
             rule=rule,

@@ -18,7 +18,7 @@ from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import candidate_tool_registry, config_plugins, refresh_plugins
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.test_plugins import (
     _bind_runtime_paths,
     _bump_mtime,

@@ -45,7 +45,7 @@ from mindroom.tool_system.dependencies import (
 from mindroom.tool_system.google_workspaces import GoogleWorkspaceConfig, register_google_workspace_tools
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_registry, plugin_module_registrations
-from tests.conftest import register_test_tool
+from tests.support.plugins import register_test_tool
 
 _BUILTINS = builtin_tool_registry()
 

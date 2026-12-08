@@ -13,7 +13,7 @@ from mindroom.matrix.client_delivery import edit_message_result, send_message_re
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 GUARDED = "!contact:localhost"
 OTHER = "!other:localhost"

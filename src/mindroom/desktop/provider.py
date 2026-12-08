@@ -22,8 +22,10 @@ from mindroom.desktop.accessibility import (
     AccessibilityScrollPartialError,
     AccessibilityState,
     AttachedSheetCapture,
+    BoundedBackoff,
     DesktopApp,
     DesktopRect,
+    InputDestination,
     KeyboardTarget,
     app_access_refusal,
     create_accessibility_backend,
@@ -41,13 +43,17 @@ from mindroom.desktop.input import (
 )
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
+from mindroom.desktop.protocol import DEFAULT_WAIT_FOR_TIMEOUT_MS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from PIL.Image import Image as PillowImage
 
+    from mindroom.desktop.accessibility import EditorValueSample
+
 _WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
+_PASTE_VERIFY_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.2)
 
 
 class BackgroundClickEffectUnverifiedError(AccessibilityActionOutcomeUnknownError):
@@ -174,8 +180,7 @@ class DesktopProvider(Protocol):
     def click_element(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
@@ -187,8 +192,7 @@ class DesktopProvider(Protocol):
     def set_value(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         value: str,
         allow_value_change: bool = False,
@@ -200,8 +204,7 @@ class DesktopProvider(Protocol):
     def scroll_element(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         direction: str,
         pages: int,
@@ -213,8 +216,7 @@ class DesktopProvider(Protocol):
     def perform_action(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         action_name: str,
         is_interrupted: Callable[[], bool] | None = None,
@@ -225,14 +227,12 @@ class DesktopProvider(Protocol):
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Click normalized app coordinates; raise if the effect is unverified."""
@@ -241,11 +241,9 @@ class DesktopProvider(Protocol):
     def hover(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Move inside the revalidated allowed window without pressing a button."""
@@ -254,12 +252,10 @@ class DesktopProvider(Protocol):
     def double_click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Perform a bounded double click; raise if the effect is unverified."""
@@ -268,14 +264,12 @@ class DesktopProvider(Protocol):
     def drag(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         start_x: int,
         start_y: int,
         end_x: int,
         end_y: int,
         duration_ms: int = 500,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Drag within one observed window and release even if movement fails."""
@@ -284,11 +278,9 @@ class DesktopProvider(Protocol):
     def type_text(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         text: str,
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
@@ -298,14 +290,12 @@ class DesktopProvider(Protocol):
     def scroll(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         direction: str | None = None,
         pages: int = 1,
         x: int | None = None,
         y: int | None = None,
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Wheel-scroll at an element or app coordinates; use AXScrollToVisible for an element without a direction."""
@@ -314,8 +304,7 @@ class DesktopProvider(Protocol):
     def select_text(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         text: str | None = None,
         start: int | None = None,
@@ -329,14 +318,13 @@ class DesktopProvider(Protocol):
     def paste(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         text: str,
         fmt: str = "text",
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         """Paste plain, Markdown, or HTML content into a validated app or focused text element."""
         ...
@@ -344,11 +332,9 @@ class DesktopProvider(Protocol):
     def keypress(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         keys: list[str],
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Press a short key combination after revalidating the app or exact target element."""
@@ -626,8 +612,7 @@ class PyAutoGuiDesktopProvider:
     def click_element(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
@@ -638,8 +623,8 @@ class PyAutoGuiDesktopProvider:
         normalized_modifiers = _validated_click_modifiers(modifiers)
         require_fallback = count > 1 or bool(normalized_modifiers)
         fallback_target = self._accessibility.click_element(
-            app_id,
-            state_id,
+            destination.app_id,
+            destination.state_id,
             element_index,
             require_fallback=require_fallback,
             is_interrupted=is_interrupted,
@@ -673,8 +658,7 @@ class PyAutoGuiDesktopProvider:
     def set_value(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         value: str,
         allow_value_change: bool = False,
@@ -685,8 +669,8 @@ class PyAutoGuiDesktopProvider:
             msg = "value must not exceed 2000 characters."
             raise DesktopProviderError(msg)
         self._accessibility.set_value(
-            app_id,
-            state_id,
+            destination.app_id,
+            destination.state_id,
             element_index,
             value,
             allow_value_change=allow_value_change,
@@ -696,8 +680,7 @@ class PyAutoGuiDesktopProvider:
     def scroll_element(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         direction: str,
         pages: int,
@@ -706,8 +689,8 @@ class PyAutoGuiDesktopProvider:
         """Send wheel input at the center of the validated scroll bounds."""
         clicks = _scroll_clicks(direction, pages)
         target = self._accessibility.scroll_element(
-            app_id,
-            state_id,
+            destination.app_id,
+            destination.state_id,
             element_index,
             direction,
             pages,
@@ -736,26 +719,29 @@ class PyAutoGuiDesktopProvider:
     def perform_action(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         action_name: str,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Invoke one action explicitly advertised in the current state."""
-        self._accessibility.perform_action(app_id, state_id, element_index, action_name, is_interrupted=is_interrupted)
+        self._accessibility.perform_action(
+            destination.app_id,
+            destination.state_id,
+            element_index,
+            action_name,
+            is_interrupted=is_interrupted,
+        )
 
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Click normalized coordinates within a freshly validated app window."""
@@ -764,13 +750,7 @@ class PyAutoGuiDesktopProvider:
             raise DesktopProviderError(msg)
         count = _validated_click_count(click_count)
         normalized_modifiers = _validated_click_modifiers(modifiers)
-        point, target = self._fallback_target(
-            app_id,
-            state_id,
-            x,
-            y,
-            allow_window_fallback=allow_window_fallback,
-        )
+        point, target = self._fallback_target(destination, x, y)
         self._click_input(
             *point,
             button=button,
@@ -830,11 +810,9 @@ class PyAutoGuiDesktopProvider:
     def type_text(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         text: str,
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
@@ -855,28 +833,24 @@ class PyAutoGuiDesktopProvider:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=False)
         if element_index is None:
-            target = self._accessibility.prepare_keyboard(
-                app_id,
-                state_id,
-                allow_window_fallback=allow_window_fallback,
-            )
+            target = self._accessibility.prepare_keyboard(destination)
         else:
             target = self._accessibility.prepare_typing(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 allow_value_change=allow_value_change,
             )
         if sys.platform == "darwin" and target.process_id is not None:
             self._type_text_background(
                 target,
-                app_id=app_id,
+                app_id=destination.app_id,
                 process_id=target.process_id,
                 text=text,
                 is_interrupted=is_interrupted,
             )
             return
-        chunk_guard = _interruptible_chunk_guard(target, is_interrupted, app_id=app_id)
+        chunk_guard = _interruptible_chunk_guard(target, is_interrupted, app_id=destination.app_id)
         if sys.platform == "darwin":
             _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
@@ -889,14 +863,12 @@ class PyAutoGuiDesktopProvider:
     def scroll(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         direction: str | None = None,
         pages: int = 1,
         x: int | None = None,
         y: int | None = None,
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Wheel-scroll at an element or app coordinates; use AXScrollToVisible for an element without a direction."""
@@ -908,11 +880,15 @@ class PyAutoGuiDesktopProvider:
                 msg = "element_index must be a nonnegative integer."
                 raise DesktopProviderError(msg)
             if direction is None:
-                self._accessibility.scroll_to_visible(app_id, state_id, element_index, is_interrupted=is_interrupted)
+                self._accessibility.scroll_to_visible(
+                    destination.app_id,
+                    destination.state_id,
+                    element_index,
+                    is_interrupted=is_interrupted,
+                )
                 return
             self.scroll_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 direction=direction,
                 pages=pages,
@@ -925,11 +901,7 @@ class PyAutoGuiDesktopProvider:
         if (x is None) != (y is None):
             msg = "x and y must either both be provided or both be omitted."
             raise DesktopProviderError(msg)
-        target = self._accessibility.prepare_fallback(
-            app_id,
-            state_id,
-            allow_window_fallback=allow_window_fallback,
-        )
+        target = self._accessibility.prepare_fallback(destination)
         window = target.state.window
         point = _normalized_point(window, x=x, y=y) if x is not None and y is not None else _rect_center(window)
         self._mapped_display(window)
@@ -949,8 +921,7 @@ class PyAutoGuiDesktopProvider:
     def select_text(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         text: str | None = None,
         start: int | None = None,
@@ -966,8 +937,8 @@ class PyAutoGuiDesktopProvider:
             msg = "text must not exceed 2000 characters."
             raise DesktopProviderError(msg)
         self._accessibility.select_text(
-            app_id,
-            state_id,
+            destination.app_id,
+            destination.state_id,
             element_index,
             text=text,
             start=start,
@@ -994,8 +965,7 @@ class PyAutoGuiDesktopProvider:
     def _paste_callback(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         target: KeyboardTarget,
         is_xpc_panel: bool,
     ) -> Callable[[Callable[[], None]], None]:
@@ -1010,8 +980,8 @@ class PyAutoGuiDesktopProvider:
                 before_deliver()
                 self._pyautogui.hotkey("command", "v")
             elif not self._accessibility.perform_menu_shortcut(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 ("command", "v"),
                 target=replace(target, guard=before_deliver),
                 is_xpc_panel=is_xpc_panel,
@@ -1028,14 +998,13 @@ class PyAutoGuiDesktopProvider:
     def paste(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         text: str,
         fmt: str = "text",
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         """Insert plain text natively where possible, otherwise paste through the saved/restored clipboard."""
         _validate_paste_request(text, fmt)
@@ -1045,21 +1014,17 @@ class PyAutoGuiDesktopProvider:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=False)
         target = (
-            self._accessibility.prepare_keyboard(
-                app_id,
-                state_id,
-                allow_window_fallback=allow_window_fallback,
-            )
+            self._accessibility.prepare_keyboard(destination)
             if element_index is None
             else self._accessibility.prepare_typing(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 allow_value_change=allow_value_change,
             )
         )
         before: tuple[object, str] | None = None
-        read_value: Callable[[], tuple[object, str] | None] | None = None
+        read_value: Callable[[object | None], EditorValueSample] | None = None
 
         def observe(recipient: KeyboardTarget) -> KeyboardTarget:
             nonlocal read_value
@@ -1068,7 +1033,8 @@ class PyAutoGuiDesktopProvider:
 
             def record_before_paste() -> None:
                 nonlocal before
-                before = reader() if reader is not None else None
+                sample = reader(recipient.element_reference) if reader is not None else None
+                before = sample if isinstance(sample, tuple) else None
                 recipient()  # Sampling can race with focus changes; guard after it.
 
             observed = replace(recipient, guard=record_before_paste, preflight_guard=recipient.preflight)
@@ -1079,8 +1045,8 @@ class PyAutoGuiDesktopProvider:
             fmt == "text"
             and recipient.process_id is not None
             and self._accessibility.paste_selected_text(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 text,
                 target=observe(recipient),
                 is_interrupted=is_interrupted,
@@ -1095,8 +1061,7 @@ class PyAutoGuiDesktopProvider:
                     fmt=fmt,
                     before_paste=_interruptible_input_guard(None, is_interrupted),
                     send_paste=self._paste_callback(
-                        app_id=app_id,
-                        state_id=state_id,
+                        destination=destination,
                         target=observe(recipient),
                         is_xpc_panel=recipient.process_id != target.process_id,
                     ),
@@ -1116,19 +1081,25 @@ class PyAutoGuiDesktopProvider:
                     f"If menu paste is needed, ask the user to bring the app to the front and re-observe.{hint}"
                 )
                 raise AccessibilityError(msg) from exc
-        after = read_value() if before is not None and read_value is not None else None
-        if before is None or after is None or after[0] != before[0] or after[1] == before[1]:
-            msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
-            raise AccessibilityActionOutcomeUnknownError(msg)
+        _verify_paste_change(
+            before,
+            read_value,
+            check_observation_access=partial(
+                require_app_observation_access,
+                destination.app_id,
+                self._allowed_app_ids,
+                check_screen=True,
+            ),
+            is_interrupted=is_interrupted,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     def keypress(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         keys: list[str],
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Press only an explicitly allowed application editing/navigation chord."""
@@ -1139,16 +1110,16 @@ class PyAutoGuiDesktopProvider:
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=False)
         if element_index is None:
-            target = self._accessibility.prepare_keyboard(
-                app_id,
-                state_id,
-                allow_window_fallback=allow_window_fallback,
-            )
+            target = self._accessibility.prepare_keyboard(destination)
         else:
             if type(element_index) is not int or element_index < 0:
                 msg = "element_index must be a nonnegative integer."
                 raise DesktopProviderError(msg)
-            target = self._accessibility.prepare_element_keypress(app_id, state_id, element_index)
+            target = self._accessibility.prepare_element_keypress(
+                destination.app_id,
+                destination.state_id,
+                element_index,
+            )
         if sys.platform == "darwin" and target.process_id is not None:
             if target.window is None:
                 raise DesktopProviderError(_WINDOW_BINDING_ERROR)
@@ -1161,8 +1132,8 @@ class PyAutoGuiDesktopProvider:
             )
             target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
             if "command" in normalized and self._accessibility.perform_menu_shortcut(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 normalized,
                 target=target,
                 is_xpc_panel=target_pid != target.process_id,
@@ -1179,21 +1150,13 @@ class PyAutoGuiDesktopProvider:
     def hover(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Move inside the revalidated allowed window without pressing a button."""
-        point, target = self._fallback_target(
-            app_id,
-            state_id,
-            x,
-            y,
-            allow_window_fallback=allow_window_fallback,
-        )
+        point, target = self._fallback_target(destination, x, y)
         if sys.platform == "darwin":
             if target.process_id is not None:
                 bg = self._background_pointer_target(
@@ -1221,38 +1184,28 @@ class PyAutoGuiDesktopProvider:
     def double_click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str = "left",
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Perform a bounded double click at one validated app coordinate."""
         if button not in {"left", "middle", "right"}:
             msg = "button must be left, middle, or right."
             raise DesktopProviderError(msg)
-        point, target = self._fallback_target(
-            app_id,
-            state_id,
-            x,
-            y,
-            allow_window_fallback=allow_window_fallback,
-        )
+        point, target = self._fallback_target(destination, x, y)
         self._click_input(*point, button=button, count=2, target=target, is_interrupted=is_interrupted)
 
     def drag(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         start_x: int,
         start_y: int,
         end_x: int,
         end_y: int,
         duration_ms: int = 500,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Drag within one observed window and release even if movement fails."""
@@ -1261,11 +1214,7 @@ class PyAutoGuiDesktopProvider:
             raise DesktopProviderError(msg)
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=False)
-        target = self._accessibility.prepare_fallback(
-            app_id,
-            state_id,
-            allow_window_fallback=allow_window_fallback,
-        )
+        target = self._accessibility.prepare_fallback(destination)
         start = _normalized_point(target.state.window, x=start_x, y=start_y)
         end = _normalized_point(target.state.window, x=end_x, y=end_y)
         self._mapped_display(target.state.window)
@@ -1274,11 +1223,7 @@ class PyAutoGuiDesktopProvider:
             def before_press() -> AccessibilityCapture:
                 if is_interrupted is not None and is_interrupted():
                     raise UserInterruptedError(input_sent=True)
-                return self._accessibility.prepare_fallback(
-                    app_id,
-                    state_id,
-                    allow_window_fallback=allow_window_fallback,
-                )
+                return self._accessibility.prepare_fallback(destination)
 
             if target.process_id is not None:
                 bg = self._background_pointer_target(
@@ -1314,11 +1259,7 @@ class PyAutoGuiDesktopProvider:
         self._pyautogui.moveTo(*start)
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=True)
-        self._accessibility.prepare_fallback(
-            app_id,
-            state_id,
-            allow_window_fallback=allow_window_fallback,
-        )
+        self._accessibility.prepare_fallback(destination)
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=True)
         try:
@@ -1329,18 +1270,11 @@ class PyAutoGuiDesktopProvider:
 
     def _fallback_target(
         self,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
-        *,
-        allow_window_fallback: bool = False,
     ) -> tuple[tuple[int, int], AccessibilityCapture]:
-        target = self._accessibility.prepare_fallback(
-            app_id,
-            state_id,
-            allow_window_fallback=allow_window_fallback,
-        )
+        target = self._accessibility.prepare_fallback(destination)
         point = _normalized_point(target.state.window, x=x, y=y)
         self._mapped_display(target.state.window)
         return point, target
@@ -2052,6 +1986,49 @@ def _validate_paste_request(text: str, fmt: str) -> None:
     if sys.platform != "darwin":
         msg = "Rich clipboard paste is currently supported only on macOS."
         raise DesktopProviderError(msg)
+
+
+def _verify_paste_change(
+    before: tuple[object, str] | None,
+    read_value: Callable[[object | None], EditorValueSample] | None,
+    *,
+    check_observation_access: Callable[[], None],
+    is_interrupted: Callable[[], bool] | None,
+    deadline_monotonic: float | None,
+) -> None:
+    msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
+    if before is None or read_value is None:
+        raise AccessibilityActionOutcomeUnknownError(msg)
+
+    def check_interrupted() -> None:
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=True)
+
+    timeout = DEFAULT_WAIT_FOR_TIMEOUT_MS / 1000.0
+    verify_deadline = time.monotonic() + timeout
+    poll_deadline = verify_deadline if deadline_monotonic is None else min(verify_deadline, deadline_monotonic)
+    backoff = BoundedBackoff(delays=_PASTE_VERIFY_BACKOFF_SECONDS, budget_seconds=timeout, deadline=verify_deadline)
+    # Retry only the read. The deadline bounds polling, not a synchronous AX call already in flight.
+    while True:
+        check_interrupted()
+        if time.monotonic() >= poll_deadline:
+            break
+        try:
+            check_observation_access()
+            after = read_value(before[0])
+            check_interrupted()
+            check_observation_access()
+        except AccessibilityError as exc:
+            raise AccessibilityActionOutcomeUnknownError(exc.refusal or msg) from exc
+        if after == "focus_changed" or (after is not None and after[0] != before[0]):
+            break
+        if after is not None and after[1] != before[1]:
+            return
+        delay = backoff.next_delay(time.monotonic(), hard_deadline=deadline_monotonic)
+        if delay is None:
+            break
+        time.sleep(delay)
+    raise AccessibilityActionOutcomeUnknownError(msg)
 
 
 def _validated_click_count(click_count: int) -> int:

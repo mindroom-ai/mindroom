@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import nio
 import pytest
 import pytest_asyncio
 import structlog
@@ -58,7 +59,7 @@ from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 from tests.workflow_live import kill_after_write
@@ -613,6 +614,39 @@ async def test_attempt_interrupted_while_mindroom_runs_is_resumed_by_the_next_pa
         "the report",
         3,
     )
+
+
+@pytest.mark.asyncio
+async def test_blocked_question_post_does_not_delay_recovery_of_another_run(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer, capped run can be busy posting a question while an older run needs a new attempt."""
+    stack.show()
+    room = stack.room
+    assert room is not None
+    older = await stack.start(SCRIPT)
+    await _interrupt(stack, PLUGIN_TOOLS_CHANGED)
+    newer = await stack.start(SCRIPT, max_cost_usd=1.0)
+    posting, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_send(**_kwargs: object) -> nio.RoomSendResponse:
+        posting.set()
+        await release.wait()
+        return nio.RoomSendResponse("$question:example.test", room.room_id)
+
+    monkeypatch.setattr(room.client, "room_send", blocked_send)
+    question = asyncio.create_task(stack.submit("@0", "ask", {"question": "Continue?"}))
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await posting.wait()
+            stack.engine.places_for(newer).budget_recheck = True
+            assert await stack.maintain() == [older.run_id]
+        assert stack.store.get_run(older.run_id).attempt == 2
+        assert not question.done()
+    finally:
+        release.set()
+        await question
 
 
 @pytest.mark.asyncio

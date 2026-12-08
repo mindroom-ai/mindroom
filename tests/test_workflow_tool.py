@@ -55,8 +55,8 @@ from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, Workf
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import (
     job_actor,
@@ -2148,6 +2148,8 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         )
     )
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
+    for contract in ("i in e.errors", "e.errors.items()", "Exit code N", "Output:", "Stderr:", "2>/dev/null"):
+        assert contract in guide
     assert 'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2))' in guide
     assert "3-6 word" in guide
     assert f"\nModels {catalog}\n" in guide

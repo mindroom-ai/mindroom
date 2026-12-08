@@ -71,14 +71,6 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    request_envelope,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
@@ -93,6 +85,11 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
 from tests.reply_span_helpers import response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _turn_context
 from tests.test_cli_approval_recovery import _approval_execution, _helper_runtime
 

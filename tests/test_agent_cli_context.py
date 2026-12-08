@@ -31,7 +31,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.agent_tool_helpers import call_entrypoint, offered_function
-from tests.conftest import live_turn_tools_for_test
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _runtime_context
 from tests.turn_model_helpers import turn_model
 

@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping  # noqa: TC003 - public annotations support typing.get_type_hints().
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
@@ -594,6 +595,9 @@ def _normalized_absolute_path(path: str | Path) -> Path:
 
 
 def _active_service_venv_roots() -> frozenset[Path]:
+    if sys.prefix == sys.base_prefix:
+        return frozenset()
+    # An installation symlink can move while the interpreter's path strings stay the same.
     prefix = Path(sys.prefix)
     resolved = prefix.resolve()
     if resolved == Path(sys.base_prefix).resolve():
@@ -612,6 +616,19 @@ def _absolute_env_path(value: str, cwd: Path | None) -> Path | None:
     return cwd / path if cwd is not None else None
 
 
+def _venv_bin_ids(bins: set[Path]) -> set[tuple[int, int]]:
+    bin_ids: set[tuple[int, int]] = set()
+    # Do not adopt targets outside bins (e.g. service/Scripts -> the base interpreter's bin).
+    for resolved in bins.intersection(bin_path.resolve() for bin_path in bins):
+        try:
+            info = resolved.stat()
+        except OSError:
+            continue
+        if info.st_ino:
+            bin_ids.add((info.st_dev, info.st_ino))
+    return bin_ids
+
+
 def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Path | None) -> tuple[str, ...]:
     if not roots:
         return entries
@@ -625,11 +642,30 @@ def _without_venv_bins(entries: tuple[str, ...], roots: frozenset[Path], cwd: Pa
             if _path_is_in_roots(candidate, roots)
         )
 
+    lexical_bins = {os.path.normcase(os.path.abspath(bin_path)) for bin_path in bins}  # noqa: PTH100
+    bin_ids: set[tuple[int, int]] | None = None
+
+    # PATH can contain worker-writable aliases. Recheck them on every scrub, only deduplicating within this one.
+    @cache
     def keep(entry: str) -> bool:
-        candidate = _absolute_env_path(entry, cwd)
-        return candidate is None or (
-            _normalized_absolute_path(candidate) not in bins and candidate.resolve() not in bins
-        )
+        nonlocal bin_ids
+        if not os.path.isabs(entry):  # noqa: PTH117 - keep the hot path in strings
+            if cwd is None:
+                return True
+            entry = os.path.join(cwd, entry)  # noqa: PTH118 - keep the hot path in strings
+        normalized = os.path.abspath(entry)  # noqa: PTH100 - lexical check before stat
+        if os.path.normcase(normalized) in lexical_bins:
+            return False
+        if bin_ids is None:
+            bin_ids = _venv_bin_ids(bins)
+        # A parent segment must be traversed after any preceding symlink, not collapsed lexically.
+        target = entry if normalized != entry and os.pardir in Path(entry).parts else normalized
+        try:
+            info = os.stat(target)  # noqa: PTH116 - no Path allocation on the fast path
+        except OSError:
+            # Resolution can still reach an existing bin through a missing segment before '..'.
+            return Path(target).resolve() not in bins
+        return (info.st_dev, info.st_ino) not in bin_ids if info.st_ino else Path(target).resolve() not in bins
 
     return tuple(entry for entry in entries if keep(entry))
 

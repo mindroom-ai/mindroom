@@ -34,7 +34,7 @@ from mindroom.thread_tags import (
     SetThreadTagsIfEmptyResult,
     set_thread_tags_if_empty,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
