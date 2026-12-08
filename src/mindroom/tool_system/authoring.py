@@ -249,6 +249,10 @@ class Toolkit:
     def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
         """Restore a resumed run in memory; None marks a missing or invalid checkpoint, not untouched defaults."""
 
+    def run_state_refused(self) -> bool:
+        """Return whether this instance refused to restore a checkpoint."""
+        return False
+
 
 def implements_run_state(toolkit_cls: type[Toolkit]) -> bool:
     """Whether the toolkit implements either half of the run-state protocol."""

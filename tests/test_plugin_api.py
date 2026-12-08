@@ -572,6 +572,11 @@ _SEND_MESSAGE = (
     "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
 )
 _MEMBERS = {
+    "mindroom.plugin_api.Toolkit": {
+        "snapshot_run_state": "(self)",
+        "restore_run_state": "(self, state)",
+        "run_state_refused": "(self)",
+    },
     "mindroom.plugin_api.ReactionReceivedContext": {"request_rerun": "(self, *, model_name)"},
     "mindroom.plugin_api.TurnRerunResult": {"accepted": "property"},
     "mindroom.plugin_api.HookContext": {
@@ -837,7 +842,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 60), "0a80896d8ed51f3b5b72b6282319cd2e0dd2951b8c0006b08732495205bf4f0d")
+_PINNED_VERSION = ((1, 60), "3b4f269a7dfc070bcabe7a21baa31d3fb3e74acd0e366e4493b08363ff9926d8")
 
 
 def _is_enum(obj: object) -> bool:

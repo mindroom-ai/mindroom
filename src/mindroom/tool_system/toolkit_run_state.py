@@ -32,11 +32,8 @@ __all__ = [
     "adelete_toolkit_run_state",
     "aload_toolkit_run_state",
     "asave_toolkit_run_state",
-    "delete_toolkit_run_state",
-    "load_toolkit_run_state",
     "restore_toolkit_states",
     "run_state_checkpoint",
-    "save_toolkit_run_state",
     "snapshot_toolkit_states",
 ]
 
@@ -53,6 +50,10 @@ class InitialToolkitState:
         return cls(snapshot_toolkit_states(checkpoints)) if checkpoints else None
 
 
+def _not_refused() -> bool:
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class ToolkitRunState:
     """A local toolkit's callbacks; a composite (key=None) contributes multiple snapshots."""
@@ -60,6 +61,7 @@ class ToolkitRunState:
     key: str | None
     snapshot: Callable[[], Mapping[str, Any] | None]
     restore: Callable[[Mapping[str, Any] | None], None]
+    is_refused: Callable[[], bool] = _not_refused
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +118,12 @@ def run_state_checkpoint(
         return None
     if not toolkit_has_local_calls(toolkit):
         return None
-    return ToolkitRunState(registered_name, toolkit.snapshot_run_state, toolkit.restore_run_state)
+    return ToolkitRunState(
+        registered_name,
+        toolkit.snapshot_run_state,
+        toolkit.restore_run_state,
+        toolkit.run_state_refused,
+    )
 
 
 def _json_states(states: Mapping[str, Any]) -> dict[str, Any]:
@@ -175,7 +182,7 @@ def _check_regular_file(path: Path) -> None:
         raise OSError(msg)
 
 
-def save_toolkit_run_state(
+def _save_toolkit_run_state(
     runtime_paths: RuntimePaths | None,
     *,
     session_id: str,
@@ -188,7 +195,7 @@ def save_toolkit_run_state(
         # An unstored run cannot publish a durable checkpoint. Any attempted resume will fail closed.
         return
     if states is None:
-        delete_toolkit_run_state(runtime_paths, session_id=session_id, run_id=run_id)
+        _delete_toolkit_run_state(runtime_paths, session_id=session_id, run_id=run_id)
         return
     path = _checkpoint_path(runtime_paths, session_id, run_id, create=True)
     with suppress(FileNotFoundError):
@@ -213,7 +220,7 @@ def _open_state_file(path: str, flags: int) -> int:
     return os.open(path, flags)
 
 
-def load_toolkit_run_state(
+def _load_toolkit_run_state(
     runtime_paths: RuntimePaths | None,
     *,
     session_id: str,
@@ -244,7 +251,7 @@ def load_toolkit_run_state(
         return None
 
 
-def delete_toolkit_run_state(runtime_paths: RuntimePaths | None, *, session_id: str, run_id: str) -> None:
+def _delete_toolkit_run_state(runtime_paths: RuntimePaths | None, *, session_id: str, run_id: str) -> None:
     """Best-effort removal of one run's state, without traversing any checkpoint symlinks."""
     if runtime_paths is None:
         return
@@ -263,7 +270,7 @@ async def aload_toolkit_run_state(
 ) -> dict[str, Any] | None:
     """Load a checkpoint off the event loop."""
     return await run_blocking_until_complete(
-        partial(load_toolkit_run_state, runtime_paths, session_id=session_id, run_id=run_id, agent_id=agent_id),
+        partial(_load_toolkit_run_state, runtime_paths, session_id=session_id, run_id=run_id, agent_id=agent_id),
     )
 
 
@@ -278,7 +285,7 @@ async def asave_toolkit_run_state(
     """Publish a checkpoint off the event loop, draining the write on cancellation."""
     await run_blocking_until_complete(
         partial(
-            save_toolkit_run_state,
+            _save_toolkit_run_state,
             runtime_paths,
             session_id=session_id,
             run_id=run_id,
@@ -291,5 +298,5 @@ async def asave_toolkit_run_state(
 async def adelete_toolkit_run_state(runtime_paths: RuntimePaths | None, *, session_id: str, run_id: str) -> None:
     """Discard a checkpoint off the event loop, draining the unlink on cancellation."""
     await run_blocking_until_complete(
-        partial(delete_toolkit_run_state, runtime_paths, session_id=session_id, run_id=run_id),
+        partial(_delete_toolkit_run_state, runtime_paths, session_id=session_id, run_id=run_id),
     )

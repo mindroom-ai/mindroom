@@ -33,6 +33,8 @@ from mindroom.tools.string_mapping import parse_string_mapping
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from daytona import Daytona
+
 __all__ = ["daytona_tools"]
 
 _DaytonaRunAction = Literal["code", "shell"]
@@ -163,12 +165,10 @@ class _DaytonaTools(Toolkit):
             "persistent": self.persistent,
         }
 
-    def snapshot_run_state(self) -> dict[str, Any] | None:
-        """Save the working directory and the actual remote sandbox ID, never credentials."""
+    def snapshot_run_state(self) -> dict[str, Any]:
+        """Bind the sandbox configuration even before use, and save the cwd and sandbox ID."""
         if self._restore_refusal is not None:
             return {"version": 1, self._restore_refusal: True}
-        if self._working_directory == _DEFAULT_WORKING_DIRECTORY and self._established_sandbox_id is None:
-            return None
         binding = self._config_binding()
         if binding is None:
             return {"version": 1, "credential_bearing_url": True}
@@ -196,7 +196,10 @@ class _DaytonaTools(Toolkit):
             return
 
         cwd, sandbox_id = state.get("working_directory"), state.get("established_sandbox_id")
-        valid_id = _valid_sandbox_id(sandbox_id) if self._pins_sandbox else sandbox_id is None
+        if sandbox_id is None:
+            valid_id = not self._pins_sandbox or cwd == _DEFAULT_WORKING_DIRECTORY
+        else:
+            valid_id = self._pins_sandbox and _valid_sandbox_id(sandbox_id)
         if (
             type(state.get("version")) is not int
             or state["version"] != 1
@@ -213,6 +216,10 @@ class _DaytonaTools(Toolkit):
         self._working_directory = posixpath.normpath(cwd)
         self._established_sandbox_id = sandbox_id
         self._restore_refusal = None
+
+    def run_state_refused(self) -> bool:
+        """Return whether the checkpoint failed validation."""
+        return self._restore_refusal is not None
 
     def _reject_ambient_daytona_env(self) -> None:
         """Fail closed before Daytona() starts if ambient env/.env values would leak into unset fields."""
@@ -289,6 +296,18 @@ class _DaytonaTools(Toolkit):
         )
         return client.create(params, timeout=self.timeout)
 
+    def _create_initial_sandbox(self, client: Daytona) -> Any:  # noqa: ANN401 - optional daytona.Sandbox
+        try:
+            sandbox = self._create_sandbox()
+            if getattr(sandbox, "state", None) != "started":
+                client.start(sandbox, timeout=self.timeout)
+        except Exception:
+            if not self.auto_create_sandbox:
+                raise
+            return self._create_sandbox()
+        else:
+            return sandbox
+
     def _get_or_create_sandbox(self) -> Any:  # noqa: ANN401 - optional daytona.Sandbox
         with self._sandbox_lock:
             if self._restore_refusal is not None:
@@ -296,21 +315,17 @@ class _DaytonaTools(Toolkit):
                 msg = f"Cannot safely resume Daytona call: {reason}; please retry in a new turn."
                 raise RuntimeError(msg)
             target_id = self._established_sandbox_id or self.sandbox_id
-            if target_id is None and not self.auto_create_sandbox:
-                msg = "No Daytona sandbox is configured and auto_create_sandbox is disabled."
-                raise RuntimeError(msg)
-
             client = self._get_client()
+            reconnect_error = f"Cannot reconnect to Daytona sandbox {target_id!r}; no replacement sandbox was created."
             if target_id is None:
-                sandbox = self._create_sandbox()
+                sandbox = self._create_initial_sandbox(client)
             else:
-                msg = f"Cannot reconnect to Daytona sandbox {target_id!r}; no replacement sandbox was created."
                 try:
                     sandbox = client.get(target_id)
                 except Exception as exc:
-                    raise RuntimeError(msg) from exc
+                    raise RuntimeError(reconnect_error) from exc
                 if sandbox is None:
-                    raise RuntimeError(msg)
+                    raise RuntimeError(reconnect_error)
 
             if self._pins_sandbox:
                 actual_id = getattr(sandbox, "id", None)
@@ -321,8 +336,11 @@ class _DaytonaTools(Toolkit):
                     msg = "Daytona returned a different sandbox than the one selected for this run."
                     raise RuntimeError(msg)
                 self._established_sandbox_id = actual_id
-            if getattr(sandbox, "state", None) != "started":
-                client.start(sandbox, timeout=self.timeout)
+            if target_id is not None and getattr(sandbox, "state", None) != "started":
+                try:
+                    client.start(sandbox, timeout=self.timeout)
+                except Exception as exc:
+                    raise RuntimeError(reconnect_error) from exc
             return sandbox
 
     def _resolve_sandbox_path(self, raw_path: str) -> str:
@@ -562,7 +580,7 @@ class _DaytonaTools(Toolkit):
         bool_config_field(
             "auto_create_sandbox",
             "Auto Create Sandbox",
-            description="Allow creating a sandbox only when no explicit or established sandbox is selected",
+            description="Create a fallback sandbox after an initial creation or start error, only when no sandbox is selected",
         ),
         bool_config_field("verify_ssl", "Verify SSL", description="Whether to verify SSL certificates"),
         bool_config_field(

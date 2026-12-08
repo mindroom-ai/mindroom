@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import aload_toolkit_run_state, asave_toolkit_run_state
 from mindroom.tools.daytona import _DaytonaTools
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -36,9 +36,7 @@ def _sandbox(sandbox_id: str = "sandbox-123") -> SimpleNamespace:
 def _checkpoint(**config: object) -> dict[str, Any]:
     original = _tool(Mock(create=Mock(return_value=_sandbox())), **config)
     assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
-    state = original.snapshot_run_state()
-    assert state is not None
-    return state
+    return original.snapshot_run_state()
 
 
 def test_parallel_first_calls_share_one_persistent_sandbox() -> None:
@@ -68,6 +66,28 @@ def test_parallel_first_calls_share_one_persistent_sandbox() -> None:
     client.get.assert_called_once_with(sandbox.id)
 
 
+def test_daytona_untouched_snapshot_round_trip() -> None:
+    """Even before the first call, a rebuilt toolkit is bound to the original sandbox configuration."""
+    client = Mock()
+    original = _tool(client, sandbox_id="sandbox-a")
+    saved = original.snapshot_run_state()
+    assert saved is not None
+    assert saved["version"] == 1
+    assert saved["working_directory"] == "/home/daytona"
+    assert saved["established_sandbox_id"] is None
+    assert saved["config_binding"]["sandbox_id"] == "sandbox-a"
+    rebuilt = _tool(client, sandbox_id="sandbox-a")
+    rebuilt.restore_run_state(saved)
+    assert rebuilt.snapshot_run_state() == saved
+    assert client.mock_calls == []
+
+
+def test_daytona_untouched_snapshot_detects_sandbox_config_change() -> None:
+    """Approving a first call must not authorize it on a different configured sandbox."""
+    original = _tool(Mock(), sandbox_id="sandbox-a")
+    _assert_latched(original.snapshot_run_state(), "config_changed", sandbox_id="sandbox-b")
+
+
 @pytest.mark.parametrize("sandbox_id", [None, "named-sandbox"])
 def test_daytona_round_trip_reconnects_to_actual_sandbox_id(sandbox_id: str | None) -> None:
     """A rebuilt toolkit uses the original sandbox ID and cwd, including when config used a name."""
@@ -75,7 +95,6 @@ def test_daytona_round_trip_reconnects_to_actual_sandbox_id(sandbox_id: str | No
     client = Mock(get=Mock(return_value=sandbox), create=Mock(return_value=sandbox))
     config = {"sandbox_id": sandbox_id, "persistent": sandbox_id is None}
     original = _tool(client, **config, sandbox_env_vars={"EXAMPLE": "test-env-value"})
-    assert original.snapshot_run_state() is None
     assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
     if sandbox_id is not None:
         client.get.assert_called_once_with(sandbox_id)
@@ -107,7 +126,7 @@ def test_daytona_round_trip_reconnects_to_actual_sandbox_id(sandbox_id: str | No
 
 @pytest.mark.parametrize(
     ("sandbox_id", "auto_create_sandbox"),
-    [("sandbox-123", True), ("sandbox-123", False), (None, True)],
+    [("sandbox-123", True), ("sandbox-123", False), (None, True), (None, False)],
 )
 @pytest.mark.parametrize("failure", ["missing", "get-error", "start-error"])
 def test_daytona_reconnect_failure_never_creates_replacement(
@@ -130,17 +149,42 @@ def test_daytona_reconnect_failure_never_creates_replacement(
         tool.restore_run_state(_checkpoint())
     result = json.loads(tool.daytona_files("delete_file", "state.txt"))
     assert result["status"] == "error"
-    assert ("start failed" if failure == "start-error" else "Cannot reconnect") in result["message"]
+    assert "Cannot reconnect" in result["message"]
     client.get.assert_called_once_with(sandbox.id)
     client.create.assert_not_called()
     sandbox.process.exec.assert_not_called()
 
 
-def test_daytona_respects_disabled_creation_without_a_target() -> None:
-    """No sandbox is created if there is no target and creation is disabled."""
-    client = Mock()
-    assert "auto_create_sandbox is disabled" in _tool(client, auto_create_sandbox=False).daytona_inspect("list_files")
-    assert client.mock_calls == []
+def test_daytona_creates_initial_sandbox_with_fallback_disabled() -> None:
+    """The auto-create flag only controls fallback, not initial creation when nothing is pinned."""
+    sandbox = _sandbox()
+    sandbox.state = "stopped"
+    client = Mock(create=Mock(return_value=sandbox))
+    toolkit = _tool(client, auto_create_sandbox=False)
+    assert toolkit._get_or_create_sandbox() is sandbox
+    client.create.assert_called_once()
+    client.start.assert_called_once_with(sandbox, timeout=toolkit.timeout)
+    assert toolkit._established_sandbox_id == sandbox.id
+
+
+@pytest.mark.parametrize("auto_create_sandbox", [False, True])
+def test_daytona_initial_start_failure_honors_fallback_setting(auto_create_sandbox: bool) -> None:
+    """An initial start failure permits at most one replacement, and only if configured to do so."""
+    initial, replacement = _sandbox("initial"), _sandbox("replacement")
+    initial.state = "stopped"
+    client = Mock(create=Mock(side_effect=[initial, replacement]), start=Mock(side_effect=RuntimeError("start failed")))
+    toolkit = _tool(client, auto_create_sandbox=auto_create_sandbox)
+
+    if auto_create_sandbox:
+        assert toolkit._get_or_create_sandbox() is replacement
+        assert toolkit._established_sandbox_id == replacement.id
+        assert client.create.call_count == 2
+    else:
+        with pytest.raises(RuntimeError, match="start failed"):
+            toolkit._get_or_create_sandbox()
+        assert toolkit._established_sandbox_id is None
+        client.create.assert_called_once()
+    client.start.assert_called_once_with(initial, timeout=toolkit.timeout)
 
 
 def test_daytona_without_persistence_still_creates_a_sandbox_each_call() -> None:
@@ -186,6 +230,7 @@ def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[s
     _assert_latched(_checkpoint(), "config_changed", **config)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "url",
     [
@@ -200,19 +245,19 @@ def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[s
     ],
     ids=["userinfo", "query", "fragment", "empty-query", "empty-fragment", "scheme", "no-host", "malformed"],
 )
-def test_daytona_rejects_unsupported_checkpoint_endpoints(url: str, tmp_path: Path) -> None:
+async def test_daytona_rejects_unsupported_checkpoint_endpoints(url: str, tmp_path: Path) -> None:
     """Persist only a refusal marker, without any URL parts, hashes, or credentials."""
     marker = "credential_bearing_url"
     paths = test_runtime_paths(tmp_path)
     paths.storage_root.mkdir(exist_ok=True)
-    save_toolkit_run_state(
+    await asave_toolkit_run_state(
         paths,
         session_id="s",
         run_id="r",
         agent_id="a",
         states={"daytona": _checkpoint(api_url=url)},
     )
-    states = load_toolkit_run_state(paths, session_id="s", run_id="r", agent_id="a")
+    states = await aload_toolkit_run_state(paths, session_id="s", run_id="r", agent_id="a")
     assert states is not None
     assert states == {"daytona": {"version": 1, marker: True}}
     _assert_latched(states["daytona"], marker, api_url=url)
@@ -238,7 +283,7 @@ def test_daytona_clean_endpoint_checkpoints_and_detects_drift(scheme: str) -> No
         (None, "legacy_missing"),
         ({"working_directory": "relative/path"}, "invalid_state"),
         ({"established_sandbox_id": " "}, "invalid_state"),
-        ({"established_sandbox_id": None}, "invalid_state"),
+        pytest.param({"established_sandbox_id": None}, "invalid_state", id="pinned-cwd-without-sandbox"),
         ({"version": True, "untrusted_field": "test-secret-value"}, "invalid_state"),
         ({"config_binding": {"untrusted_field": "test-secret-value"}}, "config_changed"),
     ],

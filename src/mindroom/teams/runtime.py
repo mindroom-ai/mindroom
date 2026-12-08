@@ -155,6 +155,8 @@ def continue_team(
         prepared = [(plan, await plan.prepare_build()) for plan in plans]
         for plan, build in prepared:
             resumed = await members.resume(plan, build)
+            if resumed.status is RunStatus.completed and build is not plan.built:
+                plan.member.adopt_resumed_build(build)
             if resumed.status is RunStatus.paused:
                 record.member_responses.append(resumed)
             else:

@@ -19,8 +19,8 @@ from mindroom.session_storage.store import persist_to
 from mindroom.teams.spec import MemberBuild, TeamMember
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkit_run_state import (
-    delete_toolkit_run_state,
-    load_toolkit_run_state,
+    adelete_toolkit_run_state,
+    aload_toolkit_run_state,
     run_state_checkpoint,
 )
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -61,7 +61,7 @@ def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated: bool
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True], ids=["checkpoint", "legacy"])
 async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
-    """Resume a stored child, then delegate fresh work to that same member without inheriting its cwd or refusal."""
+    """Later delegations inherit a resumed child's cwd, but not a restore refusal."""
     sdk = FakeDaytona(monkeypatch)
     sandbox = sdk.add_sandbox("checker-sandbox")
     root, project = "/home/daytona/state.txt", "/home/daytona/project/state.txt"
@@ -99,11 +99,11 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
     assert isinstance(paused, TeamRunRecord)
     assert paused.metadata is None
     [child] = paused.member_responses  # SQLite loads this from the child's own row.
-    checkpoint = load_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker")
+    checkpoint = await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker")
     assert checkpoint is not None
     assert checkpoint["daytona"]["working_directory"] == "/home/daytona/project"
     if legacy:
-        delete_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id)
+        await adelete_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id)
 
     approved = replace(approval("write", "daytona_files", write, agent="checker"), toolkit_name="daytona")
     _, completed = await collect(
@@ -122,9 +122,11 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
     assert isinstance(stored, RunRecord)
     assert stored.status is RunStatus.completed
     assert stored.metadata is None
-    assert load_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker") is None
+    assert (
+        await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker") is None
+    )
     _, fresh = completed.ended_member_runs
-    assert [tool.result for tool in fresh.tools or ()] == ["root"]
+    assert [tool.result for tool in fresh.tools or ()] == ["root" if legacy else "updated"]
     assert sandbox.files == {root: "root", project: "before" if legacy else "updated"}
     assert sdk.lookups == [sandbox.id] * (2 if legacy else 3)
     assert not sdk.created
@@ -157,3 +159,53 @@ async def test_two_fresh_member_runs_share_the_same_sandbox(monkeypatch: pytest.
     assert completed.status is RunStatus.completed
     [sandbox_id] = sdk.created
     assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/fresh.txt": "written"}
+
+
+@pytest.mark.asyncio
+async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandbox created by the first approved call remains available to the member in this reply."""
+    sdk = FakeDaytona(monkeypatch)
+    write = {"action": "create_file", "path": "state.txt", "content": "from-approved"}
+    leader = scripted(
+        "leader",
+        calls(tool_call("delegate_task_to_member", "delegate-write", member_id="checker", task="Write the file.")),
+        calls(tool_call("delegate_task_to_member", "delegate-read", member_id="checker", task="Read the file.")),
+        answer("Done."),
+    )
+    checker = scripted(
+        "checker",
+        calls(tool_call("daytona_files", "write", **write)),
+        answer("Written."),
+        calls(tool_call("daytona_inspect", "read", action="read_file", path="state.txt")),
+        answer("Read."),
+    )
+    member = _checker(checker, gated=True)
+    team = team_spec("squad", "Squad", leader, "You lead.", (member,))
+    session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
+    paths = test_runtime_paths(tmp_path)
+    paths.storage_root.mkdir(exist_ok=True)
+
+    def context(run_id: str) -> RunContext:
+        return RunContext(run_id=run_id, session=session, user_id=REQUESTER, runtime_paths=paths)
+
+    _, paused = await collect(start_team(team, prompt("Go"), ctx=context("team-run")))
+    assert paused.status is RunStatus.paused
+    assert not sdk.created
+    approved = replace(approval("write", "daytona_files", write, agent="checker"), toolkit_name="daytona")
+    _, completed = await collect(
+        resume_team(
+            replace(team, members=(replace(member),)),
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            context=context,
+            approved={("checker", "write"): approved},
+        ),
+    )
+    assert completed.status is RunStatus.completed
+    [sandbox_id] = sdk.created
+    assert sdk.lookups == [sandbox_id]
+    _, fresh = completed.ended_member_runs
+    assert [tool.result for tool in fresh.tools or ()] == ["from-approved"]

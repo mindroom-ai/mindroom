@@ -20,7 +20,7 @@ from mindroom.event_journal.approval_continuations import ApprovalContinuation, 
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
-from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import aload_toolkit_run_state, asave_toolkit_run_state
 from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
 from tests.reply_span_helpers import paused_for_approval
 from tests.reply_turn_helpers import runner_for
@@ -213,7 +213,7 @@ async def test_unavailable_owner_cancels_children_before_discarding(tmp_path: Pa
     order: list[str] = []
     paths = test_runtime_paths(tmp_path)
     checkpoint = {"session_id": continuation.session_id, "run_id": continuation.run_id, "agent_id": "leader"}
-    save_toolkit_run_state(paths, **checkpoint, states={})
+    await asave_toolkit_run_state(paths, **checkpoint, states={})
     config = Config(agents={})
 
     async def cancel(current: ApprovalContinuation, reason: str) -> None:
@@ -221,7 +221,7 @@ async def test_unavailable_owner_cancels_children_before_discarding(tmp_path: Pa
         order.append("children")
 
     async def discard(*_args: object, **_kwargs: object) -> tuple[object, ...]:
-        assert load_toolkit_run_state(paths, **checkpoint) is None
+        assert await aload_toolkit_run_state(paths, **checkpoint) is None
         order.append("source")
         return ()
 

@@ -210,7 +210,8 @@ async def test_native_approval_preserves_daytona_state(  # noqa: PLR0915
     )
     states = envelope["toolkits"]
     if scenario == "gated-cd-batch":
-        assert states == {}
+        assert states["daytona"]["working_directory"] == "/home/daytona"
+        assert states["daytona"]["established_sandbox_id"] is None
     else:
         assert states["daytona"]["working_directory"] == _CWD
     assert "fixture-key" not in payload
@@ -264,3 +265,47 @@ async def test_native_approval_preserves_daytona_state(  # noqa: PLR0915
         assert other == {}
     assert sdk.created == ([] if explicit_id else [sandbox_id])
     _assert_file_results(terminal, files, scenario=scenario)
+
+
+@pytest.mark.asyncio
+async def test_first_daytona_approval_refuses_changed_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reloading the config before approval cannot redirect the first Daytona call to a different sandbox."""
+    sdk = FakeDaytona(monkeypatch)
+    original = sdk.add_sandbox("sandbox-a")
+    replacement = sdk.add_sandbox("sandbox-b")
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(_config(original.id, gate_files=True), paths)
+    get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "fixture-key"})
+    write = tool_call("daytona_files", "write", action="create_file", path="state.txt", content="approved")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([calls(write), answer("Done")])})
+
+    prompt = "Write the file."
+    attempt = await respond("general", prompt, config=config, runtime_paths=paths, identity=_IDENTITY)
+    assert isinstance(attempt, PausedAttempt)
+    assert sdk.lookups == []
+    approvals = approval_calls_for(attempt, default_agent="general", toolkit_names={"daytona_files": "daytona"})
+    reloaded = bind_runtime_paths(_config(replacement.id, gate_files=True), paths)
+    resumed = await resume(
+        approval_executor(reloaded, paths),
+        attempt,
+        approvals,
+        agent_name="general",
+        identity=_IDENTITY,
+        config=reloaded,
+        runtime_paths=paths,
+        decisions={"write": True},
+        request_body=prompt,
+    )
+
+    assert isinstance(resumed, CompletedApprovalRun)
+    store = create_session_storage("general", reloaded, paths, _IDENTITY)
+    terminal = store.get_run(attempt.run_id)
+    assert isinstance(terminal, RunRecord)
+    [tool] = terminal.tools or ()
+    failure = json.loads(str(tool.result))
+    assert failure["status"] == "error"
+    assert "sandbox configuration changed" in failure["message"]
+    assert not sdk.lookups
+    assert not sdk.created
+    assert not original.files
+    assert not replacement.files

@@ -101,7 +101,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState, load_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState, aload_toolkit_run_state
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
@@ -1437,11 +1437,13 @@ def _daytona_runtime(
 
 
 @pytest.mark.asyncio
-async def test_missing_daytona_state_stays_missing_until_the_deferred_toolkit_is_bound(
+@pytest.mark.parametrize("states", [None, {}], ids=["missing-checkpoint", "paused-before-binding"])
+async def test_deferred_daytona_restore_distinguishes_missing_and_empty_checkpoints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    states: dict | None,
 ) -> None:
-    """An unbound toolkit must not be checkpointed as untouched after a failed restore."""
+    """A shell pause before Daytona was bound must not make Daytona refuse its first call on resume."""
     remote = FakeDaytona(monkeypatch)
     runtime = _daytona_runtime(tmp_path, require_approval=False)
     store = create_agent_state_storage("helper", tmp_path)
@@ -1453,14 +1455,20 @@ async def test_missing_daytona_state_stays_missing_until_the_deferred_toolkit_is
             run=run,
             storage=RunStorage(store, session, None),
             delegation_depth=0,
-            initial_toolkit_state=InitialToolkitState(None),
+            initial_toolkit_state=InitialToolkitState(states),
         )
         try:
             assert catalog.has_stateful_toolkits
             assert catalog.is_deferred("daytona")
-            assert catalog.snapshot_run_state() is None
+            assert catalog.snapshot_run_state() == states
             await catalog.bind(ToolKey("daytona", "daytona_run"))
-            assert catalog.snapshot_run_state() == {"daytona": {"version": 1, "legacy_missing": True}}
+            snapshot = catalog.snapshot_run_state()
+            assert snapshot is not None
+            if states is None:
+                assert snapshot == {"daytona": {"version": 1, "legacy_missing": True}}
+            else:
+                assert snapshot["daytona"]["working_directory"] == "/home/daytona"
+                assert snapshot["daytona"]["established_sandbox_id"] is None
         finally:
             await catalog.close()
     assert not remote.created
@@ -1497,7 +1505,7 @@ async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery
         cd = await catalog.bind(ToolKey("daytona", "daytona_run"))
         _ = [event async for event in execute_agent_tool_call(cd, "cd", {"action": "shell", "command": "cd project"})]
         await checkpoint.persist_approval("parent")
-        saved = load_toolkit_run_state(runtime.runtime_paths, **identity)
+        saved = await aload_toolkit_run_state(runtime.runtime_paths, **identity)
         assert saved is not None
         assert saved["daytona"]["working_directory"] == "/home/daytona/project"
         checkpoint.handoff_approval()
@@ -1513,7 +1521,7 @@ async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery
     persisted = store.get_run(run.run_id)
     assert isinstance(persisted, RunRecord)
     assert any(tool.tool_call_id == "sibling" and tool.result == "Finished" for tool in persisted.tools or ())
-    assert load_toolkit_run_state(runtime.runtime_paths, **identity) == saved
+    assert await aload_toolkit_run_state(runtime.runtime_paths, **identity) == saved
 
 
 @pytest.mark.asyncio
@@ -1546,7 +1554,7 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
         untouched = store.get_run(run.run_id)
         assert isinstance(untouched, RunRecord)
         assert untouched.metadata == record.metadata
-        assert load_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) == {}
+        assert await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) == {}
         cd = await catalog.bind(ToolKey("daytona", "daytona_run"))
         chdir = {"action": "shell", "command": "cd /home/daytona/project"}
         _ = [event async for event in execute_agent_tool_call(cd, "cd", chdir)]
@@ -1564,7 +1572,7 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
     assert reloaded is not None
     assert persisted.status is RunStatus.cancelled
     assert persisted.metadata == record.metadata
-    states = load_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity)
+    states = await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity)
     assert states is not None
     snapshot = states["daytona"]
     assert (snapshot["working_directory"], snapshot["established_sandbox_id"]) == ("/home/daytona/project", sandbox_id)
@@ -1628,7 +1636,7 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
     assert isinstance(replay, RunRecord)
     assert replay.metadata is not None
     assert replay.metadata["mindroom_replay_state"] == "interrupted"
-    assert load_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) is None
+    assert await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) is None
 
 
 @pytest.mark.asyncio
@@ -1765,7 +1773,7 @@ async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off
             assert isinstance(saved, RunRecord)
             assert saved.metadata is not None
             checkpoint_identity = {"session_id": current.session_id, "run_id": current.run_id, "agent_id": "helper"}
-            states = load_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity)
+            states = await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity)
             assert states is not None
             [sandbox_id] = remote.created
             assert states["daytona"]["working_directory"] == "/home/daytona/project"
@@ -1798,10 +1806,10 @@ async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off
     persisted = store.get_run(paused.run_id)
     assert isinstance(persisted, RunRecord)
     if ending in {"stop", "settled_shutdown"}:
-        assert load_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) is None
+        assert await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) is None
         return
     assert persisted.status is RunStatus.cancelled
-    assert load_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) == states
+    assert await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) == states
     for secret in ("api_key", "daytona-test-key"):
         assert secret not in json.dumps(states)
     assert current.state == "waiting"

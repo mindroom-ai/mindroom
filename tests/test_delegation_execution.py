@@ -61,7 +61,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
-from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import aload_toolkit_run_state, asave_toolkit_run_state
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     agent_workspace_root_path,
@@ -343,7 +343,7 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         _, other = await pause("victim-parent-run")
         [child], [victim] = original.children, other.children
         checkpoint = {"session_id": victim.session_id, "run_id": victim.run_id, "agent_id": "code"}
-        expected = load_toolkit_run_state(paths, **checkpoint)
+        expected = await aload_toolkit_run_state(paths, **checkpoint)
         assert expected is not None
         assert expected["daytona"]["working_directory"] == "/home/daytona/project"
         if tamper == "other-parent":
@@ -373,7 +373,7 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         assert report.written == []
 
     assert not sdk.lookups
-    assert load_toolkit_run_state(paths, **checkpoint) == expected
+    assert await aload_toolkit_run_state(paths, **checkpoint) == expected
     assert (handle.read_bytes() if handle.exists() else None) == saved_handle
 
 
@@ -435,12 +435,12 @@ async def test_approval_failure_only_deletes_its_journal_owned_toolkit_checkpoin
         storage.save_run(session, record, record_usage=False)
         other = {"session_id": child.session_id, "run_id": child.run_id, "agent_id": child.child_agent_name}
 
-    save_toolkit_run_state(paths, **root, states={})
-    save_toolkit_run_state(paths, **other, states={})
+    await asave_toolkit_run_state(paths, **root, states={})
+    await asave_toolkit_run_state(paths, **other, states={})
     await cancel_approval_delegations(continuation, config=config, runtime_paths=paths, reason="Stopped")
 
-    assert load_toolkit_run_state(paths, **root) is None
-    assert load_toolkit_run_state(paths, **other) == {}
+    assert await aload_toolkit_run_state(paths, **root) is None
+    assert await aload_toolkit_run_state(paths, **other) == {}
 
 
 @pytest.mark.asyncio

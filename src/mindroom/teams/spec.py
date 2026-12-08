@@ -97,6 +97,11 @@ class TeamMember:
         # The per-run hooks hold no toolkit references.
         return replace(resumed, _hooks_by_run=built._hooks_by_run)
 
+    def adopt_resumed_build(self, build: MemberBuild) -> None:
+        """Carry a healthy resumed member build into later delegations of the same team reply."""
+        if not any(checkpoint.is_refused() for checkpoint in build.spec.toolkit_checkpoints):
+            self.built = build
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TeamSpec:
