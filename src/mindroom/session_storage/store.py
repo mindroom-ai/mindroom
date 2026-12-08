@@ -45,6 +45,7 @@ from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import (
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.session_storage.activity import SessionActivityScope
     from mindroom.session_storage.types import SessionKind
     from mindroom.usage.storage import IndependentUsageKind
 
@@ -188,6 +190,7 @@ class ConversationStore:
 
     path: Path
     read_only: bool = field(default=False, kw_only=True)
+    activity_scope: SessionActivityScope | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     @property
     def names(self) -> TableNames:
@@ -440,6 +443,8 @@ class ConversationStore:
                 # The rows may not hold what this write recorded, so the run's next save writes every row.
                 written.pop(data["run_id"], None)
                 raise
+        if self.activity_scope is not None and saved.outcome == "written":
+            notify_session_activity(SessionActivity(self.activity_scope, session.session_id))
         _record_stored_state(session, stored)
         _mirror(session, saved)
         if created is not None:
