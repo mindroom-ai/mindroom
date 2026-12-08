@@ -54,7 +54,8 @@ async def request_thread_export(
         msg = f"Cannot reach MindRoom at {target.base_url}; start MindRoom with its API enabled, or set --url / MINDROOM_URL"
         raise RuntimeError(msg) from exc
     if not response.is_success:
-        detail = response.text or response.reason_phrase
+        detail = response.text if response.is_error else ""
+        detail = detail or httpx.codes.get_reason_phrase(response.status_code)
         msg = f"Thread export request failed ({response.status_code}): {detail}"
         raise RuntimeError(msg)
     try:

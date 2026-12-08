@@ -37,7 +37,11 @@ async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.Monk
             "include_invited_rooms": False,
         }
         if status == 307:
-            return httpx.Response(status, headers={"Location": "https://localhost:9001/api/threads/export"})
+            return httpx.Response(
+                status,
+                headers={"Location": "https://localhost:9001/api/threads/export"},
+                text="<html>Proxy redirect page</html>",
+            )
         return httpx.Response(
             status,
             json={"output_dir": str(tmp_path / "exports")} if status == 200 else {"detail": "unavailable"},
@@ -60,7 +64,8 @@ async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.Monk
     if status == 200:
         assert (await request).output_dir == tmp_path / "exports"
     else:
-        with pytest.raises(RuntimeError, match=str(status)):
+        error = r"\(307\): Temporary Redirect$" if status == 307 else rf"\({status}\)"
+        with pytest.raises(RuntimeError, match=error):
             await request
     assert len(calls) == 1
 
