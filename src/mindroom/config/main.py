@@ -361,6 +361,7 @@ class Config(BaseModel):
     _personal_agent_call_agents: dict[str, str] = PrivateAttr(default_factory=dict)
     _generated_agent_dumps: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
     _generated_agents: dict[str, GeneratedAgentInfo] = PrivateAttr(default_factory=dict)
+    _reserved_created_agent_names: frozenset[str] = PrivateAttr(default=frozenset())
     _personal_agents_added_agents_section: bool = PrivateAttr(default=False)
 
     egress_broker: EgressBrokerConfig = Field(
@@ -1204,6 +1205,15 @@ class Config(BaseModel):
         self._personal_agent_instances = instances
         self._personal_agent_call_templates = call_templates
         self._personal_agent_call_agents = call_agents
+
+    def record_reserved_created_agent_names(self, names: frozenset[str]) -> None:
+        """Retain names reserved by the roster, including created agents skipped during expansion."""
+        self._reserved_created_agent_names = names
+
+    @property
+    def reserved_created_agent_names(self) -> frozenset[str]:
+        """Names that cannot belong to future personal agents, even when absent from config.agents."""
+        return self._reserved_created_agent_names
 
     def record_generated_agents(self, generated: dict[str, GeneratedAgentInfo], *, added_agents_section: bool) -> None:
         """Keep the generated agents that validated and their dumps for authored serialization."""

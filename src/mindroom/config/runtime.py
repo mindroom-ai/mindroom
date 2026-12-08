@@ -190,10 +190,11 @@ def _validate_runtime_data(
     candidate_registry: Callable[[Config], _CandidateRegistry],
     *,
     tolerate_plugin_load_errors: bool,
+    created_agent_names: frozenset[str],
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
-    created_agent_names: Collection[str] = (),
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
     config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
+    config.record_reserved_created_agent_names(created_agent_names)
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
     if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
         _validate_model_references(config)
@@ -207,7 +208,7 @@ def _validate_runtime_data(
             raise skipped[0].error
         if tool_registry_overlay is not None:
             tools = tool_registry_overlay(config, tools)
-        _validate_tool_registry(config, tools, created_agent_names=created_agent_names)
+        _validate_tool_registry(config, tools)
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
     return config, tools, skipped
@@ -309,12 +310,7 @@ def validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
         raise ConfigRuntimeValidationError(str(exc)) from exc
 
 
-def _validate_tool_registry(
-    config: Config,
-    tools: ToolRegistry,
-    *,
-    created_agent_names: Collection[str] = (),
-) -> None:
+def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
     """Validate authored tool references, overrides, and approval rules against ``tools``."""
     entries = [(f"defaults.tools[{index}]", entry) for index, entry in enumerate(config.defaults.tools)] + [
         (f"agents.{agent_name}.tools[{index}]", entry)
@@ -360,7 +356,7 @@ def _validate_tool_registry(
         enabled_toolkits,
         agents_by_function,
         template_functions,
-        config.agents.keys() | created_agent_names,
+        config.agents.keys() | config.reserved_created_agent_names,
         tools,
     )
 

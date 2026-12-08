@@ -20,7 +20,11 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.runtime import validate_config_with_runtime, validate_tool_registry
+from mindroom.config.runtime import (
+    validate_config_with_runtime,
+    validate_config_with_runtime_tools,
+    validate_tool_registry,
+)
 from mindroom.event_journal import approval_calls, approval_grants
 from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
@@ -1450,9 +1454,20 @@ def test_consolidation_checks_personal_agent_probe_tools(
         validate_tool_registry(config, builtin_tool_registry())
 
 
-@pytest.mark.parametrize("created_tool", ["memory", "thread_snooze"])
-def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(tmp_path: Path, created_tool: str) -> None:
-    """A created agent's approval migration depends on its own selected tools, not the personal template's."""
+@pytest.mark.parametrize(
+    ("created_tool", "creator_cap"),
+    [
+        pytest.param("memory", 1, id="memory"),
+        pytest.param("thread_snooze", 1, id="thread-snooze"),
+        pytest.param("memory", 0, id="over-cap"),
+    ],
+)
+def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(
+    tmp_path: Path,
+    created_tool: str,
+    creator_cap: int,
+) -> None:
+    """Startup and plugin reload reserve roster-created names even when the creator's cap skips them."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.config.personal_agents import PersonalAgentRoster  # noqa: PLC0415
 
@@ -1464,7 +1479,7 @@ def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(tmp
                 "display_name": "Creator",
                 "tools": ["memory", "thread_snooze"],
                 "include_default_tools": False,
-                "created_agents_per_owner": 1,
+                "created_agents_per_owner": creator_cap,
             },
         },
         "personal_agents": {
@@ -1491,9 +1506,12 @@ def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(tmp
         with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
             validate_config_with_runtime(data, runtime_paths, roster=roster)
     else:
-        config = validate_config_with_runtime(data, runtime_paths, roster=roster)
-        assert [entry.name for entry in config.agents[name].tools] == ["memory"]
-        validate_tool_registry(config, builtin_tool_registry())
+        config, tools, _ = validate_config_with_runtime_tools(data, runtime_paths, roster=roster)
+        if creator_cap == 0:
+            assert name not in config.agents
+        else:
+            assert [entry.name for entry in config.agents[name].tools] == ["memory"]
+        validate_tool_registry(config, tools)
 
 
 @pytest.mark.parametrize(
