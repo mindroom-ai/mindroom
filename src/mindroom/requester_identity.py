@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from yaml import YAMLError
+
 from mindroom.constants import ROUTER_AGENT_NAME, runtime_matrix_homeserver, runtime_mindroom_namespace
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import (
@@ -327,7 +329,13 @@ def discover_agent_instances(
         if private is None:
             instances.append((agent_name, None))
             continue
-        listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+        try:
+            listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+        except (OSError, ValueError, RuntimeError) as exc:
+            incomplete_agents.add(agent_name)
+            uncertain_scopes.add((agent_name, None))
+            logger.warning("Could not scan private instances", agent=agent_name, error=str(exc))
+            continue
         uncertain_scopes.update((agent_name, scope) for scope in listing.uncertain_scopes)
         if errors := listing.errors:
             incomplete_agents.add(agent_name)
@@ -337,21 +345,35 @@ def discover_agent_instances(
                 failures=len(errors),
                 error=str(errors[0]),
             )
-        requesters = _verified_requesters(listing.instances, config, runtime_paths)
+        requesters, routing_failures = _verified_requesters(agent_name, listing.instances, config, runtime_paths)
+        if routing_failures:
+            incomplete_agents.add(agent_name)
+            uncertain_scopes.update((agent_name, scope) for scope in routing_failures)
         instances.extend((agent_name, requester) for requester in requesters)
     return AgentInstanceListing(instances, frozenset(incomplete_agents), frozenset(uncertain_scopes))
 
 
-def _verified_requesters(records: Iterable[PrivateInstance], config: Config, runtime_paths: RuntimePaths) -> list[str]:
-    """Deduplicate recorded owners that still route to their own private scope."""
-    return sorted(
-        {
-            record.requester_id
-            for record in records
-            if record.requester_id is not None
-            and is_private_instance_requester_id(record.requester_id, config, runtime_paths)
-        },
-    )
+def _verified_requesters(
+    agent_name: str,
+    records: Iterable[PrivateInstance],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[list[str], set[Path]]:
+    """Deduplicate owners that still route to their scope, without letting one failed check hide siblings."""
+    requesters: set[str] = set()
+    failed_scopes: set[Path] = set()
+    for record in records:
+        requester = record.requester_id
+        if requester is None:
+            continue
+        try:
+            if is_private_instance_requester_id(requester, config, runtime_paths):
+                requesters.add(requester)
+        except (OSError, ValueError, RuntimeError, YAMLError) as exc:
+            # Discovery enumerates each observed leaf directly under its scope, even for normalized aliases.
+            failed_scopes.add(record.state_root.parent)
+            logger.warning("Could not verify private requester routing", agent=agent_name, error=str(exc))
+    return sorted(requesters), failed_scopes
 
 
 def agent_execution_instances(

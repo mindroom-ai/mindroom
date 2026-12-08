@@ -274,9 +274,9 @@ def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -
                 unresolved_shared_root = True
                 continue
         else:
-            resolved, failed_scope = resolve_recorded_private_storage(agent, requester, config, runtime_paths)
-            if failed_scope is not None:
-                uncertain.add((agent, failed_scope))
+            resolved, failed_owner = resolve_recorded_private_storage(agent, requester, config, runtime_paths)
+            if failed_owner is not None:
+                uncertain.add(failed_owner)
             if resolved is None:
                 continue
         if not resolved.state_root.is_relative_to(root):
@@ -288,12 +288,16 @@ def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -
 
     databases = _ProgressDatabases(
         paths,
-        {agent for agent, scope in uncertain if scope is None},
+        {agent for agent, scope in uncertain if scope is None or not scope.is_relative_to(root)},
         unresolved_shared_root,
     )
     # A shared link can point into an unreadable private scope. An exact, unique private proof wins over
     # incidental discovery failures (e.g. stat of a normalized alias), but never over another verified owner.
-    localized = {(scope / agent).relative_to(root).as_posix() for agent, scope in uncertain if scope is not None}
+    localized = {
+        (scope / agent).relative_to(root).as_posix()
+        for agent, scope in uncertain
+        if scope is not None and scope.is_relative_to(root)
+    }
     unlisted = {key for key in paths if databases.unlisted_private_key(key)}
     paths.update(dict.fromkeys((localized | unlisted) - verified_private))
     return databases

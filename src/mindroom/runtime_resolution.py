@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from yaml import YAMLError
+
 from mindroom.config.resolution import agent_knowledge_base_ids, agent_policy
 from mindroom.constants import (
     RuntimePaths,
@@ -321,27 +323,28 @@ def resolve_recorded_private_storage(
     requester_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
-) -> tuple[ResolvedAgentStorage | None, Path | None]:
-    """Resolve an exact recorded owner, distinguishing an inaccessible scope from an absent or invalid owner."""
+) -> tuple[ResolvedAgentStorage | None, tuple[str, Path | None] | None]:
+    """Resolve an exact owner; on failure pair the agent with its scope, or None if the scope could not be resolved."""
     private = config.agents[agent_name].private
     assert private is not None
-    identity = build_requester_execution_identity(
-        agent_name=agent_name,
-        runtime_paths=runtime_paths,
-        requester_id=requester_id,
-    )
-    worker_key = resolve_worker_key(private.per, identity)
-    assert worker_key is not None
     root = runtime_paths.storage_root
-    scope_dir = private_instance_scope_root_path(root, worker_key)
+    scope_dir = None
     try:
+        identity = build_requester_execution_identity(
+            agent_name=agent_name,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
+        if (worker_key := resolve_worker_key(private.per, identity)) is None:
+            return None, None
+        scope_dir = private_instance_scope_root_path(root, worker_key)
         if is_recorded_private_instance(root, worker_key, requester_id, strict=True):
             resolved = resolve_agent_storage(agent_name, config, runtime_paths, identity)
             if resolved.execution.worker_key == worker_key and resolved.state_root == scope_dir / agent_name:
                 return resolved, None
-    except (OSError, ValueError, RuntimeError) as exc:
-        if not isinstance(exc, PrivateInstanceIdentityError) or isinstance(exc.__cause__, OSError):
-            return None, scope_dir
+    except (OSError, ValueError, RuntimeError, YAMLError) as exc:
+        if scope_dir is None or not isinstance(exc, PrivateInstanceIdentityError) or isinstance(exc.__cause__, OSError):
+            return None, (agent_name, scope_dir)
     return None, None
 
 

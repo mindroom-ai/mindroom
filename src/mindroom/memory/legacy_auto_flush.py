@@ -54,7 +54,10 @@ def migrate_auto_flush_progress(
                 return 0
         except (FileNotFoundError, NotADirectoryError):
             return 0
-        state = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError):
+            state = None
         if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
             logger.warning("Invalid memory auto-flush progress", path=str(path))
             return 0
@@ -75,7 +78,7 @@ def migrate_auto_flush_progress(
             write_json_file_durable(path, state, strict_atomic_replace=True)
             logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
     except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
+        if blockers is not None:
             blockers.append(f"auto_flush: could not migrate {path}")
         logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
         return 0

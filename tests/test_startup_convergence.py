@@ -11,6 +11,7 @@ import os
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import DEFAULT, AsyncMock, Mock, patch
@@ -18,7 +19,7 @@ from unittest.mock import DEFAULT, AsyncMock, Mock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import runtime_resolution
+from mindroom import requester_identity, runtime_resolution
 from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.database import StoreDatabaseConfig
@@ -27,7 +28,7 @@ from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryAutoFlushConfig, MemoryConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import primary_records_dir, resolve_runtime_paths
+from mindroom.constants import matrix_state_file, primary_records_dir, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
@@ -46,6 +47,7 @@ from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphStore
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.matrix.state import MatrixState
 from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker, migrate_legacy_auto_flush_state
@@ -54,7 +56,8 @@ from mindroom.orchestration.storage_preparation import prepare_configured_storag
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
 from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
-from mindroom.requester_identity import agent_instances
+from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage import agent_storage
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import (
@@ -69,19 +72,21 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import (
-    agent_state_root_path,
     build_requester_execution_identity,
     worker_dir_name,
     worker_root_path,
 )
+from tests.matrix_state_helpers import save_matrix_state
 from tests.support.postgres import postgres_schema_target
 from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import IO
 
     from mindroom.constants import RuntimePaths
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
 
@@ -620,14 +625,21 @@ async def test_retired_private_flush_cursor_does_not_block_on_listing_failure(
     assert flush.read_bytes() == before
 
 
-def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:
-    scope = graph_scope(agent, config, paths, None)
+def _legacy_progress_files(
+    paths: RuntimePaths,
+    config: Config,
+    agent: str,
+    *,
+    identity: ToolExecutionIdentity | None = None,
+    **covered_runs: str,
+) -> tuple[Path, Path]:
+    scope = graph_scope(agent, config, paths, identity)
     root = paths.storage_root
-    scope_key = agent_state_root_path(root, agent).resolve().relative_to(root).as_posix()
-    flush = _write(
-        root / "tracking" / "memory_auto_flush.json",
-        {"scopes": {scope_key: {session: {"marker": [10, run_id]} for session, run_id in covered_runs.items()}}},
-    )
+    scope_key = resolve_agent_storage(agent, config, paths, identity).state_root.relative_to(root).as_posix()
+    flush = root / "tracking" / "memory_auto_flush.json"
+    scopes = json.loads(flush.read_bytes())["scopes"] if flush.exists() else {}
+    scopes[scope_key] = {session: {"marker": [10, run_id]} for session, run_id in covered_runs.items()}
+    _write(flush, {"scopes": scopes})
     graph = _write(
         root / "knowledge_graph" / "ingestion" / f"{scope.graph_name}.json",
         {
@@ -638,6 +650,139 @@ def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **co
         },
     )
     return flush, graph
+
+
+@pytest.mark.parametrize(
+    ("failure", "private_history"),
+    [("matrix-io", False), ("matrix-io", True), ("matrix-yaml", True), ("identity", True), ("worker-key", True)],
+)
+async def test_unverifiable_private_requester_does_not_abort_shared_progress_migration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    private_history: bool,
+) -> None:
+    """An identity read failure affects only progress whose owner requires that proof."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={
+            "shared": AgentConfig(display_name="Shared"),
+            "pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user")),
+        },
+    )
+    alice = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@alice:example.org")
+    private = create_session_storage("pal", config, paths, alice)
+    shared = create_session_storage("shared", config, paths, None)
+    _seed_turns(shared, "history", "covered", "later")
+    flush, graph = _legacy_progress_files(paths, config, "shared", history="covered")
+    key = private.path.parent.parent.relative_to(paths.storage_root).as_posix()
+    if private_history:
+        _seed_turns(private, "history", "covered", "later")
+        _, private_graph = _legacy_progress_files(paths, config, "pal", identity=alice, history="covered")
+        private_before = private_graph.read_bytes()
+
+    assert agent_instances(config, paths, ["pal"]) == [("pal", "@alice:example.org")]
+    if failure.startswith("matrix-"):
+        _fail_matrix_state_read(paths, monkeypatch, malformed=failure == "matrix-yaml")
+    else:
+        target = "build_requester_execution_identity" if failure == "identity" else "resolve_worker_key"
+        monkeypatch.setattr(runtime_resolution, target, Mock(side_effect=RuntimeError("cannot resolve private owner")))
+    blockers = await prepare_configured_storage(paths, config)
+    volume = finalize_storage_format(paths, blockers=blockers)[0]
+
+    assert [b.partition(":")[0] for b in blockers] == (["auto_flush", "knowledge_graph"] if private_history else [])
+    assert volume.stamp_path.exists() is not private_history
+    flush_scopes = json.loads(flush.read_bytes())["scopes"]
+    assert flush_scopes["agents/shared"]["history"]["seq"] == 1
+    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
+    if private_history:
+        assert flush_scopes[key]["history"] == {"marker": [10, "covered"]}
+        assert private_graph.read_bytes() == private_before
+
+
+def _fail_matrix_state_read(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, *, malformed: bool) -> None:
+    # This also invalidates the cached read from when the owner was materialized and the file did not exist.
+    save_matrix_state(MatrixState(), paths)
+    state_path = matrix_state_file(paths)
+    real_open = Path.open
+
+    def open_with_failed_state_read(
+        path: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> IO[bytes] | IO[str]:
+        if path == state_path:
+            if malformed:
+                return StringIO("accounts: [\n")
+            raise PermissionError(errno.EACCES, "cannot read Matrix state", path)
+        return real_open(path, mode, buffering, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "open", open_with_failed_state_read)
+
+
+@pytest.mark.parametrize("failure", ["owner_io", "routing_io"])
+async def test_only_healthy_private_cursor_converts_and_stamps_despite_sibling_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Alice's localized failure does not prevent either reader from migrating Bob's cursor."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
+    alice = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@alice:example.org")
+    alice_scope = create_session_storage("pal", config, paths, alice).path.parents[2]
+    bob = replace(alice, requester_id="@bob:example.org")
+    storage = create_session_storage("pal", config, paths, bob)
+    _seed_turns(storage, "history", "covered", "later")
+    flush, graph = _legacy_progress_files(paths, config, "pal", identity=bob, history="covered")
+    key = storage.path.parents[1].relative_to(paths.storage_root).as_posix()
+
+    if failure == "owner_io":
+        owner = primary_records_dir(alice_scope, paths) / ".mindroom-private-instance.json"
+        _private_discovery_failure(monkeypatch, "owner_io", paths.storage_root, alice_scope / "pal", owner)
+    else:
+
+        def check_route(requester: str, config: Config, paths: RuntimePaths) -> bool:
+            if requester == "@alice:example.org":
+                raise PermissionError(errno.EACCES, "cannot verify Alice's route")
+            return is_private_instance_requester_id(requester, config, paths)
+
+        monkeypatch.setattr(requester_identity, "is_private_instance_requester_id", check_route)
+    listing = discover_agent_instances(config, paths, ["pal"])
+    assert listing.instances == [("pal", "@bob:example.org")]
+    assert listing.incomplete_agents == {"pal"}
+    assert listing.uncertain_scopes == {("pal", alice_scope)}
+    blockers = await prepare_configured_storage(paths, config)
+
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+    assert json.loads(flush.read_bytes())["scopes"][key]["history"]["seq"] == 1
+    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_flush_reports_owner_resolution_errors_but_not_malformed_progress(
+    tmp_path: Path,
+    malformed: bool,
+) -> None:
+    """A decoder's ValueError and an ownership proof's ValueError must not be treated alike."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"off": AgentConfig(display_name="Off")})
+    flush, _ = _legacy_progress_files(paths, config, "off", history="covered")
+    if malformed:
+        flush.write_text("{", encoding="utf-8")
+    before = flush.read_bytes()
+    blockers: list[str] = []
+    with patch(
+        "mindroom.memory.legacy_auto_flush.configured_progress_databases",
+        side_effect=ValueError("unavailable"),
+    ):
+        assert await migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
+    assert blockers == ([] if malformed else [f"auto_flush: could not migrate {flush}"])
+    assert flush.read_bytes() == before
 
 
 @pytest.mark.parametrize("uncertain", [None, "namespace", "scope", "shared-root"])
