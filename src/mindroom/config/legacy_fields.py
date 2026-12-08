@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.config.retired_tool_renames import (
+    RETIRED_CONSOLIDATED_ACTIONS,
     RETIRED_CONSOLIDATED_FUNCTIONS,
     RETIRED_SPLIT_FUNCTIONS,
     SINGLE_VERB_RENAMED_TARGETS,
@@ -405,14 +406,16 @@ def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] =
     return tuple(dict.fromkeys(probes))
 
 
-def _agent_rule_indices(
+def _agent_rule_filters(
     rules: Sequence[_ApprovalRule],
     name: str,
     agent_name: str,
     *,
     moved_actions: Collection[str] | None = None,
-) -> tuple[int, ...]:
-    indices: list[int] = []
+    fixed_action: str | None = None,
+    action_absent: bool = False,
+) -> dict[int, Mapping[str, Any] | None]:
+    filters: dict[int, Mapping[str, Any] | None] = {}
     for index, rule in enumerate(rules):
         if not rule.matches_tool(name) or not rule.matches_agent(agent_name):
             continue
@@ -423,10 +426,18 @@ def _agent_rule_indices(
             and all(rule.fixed_arguments_match({"action": action}) == "no" for action in moved_actions)
         ):
             continue
-        indices.append(index)
-        if rule.arguments is None:
+        arguments = rule.arguments
+        if arguments is not None and "action" in arguments:
+            if action_absent:
+                continue
+            if fixed_action is not None:
+                if rule.fixed_arguments_match({"action": fixed_action}) == "no":
+                    continue
+                arguments = {key: value for key, value in arguments.items() if key != "action"} or None
+        filters[index] = arguments
+        if arguments is None:
             break
-    return tuple(indices)
+    return filters
 
 
 def approval_rule_a_file_rename_escapes(
@@ -440,8 +451,8 @@ def approval_rule_a_file_rename_escapes(
         if old in offered_elsewhere:
             continue
         for agent in probes:
-            old_indices = _agent_rule_indices(rules, old, agent)
-            new_indices = _agent_rule_indices(rules, new, agent)
+            old_indices = tuple(_agent_rule_filters(rules, old, agent))
+            new_indices = tuple(_agent_rule_filters(rules, new, agent))
             if old_indices and new_indices[: len(old_indices)] != old_indices:
                 report_index = next((index for index in old_indices if index not in new_indices), old_indices[0])
                 return f"tool_approval.rules[{report_index}].match {rules[report_index].match!r} decided {old}; {old} is now {new}"
@@ -476,29 +487,34 @@ def _effective_approval_decision(
 
 def _effective_approval_chain(
     rules: Sequence[_ApprovalRule],
-    indices: tuple[int, ...],
+    filters: Mapping[int, Mapping[str, Any] | None],
     *,
     default: str,
     default_timeout_days: float,
+    collapse_fallback: bool = False,
 ) -> tuple[tuple[str, tuple[str | None, str | None, float | None]], ...]:
     chain = [
         (
-            json.dumps(rules[index].arguments, sort_keys=True, separators=(",", ":")),
+            json.dumps(arguments, sort_keys=True, separators=(",", ":")),
             _effective_approval_decision(
                 rules[index],
                 default=default,
                 default_timeout_days=default_timeout_days,
             ),
         )
-        for index in indices
+        for index, arguments in filters.items()
     ]
-    if not indices or rules[indices[-1]].arguments is not None:
+    if not chain or chain[-1][0] != "null":
         chain.append(
             (
                 "null",
                 _effective_approval_decision(None, default=default, default_timeout_days=default_timeout_days),
             ),
         )
+    if collapse_fallback:
+        # A final conditional rule with the same decision as its fallback changes nothing.
+        while len(chain) > 1 and chain[-2][1] == chain[-1][1]:
+            del chain[-2]
     return tuple(chain)
 
 
@@ -675,9 +691,17 @@ def _retired_approval_pair_failure_for_agent(
     reject_wildcard_scripts: bool = False,
     broad_probe: str | None = None,
     moved_actions: Collection[str] | None = None,
+    introduced_action: str | None = None,
 ) -> tuple[_RetiredApprovalFailureKind, int] | None:
-    old_indices = _agent_rule_indices(rules, old, agent, moved_actions=moved_actions)
-    new_indices = _agent_rule_indices(rules, new, agent, moved_actions=moved_actions)
+    old_filters = _agent_rule_filters(
+        rules,
+        old,
+        agent,
+        moved_actions=moved_actions,
+        action_absent=introduced_action is not None,
+    )
+    new_filters = _agent_rule_filters(rules, new, agent, moved_actions=moved_actions, fixed_action=introduced_action)
+    old_indices, new_indices = tuple(old_filters), tuple(new_filters)
     shared_prefix_len = 0
     for old_index, new_index in zip(old_indices, new_indices, strict=False):
         if old_index != new_index:
@@ -689,7 +713,7 @@ def _retired_approval_pair_failure_for_agent(
     rem_new_explicit_unconditional = (
         bool(rem_new)
         and all(new in rules[index].match_patterns() for index in rem_new)
-        and rules[rem_new[-1]].arguments is None
+        and new_filters[rem_new[-1]] is None
     )
     if (
         reject_wildcard_scripts
@@ -709,15 +733,17 @@ def _retired_approval_pair_failure_for_agent(
         return ("script", script_index)
     old_chain = _effective_approval_chain(
         rules,
-        old_indices,
+        old_filters,
         default=default,
         default_timeout_days=default_timeout_days,
+        collapse_fallback=introduced_action is not None,
     )
     new_chain = _effective_approval_chain(
         rules,
-        new_indices,
+        new_filters,
         default=default,
         default_timeout_days=default_timeout_days,
+        collapse_fallback=introduced_action is not None,
     )
     if old_chain == new_chain:
         return None
@@ -901,11 +927,11 @@ def retired_action_argument_approval_error(
 def _collect_consolidated_approval_targets(
     toolkit_checks: Sequence[tuple[str, Mapping[str, str], bool | None]],
 ) -> tuple[
-    dict[str, dict[str, bool]],
+    dict[str, dict[str, tuple[bool, str | None]]],
     list[tuple[Mapping[str, tuple[str, ...]], bool]],
     list[tuple[Mapping[str, Mapping[str, frozenset[str]]], bool]],
 ]:
-    targets_by_old: dict[str, dict[str, bool]] = {}
+    targets_by_old: dict[str, dict[str, tuple[bool, str | None]]] = {}
     split_checks: list[tuple[Mapping[str, tuple[str, ...]], bool]] = []
     split_only_checks: list[tuple[Mapping[str, Mapping[str, frozenset[str]]], bool]] = []
     for toolkit_name, renames, reject_wildcard_scripts in toolkit_checks:
@@ -919,10 +945,17 @@ def _collect_consolidated_approval_targets(
             if reject_wildcard_scripts is None
             else frozenset()
         )
+        prefix = toolkit_name.removesuffix("atlassian") if toolkit_name.endswith("_atlassian") else ""
         for old, new in renames.items():
             reject_wildcards = toolkit_strict or old in strict_old_names
             targets = targets_by_old.setdefault(old, {})
-            targets[new] = targets.get(new, False) or reject_wildcards
+            strict, previous_action = targets.get(new, (False, None))
+            action = (
+                RETIRED_CONSOLIDATED_ACTIONS.get((old.removeprefix(prefix), new.removeprefix(prefix)))
+                if old.startswith(prefix) and new.startswith(prefix)
+                else None
+            )
+            targets[new] = strict or reject_wildcards, action or previous_action
         if (split_renames := RETIRED_SPLIT_FUNCTIONS.get(toolkit_name)) is not None:
             split_checks.append((split_renames, toolkit_strict))
         if (split_only := SPLIT_APPROVAL_ONLY_FUNCTIONS.get(toolkit_name)) is not None:
@@ -1014,7 +1047,7 @@ def retired_consolidated_approval_error(
     for old, targets in targets_by_old.items():
         first_failure: tuple[_RetiredApprovalFailureKind, int] | None = None
         failing_news: list[str] = []
-        for new, reject_wildcards in targets.items():
+        for new, (reject_wildcards, introduced_action) in targets.items():
             for agent in probes:
                 failure = _retired_approval_pair_failure_for_agent(
                     rules,
@@ -1024,6 +1057,7 @@ def retired_consolidated_approval_error(
                     default=default,
                     default_timeout_days=default_timeout_days,
                     reject_wildcard_scripts=reject_wildcards,
+                    introduced_action=introduced_action,
                 )
                 if failure is not None:
                     if first_failure is None:

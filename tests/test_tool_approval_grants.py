@@ -1295,6 +1295,82 @@ def test_retired_consolidated_approval_rules_fail_closed(
     assert loaded.tool_approval.rules[0].match == new_name
 
 
+@pytest.mark.parametrize(
+    ("arguments", "default", "override_action", "reject"),
+    [
+        pytest.param({"action": "unsnooze"}, "require_approval", None, True, id="added-action"),
+        pytest.param(
+            {"action": ["other", "un*"], "thread_id": "$target"},
+            "require_approval",
+            None,
+            True,
+            id="glob-list-with-residual-filter",
+        ),
+        pytest.param({"action": [None, "other"]}, "require_approval", None, False, id="no-matching-action"),
+        pytest.param({"thread_id": "$target"}, "require_approval", None, False, id="unchanged-filter"),
+        pytest.param(
+            {"action": "unsnooze", "thread_id": "$target"},
+            "auto_approve",
+            None,
+            False,
+            id="same-as-default",
+        ),
+        pytest.param({"action": "unsnooze"}, "require_approval", "unsnooze", False, id="explicit-override"),
+        pytest.param({"action": "unsnooze"}, "require_approval", "snooze", True, id="unrelated-override"),
+    ],
+)
+def test_consolidation_compares_approval_filters_for_the_mapped_action(
+    tmp_path: Path,
+    arguments: dict[str, object],
+    default: str,
+    override_action: str | None,
+    reject: bool,
+) -> None:
+    """A glob shared by both names can start matching calls once an action argument is added."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    rules: list[dict[str, object]] = [{"match": "*snooze*", "arguments": arguments, "action": "auto_approve"}]
+    if override_action is not None:
+        rules.insert(
+            0,
+            {
+                "match": "thread_snooze",
+                "arguments": {"action": override_action},
+                "action": "auto_approve",
+            },
+        )
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {"default": default, "rules": rules},
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"thread_snooze.*unsnooze_thread"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+def test_consolidation_preserves_the_remaining_approval_conditions(tmp_path: Path) -> None:
+    """Projecting a known action must leave thread_id conditional, not make the rule unconditional."""
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "rules": [
+                {
+                    "match": "*snooze*",
+                    "arguments": {"action": "un*", "thread_id": "$target"},
+                    "action": "require_approval",
+                },
+                {"match": "unsnooze_thread", "arguments": {"thread_id": "$target"}, "action": "require_approval"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
 def test_retired_consolidated_approval_rules_fail_closed_across_agents_sharing_name(tmp_path: Path) -> None:
     """Shared names like `search_web` (serper) or `add_memory` (mem0/memory) still fail closed until each replacement has a rule."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
@@ -4706,7 +4782,7 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
 
     def _cfg(
         tools: list[object],
-        rules: list[dict[str, str]] | None = None,
+        rules: list[dict[str, object]] | None = None,
         *,
         default: str = "auto_approve",
     ) -> dict[str, object]:
@@ -4730,6 +4806,15 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
     with pytest.raises(ConfigRuntimeValidationError, match=r"check\.py.*partner_confluence_"):
         validate_config_with_runtime(
             _cfg(["partner_atlassian"], [{"match": "partner_confluence_*", "script": "check.py"}]),
+            runtime_paths,
+        )
+    with pytest.raises(ConfigRuntimeValidationError, match=r"partner_confluence_write.*partner_confluence_create_page"):
+        validate_config_with_runtime(
+            _cfg(
+                ["partner_atlassian"],
+                [{"match": "partner_confluence_*", "arguments": {"action": "create"}, "action": "auto_approve"}],
+                default="require_approval",
+            ),
             runtime_paths,
         )
     validate_config_with_runtime(
