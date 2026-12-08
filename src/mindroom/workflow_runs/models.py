@@ -149,6 +149,11 @@ class WorkflowRun:
     status_text: str | None = None
 
     @property
+    def budget_scope_key(self) -> str:
+        """Identify this epoch's live budget scope or, once terminal, its durable spend receipt."""
+        return f"workflow:{self.run_id}:{self.epoch}"
+
+    @property
     def entry(self) -> Literal["workflow"]:
         """What the shim does with the source: always hand it to the workflow SDK."""
         return "workflow"

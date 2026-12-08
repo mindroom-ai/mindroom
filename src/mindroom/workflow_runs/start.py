@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING, Any
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.resolution import authored_tool_entries
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
+from mindroom.delegation.workers import resource_profiles_available
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
@@ -23,7 +24,7 @@ from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, workflow_cost_limit
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.saved import source_description
@@ -46,6 +47,7 @@ __all__ = [
     "validate_max_concurrent",
     "workflow_jobs_enabled",
     "workflow_limits",
+    "workflow_resource_profiles_available",
 ]
 
 
@@ -120,6 +122,11 @@ def require_workflow_placement(config: Config, paths: RuntimePaths) -> None:
         raise WorkflowRunStoreError(placement)
 
 
+def workflow_resource_profiles_available(config: Config, paths: RuntimePaths) -> bool:
+    """Return whether workflows run on a worker that can enforce resource profiles."""
+    return workflow_placement(config, paths) == "worker" and resource_profiles_available(paths)
+
+
 async def reserve_workflow(
     limits: WorkflowLimits,
     engine: WorkflowEngine,
@@ -137,13 +144,28 @@ async def reserve_workflow(
     title = arguments.get("title")
     raw_max_concurrent = arguments.get("max_concurrent")
     max_concurrent = validate_max_concurrent(16 if raw_max_concurrent is None else raw_max_concurrent)
-    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
+    max_cost = workflow_cost_limit(arguments.get("max_cost_usd"))
     # The operator's ceiling is the most a start may ask for.
     max_concurrent = min(max_concurrent, limits.max_concurrent_agents or max_concurrent)
     if max_concurrent.bit_length() > 63:  # SQLite stores signed 64-bit integers.
         msg = "max_concurrent is too large for the workflow store."
         raise WorkflowRunStoreError(msg)
     require_workflow_placement(context.config, context.runtime_paths)
+    if arguments.get("resource_profile") is not None and not workflow_resource_profiles_available(
+        context.config,
+        context.runtime_paths,
+    ):
+        msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
+        raise WorkflowRunStoreError(msg)
+    budget, remaining = budget_for_child_admission(
+        context.config,
+        parent_workflow_id=outer[0] if outer is not None else None,
+    )
+    if budget is not None:
+        if remaining <= 0:
+            raise WorkflowRunStoreError(budget.child_refusal())
+        if outer is None:
+            max_cost = remaining if max_cost is None else min(max_cost, remaining)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     raw_desc = arguments.get("description")
@@ -193,6 +215,7 @@ async def reserve_workflow(
     run, created = await run_blocking_or_compensate(reserve, take_back)
     if outer is not None and created:
         await engine.nest(run)
+    engine.bind_run_budget(run, budget, prior_spend_usd=0.0)
     return run
 
 

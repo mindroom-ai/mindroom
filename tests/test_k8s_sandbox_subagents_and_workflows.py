@@ -844,6 +844,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 approval_calls=(),
                 fresh=False,
                 prompt=None,
+                carried_cost=None,
             )
         assert called_toolkits == []
 
@@ -868,6 +869,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 approval_calls=(),
                 fresh=False,
                 prompt=None,
+                carried_cost=None,
             )
         assert called_toolkits == []
 
@@ -888,6 +890,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 approval_calls=(),
                 fresh=False,
                 prompt=None,
+                carried_cost=None,
             )
         assert called_toolkits == [()]
 

@@ -334,7 +334,6 @@ _.browser_control  # Toolkit function its @tool mark offers (src/mindroom/custom
 _.triggers_read  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/triggers.py)
 _.triggers_write  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/triggers.py)
 _.workflow_read  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/workflow.py)
-_.workflow_write  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/workflow.py)
 _.matrix_api_read  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/matrix_api.py)
 _.matrix_api_write  # Toolkit function its @tool mark offers (src/mindroom/custom_tools/matrix_api.py)
 _.discord_manage  # Toolkit function its @tool mark offers (src/mindroom/tools/discord.py)

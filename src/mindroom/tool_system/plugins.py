@@ -46,7 +46,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
     from types import ModuleType
 
+    from fastapi.routing import APIRoute
+    from starlette.datastructures import URLPath
     from starlette.requests import HTTPConnection
+    from starlette.routing import BaseRoute
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.automations.registry import CheckFn
@@ -1238,9 +1241,10 @@ def _plugin_routes_app(module: ModuleType, *, kind: str) -> PluginRoutesApp:
     except Exception as error:  # FastAPI refuses some routers only here, such as one with a route at "".
         msg = f"Plugin router cannot be served: {error}"
         raise plugin_imports.PluginValidationError(msg) from error
-    # The app's error handling without the app itself, which would make itself ``request.app``: plugin routes keep
-    # the main app there, and with it the client sessions and room membership that ``mindroom.plugin_http`` reads.
-    return PluginRoutesApp(app.build_middleware_stack())
+    # Only after include_router do the routes' dependency trees include router-wide guards.
+    routes = tuple(app.routes) if kind == "routes" else ()
+    # Use the stack, not the app, to keep the outer app and its client sessions and membership on ``request.app``.
+    return PluginRoutesApp(app.build_middleware_stack(), routes, exception_handlers)
 
 
 @dataclass(eq=False)
@@ -1248,8 +1252,47 @@ class PluginRoutesApp:
     """One plugin's routes or origin app, which tracks its open websockets so a reload that replaces it can close them."""
 
     app: ASGIApp
+    _routes: tuple[BaseRoute, ...]
+    _exception_handlers: dict[Any, Any]
     # Closes one open websocket each.
     _closers: set[Callable[[], Awaitable[None]]] = field(default_factory=set, init=False)
+
+    def build_http_subset(self, is_allowed: Callable[[APIRoute], bool]) -> ASGIApp | None:
+        """Build an HTTP stack in the original route order, replacing excluded handlers with 404s."""
+        from fastapi import FastAPI  # noqa: PLC0415 - keep FastAPI out of slim entry points
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+        from fastapi.routing import APIRoute  # noqa: PLC0415
+        from starlette.routing import BaseRoute, Match  # noqa: PLC0415
+
+        admitted = {id(route) for route in self._routes if isinstance(route, APIRoute) and is_allowed(route)}
+        if not admitted:
+            return None
+
+        class DeniedRoute(BaseRoute):
+            def __init__(self, route: BaseRoute) -> None:
+                self._route = route
+
+            def matches(self, scope: Scope) -> tuple[Match, Scope]:
+                # Keep the first full match, but don't expose excluded methods via a 405 or its Allow header.
+                match, _ = self._route.matches(scope)
+                return (Match.FULL if match is Match.FULL else Match.NONE), {}
+
+            def url_path_for(self, name: str, /, **path_params: object) -> URLPath:
+                return self._route.url_path_for(name, **path_params)
+
+            async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+                await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+
+        subset = FastAPI(
+            openapi_url=None,
+            docs_url=None,
+            redoc_url=None,
+            # Slash redirects would advertise excluded paths and Matrix HTTP strips absolute Location headers.
+            redirect_slashes=False,
+            exception_handlers=self._exception_handlers,
+        )
+        subset.router.routes.extend(route if id(route) in admitted else DeniedRoute(route) for route in self._routes)
+        return subset.build_middleware_stack()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve one request or websocket, tracking a websocket until it ends."""

@@ -23,6 +23,7 @@ import pytest_asyncio
 from mindroom import _headless_config, _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
+from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.workflow import _detached_store
@@ -38,6 +39,7 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
+from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -54,6 +56,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
@@ -61,8 +64,8 @@ from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
-from tests.budget_helpers import budget_monitor_with_spend
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.budget_helpers import COUNT_SCHEMA, budget_monitor_with_spend, priced_model
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.support.plugins import publish_hook_plugin
@@ -85,6 +88,7 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import ToolResultTransformContext
@@ -1693,3 +1697,339 @@ async def test_postgres_headless_recovery_only_reclaims_local_owner_locks(
             assert abandoned.state is WorkflowRunState.INTERRUPTED
             assert store_b.get_run(run.run_id) == abandoned
             assert not lock.exists()
+
+
+_BUDGET_SCHEMA_SOURCE = f"""\
+from mindroom.workflow import agent
+
+def main(args):
+    return agent("Find a count", model="worker", schema={dict(COUNT_SCHEMA, additionalProperties=False)!r})
+"""
+
+
+@pytest.mark.asyncio
+async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """An RPC node wraps at the workflow cap, and a resume uses only the unspent part of its new total cap."""
+    config = _config("workflow", "shell")
+    if workflow_database.backend == "postgres":
+        assert workflow_database.database_url is not None
+        monkeypatch.setenv("MINDROOM_DATABASE_URL", workflow_database.database_url)
+        postgres = {"backend": "postgres", "postgres_schema": workflow_database.postgres_schema}
+        config.update(session_storage=postgres, workflow_runs=postgres)
+    config["models"]["worker"] = priced_model("worker")
+    lead = ScriptedModel(
+        [
+            calls(
+                tool_call("workflow_write", "start", action="start", source=_BUDGET_SCHEMA_SOURCE, max_cost_usd=0.10),
+            ),
+            answer("Final synthesis"),
+        ],
+    )
+    worker = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(92_000, 0)),
+            answer('{"count": 2}'),
+            calls(tool_call("run_shell_command", "work-resumed", args="echo 3"), metrics=usage(54_000, 0)),
+            answer('{"count": 3}'),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    launch_child = agent_nodes.launch_child
+
+    async def rpc_without_caller_context(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        with run_cost_budget_scope(None):
+            return await launch_child(*args, **kwargs)
+
+    monkeypatch.setattr(agent_nodes, "launch_child", rpc_without_caller_context)
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=2) as session:
+        result = await session.send("Run workflow", max_cost_usd=1)
+        assert result.text == "Final synthesis"
+        report = json.loads(_last_tool_result(lead.requests[-1]))
+        run_id = report["run_id"]
+        assert (report["status"], report["report"]) == ("completed", {"count": 2})
+        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
+        assert "synthesize now" in report["budget_stopped"]["guidance"]
+        assert lookup_workflow_budget_binding(run_id) is None
+        lead.turns.extend(
+            [
+                calls(
+                    tool_call(
+                        "workflow_write",
+                        "resume",
+                        action="resume",
+                        run_id=run_id,
+                        max_cost_usd=0.15,
+                        rerun=["n1"],
+                    ),
+                ),
+                answer("Resumed synthesis"),
+            ],
+        )
+        resumed = await session.send("Resume workflow", max_cost_usd=1)
+
+    assert [bool(request.tools) for request in worker.requests] == [True, False, True, False]
+    assert resumed.text == "Resumed synthesis"
+    assert resumed.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.054)
+    assert resumed.run_metadata["run_cost_budget"]["run_remaining_usd"] == pytest.approx(0.946)
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert (report["status"], report["report"]) == ("completed", {"count": 3})
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.054)
+    assert lookup_workflow_budget_binding(run_id) is None
+    database_path = tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3"
+    with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=database_path)) as store:
+        assert store.get_run(run_id).max_cost_usd == pytest.approx(0.15)
+        assert [node.result for node in store.nodes(run_id) if node.kind == "agent"] == [{"count": 3}]
+
+
+@pytest.mark.asyncio
+async def test_standalone_child_budget_report_includes_workflow_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The uncapped lead sees its stopped child's own spend plus the workflow spend, exactly once."""
+    config = _config("workflow", delegate_to=["coder"])
+    for name in ("child", "worker"):
+        config["models"][name] = priced_model(name)
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", task="Look", model="child", max_cost_usd=0.10)), answer("Done")],
+    )
+    source = 'from mindroom.workflow import agent\ndef main(args): return agent("Look", model="worker")'
+    child = ScriptedModel(
+        [calls(tool_call("workflow_write", "wf", action="start", source=source), metrics=usage(20_000, 0))],
+        identity=ModelIdentity(id="child", provider="OpenAI"),
+    )
+    worker = ScriptedModel(
+        [answer("Finding", usage(90_000, 0))],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "child": child, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look", storage=tmp_path)).text == "Done"
+    assert len(child.requests) == len(worker.requests) == 1
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+
+
+@pytest.mark.asyncio
+async def test_headless_workflow_reports_budget_stop_between_nodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One final answer spends the cap; the refused second node still gives the caller budget guidance."""
+    config = _config("workflow")
+    config["models"]["worker"] = priced_model("worker")
+    source = """\
+from mindroom.workflow import agent
+
+def main(args):
+    agent("First", model="worker")
+    return agent("Second", model="worker")
+"""
+    lead = ScriptedModel(
+        [calls(tool_call("workflow_write", "wf", action="start", source=source, max_cost_usd=0.10)), answer("Done")],
+    )
+    worker = ScriptedModel(
+        [answer("Finding", usage(100_000, 0))],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look", storage=tmp_path, max_cost_usd=1)).text == "Done"
+    assert len(worker.requests) == 1
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert report["status"] == "interrupted"
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
+    assert "synthesize now" in report["budget_stopped"]["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_schema_corrections_share_one_workflow_branch_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two invalid answers cost $0.42 together, exceeding the $0.375 share while a sibling is active."""
+    done = tmp_path / "count-done"
+    source = """\
+from pathlib import Path
+
+from mindroom.workflow import WorkflowError, agent, parallel
+
+def count(done):
+    try:
+        return agent("Count items", model="count", schema={"type": "integer"})
+    except WorkflowError:
+        return "count stopped"
+    finally:
+        Path(done).touch()
+
+def main(args):
+    return parallel(lambda: count(args["done"]), lambda: agent("Look for context", model="sibling"))
+"""
+    config = _config("workflow", "shell")
+    for name in ("count", "sibling"):
+        config["models"][name] = priced_model(name)
+    sibling_active = asyncio.Event()
+
+    async def wait_for_sibling() -> None:
+        async with asyncio.timeout(10):
+            await sibling_active.wait()
+
+    async def hold_sibling() -> None:
+        sibling_active.set()
+        await _wait_for_file(done)
+
+    lead = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "workflow_write",
+                    "start",
+                    action="start",
+                    source=source,
+                    args={"done": str(done)},
+                    max_concurrent=2,
+                ),
+            ),
+            answer("Done"),
+        ],
+    )
+    count = ScriptedModel(
+        [
+            [Await(wait_for_sibling), *answer("invalid", usage(210_000, 0))],
+            answer("still invalid", usage(210_000, 0)),
+            answer("2", usage(210_000, 0)),
+        ],
+        identity=ModelIdentity(id="count", provider="OpenAI"),
+    )
+    sibling = ScriptedModel(
+        [
+            [
+                Await(hold_sibling),
+                *calls(tool_call("run_shell_command", "check", args="echo context"), metrics=usage(300_000, 0)),
+            ],
+            answer("Sibling findings", usage(20_000, 0)),
+        ],
+        identity=ModelIdentity(id="sibling", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "count": count, "sibling": sibling})
+
+    result = await run_turn(config, agent="coder", prompt="Run workflow", storage=tmp_path, max_cost_usd=1)
+
+    assert len(count.requests) == 2
+    assert len(sibling.requests) == 2
+    assert result.text == "Done"
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert (report["status"], report["report"]) == ("completed", ["count stopped", "Sibling findings"])
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.74)
+
+
+@pytest.mark.asyncio
+async def test_workflow_delegate_tool_preserves_explicit_child_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delegate tool call converted to an agent node wraps up below its own cap, below the shared pool."""
+    source = """\
+from mindroom.workflow import tool
+
+def main(args):
+    return tool("delegate", "run_subagent", task="Find a count", model="worker", max_cost_usd=0.1)
+"""
+    config = _config("workflow", "shell", delegate_to=["coder"])
+    config["models"]["worker"] = priced_model("worker")
+    lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
+    worker = ScriptedModel(
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(92_000, 0)), answer("Two")],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=1) as session:
+        await session.send("Run workflow")
+        report = json.loads(_last_tool_result(lead.requests[-1]))
+        assert (report["status"], report["report"]) == ("completed", "Two"), report
+        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
+        lead.turns.extend(
+            [
+                calls(
+                    tool_call(
+                        "workflow_write",
+                        "resume",
+                        action="resume",
+                        run_id=report["run_id"],
+                        source="def main(args): return 'clean'",
+                    ),
+                ),
+                answer("Resumed"),
+            ],
+        )
+        await session.send("Resume with clean source")
+
+    assert len(worker.requests) == 2
+    assert not worker.requests[-1].tools
+    resumed = json.loads(_last_tool_result(lead.requests[-1]))
+    assert resumed == {"run_id": report["run_id"], "status": "completed", "report": "clean"}
+
+
+@pytest.mark.asyncio
+async def test_standalone_workflow_enforces_its_own_budget_between_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A standalone workflow stops the next paid request at its cap without charging an ambient budget."""
+    config = _config("workflow", "shell")
+    config["models"]["default"]["pricing"] = {"input": 1, "output": 1}
+    worker = ScriptedModel(
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(800_000, 0)), answer("Ready")],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": worker})
+    ambient = RunCostBudget(1)
+    ambient.record_spend("other", 0.8, is_child=True)
+    with run_cost_budget_scope(ambient):
+        result = await run_workflow(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            source='from mindroom.workflow import agent\ndef main(args): return agent("Go")',
+            max_cost_usd=0.5,
+        )
+    assert result.state is not WorkflowRunState.COMPLETED
+    assert len(worker.requests) == 1
+    assert result.usage.cost_usd == pytest.approx(0.8)
+    assert ambient.child_spend_usd == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
+async def test_headless_workflow_rejects_resource_profile_before_reserving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An authored profile is rejected even if a caller bypasses the offered schema."""
+    lead = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "workflow_write",
+                    "start",
+                    action="start",
+                    source="def main(args): return 1",
+                    resource_profile="large",
+                ),
+            ),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": lead})
+    await run_turn(_config("workflow"), agent="coder", storage=tmp_path, prompt="Start workflow")
+    assert "resource_profile requires a workflow worker backend" in _last_tool_result(lead.requests[-1])
+    assert (
+        "resource_profile"
+        not in next(tool for tool in lead.requests[0].tools if tool.name == "workflow_write").description
+    )
+    with closing(WorkflowRunStore(tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3")) as store:
+        assert not store.list_runs()

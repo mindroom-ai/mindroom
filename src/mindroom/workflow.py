@@ -410,6 +410,7 @@ def agent(
     profile: str | None = None,
     minimal: bool = False,
     timeout: float | None = None,
+    max_cost_usd: float | None = None,
     output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
@@ -426,6 +427,7 @@ def agent(
     The agent is a fresh copy of the workflow's owner with its tools, unless `agent_name` selects another agent.
     `system_prompt`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape the copy.
     `model` is a configured model name, optionally with a reasoning level (`name@level`).
+    `max_cost_usd` limits known spend for the node, including schema retries and any subagents.
     `title` labels the node; `name` is its peer address and fallback label. Neither selects an agent.
     `output_path` also writes the returned answer to that caller-workspace file on the primary;
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
@@ -449,6 +451,7 @@ _SHARED_OPTIONS = (
     "knowledge",
     "profile",
     "minimal",
+    "max_cost_usd",
     "output_path",
     "dedicated_worker",
     "resource_profile",
@@ -520,6 +523,7 @@ def spawn(
     knowledge: list[str] | None = None,
     profile: str | None = None,
     minimal: bool = False,
+    max_cost_usd: float | None = None,
     output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
@@ -531,7 +535,7 @@ def spawn(
     """Create a session that remembers its conversation across `ask()` turns.
 
     `name` is the session's peer address and label. The agent, persona, output and worker options
-    match `agent()`; supply the message, schema and timeout to individual `ask()` turns.
+    match `agent()`; `max_cost_usd` applies to each `ask()` node. Supply the message, schema and timeout to each turn.
     """
     _check_options("spawn", unknown, _SPAWN_OPTIONS)
     _current_lane("spawn")

@@ -1,0 +1,164 @@
+"""Live cost accounting, branch fairness, and scope isolation."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from mindroom.budgets.run_budget import (
+    RunCostBudget,
+    current_run_cost_budget,
+    lookup_workflow_budget_binding,
+    register_workflow_budget,
+    run_cost_budget_scope,
+    unregister_workflow_budget,
+)
+
+
+@pytest.mark.parametrize(("limit", "fraction"), [(0, 0.75), (float("inf"), 0.75), (1, 0), (1, 1.01), (1, True)])
+def test_budget_rejects_invalid_limits(limit: float, fraction: float) -> None:
+    """The run and child pool both have a valid finite limit."""
+    with pytest.raises(ValueError, match=r"max_cost_usd|child_budget_fraction"):
+        RunCostBudget(limit, fraction)
+
+
+def test_cumulative_own_spend_is_monotonic_across_parallel_branches() -> None:
+    """A final or out-of-order report never re-charges a root, sibling, or grandchild."""
+    budget = RunCostBudget(1)
+    budget.record_spend("root", 0.1, is_child=False)
+    for key, branch in [("left", None), ("right", None), ("grandchild", "left")]:
+        budget.register_child(key, branch, None)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reports = [("left", 0.3), ("left", 0.25), ("right", 0.3), ("right", 0.3), ("grandchild", 0.15)]
+        list(pool.map(lambda report: budget.record_spend(*report, is_child=True), reports))
+    budget.record_spend("root", 0.08, is_child=False)
+
+    assert budget.child_spend_usd == pytest.approx(0.75)
+    assert budget.total_spend_usd == pytest.approx(0.85)
+    assert budget.children_exhausted
+    assert budget.remaining_run_usd == pytest.approx(0.15)
+
+
+def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> None:
+    """One branch cannot use its sibling's share, even by delegating farther down."""
+    budget = RunCostBudget(1)
+    for key, branch in [("left", None), ("right", None), ("grandchild", "left")]:
+        budget.register_child(key, branch, None)
+    budget.record_spend("left", 0.15, is_child=True)
+    budget.record_spend("grandchild", 0.24, is_child=True)
+    assert not budget.children_exhausted
+    assert budget.child_limit_decision("grandchild", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("grandchild", request_index=2) == "stop"
+    assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("right", request_index=0) == "allow"
+    budget.unregister_child("left")
+    budget.record_spend("right", 0.35, is_child=True)
+    assert budget.child_limit_decision("right", request_index=1) == "allow"
+
+
+def test_explicit_cap_limits_only_its_own_subtree() -> None:
+    """A cap on a nested delegate includes its descendants, not the rest of its branch."""
+    budget = RunCostBudget(1)
+    budget.register_child("branch", None, None)
+    budget.register_child("capped", "branch", 0.1)
+    budget.register_child("leaf", "capped", None)
+    budget.record_spend("branch", 0.2, is_child=True)
+    budget.record_spend("capped", 0.08, is_child=True)
+    assert budget.remaining_for_child("leaf") == pytest.approx(0.02)
+    budget.record_spend("leaf", 0.03, is_child=True)
+    assert budget.remaining_for_child("capped") == 0
+    assert budget.child_limit_decision("leaf", request_index=1) == "stop"
+    assert budget.child_limit_decision("branch", request_index=1) == "allow"
+
+
+def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> None:
+    """Parallel nodes keep independent shares while they and their delegates share one workflow cap."""
+    session = RunCostBudget(1)
+    budget = session.for_send(None, 0.75)
+    budget.register_workflow_scope("outer", parent=None, explicit_cap_usd=0.6)
+    budget.register_workflow_scope("inner", parent="outer", explicit_cap_usd=0.5)
+    left, right = ("wf", "left", 1), ("wf", "right", 1)
+    budget.register_child("left", None, 0.4, workflow_branch=left, cap_parent="outer")
+    budget.register_child("right", None, None, workflow_branch=right, cap_parent="inner")
+    budget.register_child("grandchild", "right", None)
+    budget.record_spend("left", 0.31, is_child=True)
+    assert budget.child_limit_decision("left", request_index=1) == "allow"
+    assert budget.remaining_for_child("left") == pytest.approx(0.09)
+    assert budget.remaining_for_child("grandchild") == pytest.approx(0.29)
+
+    budget.record_spend("grandchild", 0.29, is_child=True)
+    assert session.remaining_for_child("inner") == 0
+    assert budget.child_limit_decision("left", request_index=1) == "stop"
+    assert budget.child_limit_decision("grandchild", request_index=1) == "stop"
+    assert budget.workflow_correction_exhausted(right, parent=None, scope_key="inner")
+
+
+@pytest.mark.parametrize(
+    ("spend", "request_index", "expected"),
+    [(0.089, 1, "allow"), (0.095, 1, "wrap_up"), (0.095, 0, "wrap_up"), (0.10, 1, "stop")],
+)
+def test_full_child_pool_wraps_below_the_hard_cap(spend: float, request_index: int, expected: str) -> None:
+    """A standalone child gets one synthesis request between the soft and hard limits, even on resume."""
+    budget = RunCostBudget(0.10, child_budget_fraction=1)
+    budget.register_child("child", None, 0.10)
+    budget.record_spend("child", spend, is_child=True)
+    assert budget.child_limit_decision("child", request_index=request_index) == expected
+    if expected == "wrap_up":
+        assert budget.child_limit_decision("child", request_index=request_index + 1) == "stop"
+
+
+def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
+    """Restoring a pause adds missing receipts once, not inclusive totals for live-accounted descendants."""
+    budget = RunCostBudget(2)
+    budget.register_child("parent", None, 1.0)
+    budget.register_child("child", "parent", None)
+    budget.register_child("grandchild", "child", None)
+    budget.record_spend("parent", 0.2, is_child=True)
+    budget.record_spend("child", 0.15, is_child=True)
+    budget.record_spend("grandchild", 0.15, is_child=True)
+    budget.unregister_child("child")
+
+    receipts = {"child": 0.3, "recovered": 0.4}
+    budget.restore_child_receipts("parent", receipts, unknown=False)
+    budget.restore_child_receipts("parent", receipts, unknown=False)
+
+    assert budget.child_spend_usd == pytest.approx(0.9)
+    assert budget.remaining_for_child("parent") == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize(("spend", "expected"), [(0.089, "allow"), (0.092, "wrap_up"), (0.10, "stop"), (0.11, "stop")])
+def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expected: str) -> None:
+    """An enclosing session's explicit cap allows synthesis only below that cap, even across sends."""
+    session = RunCostBudget(1)
+    session.register_workflow_scope("scope", parent=None, explicit_cap_usd=0.10)
+    session.register_child("child", None, None, cap_parent="scope")
+    session.record_spend("child", spend, is_child=True)
+    send = session.for_send(0.4, 0.75)
+    assert send.child_limit_decision("child", request_index=1) == expected
+
+
+@pytest.mark.asyncio
+async def test_scopes_and_registry_do_not_replace_other_executions() -> None:
+    """Tasks inherit scope; explicit isolation and cleanup leave other bindings untouched."""
+    first, second = RunCostBudget(1), RunCostBudget(2)
+
+    async def active() -> RunCostBudget | None:
+        return current_run_cost_budget()
+
+    with run_cost_budget_scope(first):
+        task = asyncio.create_task(active())
+        with run_cost_budget_scope(None):
+            assert current_run_cost_budget() is None
+            assert await task is first
+    assert current_run_cost_budget() is None
+    old = register_workflow_budget("wf", first)
+    new = register_workflow_budget("wf", second)
+    try:
+        unregister_workflow_budget("wf", old)
+        assert (binding := lookup_workflow_budget_binding("wf")) is not None
+        assert binding.budget is second
+    finally:
+        unregister_workflow_budget("wf", new)
+    assert lookup_workflow_budget_binding("wf") is None

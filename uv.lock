@@ -4498,7 +4498,7 @@ requires-dist = [
     { name = "elevenlabs", marker = "extra == 'eleven-labs'" },
     { name = "exa-py", marker = "extra == 'exa'", specifier = ">=2.29" },
     { name = "fal-client", marker = "extra == 'fal'" },
-    { name = "fastapi", specifier = ">=0.136.3" },
+    { name = "fastapi", specifier = ">=0.136.3,<0.137" },
     { name = "firecrawl-py", marker = "extra == 'firecrawl'", specifier = ">=3" },
     { name = "google-api-python-client", marker = "extra == 'gmail'", specifier = ">=2.178" },
     { name = "google-api-python-client", marker = "extra == 'google-bigquery'", specifier = ">=2.178" },
