@@ -733,7 +733,7 @@ def is_empty_keepalive_chunk(chunk: ChatCompletionChunk) -> bool:
     """Return whether the chunk has no usage, stop reason, or semantic delta on any choice."""
     if chunk.usage or _groq_chunk_usage(chunk) is not None:
         return False
-    for choice in chunk.choices:
+    for choice in chunk.choices or ():
         if choice.finish_reason is not None or _extra(choice).get("native_finish_reason"):
             return False
         if (delta := choice.delta) is None:

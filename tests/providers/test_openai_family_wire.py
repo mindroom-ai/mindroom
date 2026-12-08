@@ -610,6 +610,17 @@ def test_only_empty_chat_chunks_are_keepalives(payload: dict[str, Any], keepaliv
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_skips_null_choices_keepalive(tmp_path: Path) -> None:
+    reply = _chat_reply(_chunk(choices=None), _chunk({"content": "Pack a coat."}, finish_reason="stop"))
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await _turn(built, ModelRequest(messages=[_user()]))
+
+    assert (turn.content, turn.stop_reason) == ("Pack a coat.", "end")
+    assert len(built.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_openrouter_recitation_finish_reason_maps_to_content_filter_and_logs(tmp_path: Path) -> None:
     """OpenRouter reasoning-only + finish_reason='error', native_finish_reason='RECITATION' becomes content_filter."""
     reply = _streamed_chat(
