@@ -72,6 +72,7 @@ class RunCostBudget:
         self._branch: dict[str, _BranchKey] = {}
         self._parents: dict[str, str] = {}
         self._explicit_caps: dict[str, float] = {}
+        self._workflow_scopes: set[str] = set()
         self._active: set[str] = set()
         self._wrapped: set[str] = set()
         self._unknown = False
@@ -122,10 +123,11 @@ class RunCostBudget:
                 self._explicit_caps[key] = explicit_cap_usd
 
     def register_workflow_scope(self, scope_key: str, *, parent: str | None, explicit_cap_usd: float | None) -> None:
-        """Insert a shared cap into node ancestry without claiming a branch in the fair-share cohort."""
+        """Track workflow charges and any shared cap without claiming a fair-share branch."""
         if self._session is not None:
             self._session.register_workflow_scope(scope_key, parent=parent, explicit_cap_usd=explicit_cap_usd)
         with self._lock:
+            self._workflow_scopes.add(scope_key)
             if parent is not None:
                 self._parents[scope_key] = parent
             if explicit_cap_usd is not None:
@@ -138,7 +140,7 @@ class RunCostBudget:
         with self._lock:
             self._unknown |= unknown
             for key, usd in receipts.items():
-                if key in self._branch:
+                if key in self._branch or key in self._workflow_scopes:
                     continue
                 self._parents[key] = parent
                 self._branch[key] = self._branch[parent]

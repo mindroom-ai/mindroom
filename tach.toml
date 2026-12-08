@@ -4449,6 +4449,7 @@ depends_on = [
     "mindroom.config.main",
     "mindroom.constants",
     "mindroom.custom_tools._model_catalog",
+    "mindroom.delegation.cost",
     "mindroom.delegation.lifecycle",
     "mindroom.matrix.event_types",
     "mindroom.matrix.state",

@@ -233,15 +233,14 @@ class WorkflowEngine:
             scope_parent = outer.scope_key or parent_child_id
         if budget is None:
             return
-        scope_key = None
-        if run.max_cost_usd is not None:
-            # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
-            scope_key = f"workflow:{run.run_id}:{run.epoch}"
-            budget.register_workflow_scope(
-                scope_key,
-                parent=scope_parent,
-                explicit_cap_usd=remaining_cost_usd(prior_spend_usd, run.max_cost_usd),
-            )
+        # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
+        scope_key = run.budget_scope_key
+        cap = run.max_cost_usd
+        budget.register_workflow_scope(
+            scope_key,
+            parent=scope_parent,
+            explicit_cap_usd=None if cap is None else remaining_cost_usd(prior_spend_usd, cap),
+        )
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
             budget,
@@ -249,9 +248,14 @@ class WorkflowEngine:
             scope_key=scope_key,
         )
 
-    def unbind_run_budget(self, run_id: str) -> None:
+    def unbind_run_budget(self, run_id: str, *, settled_scope_key: str | None = None) -> None:
         """Release this engine's binding, leaving any successor's binding alone."""
         if (token := self._budget_bindings.pop(run_id, None)) is not None:
+            if settled_scope_key is not None:
+                entry = lookup_workflow_budget_binding(run_id)
+                if entry is not None and entry is token:
+                    # Ending the run advances its epoch. Its receipt uses that durable epoch, not the live scope's.
+                    entry.budget.register_workflow_scope(settled_scope_key, parent=None, explicit_cap_usd=None)
             unregister_workflow_budget(run_id, token)
 
     def condition(self, run_id: str) -> asyncio.Condition:
@@ -1050,7 +1054,7 @@ class WorkflowEngine:
                             written.result().state in TERMINAL_RUN_STATES
                             and self._budget_bindings.get(run.run_id) is binding
                         ):
-                            self.unbind_run_budget(run.run_id)
+                            self.unbind_run_budget(run.run_id, settled_scope_key=written.result().budget_scope_key)
 
                 commit_end = partial(
                     self.store.update_run,

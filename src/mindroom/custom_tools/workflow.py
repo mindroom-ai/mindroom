@@ -20,6 +20,7 @@ from mindroom.budgets.run_budget import (
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools._model_catalog import format_model_catalog
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -650,6 +651,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
 async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun) -> str:
     report = await engine.delivery(run)
+    # Nested workflow spend is already in the outer workflow's usage tree.
+    if run.parent_run_id is None and run.script_run_id is not None:
+        usage = await asyncio.to_thread(run_usage, engine.store, run.run_id)
+        if usage["attempt_cost_usd"] or usage["cost_unknown"]:
+            receive_subagent_cost(run.budget_scope_key, usage["attempt_cost_usd"], usage["cost_unknown"])
     budget = current_run_cost_budget()
     if budget is None or not workflow_budget_stopped(run.run_id):
         return report

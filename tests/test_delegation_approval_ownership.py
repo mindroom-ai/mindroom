@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation.execution import answered_delegation_calls
@@ -17,7 +20,10 @@ from mindroom.event_journal.approval_calls import ApprovalCall, approval_argumen
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
+from mindroom.script_runs import manager
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.workflow_runs.models import WorkflowRunState
+from tests import delegation_helpers
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.budget_helpers import priced_model
 from tests.delegation_helpers import (
@@ -25,6 +31,7 @@ from tests.delegation_helpers import (
     _deferred_call,
     _delegate_runtime_context,
     _runtime_paths,
+    approval_calls_for,
     approval_executor,
     native_delegation_config,
     respond,
@@ -33,6 +40,7 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.test_delegation_direct_audit import _identity
+from tests.workflow_helpers import workflow_stack
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,6 +48,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
 def _stored_parent(config: Config, paths: RuntimePaths, run_id: str) -> RunRecord:
@@ -61,8 +70,6 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An approved child shell has a named worker under the child's turn, not only under its caller."""
-    from dataclasses import replace  # noqa: PLC0415
-
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -580,3 +587,115 @@ async def test_approved_child_counts_prior_descendant_spend_once(
     assert len(approver.requests) == request_count
     if nested:
         assert len(models["child"].requests) == request_count - 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_budget", [False, True], ids=["standalone", "live-ledger"])
+async def test_child_approval_resume_counts_workflow_spend_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_budget: bool,
+) -> None:
+    """Charge the workflow's $0.06 and the child's own $0.05, whether the ledger survives approval or not."""
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    config = native_delegation_config(
+        agents={
+            "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
+            "child": AgentConfig(
+                display_name="Child",
+                tools=["workflow", {"calculator": {"defer": True}}],
+                delegate_to=["worker"],
+            ),
+            "worker": AgentConfig(display_name="Worker"),
+        },
+        models={"default": priced_model("priced")},
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+    )
+    config.defaults.allow_shell_without_worker = True
+    entity_ids(config, paths)
+    monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
+    model_identity = ModelIdentity(id="priced", provider="OpenAI")
+    cap = 0.15 if live_budget else 0.10
+    parent = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate", agent_name="child", task="Work", max_cost_usd=cap)),
+            answer("Done."),
+        ],
+        identity=model_identity,
+    )
+    child = ScriptedModel(
+        [
+            calls(
+                tool_call("workflow_write", "wf", action="start", source="def main(args): return 1"),
+                metrics=usage(20_000, 0),
+            ),
+            calls(_deferred_call("child-add", "calculate", action="add", a=2, b=3), metrics=usage(30_000, 0)),
+            answer("Child finished."),
+        ],
+        identity=model_identity,
+    )
+    worker = ScriptedModel([answer("Node result", usage(60_000, 0))], identity=model_identity)
+    ScriptedAgents({"leader": parent, "child": child, "worker": worker}).install(monkeypatch)
+    budget = RunCostBudget(1) if live_budget else None
+    with workflow_stack(tmp_path / "workflow") as stack:
+        orchestrator = stack.context.orchestrator
+        assert orchestrator is not None
+        orchestrator.config = config
+
+        def context_with_workflow(*args: Any, **kwargs: Any) -> ToolRuntimeContext:  # noqa: ANN401
+            return replace(_delegate_runtime_context(*args, **kwargs), orchestrator=orchestrator)
+
+        monkeypatch.setattr(delegation_helpers, "_delegate_runtime_context", context_with_workflow)
+        stack.context = stack.resolver.context = context_with_workflow(config, paths, agent_name="child")
+        await stack.open_jobs()
+        try:
+            with run_cost_budget_scope(budget):
+                async with asyncio.TaskGroup() as tasks:
+                    lead = tasks.create_task(
+                        respond(
+                            "leader",
+                            "Delegate",
+                            config=config,
+                            runtime_paths=paths,
+                            identity=identity,
+                            run_id="p",
+                        ),
+                    )
+                    await stack.until(
+                        lambda: (
+                            lead.done() or any(row.state is WorkflowRunState.RUNNING for row in stack.store.list_runs())
+                        ),
+                    )
+                    (run,) = stack.store.list_runs()
+                    stack.run_id = run.run_id
+                    assert run.job_id is None
+                    with run_cost_budget_scope(None):
+                        assert await stack.result("@0", "agent", {"prompt": "Work", "agent": "worker"}) == "Node result"
+                        await stack.finish_attempt(result="Workflow done")
+                paused = lead.result()
+                assert isinstance(paused, PausedAttempt)
+                (call,) = approval_calls_for(paused, default_agent="child", toolkit_names={"calculate": "calculator"})
+                result = await resume(
+                    approval_executor(config, paths),
+                    paused,
+                    (call,),
+                    agent_name="leader",
+                    identity=identity,
+                    config=config,
+                    runtime_paths=paths,
+                    decisions={call.tool_call_id: True},
+                )
+        finally:
+            await stack.close()
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert len(child.requests) == (3 if live_budget else 2)
+    (retained,) = DelegationState.from_metadata(_stored_parent(config, paths, "p").metadata).children
+    stored = await read_child_run(retained, config, paths)
+    assert stored is not None
+    (calculation,) = [tool for tool in stored.tools or () if tool.tool_name == "calculate"]
+    assert calculation.result == '{"operation": "addition", "result": 5.0}'
+    assert retained.subagents_cost_usd == pytest.approx(0.06)
+    assert retained.cost_usd == pytest.approx(0.11)
+    if budget is not None:
+        assert budget.child_spend_usd == pytest.approx(0.11)
