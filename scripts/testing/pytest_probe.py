@@ -114,14 +114,16 @@ class _Probe:
             row["executed"].add(path)
         return sys.monitoring.DISABLE
 
-    def pytest_runtest_logstart(self, nodeid: str) -> None:
-        path = nodeid.split("::", 1)[0]
-        if not self.current and self.tool is not None:
+    def _activate(self, path: str) -> None:
+        if not self.current and self.tool is not None and not sys.monitoring.get_events(self.tool):
             sys.monitoring.set_events(self.tool, sys.monitoring.events.PY_START)
         if path != self.current:
             self.current = path
             sys.monitoring.restart_events()  # Work stealing can revisit a file after running another.
         self.active = self.files[path]
+
+    def pytest_runtest_logstart(self, nodeid: str) -> None:
+        self._activate(nodeid.split("::", 1)[0])
 
     def pytest_runtest_logfinish(self) -> None:
         self.active = None
@@ -166,13 +168,15 @@ def pytest_configure(config: pytest.Config) -> None:
         @pytest.hookimpl(hookwrapper=True)
         def pytest_make_collect_report(self, collector: pytest.Collector) -> Iterator[None]:
             module = collector.getparent(pytest.Module)
-            prev = self.active
+            prev_active, prev_current = self.active, self.current
             if module is not None and (path := module.path.resolve()).is_relative_to(self.root / "tests"):
-                self.active = self.files[path.relative_to(self.root).as_posix()]
+                self._activate(path.relative_to(self.root).as_posix())
             try:
                 yield
             finally:
-                self.active = prev
+                if prev_current and prev_current != self.current:
+                    sys.monitoring.restart_events()
+                self.active, self.current = prev_active, prev_current
 
     probe = Probe(config.rootpath.resolve(), target)
     config.add_cleanup(probe.close)

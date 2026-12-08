@@ -13,6 +13,7 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+import yaml
 
 from scripts.testing import pytest_plan, pytest_probe
 
@@ -491,6 +492,33 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
     assert "Global invalidator" in _plan(repo, output, "push", *flags, "--before", parent)["reason"]
 
 
+def test_malformed_python_fixture_falls_back_to_full_plan(tmp_path: Path) -> None:
+    """An invalid Python fixture must not prevent the plan from handing control to pytest."""
+    repo = _init_repo(tmp_path)
+    test = "tests/test_fixture.py"
+    base = _commit(repo, {test: "def test_ok(): pass\n"})
+    _git(repo, "switch", "-qc", "pr")
+    invalid = "tests/fixtures/invalid_plugin.py"
+    _merge_into_main(repo, _commit(repo, {invalid: "def invalid(:\n"}))
+    tia_map = tmp_path / "tia.json.gz"
+    _map(tia_map, base, {test: _row()})
+    outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
+    assert outputs["mode"] == "full"
+    assert outputs["reason"] == f"Cannot parse Python file {invalid!r}"
+    assert _selected(outputs) == [test]
+
+
+def test_tia_shard_upload_replaces_artifacts_on_workflow_reruns() -> None:
+    """GitHub reuses the workflow run ID when all jobs are rerun."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pytest.yml").read_text())
+    [upload] = [
+        step["with"]
+        for step in workflow["jobs"]["test"]["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@") and step["with"]["name"].startswith("tia-shard-")
+    ]
+    assert upload["overwrite"] is True
+
+
 def test_314_runs_for_a_targeted_tool_test(tmp_path: Path) -> None:
     """The plan and the workflow agree about which selected tests require a 3.14 run."""
     workflow = (ROOT / ".github/workflows/pytest.yml").read_text()
@@ -623,6 +651,65 @@ def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> lis
         "--python-version=3.13",
         f"--repo-root={root}",
     ]
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["parametrize-call", "warm-module-default"])
+def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm: bool) -> None:
+    """Collection can call a helper, or read a default already computed for a different test."""
+    defaults, settings = "src/defaults.py", "src/settings.py"
+    consumer = "tests/test_settings.py"
+    files = {
+        "pytest.ini": "[pytest]\npythonpath = src\n",
+        defaults: "TIMEOUT = 5\nUNCHANGED = 1\n",
+        settings: "from defaults import TIMEOUT\ndef default_timeout(): return TIMEOUT\n",
+        "tests/test_defaults.py": "from defaults import UNCHANGED\ndef test_unchanged(): assert UNCHANGED == 1\n",
+        "tests/test_other.py": "def test_unrelated(): pass\n",
+        consumer: """
+            import pytest
+            from settings import default_timeout
+
+            @pytest.mark.parametrize('timeout', [default_timeout()])
+            def test_timeout(timeout): assert timeout == 5
+        """,
+    }
+    if warm:
+        files[settings] = """
+            import defaults
+
+            def _timeout(): return defaults.TIMEOUT
+            def _build(): return _timeout()
+            DEFAULT = _build()
+        """
+        files["tests/test_other.py"] = "from settings import DEFAULT\ndef test_other(): assert DEFAULT > 0\n"
+        files[consumer] = "from settings import DEFAULT\ndef test_timeout(): assert DEFAULT == 5\n"
+    _write_sources(tmp_path, files)
+    output = tmp_path / "probe"
+    order = ["tests/test_defaults.py", "tests/test_other.py", consumer]
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "xdist.plugin",
+            "-n",
+            "0",
+            "-p",
+            "scripts.testing.pytest_probe",
+            "--collect-only",
+            *order,
+        ],
+        cwd=tmp_path,
+        env=_probe_env(output),
+        check=True,
+        timeout=20,
+    )
+    report = json.loads((output / "master.json").read_text())
+    selected, _ = pytest_plan._select(tmp_path, {defaults}, set(order), report)
+    assert consumer in selected
+    assert (settings in report[consumer]["executed"]) is not warm
+    assert defaults not in report[consumer]["executed"]  # The first collector already imported defaults.
+    assert ("tests/test_other.py" in selected) is warm
 
 
 def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path: Path) -> None:

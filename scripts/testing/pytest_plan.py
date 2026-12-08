@@ -155,6 +155,15 @@ def _runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
         match node:
             case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"), orelse=orelse):
                 pending.extend((child, top) for child in orelse)
+            case ast.If(
+                test=ast.Compare(
+                    left=ast.Name(id="__name__"),
+                    ops=[ast.Eq()],
+                    comparators=[ast.Constant(value="__main__")],
+                ),
+                orelse=orelse,
+            ):
+                pending.extend((child, top) for child in orelse)
             case ast.FunctionDef() | ast.AsyncFunctionDef() if top:
                 # Signatures and decorators execute outside the function; its body does not.
                 pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
@@ -275,8 +284,23 @@ def _import_names(
         yield target, alias.asname or alias.name, target
 
 
+def _local_call_loads(tree: ast.Module, calls: set[str]) -> set[str]:
+    """Follow module-local helpers that can run while the module is importing."""
+    functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    names = set()
+    while calls:
+        if (function := functions.pop(calls.pop(), None)) is not None:
+            for node in ast.walk(function):
+                match node:
+                    case ast.Name(id=name, ctx=ast.Load()):
+                        names.add(name)
+                    case ast.Call(func=ast.Name(id=name)):
+                        calls.add(name)
+    return names
+
+
 def _imports(
-    file: Path,
+    tree: ast.Module,
     package: str,
     modules: dict[str, str],
     requested: dict[str, set[str]],
@@ -285,7 +309,7 @@ def _imports(
     used = set()
     bindings: dict[str, set[str]] = defaultdict(set)
     local_imports: set[str] = set()
-    tree = ast.parse(file.read_bytes(), filename=str(file))
+    top_calls: set[str] = set()
     for node, top in _runtime_nodes(tree):
         match node:
             case ast.Import() | ast.ImportFrom():
@@ -297,6 +321,8 @@ def _imports(
                             local_imports.add(local)
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
+            case ast.Call(func=ast.Name(id=name)) if top:
+                top_calls.add(name)
             case (
                 ast.Assign(targets=[ast.Name(id="__all__")], value=value)
                 | ast.AugAssign(target=ast.Name(id="__all__"), value=value)
@@ -305,6 +331,7 @@ def _imports(
                 used.update(
                     n.value for n in ast.walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 )
+    used.update(_local_call_loads(tree, top_calls))
     return imports, used, _module_reads(tree, bindings, modules, requested, local_imports) if bindings else set()
 
 
@@ -341,7 +368,12 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
         module = _module(path)
         package = path.endswith("/__init__.py")
         parent = module if package else module.rpartition(".")[0]
-        imports, used, opaque = _imports(root / path, parent, modules, requested)
+        try:
+            tree = ast.parse((root / path).read_bytes(), filename=path)
+        except (SyntaxError, ValueError) as exc:
+            msg = f"Cannot parse Python file {path!r}"
+            raise ValueError(msg) from exc
+        imports, used, opaque = _imports(tree, parent, modules, requested)
         for dependency in opaque:
             dynamic[dependency].add(path)
         for imported, local, bound, top in imports:
@@ -432,14 +464,14 @@ def _selection(root: Path, args: argparse.Namespace, tests: set[str], data: dict
         return "full", "Missing or invalid Python 3.13 TIA map", tests
     try:
         changed = _changes(root, args.event, args.before, args.head, data["sha"])
+        if invalidators := (changed & _GLOBAL) | {p for p in changed if fnmatchcase(p, "tests/*/conftest.py")}:
+            return "full", f"Global invalidator {min(invalidators)!r}", tests
+        selected, reason = _select(root, changed, tests, data["files"])
     except ValueError as exc:
         reason = str(exc)
     except subprocess.CalledProcessError:
         reason = "Cannot verify the diff base or TIA map ancestry"
     else:
-        if invalidators := (changed & _GLOBAL) | {p for p in changed if fnmatchcase(p, "tests/*/conftest.py")}:
-            return "full", f"Global invalidator {min(invalidators)!r}", tests
-        selected, reason = _select(root, changed, tests, data["files"])
         if selected and args.event == "push":
             return "full", f"Main push runs the full suite ({reason})", tests
         return ("skip" if not selected else "full" if selected == tests else "tia"), reason, selected
