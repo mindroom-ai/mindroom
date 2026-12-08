@@ -13,7 +13,7 @@ from mindroom.cli.main import _threads_export
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [200, 401, 409, 503])
+@pytest.mark.parametrize("status", [200, 307, 401, 409, 503])
 async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     """Pass auth and installation identity, and surface runtime failures without fallback."""
     paths = constants.resolve_primary_runtime_paths(
@@ -36,6 +36,8 @@ async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.Monk
             "max_thread_roots": 17,
             "include_invited_rooms": False,
         }
+        if status == 307:
+            return httpx.Response(status, headers={"Location": "https://localhost:9001/api/threads/export"})
         return httpx.Response(
             status,
             json={"output_dir": str(tmp_path / "exports")} if status == 200 else {"detail": "unavailable"},
