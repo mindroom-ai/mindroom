@@ -113,6 +113,6 @@ def create_client_api_app(main_app: FastAPI) -> FastAPI:
     client_app.add_middleware(RequestBodyLimitMiddleware, knowledge_uploads=False)
     client_app.add_middleware(_ClientNoStoreHeaderMiddleware)
     install_client_api_routes(client_app, include_websockets=False)
-    _include_http_only_routes(client_app, github_client_router)
+    client_app.include_router(github_client_router)
     mount_plugin_routes(client_app, http_route_filter=_allows_matrix_http)
     return client_app
