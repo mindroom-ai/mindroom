@@ -405,6 +405,7 @@ async def _execute_child(
             else ()
         ),
     )
+    observation.running = persisted
     await settle_child_response(
         child,
         persisted,
@@ -1167,8 +1168,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     except ValueError as error:
         return resolve_result(str(error), failed=True)
     args = application_arguments(tool.tool_args)
-    budget = budget_for_child_admission(config, record=response)
-    budget_refusal = budget.child_refusal() if budget is not None and budget.children_exhausted else None
+    budget, remaining = budget_for_child_admission(config, record=response)
+    budget_refusal = budget.child_refusal() if budget is not None and remaining <= 0 else None
     if retained is None and budget_refusal is not None:
         return resolve_result(budget_refusal, failed=True)
     try:

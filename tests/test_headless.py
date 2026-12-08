@@ -1335,7 +1335,8 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
             [
                 Await(siblings_admitted),
                 Await(left_wrap.wait),
-                *calls(tool_call("run_shell_command", "right", args="printf right"), metrics=usage(360_000, 0)),
+                # Even before left's wrap-up is charged, the siblings have spent their shared pool.
+                *calls(tool_call("run_shell_command", "right", args="printf right"), metrics=usage(380_000, 0)),
             ],
             answer("right partial", usage(10_000, 0)),
         ],
@@ -1371,12 +1372,16 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
     assert "budget_stopped" in refusal
     assert "synthesize now" in refusal
     status = result.run_metadata["run_cost_budget"]
-    assert status["child_spend_usd"] == pytest.approx(0.79)
-    assert status["run_spend_usd"] == pytest.approx(0.91)
+    assert status["child_spend_usd"] == pytest.approx(0.81)
+    assert status["run_spend_usd"] == pytest.approx(0.93)
 
 
 @pytest.mark.asyncio
-async def test_child_request_is_charged_before_grandchild_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("standalone_child", [False, True])
+async def test_child_request_is_charged_before_grandchild_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    standalone_child: bool,
+) -> None:
     """A completed request cannot spend the pool and then start another agent from its tool batch."""
     config = _config(delegate_to=["child"])
     config["models"] = {name: _priced_model(name) for name in ("default", "child", "grandchild")}
@@ -1386,7 +1391,16 @@ async def test_child_request_is_charged_before_grandchild_admission(monkeypatch:
     )
     lead = ScriptedModel(
         [
-            calls(tool_call("run_subagent", "child", agent_name="child", task="Look"), metrics=usage(50_000, 0)),
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "child",
+                    agent_name="child",
+                    task="Look",
+                    max_cost_usd=0.1 if standalone_child else None,
+                ),
+                metrics=usage(50_000, 0),
+            ),
             answer("Synthesized", usage(30_000, 0)),
         ],
         identity=ModelIdentity(id="default", provider="OpenAI"),
@@ -1395,7 +1409,7 @@ async def test_child_request_is_charged_before_grandchild_admission(monkeypatch:
         [
             calls(
                 tool_call("run_subagent", "grandchild", agent_name="grandchild", task="Look"),
-                metrics=usage(800_000, 0),
+                metrics=usage(110_000 if standalone_child else 800_000, 0),
             ),
             answer("Partial findings"),
         ],
@@ -1407,10 +1421,16 @@ async def test_child_request_is_charged_before_grandchild_admission(monkeypatch:
     )
     install_model_providers(monkeypatch, {"default": lead, "child": child, "grandchild": grandchild})
 
-    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=1)
+    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=None if standalone_child else 1)
 
     assert not grandchild.requests
     assert (result.stop_reason, result.text) == ("completed", "Synthesized")
+    if standalone_child:
+        assert len(child.requests) == 1
+        assert json.loads(_last_tool_result(lead.requests[-1]))["budget_stopped"]["child_spend_usd"] == pytest.approx(
+            0.11,
+        )
+        return
     refusal = json.loads(_last_tool_result(child.requests[-1]))["budget_stopped"]
     assert refusal["child_spend_usd"] == pytest.approx(0.8)
     assert refusal["run_remaining_usd"] == pytest.approx(0.15)

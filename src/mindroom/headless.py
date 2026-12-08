@@ -597,7 +597,13 @@ class _TurnControl:
             prices=model_prices(self.config),
         )
         budget.record_spend(record.run_id, cost, is_child=False, unknown=unknown)
-        self.budget_stopped = budget.remaining_run_usd <= 0
+        if not self.budget_stopped and budget.remaining_run_usd <= 0:
+            self.budget_stopped = True
+            logger.info(
+                "headless_cost_budget_stopped",
+                run_spend_usd=budget.total_spend_usd,
+                child_spend_usd=budget.child_spend_usd,
+            )
         return self.budget_stopped
 
     async def before_compaction(self, state: LoopState) -> SendRequest | EndRun:
@@ -1011,6 +1017,7 @@ class HeadlessSession:
         Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
         A send's cost limit counts only this send and never overrides a tighter session limit.
         The child fraction defaults to the session's fraction and can tighten its reserve for this send.
+        The cost limit counts priced root and descendant runs, not separate helper requests such as history compaction.
         """
         _validate_goal(goal, allow_none=True)
         opened = self._require_open()
@@ -1238,6 +1245,7 @@ async def run_turn(
     With ``minimal=True``, the lead agent reaches its tools through Bash and cannot use inline approvals.
     ``max_model_calls`` limits lead requests. ``max_cost_usd`` limits known spend at request boundaries and
     ``child_budget_fraction`` reserves the rest for the lead. Cancelling the call drains the turn and its tools.
+    The cap excludes separately billed helper requests such as history compaction.
     """
     structured = _StructuredOutput.prepare(schema, prompt)
     async with HeadlessSession(

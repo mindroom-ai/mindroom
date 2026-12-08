@@ -36,6 +36,7 @@ from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
+from mindroom.workflow_runs.limits import limit_reached
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -112,6 +113,10 @@ async def continued_subagent_job(
     )
     if isinstance(authorized, str):
         return authorized
+    carried_cost = await _continued_cost(job, child, run, config, runtime)
+    cap = None if paused else _remaining_restart_cap(job, child, carried_cost)
+    if cap == 0:
+        return "its child already reached max_cost_usd before the restart"
     follow_up = (
         child
         if paused
@@ -129,6 +134,7 @@ async def continued_subagent_job(
             previous=child,
             persona=child.persona,
             parent_tool_call_id=child.parent_tool_call_id,
+            max_cost_usd=cap,
         )
     )
     # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
@@ -137,7 +143,6 @@ async def continued_subagent_job(
         child.workflow_node_key,
         child.workflow_generation,
     )
-    carried_cost = await _continued_cost(job, child, run, config, runtime)
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
         follow_up.subagents_cost_unknown = carried_cost.unknown
@@ -172,6 +177,23 @@ async def continued_subagent_job(
             carried_cost=carried_cost,
         )
     return spec
+
+
+def _remaining_restart_cap(
+    job: BackgroundJob,
+    child: DelegationChild,
+    carried_cost: SubagentCost | None,
+) -> float | None:
+    """Deduct only the work since this job last saved its remaining cap."""
+    saved = delegation_child(job)
+    cap = saved.max_cost_usd
+    if cap is None or saved.delegation_id != child.delegation_id:
+        # A continuation saved but never reserved its turn still has its full saved remainder.
+        return cap
+    previous = _retained_restart_cost(job).usd or 0.0
+    recovered = carried_cost.usd if carried_cost is not None else None
+    spent = max(0.0, max(child.cost_usd or 0.0, recovered or 0.0) - previous)
+    return 0.0 if limit_reached(spent, cap) else cap - spent
 
 
 def _authorize_continuation(
@@ -244,8 +266,7 @@ async def _continued_cost(
     """Return what a non-workflow continuation carries; workflow calls track spent runs by attempt."""
     if child.workflow_run_id is not None:
         return None
-    cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
-    cost.add_stored(job.adapter)
+    cost = _retained_restart_cost(job)
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
     if run is not None:
@@ -260,6 +281,12 @@ async def _continued_cost(
     if own_unknown:
         cost.received.add(child.delegation_id)
     cost.unknown |= bool(cost.received)
+    return cost
+
+
+def _retained_restart_cost(job: BackgroundJob) -> SubagentCost:
+    cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
+    cost.add_stored(job.adapter)
     return cost
 
 

@@ -12,7 +12,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
-from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget
+from mindroom.budgets.run_budget import (
+    current_run_cost_budget,
+    lookup_workflow_budget,
+    workflow_budget_reporting,
+    workflow_budget_stopped,
+)
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools._model_catalog import format_model_catalog
@@ -322,35 +327,33 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         """Start, cancel, resume, or save durable background Python workflows."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
-        if (
-            validated in ("start", "resume")
-            and (budget := current_run_cost_budget()) is not None
-            and budget.children_exhausted
-        ):
-            raise WorkflowRunStoreError(budget.child_refusal())
-        if validated in ("start", "resume") and (context := _headless_context()) is not None:
-            host = context.authority.workflow_host
-            assert host is not None
-            resume = partial(self._reopen_headless, arguments) if validated == "resume" else None
-            report = await host.execute(context, arguments, self.limits, resume)
-            budget = current_run_cost_budget()
-            if budget is not None:
-                payload = json.loads(report)
-                if budget.workflow_budget_stopped(payload["run_id"]):
-                    payload["budget_stopped"] = budget.format_budget_status(stopped=True)
-                    return json.dumps(payload, ensure_ascii=False)
-            return report
-        if validated == "start":
-            return await self._start(arguments)
+        if validated in ("start", "resume"):
+            with workflow_budget_reporting():
+                return await self._run_write(validated, arguments)
         if validated == "cancel":
             assert run_id is not None
             return await self._cancel(run_id)
-        if validated == "resume":
-            return await self._resume(arguments)
         assert run_id is not None
         assert name is not None
         with _storage() as (store, owner):
             return await self._save(owner, _owned(store, owner, run_id), name, description)
+
+    async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
+        budget = current_run_cost_budget()
+        if budget is not None and budget.children_exhausted:
+            raise WorkflowRunStoreError(budget.child_refusal())
+        if (context := _headless_context()) is not None:
+            host = context.authority.workflow_host
+            assert host is not None
+            resume = partial(self._reopen_headless, arguments) if action == "resume" else None
+            report = await host.execute(context, arguments, self.limits, resume)
+            if budget is not None:
+                payload = json.loads(report)
+                if workflow_budget_stopped(payload["run_id"]):
+                    payload["budget_stopped"] = budget.format_budget_status(stopped=True)
+                    return json.dumps(payload, ensure_ascii=False)
+            return report
+        return await (self._start(arguments) if action == "start" else self._resume(arguments))
 
     async def _start(self, arguments: dict[str, Any]) -> str:
         engine, context = _waiting_runtime()
@@ -651,7 +654,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun) -> str:
     report = await engine.delivery(run)
     budget = current_run_cost_budget()
-    if budget is None or not budget.workflow_budget_stopped(run.run_id):
+    if budget is None or not workflow_budget_stopped(run.run_id):
         return report
     return json.dumps(
         {
@@ -670,13 +673,17 @@ async def _resume_cost_limit(
     requested: float | None,
     config: Config,
 ) -> float | None:
-    budget = budget_for_child_admission(config)
-    if budget is None and run.parent_run_id is not None:
-        budget = lookup_workflow_budget(run.parent_run_id)
+    budget, remaining = budget_for_child_admission(config)
+    if (
+        budget is None
+        and run.parent_run_id is not None
+        and (budget := lookup_workflow_budget(run.parent_run_id)) is not None
+    ):
+        remaining = budget.remaining_child_usd
     if budget is None:
         return requested
     already = (await asyncio.to_thread(run_usage, engine.store, run.run_id))["cost_usd"]
-    remaining = budget.remaining_child_usd
+    remaining = min(remaining, budget.remaining_child_usd)
     if remaining <= 0:
         raise WorkflowRunStoreError(budget.child_refusal())
     effective = run.max_cost_usd if requested is None else requested

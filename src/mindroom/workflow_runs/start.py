@@ -152,11 +152,10 @@ async def reserve_workflow(
     ):
         msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
         raise WorkflowRunStoreError(msg)
-    budget = budget_for_child_admission(context.config)
-    if outer is not None:
-        budget = lookup_workflow_budget(outer[0]) or budget
-    if budget is not None:
+    budget, remaining = budget_for_child_admission(context.config)
+    if budget is None and outer is not None and (budget := lookup_workflow_budget(outer[0])) is not None:
         remaining = budget.remaining_child_usd
+    if budget is not None:
         if remaining <= 0:
             raise WorkflowRunStoreError(budget.child_refusal())
         max_cost = remaining if max_cost is None else min(max_cost, remaining)

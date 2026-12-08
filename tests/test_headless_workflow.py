@@ -1595,13 +1595,31 @@ def main(args):
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
-    await run_turn(config, agent="coder", prompt="Run workflow", storage=tmp_path, max_cost_usd=1)
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=1) as session:
+        await session.send("Run workflow")
+        report = json.loads(_last_tool_result(lead.requests[-1]))
+        assert (report["status"], report["report"]) == ("completed", "Two"), report
+        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+        lead.turns.extend(
+            [
+                calls(
+                    tool_call(
+                        "workflow_write",
+                        "resume",
+                        action="resume",
+                        run_id=report["run_id"],
+                        source="def main(args): return 'clean'",
+                    ),
+                ),
+                answer("Resumed"),
+            ],
+        )
+        await session.send("Resume with clean source")
 
-    report = json.loads(_last_tool_result(lead.requests[-1]))
-    assert (report["status"], report["report"]) == ("completed", "Two"), report
     assert len(worker.requests) == 2
     assert not worker.requests[-1].tools
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+    resumed = json.loads(_last_tool_result(lead.requests[-1]))
+    assert resumed == {"run_id": report["run_id"], "status": "completed", "report": "clean"}
 
 
 @pytest.mark.asyncio

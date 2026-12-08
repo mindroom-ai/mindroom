@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
+from math import inf
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
@@ -17,10 +18,13 @@ __all__ = [
     "RunCostBudget",
     "current_run_cost_budget",
     "lookup_workflow_budget",
+    "mark_workflow_budget_stopped",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",
     "validate_child_budget_fraction",
+    "workflow_budget_reporting",
+    "workflow_budget_stopped",
 ]
 
 _SYNTHESIZE = "Do not launch or continue this child work; synthesize now from available findings."
@@ -59,9 +63,10 @@ class RunCostBudget:
         self._spend: dict[str, float] = {}
         self._child_spend: dict[str, float] = {}
         self._branch: dict[str, str] = {}
-        self._active: dict[str, float | None] = {}
+        self._parents: dict[str, str] = {}
+        self._explicit_caps: dict[str, float] = {}
+        self._active: set[str] = set()
         self._wrapped: set[str] = set()
-        self._stopped_workflows: set[str] = set()
         self._unknown = False
 
     def for_send(self, max_cost_usd: float | None, child_budget_fraction: float) -> RunCostBudget:
@@ -82,21 +87,25 @@ class RunCostBudget:
                 ledger = self._child_spend if is_child else self._spend
                 ledger[key] = max(ledger.get(key, 0.0), cost_usd)
 
-    def register_child(self, key: str, branch: str, explicit_cap_usd: float | None) -> None:
-        """Associate a child with a branch, and count only active branch roots as siblings."""
+    def register_child(self, key: str, parent: str | None, explicit_cap_usd: float | None) -> None:
+        """Keep each child's ancestry for subtree caps and count only active branch roots as siblings."""
         if self._session is not None:
-            self._session.register_child(key, branch, explicit_cap_usd)
+            self._session.register_child(key, parent, explicit_cap_usd)
         with self._lock:
-            self._branch[key] = branch
-            if key == branch:
-                self._active[key] = explicit_cap_usd
+            if parent is None:
+                self._active.add(key)
+            else:
+                self._parents[key] = parent
+                self._branch[key] = self._branch.get(parent, parent)
+            if explicit_cap_usd is not None:
+                self._explicit_caps[key] = explicit_cap_usd
 
     def unregister_child(self, key: str) -> None:
         """Release an attempt's slot while retaining charges already attributed to its branch."""
         if self._session is not None:
             self._session.unregister_child(key)
         with self._lock:
-            self._active.pop(key, None)
+            self._active.discard(key)
 
     def _totals(self) -> tuple[float, float]:
         children = sum(self._child_spend.values(), 0.0)
@@ -138,15 +147,36 @@ class RunCostBudget:
         """Whether no more child work should be admitted."""
         return self.remaining_child_usd <= 0
 
+    def _ancestors(self, key: str | None) -> Iterator[str]:
+        while key is not None:
+            yield key
+            key = self._parents.get(key)
+
+    def _explicit_headroom(self, key: str, explicit_cap_usd: float | None = None) -> float:
+        """Compute remaining spend under the child's cap and each enclosing subtree cap (with the lock held)."""
+        remaining = inf
+        for ancestor in self._ancestors(key):
+            cap = self._explicit_caps.get(ancestor, explicit_cap_usd if ancestor == key else None)
+            if cap is not None:
+                spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
+                remaining = min(remaining, 0.0 if limit_reached(spent, cap) else cap - spent)
+        return remaining
+
+    def remaining_for_child(self, key: str) -> float:
+        """Return headroom for descendants of this child under its subtree and the shared caps."""
+        with self._lock:
+            remaining = min(self._explicit_headroom(key), self._remaining(*self._totals())[1])
+        return remaining if self._session is None else min(remaining, self._session.remaining_for_child(key))
+
     def _child_limits(self, key: str, explicit_cap_usd: float | None) -> tuple[bool, bool]:
         with self._lock:
             run, children = self._totals()
             wrap = run < 0.90 * self.max_cost_usd
             _, remaining = self._remaining(run, children)
-            if remaining <= 0:
+            if remaining <= 0 or self._explicit_headroom(key, explicit_cap_usd) <= 0:
                 return True, wrap
             branch = self._branch.get(key, key)
-            active = self._active.keys()
+            active = self._active
             branch_spend, active_spend = 0.0, 0.0
             for child, spent in self._child_spend.items():
                 owner = self._branch.get(child, child)
@@ -156,13 +186,7 @@ class RunCostBudget:
                     active_spend += spent
             # Add back the active branches' charges before dividing: each branch can spend its own share once.
             fair_share = (remaining + active_spend) / max(1, len(active))
-            if (cap := self._active.get(branch)) is not None:
-                fair_share = min(fair_share, cap)
-            explicit_stop = explicit_cap_usd is not None and limit_reached(
-                self._child_spend.get(key, 0.0),
-                explicit_cap_usd,
-            )
-            return explicit_stop or limit_reached(branch_spend, fair_share), wrap
+            return limit_reached(branch_spend, fair_share), wrap
 
     def child_limit_decision(
         self,
@@ -210,19 +234,10 @@ class RunCostBudget:
         """Return the structured refusal for a caller trying to start more child work."""
         return json.dumps({"budget_stopped": self.format_budget_status(stopped=True)})
 
-    def mark_workflow_stopped(self, run_id: str) -> None:
-        """Remember a stopped node for its workflow's outer result, not its schema-checked answer."""
-        with self._lock:
-            self._stopped_workflows.add(run_id)
-
-    def workflow_budget_stopped(self, run_id: str) -> bool:
-        """Whether this budget stopped work in the named workflow."""
-        with self._lock:
-            return run_id in self._stopped_workflows
-
 
 _CURRENT: ContextVar[RunCostBudget | None] = ContextVar("run_cost_budget", default=None)
-_WORKFLOWS: dict[str, tuple[RunCostBudget, object]] = {}
+_REPORT: ContextVar[set[str] | None] = ContextVar("workflow_budget_report", default=None)
+_WORKFLOWS: dict[str, tuple[RunCostBudget, object, set[str] | None]] = {}
 _WORKFLOW_LOCK = Lock()
 
 
@@ -245,7 +260,7 @@ def register_workflow_budget(run_id: str, budget: RunCostBudget) -> object:
     """Bridge a workflow RPC to its caller's budget and return this registration's cleanup token."""
     token = object()
     with _WORKFLOW_LOCK:
-        _WORKFLOWS[run_id] = budget, token
+        _WORKFLOWS[run_id] = budget, token, _REPORT.get()
     return token
 
 
@@ -261,3 +276,28 @@ def unregister_workflow_budget(run_id: str, token: object) -> None:
     with _WORKFLOW_LOCK:
         if (entry := _WORKFLOWS.get(run_id)) is not None and entry[1] is token:
             del _WORKFLOWS[run_id]
+
+
+@contextmanager
+def workflow_budget_reporting() -> Iterator[None]:
+    """Retain budget-stop notices for just this start or resume and its final delivery."""
+    token = _REPORT.set(set())
+    try:
+        yield
+    finally:
+        _REPORT.reset(token)
+
+
+def mark_workflow_budget_stopped(run_id: str) -> None:
+    """Report a stopped node to the awaiting workflow invocation, including across loopback RPCs."""
+    with _WORKFLOW_LOCK:
+        entry = _WORKFLOWS.get(run_id)
+        if (report := _REPORT.get() if entry is None else entry[2]) is not None:
+            report.add(run_id)
+
+
+def workflow_budget_stopped(run_id: str) -> bool:
+    """Return whether this invocation of the workflow stopped for cost."""
+    with _WORKFLOW_LOCK:
+        report = _REPORT.get()
+        return report is not None and run_id in report

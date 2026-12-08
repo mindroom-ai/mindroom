@@ -468,7 +468,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         arguments: Mapping[str, object],
     ) -> tuple[DelegationChild, Config, str | None] | str:
         """Resolve and authorize one call's child and prepare its turn: the child, its live config, and parent run."""
-        if (budget := budget_for_child_admission(self._config)) is not None and budget.children_exhausted:
+        budget, remaining = budget_for_child_admission(self._config)
+        if budget is not None and remaining <= 0:
             return budget.child_refusal()
         try:
             max_cost_usd = delegation_cost_limit(arguments.get("max_cost_usd"))

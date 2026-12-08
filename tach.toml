@@ -4099,6 +4099,7 @@ depends_on = [
     "mindroom.script_runs.broker",
     "mindroom.event_journal",
     "mindroom.tool_system.tool_function",
+    "mindroom.budgets.run_budget",
 ]
 
 [[interfaces]]
@@ -4319,6 +4320,7 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
+    "mindroom.budgets.run_budget",
 ]
 
 [[interfaces]]
@@ -4450,6 +4452,10 @@ depends_on = [
     "mindroom.workflow_runs.start",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.instances",
+    "mindroom.script_runs.manager",
+    "mindroom.budgets.run_budget",
+    "mindroom.tool_system.tool_schema",
+    "mindroom.delegation.workers",
 ]
 
 [[modules]]
@@ -13988,6 +13994,8 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",
+    "mindroom.budgets.run_budget",
+    "mindroom.workflow_runs.limits",
 ]
 visibility = [
     "mindroom.workflow_runs.peer_delivery",
@@ -15000,6 +15008,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
+    "mindroom.workflow_runs.limits",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 
@@ -15628,6 +15637,25 @@ expose = ["clear_stale_singleton_locks"]
 [[modules]]
 path = "mindroom.budgets"
 depends_on = []
+
+[[modules]]
+path = "mindroom.budgets.run_budget"
+depends_on = ["mindroom.workflow_runs.limits"]
+
+[[interfaces]]
+from = ["mindroom.budgets.run_budget"]
+expose = [
+    "RunCostBudget",
+    "current_run_cost_budget",
+    "lookup_workflow_budget",
+    "mark_workflow_budget_stopped",
+    "register_workflow_budget",
+    "run_cost_budget_scope",
+    "unregister_workflow_budget",
+    "validate_child_budget_fraction",
+    "workflow_budget_reporting",
+    "workflow_budget_stopped",
+]
 
 [[modules]]
 path = "mindroom.budgets.caps"
@@ -20278,6 +20306,10 @@ depends_on = [
     "mindroom.workflow_runs.store",
     "mindroom.hooks.context",
     "mindroom.hooks.registry",
+    "mindroom.budgets.pricing",
+    "mindroom.logging_config",
+    "mindroom.budgets.run_budget",
+    "mindroom.providers.identity",
 ]
 
 [[modules]]
@@ -20948,6 +20980,8 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.delegation.personas",
     "mindroom.turn_restrictions",
+    "mindroom.budgets.run_budget",
+    "mindroom.delegation.workers",
 ]
 visibility = [
     "mindroom._headless_workflow",

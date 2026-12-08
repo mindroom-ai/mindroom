@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from math import inf
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -19,7 +20,12 @@ from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_i
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices, price_run_usage
-from mindroom.budgets.run_budget import current_run_cost_budget
+from mindroom.budgets.run_budget import (
+    RunCostBudget,
+    current_run_cost_budget,
+    mark_workflow_budget_stopped,
+    run_cost_budget_scope,
+)
 from mindroom.config.models import unsupported_level_message
 from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
@@ -74,7 +80,7 @@ from mindroom.tool_system.runtime_context import attachment_id_available_in_tool
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
-from mindroom.workflow_runs.limits import limit_reached, validate_max_cost_usd
+from mindroom.workflow_runs.limits import validate_max_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -86,7 +92,6 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
-    from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
@@ -175,8 +180,6 @@ class ChildRunObservation:
     previews: bool = False
     # What the subagent turns whose results the child's run received cost, which its settlement adds to its own.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
-    budget_branch: str | None = None
-    budget_stopped: bool = False
     budget_hard_stop: bool = False
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
@@ -515,29 +518,35 @@ def child_own_usage(
 
 
 def _record_child_spend(
-    budget: RunCostBudget | None,
+    budget: RunCostBudget,
     child: DelegationChild,
     record: RunRecord,
     config: Config,
-) -> float | None:
+) -> None:
     _, cost, unknown = child_own_usage(record, config)
-    if budget is not None:
-        budget.record_spend(child.delegation_id, cost, is_child=True, unknown=unknown)
-    return cost
+    budget.record_spend(child.delegation_id, cost, is_child=True, unknown=unknown)
 
 
-def budget_for_child_admission(config: Config, *, record: AnyRunRecord | None = None) -> RunCostBudget | None:
+def budget_for_child_admission(
+    config: Config,
+    *,
+    record: AnyRunRecord | None = None,
+) -> tuple[RunCostBudget | None, float]:
     """Charge the caller's completed request before checking whether it may start more child work.
 
     Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
     answering; inline tools use the live record, whose usage the loop already updated before dispatch.
     """
     budget = current_run_cost_budget()
-    if budget is not None and (observation := running_child_run()) is not None:
-        caller = observation.running if record is None else record
-        if observation.owns(caller):
-            _record_child_spend(budget, observation.child, caller, config)
-    return budget
+    if budget is None:
+        return None, inf
+    observation = running_child_run()
+    if observation is None:
+        return budget, budget.remaining_child_usd
+    caller = observation.running if record is None else record
+    if observation.owns(caller):
+        _record_child_spend(budget, observation.child, caller, config)
+    return budget, budget.remaining_for_child(observation.child.delegation_id)
 
 
 def child_usage_hook(config: Config) -> BeforeRequestHook:
@@ -557,24 +566,19 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         _publish_usage(observation, config)
         child = observation.child
         budget = current_run_cost_budget()
-        if budget is None and child.max_cost_usd is None:
+        if budget is None:
             return SendRequest()
-        cost = _record_child_spend(budget, child, record, config)
-        if budget is not None:
-            decision = budget.child_limit_decision(
-                child.delegation_id,
-                request_index=state.request_index,
-                explicit_cap_usd=child.max_cost_usd,
-            )
-        elif child.max_cost_usd is not None and limit_reached(cost or 0.0, child.max_cost_usd):
-            decision = "stop"
-        else:
-            decision = "allow"
+        _record_child_spend(budget, child, record, config)
+        decision = budget.child_limit_decision(
+            child.delegation_id,
+            request_index=state.request_index,
+            explicit_cap_usd=child.max_cost_usd,
+        )
         if decision == "allow":
             return SendRequest()
-        child.budget_stopped = observation.budget_stopped = True
-        if budget is not None and child.workflow_run_id is not None:
-            budget.mark_workflow_stopped(child.workflow_run_id)
+        child.budget_stopped = True
+        if child.workflow_run_id is not None:
+            mark_workflow_budget_stopped(child.workflow_run_id)
         if decision == "stop":
             observation.budget_hard_stop = True
             return EndRun("interrupted")
@@ -781,10 +785,11 @@ async def child_run_context(
     )
     _open_feed(observation, context)
     budget = current_run_cost_budget()
+    parent_key = None if parent is None or budget is None else parent.child.delegation_id
+    if budget is None and child.max_cost_usd is not None:
+        budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
     if budget is not None:
-        branch = (parent.budget_branch if parent is not None else None) or child.delegation_id
-        observation.budget_branch = branch
-        budget.register_child(child.delegation_id, branch, child.max_cost_usd)
+        budget.register_child(child.delegation_id, parent_key, child.max_cost_usd)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
@@ -796,6 +801,7 @@ async def child_run_context(
         # A parent's structured result request is for the delegation call, not the child's tools.
         async with shell_background_scope():
             with (
+                run_cost_budget_scope(budget),
                 team_ai_policy_scope(live, (child.caller_agent_name, child.child_agent_name)),
                 dedicated_worker_placement(child.session_id, placement),
                 receiving_subagent_cost(observation.subagent_cost),

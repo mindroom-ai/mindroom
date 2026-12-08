@@ -28,7 +28,7 @@ def test_cumulative_own_spend_is_monotonic_across_parallel_branches() -> None:
     """A final or out-of-order report never re-charges a root, sibling, or grandchild."""
     budget = RunCostBudget(1)
     budget.record_spend("root", 0.1, is_child=False)
-    for key, branch in [("left", "left"), ("right", "right"), ("grandchild", "left")]:
+    for key, branch in [("left", None), ("right", None), ("grandchild", "left")]:
         budget.register_child(key, branch, None)
     with ThreadPoolExecutor(max_workers=4) as pool:
         reports = [("left", 0.3), ("left", 0.25), ("right", 0.3), ("right", 0.3), ("grandchild", 0.15)]
@@ -44,7 +44,7 @@ def test_cumulative_own_spend_is_monotonic_across_parallel_branches() -> None:
 def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> None:
     """One branch cannot use its sibling's share, even by delegating farther down."""
     budget = RunCostBudget(1)
-    for key, branch in [("left", "left"), ("right", "right"), ("grandchild", "left")]:
+    for key, branch in [("left", None), ("right", None), ("grandchild", "left")]:
         budget.register_child(key, branch, None)
     budget.record_spend("left", 0.15, is_child=True)
     budget.record_spend("grandchild", 0.24, is_child=True)
@@ -58,6 +58,21 @@ def test_fair_share_includes_grandchildren_and_moves_when_siblings_finish() -> N
     assert budget.child_limit_decision("right", request_index=1, explicit_cap_usd=None) == "allow"
 
 
+def test_explicit_cap_limits_only_its_own_subtree() -> None:
+    """A cap on a nested delegate includes its descendants, not the rest of its branch."""
+    budget = RunCostBudget(1)
+    budget.register_child("branch", None, None)
+    budget.register_child("capped", "branch", 0.1)
+    budget.register_child("leaf", "capped", None)
+    budget.record_spend("branch", 0.2, is_child=True)
+    budget.record_spend("capped", 0.08, is_child=True)
+    assert budget.remaining_for_child("leaf") == pytest.approx(0.02)
+    budget.record_spend("leaf", 0.03, is_child=True)
+    assert budget.remaining_for_child("capped") == 0
+    assert budget.child_limit_decision("leaf", request_index=1, explicit_cap_usd=None) == "wrap_up"
+    assert budget.child_limit_decision("branch", request_index=1, explicit_cap_usd=None) == "allow"
+
+
 @pytest.mark.parametrize(
     ("root_spend", "request_index", "expected"),
     [(0.25, 1, "wrap_up"), (0.65, 1, "stop"), (0, 0, "stop")],
@@ -69,7 +84,7 @@ def test_explicit_cap_wraps_only_after_work_and_with_root_headroom(
 ) -> None:
     """The explicit cap tightens the share; no wrap-up at 90% of the run cap or before any request."""
     budget = RunCostBudget(1)
-    budget.register_child("child", "child", 0.25)
+    budget.register_child("child", None, 0.25)
     budget.record_spend("root", root_spend, is_child=False)
     budget.record_spend("child", 0.25, is_child=True)
     assert budget.child_limit_decision("child", request_index=request_index, explicit_cap_usd=0.25) == expected
