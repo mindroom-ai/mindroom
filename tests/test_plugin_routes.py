@@ -141,6 +141,9 @@ MATRIX_ROUTES = """
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, WebSocket
+from fastapi.routing import APIRoute
+from starlette.datastructures import Headers
+from starlette.routing import Match
 
 from mindroom.api.auth import verify_user
 from mindroom.plugin_http import (
@@ -151,7 +154,30 @@ from mindroom.tool_system.plugins import PluginInactiveError
 
 router = APIRouter()
 room = APIRouter(prefix="/rooms/{room_id}", dependencies=[Depends(require_room_member)])
-sub_router = APIRouter(prefix="/sub", dependencies=[Depends(require_client_user)], form_limits={"max_fields": 1})
+
+
+class MarkedRoute(APIRoute):
+    def matches(self, scope):
+        if Headers(scope=scope).get("x-omit-plugin-route") == "yes":
+            return Match.NONE, {}
+        match, child_scope = super().matches(scope)
+        if match == Match.FULL:
+            child_scope["plugin_matched"] = True
+        return match, child_scope
+
+    async def handle(self, scope, receive, send):
+        scope["plugin_handled"] = True
+        await super().handle(scope, receive, send)
+
+
+sub_router = APIRouter(
+    prefix="/sub", dependencies=[Depends(require_client_user)], form_limits={"max_fields": 1}, route_class=MarkedRoute,
+)
+
+
+@sub_router.get("/marked/{number}")
+async def marked(request: Request, number: int) -> dict:
+    return {"matched": request.scope.get("plugin_matched"), "handled": request.scope.get("plugin_handled"), "number": number}
 
 
 @sub_router.get("/jobs/admin", dependencies=[Depends(require_platform_administrator)])
@@ -532,7 +558,7 @@ def test_reload_serves_new_router(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def matrix_plugin_app(tmp_path: Path) -> FastAPI:
+def plugin_api_app(tmp_path: Path) -> FastAPI:
     """Publish one mixed-auth router, a WebSocket-only plugin and an origin-only plugin."""
     _write_plugin(tmp_path, MATRIX_ROUTES)
     _write_plugin(tmp_path, STREAM_ROUTES, name="websocket")
@@ -549,7 +575,23 @@ def matrix_plugin_app(tmp_path: Path) -> FastAPI:
     state.room_members = room_members
     # Binding a reader requires these callbacks, but creating it must not read more than membership.
     state.room_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
-    return create_client_api_app(api_app)
+    return api_app
+
+
+@pytest.fixture
+def matrix_plugin_app(plugin_api_app: FastAPI) -> FastAPI:
+    """Serve the same plugin publication on the Matrix client surface."""
+    return create_client_api_app(plugin_api_app)
+
+
+def test_nested_custom_route_dispatch_matches_direct_http(plugin_api_app: FastAPI, matrix_plugin_app: FastAPI) -> None:
+    """Matrix invokes both custom dispatch hooks with the resolved prefix, params, and auth dependencies."""
+    path = "/api/plugins/demo/nested/sub/marked/7"
+    for app in (plugin_api_app, matrix_plugin_app):
+        alice = matrix_http_client(app, matrix_identity(ALICE))
+        assert alice.get(path).json() == {"matched": True, "handled": True, "number": 7}
+        assert alice.get(path, headers={"x-omit-plugin-route": "yes"}).status_code == 404
+        assert TestClient(app).get(path).status_code == 401
 
 
 def test_matrix_http_admits_client_dependencies(matrix_plugin_app: FastAPI) -> None:

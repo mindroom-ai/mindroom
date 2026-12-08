@@ -357,7 +357,8 @@ agents:
 `openbb` provides `openbb_get(action, symbol=None, company_name=None, num_stories=10)` with actions `stock_price`, `search_symbol`, `company_news`, `company_profile`, and `price_targets`.
 Symbols can be comma-separated, such as `AAPL,MSFT`.
 The `openbb` extra installs the default `yfinance` provider for market data and the SEC provider for symbol search. Neither requires credentials.
-Other providers require separately installed, compatible OpenBB extensions. MindRoom does not use host credentials for tool calls.
+Other providers require separately installed, compatible OpenBB extensions.
+The installed OpenBB SDK cannot sign in with a personal access token, and MindRoom does not use host credentials for tool calls. Installing an extension alone does not enable providers that require credentials.
 
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |

@@ -52,6 +52,8 @@ dependencies = [
   "ollama>=0.6.1",
   # 3.30 returns a streamed Chat Completions connection to the pool.
   "openai>=3.30",
+  # Excel support for the built-in knowledge readers.
+  "openpyxl>=3.1.5",
   "packaging>=24",
   "pillow>=10.2",
   "pydantic>=2.12.5",
@@ -78,6 +80,7 @@ dependencies = [
   "uvicorn>=0.35",
   "watchfiles>=1",
   "websockets>=14",
+  "xlrd>=2.0.2",
 ]
 [[project.authors]]
 name = "mindroom team"
@@ -152,7 +155,8 @@ code_mode = [
 coding = []
 compact_context = []
 composio = [
-  "composio-core",
+  # 0.7.15 can coexist with the newer Pillow required by OpenBB's desktop dependency.
+  "composio-core>=0.7.15",
 ]
 config_manager = [
   "pydantic>=2",
@@ -586,13 +590,6 @@ source = "vcs"
 version_scheme = "no-guess-dev"
 
 [tool.uv]
-override-dependencies = [
-  # composio-core 0.7.21 declares Pillow<11,>=10.2.0.
-  # The locked Pillow 10.4.0 has no cp314 Linux wheels.
-  # On Python 3.14 it source-builds against zlib, so use Pillow 11.x there.
-  "pillow>=10.2,<11; python_version < '3.14'",
-  "pillow>=11,<12; python_version >= '3.14'",
-]
 # Exact version pins for everything uv installs into isolated build environments, so release, desktop-helper,
 # and image builds install only the build package versions this revision names.
 # uv checks no file hashes here, so a file later added to a pinned release on PyPI can still be installed.

@@ -1266,14 +1266,24 @@ def _plugin_routes_app(module: ModuleType, *, kind: str) -> PluginRoutesApp:
     return PluginRoutesApp(app.build_middleware_stack(), routes, form_limits, exception_handlers)
 
 
-async def _plugin_method_not_allowed(methods: set[str], scope: Scope, receive: Receive, send: Send) -> None:
-    from starlette.exceptions import HTTPException  # noqa: PLC0415 - keep Starlette out of slim entry points
-    from starlette.responses import PlainTextResponse  # noqa: PLC0415
+@contextmanager
+def _plugin_route_dispatch_context(route: RouteContext, scope: Scope) -> Iterator[None]:
+    """Call the original APIRoute under FastAPI's inclusion context, as direct dispatch does."""
+    from fastapi.routing import (  # noqa: PLC0415 - keep FastAPI out of slim entry points
+        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY,
+        _SCOPE_MISSING,
+        _get_fastapi_scope,
+        _restore_fastapi_scope_key,
+    )
 
-    headers = {"Allow": ", ".join(sorted(methods))}
-    if "app" in scope:
-        raise HTTPException(status_code=405, headers=headers)
-    await PlainTextResponse("Method Not Allowed", status_code=405, headers=headers)(scope, receive, send)
+    key = _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+    fastapi_scope = _get_fastapi_scope(scope)
+    previous = fastapi_scope.get(key, _SCOPE_MISSING)
+    fastapi_scope[key] = route._route_context
+    try:
+        yield
+    finally:
+        _restore_fastapi_scope_key(scope, key, previous)
 
 
 @dataclass(eq=False)
@@ -1299,6 +1309,10 @@ class PluginRoutesApp:
                 self._route = route
 
             def matches(self, scope: Scope) -> tuple[Match, Scope]:
+                original = self._route.original_route
+                if isinstance(original, APIRoute):
+                    with _plugin_route_dispatch_context(self._route, scope):
+                        return original.matches(scope)
                 return self._route.matches(scope)
 
             def url_path_for(self, name: str, /, **path_params: object) -> URLPath:
@@ -1310,15 +1324,11 @@ class PluginRoutesApp:
                 self._form_limits = form_limits
 
             async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
-                methods = self._route.methods
-                if methods and scope["method"] not in methods:
-                    await _plugin_method_not_allowed(methods, scope, receive, send)
-                    return
-                scope["route"] = self._route.original_route
-                # The effective ASGI handler already enforces max_body_size and route-level form limits.
-                # Apply the included routers' form defaults too, as FastAPI normally does during dispatch.
+                original = self._route.original_route
+                scope["route"] = original
                 _apply_router_form_limits(scope, self._form_limits)
-                await self._route.app(scope, receive, send)
+                with _plugin_route_dispatch_context(self._route, scope):
+                    await original.handle(scope, receive, send)
 
         class DeniedRoute(ResolvedRoute):
             def matches(self, scope: Scope) -> tuple[Match, Scope]:

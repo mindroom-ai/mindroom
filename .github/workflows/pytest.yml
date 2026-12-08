@@ -62,6 +62,7 @@ jobs:
       - name: Install dependencies
         run: |
           uv sync --all-extras
+          uv pip check --python .venv/bin/python
 
       - name: Smoke-test the published OpenBB extra
         if: matrix.shard == '1/6'
