@@ -283,6 +283,14 @@ def resolve_agent_runtime(
     )
 
 
+def resolve_shared_agent_state_root(agent_name: str, runtime_paths: RuntimePaths) -> Path:
+    """Resolve a shared agent's primary state root independently of its session volume."""
+    return resolve_agent_state_storage_path(
+        agent_name=agent_name,
+        base_storage_path=runtime_paths.storage_root,
+    ).resolve()
+
+
 def resolve_agent_storage(
     agent_name: str,
     config: Config,
@@ -307,10 +315,7 @@ def resolve_agent_storage(
             agent_name=agent_name,
         )
     else:
-        state_root = resolve_agent_state_storage_path(
-            agent_name=agent_name,
-            base_storage_path=runtime_paths.storage_root,
-        ).resolve()
+        state_root = resolve_shared_agent_state_root(agent_name, runtime_paths)
     return ResolvedAgentStorage(
         execution=resolved_execution,
         state_root=state_root,
@@ -429,5 +434,6 @@ __all__ = [
     "resolve_agent_storage",
     "resolve_knowledge_binding",
     "resolve_recorded_private_storage",
+    "resolve_shared_agent_state_root",
     "shared_knowledge_path",
 ]

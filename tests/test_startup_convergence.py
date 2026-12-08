@@ -840,6 +840,46 @@ async def test_shared_cursor_blocks_only_if_ownership_is_uncertain(
         assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
 
 
+async def test_invalid_relocated_session_path_blocks_only_its_own_progress(tmp_path: Path) -> None:
+    """A refused session path does not make its already-known primary owner ambiguous elsewhere."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "session-volume")},
+    )
+    config = Config(
+        agents={
+            "broken": AgentConfig(display_name="Broken"),
+            "healthy": AgentConfig(display_name="Healthy"),
+        },
+    )
+    broken = create_session_storage("broken", config, paths, None)
+    healthy = create_session_storage("healthy", config, paths, None)
+    for storage in (broken, healthy):
+        _seed_turns(storage, "history", "covered", "later")
+    flush, broken_graph = _legacy_progress_files(paths, config, "broken", history="covered")
+    _, healthy_graph = _legacy_progress_files(paths, config, "healthy", history="covered")
+    broken_before = broken_graph.read_bytes()
+    broken_root = broken.path.parents[1]
+    outside = broken_root.rename(tmp_path / "outside-session-volume")
+    broken_root.symlink_to(outside, target_is_directory=True)
+
+    blockers = await prepare_configured_storage(paths, config)
+
+    scopes = json.loads(flush.read_bytes())["scopes"]
+    assert scopes["agents/healthy"]["history"]["seq"] == 1
+    assert json.loads(healthy_graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
+    assert scopes["agents/broken"]["history"] == {"marker": [10, "covered"]}
+    assert broken_graph.read_bytes() == broken_before
+    assert [b for b in blockers if b.startswith(("auto_flush:", "knowledge_graph:"))] == [
+        "auto_flush: cannot verify the session database owner for agents/broken",
+        f"knowledge_graph: cannot verify the session database owner for {broken_graph.stem}",
+    ]
+    primary, session = finalize_storage_format(paths, blockers=blockers)
+    assert not primary.stamp_path.exists()
+    assert not session.stamp_path.exists()
+
+
 async def test_unreadable_private_graph_progress_blocks_on_listing_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

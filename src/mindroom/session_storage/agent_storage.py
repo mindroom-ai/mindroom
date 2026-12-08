@@ -10,6 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.constants import resolve_session_state_root
 from mindroom.database_runtime import effective_store_database
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
@@ -18,6 +19,7 @@ from mindroom.runtime_resolution import (
     record_private_instance_owner,
     resolve_agent_storage,
     resolve_recorded_private_storage,
+    resolve_shared_agent_state_root,
 )
 from mindroom.session_storage.activity import SessionActivityScope
 from mindroom.session_storage.legacy_agno3_conversion import (
@@ -264,11 +266,12 @@ def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -
     unresolved_shared_root = False
     for agent, requester in listing.instances:
         if requester is None:
+            session_root = None
             try:
-                resolved = resolve_agent_storage(agent, config, runtime_paths, None)
+                state_root = resolve_shared_agent_state_root(agent, runtime_paths)
                 # Non-strict resolution allows missing roots, but must not hide EACCES or a link loop.
                 with suppress(FileNotFoundError):
-                    resolved.state_root.stat()
+                    state_root.stat()
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Could not resolve a shared progress owner", agent=agent, error=str(exc))
                 unresolved_shared_root = True
@@ -279,12 +282,20 @@ def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -
                 uncertain.add(failed_owner)
             if resolved is None:
                 continue
-        if not resolved.state_root.is_relative_to(root):
+            state_root, session_root = resolved.state_root, resolved.session_state_root
+        if not state_root.is_relative_to(root):
             continue  # This root has no storage-relative cursor key.
-        key = resolved.state_root.relative_to(root).as_posix()
+        key = state_root.relative_to(root).as_posix()
         if requester is not None:
             verified_private.add(key)
-        paths[key] = None if key in paths else TableNames(agent).database_path(resolved.session_state_root)
+        try:
+            session_root = session_root or resolve_session_state_root(state_root, runtime_paths)
+            database = TableNames(agent).database_path(session_root)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Could not resolve a progress owner's session database path", agent=agent, error=str(exc))
+            database = None
+        # A known but inaccessible owner still counts as an owner when detecting collisions.
+        paths[key] = None if key in paths else database
 
     databases = _ProgressDatabases(
         paths,

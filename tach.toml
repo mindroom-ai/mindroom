@@ -1249,6 +1249,7 @@ depends_on = [
 path = "mindroom.session_storage.agent_storage"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.constants",
     "mindroom.database_runtime",
     "mindroom.history.types",
     "mindroom.logging_config",
@@ -11924,7 +11925,7 @@ from = ["mindroom.runtime_resolution"]
 
 [[interfaces]]
 from = ["mindroom.runtime_resolution"]
-expose = ["resolve_recorded_private_storage"]
+expose = ["resolve_recorded_private_storage", "resolve_shared_agent_state_root"]
 visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
