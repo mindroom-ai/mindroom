@@ -280,20 +280,25 @@ async def subagent_liveness(child: DelegationChild, runtime_paths: RuntimePaths)
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-async def reserve_subagent_turn(
+async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is checked under one lock
     child: DelegationChild,
     *,
     owner: ToolExecutionIdentity,
     runtime_paths: RuntimePaths,
+    allow_create: bool = True,
+    parent_run_id: str | None = None,
 ) -> DelegationChild | None:
-    """Reserve a fresh turn or return the retained snapshot for exact-owner reentry."""
+    """Reserve a fresh turn or recover an exact retained turn without creating one on resume."""
     path = _path(child.subagent_id, runtime_paths)
 
-    def reserve() -> DelegationChild | None:
+    def reserve() -> DelegationChild | None:  # noqa: C901 - all checks share the reservation lock
         create_directory_durable(path.parent, mode=0o700)
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
-                previous = _read(path, owner)
+                payload = json.loads(path.read_text())
+                if not owner.session_id or payload["owner"] != _owner(owner):
+                    raise SubagentSessionError(_UNAVAILABLE)
+                previous = DelegationChild.from_dict(payload["child"])
                 expected_worker = (
                     previous.dedicated_worker,
                     previous.worker_resource_profile,
@@ -308,7 +313,21 @@ async def reserve_subagent_turn(
                     if actual_worker != expected_worker:
                         msg = "Delegation worker placement no longer matches its retained session"
                         raise RuntimeError(msg)
+                    if previous.session_id != child.session_id:
+                        msg = "Delegation child session no longer matches its retained session"
+                        raise RuntimeError(msg)
+                    # Pre-upgrade handles omit the binding; an explicit null belongs to a parentless turn.
+                    if (
+                        parent_run_id is not None
+                        and "parent_run_id" in payload
+                        and payload["parent_run_id"] != parent_run_id
+                    ):
+                        msg = "Delegation child no longer matches its parent run"
+                        raise RuntimeError(msg)
                     return previous
+                if not allow_create:
+                    msg = "Delegation child no longer matches its retained turn"
+                    raise RuntimeError(msg)
                 if previous.status not in TERMINAL_CHILD_STATUSES:
                     raise SubagentSessionError(SUBAGENT_BUSY)
                 if child.previous_delegation_id != previous.delegation_id:
@@ -317,9 +336,16 @@ async def reserve_subagent_turn(
                 if actual_worker != expected_worker:
                     msg = "Delegation worker placement no longer matches its retained session"
                     raise RuntimeError(msg)
+            elif not allow_create:
+                msg = "Delegation child has no retained turn to resume"
+                raise RuntimeError(msg)
             elif child.previous_delegation_id is not None:
                 raise SubagentSessionError(_UNAVAILABLE)
-            write_json_file_durable(path, {"owner": _owner(owner), "child": asdict(child)}, strict_atomic_replace=True)
+            write_json_file_durable(
+                path,
+                {"owner": _owner(owner), "parent_run_id": parent_run_id, "child": asdict(child)},
+                strict_atomic_replace=True,
+            )
         return None
 
     return await run_blocking_until_complete(reserve)

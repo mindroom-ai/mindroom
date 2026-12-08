@@ -323,9 +323,17 @@ async def reserve_child_turn(
     *,
     owner: ToolExecutionIdentity,
     runtime_paths: RuntimePaths,
+    allow_create: bool = True,
+    parent_run_id: str | None = None,
 ) -> None:
     """Claim a turn and adopt an exact retained attempt if its parent snapshot is stale."""
-    retained = await reserve_subagent_turn(child, owner=owner, runtime_paths=runtime_paths)
+    retained = await reserve_subagent_turn(
+        child,
+        owner=owner,
+        runtime_paths=runtime_paths,
+        allow_create=allow_create,
+        parent_run_id=parent_run_id,
+    )
     if retained is not None:
         child.adopt_retained_attempt(retained)
 

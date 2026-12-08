@@ -861,7 +861,13 @@ async def _run_job_child(  # noqa: C901
                 # From here on, recovery after a crash settles the child's audit record from the job's saved child.
                 await runtime.save_adapter(job_id, child=child_snapshot(child))
             # Publish only after reserving the turn, so a competing follow-up cannot replace its mailbox.
-            await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
+            await reserve_child_turn(
+                child,
+                owner=owner,
+                runtime_paths=runtime_paths,
+                allow_create=paused is None,
+                parent_run_id=parent_run_id,
+            )
             if child.workflow_run_id is None:
                 steering = stack.enter_context(
                     steering_channel(
@@ -1334,6 +1340,15 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if child.result is None:
             # Scope violations must propagate; they are not ordinary child failures.
             _validate_child_scope(child, target, caller_identity=caller_identity, config=config, depth=delegation_depth)
+            # A resumed wait must resolve to its primary-owned handle before execution or failure settlement.
+            if not fresh:
+                await reserve_child_turn(
+                    child,
+                    owner=caller_identity,
+                    runtime_paths=runtime_paths,
+                    allow_create=False,
+                    parent_run_id=caller_run_id,
+                )
             try:
                 if fresh:
                     await start_child_turn(
@@ -1345,7 +1360,12 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
-                await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
+                    await reserve_child_turn(
+                        child,
+                        owner=caller_identity,
+                        runtime_paths=runtime_paths,
+                        parent_run_id=caller_run_id,
+                    )
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,

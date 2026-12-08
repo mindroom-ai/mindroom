@@ -18,7 +18,7 @@ from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -32,6 +32,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig
 from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
@@ -55,6 +56,7 @@ from mindroom.session_storage.agent_storage import create_session_storage, creat
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
+from mindroom.tool_system import toolkit_run_state
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
@@ -73,6 +75,7 @@ from tests.approval_continuation_helpers import (
     decided_calls,
     repeats_each_request,
 )
+from tests.daytona_helpers import FakeDaytona
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
     ScriptedAgents,
@@ -293,6 +296,85 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
     assert "Delegated run's session is no longer available" in result_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tamper", "reason"),
+    [
+        ("absent", "no retained turn to resume"),
+        ("other-parent", "no longer matches its parent run"),
+        ("wrong-session", "session no longer matches its retained session"),
+    ],
+)
+async def test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: str,
+    reason: str,
+) -> None:
+    """Only the child of the approved parent may resume; a victim's real Daytona checkpoint is not even opened."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("daytona", "report"))
+    identity = _leader_identity()
+    sdk = FakeDaytona(monkeypatch)
+    get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "fixture-key"})
+    delegate = calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report"))
+    cd = calls(tool_call("daytona_run", "cd", action="shell", command="cd project"))
+    gated = calls(tool_call("write_report", "same-call", text="written"))
+    ScriptedAgents(
+        {"leader": ScriptedModel([delegate, delegate]), "code": ScriptedModel([cd, gated, cd, gated])},
+    ).install(monkeypatch)
+
+    async def pause(run_id: str) -> tuple[PausedAttempt, DelegationState]:
+        result = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id=run_id,
+        )
+        assert isinstance(result, PausedAttempt)
+        return result, DelegationState.from_metadata(_parent_record(config, paths, identity, run_id).metadata)
+
+    with registered_report_tool() as report:
+        paused, original = await pause("parent-run")
+        _, other = await pause("victim-parent-run")
+        [child], [victim] = original.children, other.children
+        checkpoint = {"session_id": victim.session_id, "run_id": victim.run_id, "agent_id": "code"}
+        expected = load_toolkit_run_state(paths, **checkpoint)
+        assert expected is not None
+        assert expected["daytona"]["working_directory"] == "/home/daytona/project"
+        if tamper == "other-parent":
+            forged = replace(victim, parent_requirement_id=child.parent_requirement_id)
+        else:
+            forged = replace(
+                child,
+                session_id=victim.session_id,
+                run_id=victim.run_id,
+                execution_identity=victim.execution_identity,
+            )
+            if tamper == "absent":
+                forged.subagent_id = "0" * 32
+        handles = paths.storage_root / "subagent_sessions"
+        handle = handles / f"{forged.subagent_id}.json"
+        saved_handle = handle.read_bytes() if handle.exists() else None
+        storage = create_session_storage("leader", config, paths, identity)
+        tampered = replace(original, children=[forged])
+        assert storage.patch_run_metadata(paused.session_id, paused.run_id, {DELEGATION_STATE_KEY: tampered.to_dict()})
+
+        with (
+            patch.object(toolkit_run_state, "_checkpoint_path", wraps=toolkit_run_state._checkpoint_path) as access,
+            pytest.raises(RuntimeError, match=reason),
+        ):
+            await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+        access.assert_not_called()
+        assert report.written == []
+
+    assert not sdk.lookups
+    assert load_toolkit_run_state(paths, **checkpoint) == expected
+    assert (handle.read_bytes() if handle.exists() else None) == saved_handle
 
 
 @pytest.mark.asyncio

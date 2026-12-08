@@ -1947,9 +1947,22 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
                 await both_resolved.wait()
         return target
 
-    async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
+    async def reserve_new(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+        allow_create: bool = True,
+        parent_run_id: str | None = None,
+    ) -> None:
         try:
-            await reserve(child, owner=owner, runtime_paths=runtime_paths)
+            await reserve(
+                child,
+                owner=owner,
+                runtime_paths=runtime_paths,
+                allow_create=allow_create,
+                parent_run_id=parent_run_id,
+            )
         except SubagentSessionError:
             release.set()
             raise
