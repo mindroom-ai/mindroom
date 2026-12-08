@@ -129,6 +129,8 @@ async def reserve_workflow(
     job_id: str | None = None,
     outer: tuple[str, str, int] | None = None,
     source: bytes | None = None,
+    *,
+    caller_run_id: str | None = None,
 ) -> WorkflowRun:
     """Reserve a checked start, or return the intent already saved for this origin.
 
@@ -189,7 +191,7 @@ async def reserve_workflow(
 
     # On a thread, where it waits for the store's writer. A call cancelled meanwhile takes back the intent it
     # wrote; the engine keeps an inline caller's cancellation away from here and ends the run itself.
-    reserve = partial(store.reserve_run, intent, max_active=limits.max_concurrent_runs)
+    reserve = partial(store.reserve_run, intent, max_active=limits.max_concurrent_runs, caller_run_id=caller_run_id)
     run, created = await run_blocking_or_compensate(reserve, take_back)
     if outer is not None and created:
         await engine.nest(run)

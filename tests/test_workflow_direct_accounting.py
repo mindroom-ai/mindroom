@@ -65,7 +65,7 @@ from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_workflow_nested import _nested, _report
 from tests.tool_job_helpers import job_child, wait_for_status
 from tests.usage_helpers import usage_rows
-from tests.workflow_helpers import tool_args, workflow_stack
+from tests.workflow_helpers import set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -412,6 +412,30 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     assert report.subagents_cost_usd == pytest.approx(Decimal("0.12"))
     assert [call.cost_usd for call in report.provider_calls] == [0.10, 0.02]
     assert {call.node_name for call in report.provider_calls} == {"Review api_key=***redacted***"}
+
+
+async def test_direct_reply_excludes_an_independent_nested_resume(direct: tuple[_Turn, WorkflowStack]) -> None:
+    """The reply reads only its invocation, not all subsequent work in the same tree."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    task = await _start(turn, stack)
+    outer = stack.run_id
+    node = await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+    inner = await _nested(stack, outer)
+    stack.store.add_usage(inner.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25, "tokens": {"input_tokens": 7}})
+    await _report(stack, inner.run_id, "Nested result.")
+    assert (await stack.settled(node)).state == "completed"
+
+    set_run(stack.store, inner.run_id, state=WorkflowRunState.STARTING, owner="independent-resume")
+    stack.store.add_usage(inner.run_id, "@0", 2, 1, 2, {"cost_usd": None, "tokens": {"input_tokens": 19}})
+    set_run(stack.store, inner.run_id, state=WorkflowRunState.COMPLETED)
+    report = await _finish_and_read_run(stack, task, ended)
+    assert report.subagents_cost_usd == Decimal("0.25")
+    assert report.tokens == TokenCounts(input_tokens=7)
+    assert not report.cost_unknown
+    payload = _payload(turn)
+    assert payload["cost"] == {"subagents_usd": "0.25"}
+    assert "cost_unknown" not in payload
 
 
 @pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])

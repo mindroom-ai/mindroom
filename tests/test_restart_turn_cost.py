@@ -30,6 +30,8 @@ from mindroom.constants import (
     PRIOR_USAGE_RUN_METADATA_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+    WORKFLOW_COST_KEY,
+    WORKFLOW_RECEIPT_PREFIX,
 )
 from mindroom.delegation import hooks as delegation_hooks
 from mindroom.delegation.background import _job_acknowledgers, delegation_child
@@ -69,6 +71,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
+from mindroom.workflow_runs.models import WorkflowRunState
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
@@ -89,6 +92,7 @@ from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _envelope, _noop_typing, _target
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_turn_lifecycle_events import _publish_hooks
+from tests.test_workflow_run_store import _run as workflow_run
 from tests.tool_job_helpers import (
     JobApprovalCards,
     continue_stopped_jobs,
@@ -100,6 +104,7 @@ from tests.tool_job_helpers import (
     wait_for_status,
     write_saved_job,
 )
+from tests.workflow_helpers import set_run
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterator
@@ -365,6 +370,43 @@ async def test_restart_recovered_turn_includes_prior_attempt_own_and_subagent_co
     # Usage ledger records each attempt's own tokens once — no double counting.
     ledger = _recorded_usage_tokens(bot)
     assert [(inp, out) for _, inp, out in ledger] == [(200_000, 20_000), (200_000, 20_000)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orderly", [False, True], ids=["crash", "orderly-shutdown"])
+async def test_takeover_recovers_inline_workflow_spend_from_the_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    orderly: bool,
+) -> None:
+    """Takeover finds a ledger-only receipt, or refreshes the smaller receipt that shutdown saved."""
+    bot = _priced_bot(tmp_path)
+    await bot._take_over_replies()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    source = "$interrupted-inline"
+    await _admit_user_message(bot, source_event_id=source)
+    request = _user_request(source_event_id=source)
+    session_id = request.response_envelope.target.session_id
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), _stall("pending"), cut_short=True)
+    (caller,) = _stored_runs(runner, session_id)
+    assert not _receipts(caller)
+
+    store = bot.orchestrator.workflow_engine.store
+    origin = "inline:interrupted-workflow"
+    run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=caller.run_id)
+    store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    if orderly:
+        saved = runner.deps.state_writer.create_storage(None)
+        assert saved.patch_run_metadata(session_id, caller.run_id, receipts_metadata({f"wf:{origin}": 0.25}))
+        store.add_usage(run.run_id, "@0", 1, 2, 1, {"cost_usd": 0.125})
+    else:
+        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
+
+    await _simulate_restart(bot, "gen-2")
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), answer("Done.", metrics=_REQ_USAGE))
+    reply = _final_ai_run_metadata(bot)[1]
+    assert reply["cost"] == {"usd": "2.4", "workflows_usd": "0.375" if orderly else "0.25"}
+    assert reply.get("cost_unknown", False) is orderly
 
 
 @pytest.mark.asyncio
@@ -1672,6 +1714,62 @@ async def test_a_continuation_starts_from_the_nested_jobs_its_cut_short_turn_s_r
     # The worker's five requests ($6.00) and the first job's $0.70, without the second job's $0.60.
     assert delegation_child(done).cost_usd == pytest.approx(6.7)
     assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "6.7"}
+
+
+@pytest.mark.asyncio
+async def test_subagent_takeover_recovers_managed_and_inline_workflow_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restarted child rolls both workflow receipts into its parent's subagent spend."""
+    job_id = "child-workflow"
+    receipt = f"{WORKFLOW_RECEIPT_PREFIX}{job_id}"
+
+    async def settle_workflows(bot: AgentBot, runtime: ToolJobRuntime) -> None:
+        child = delegation_child(*runtime.retained_jobs())
+        owner = replace(job_owner(), agent_name="worker", session_id=child.session_id)
+
+        async def finish() -> BackgroundOutcome:
+            return BackgroundOutcome(
+                "completed",
+                "Workflow complete.",
+                adapter_patch={WORKFLOW_COST_KEY: {"usd": 0.25, "unknown": False}},
+            )
+
+        await start_job(
+            runtime,
+            job_id,
+            tool_name="workflow",
+            depth=1,
+            kind="workflow",
+            adapter={},
+            owner=owner,
+            operation=finish,
+        )
+        waited = await runtime.wait(job_id, owner=owner, depth=1)
+        await runtime.acknowledge_wait(job_id, waited.claim, adapter={JOB_ACKNOWLEDGED_BY_KEY: child.run_id})
+        store = bot.orchestrator.workflow_engine.store
+        origin = "inline:worker-workflow"
+        run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=child.run_id)
+        store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.125})
+        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
+
+    _, done, ai_run = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_turns=[
+            calls(tool_call("charge_subagent", "w1", usd=0.25, child=receipt), metrics=_REQ_USAGE),
+            _stall("pending"),
+            answer("Worker finished.", metrics=_REQ_USAGE),
+        ],
+        restarts=1,
+        expected_status="completed",
+        start_source="$start-worker-with-workflows",
+        collect_source="$collect-worker-with-workflows",
+        while_stalled=settle_workflows,
+    )
+    assert delegation_child(done).cost_usd == pytest.approx(3.975)
+    assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "3.975"}
 
 
 @pytest.mark.asyncio

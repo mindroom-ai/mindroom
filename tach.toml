@@ -3963,6 +3963,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.store"
 depends_on = [
+    "mindroom.constants",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.replay",

@@ -328,6 +328,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     async def _start(self, arguments: dict[str, Any]) -> str:
         engine, context = _waiting_runtime()
         outer = _outer_call()
+        call = current_tool_call()
+        caller_run_id = (call.context.run_id or None) if call is not None and outer is None else None
         # A run inside a run is found by its script, which is read once, here, for its key and for the run.
         if outer is None:
             text, origin, stopped = None, _inline_origin(context), None
@@ -338,7 +340,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if stopped is not None and outer is not None:
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
-            op = partial(reserve_workflow, self.limits, engine, context, origin, arguments, outer=outer, source=text)
+            op = partial(
+                reserve_workflow,
+                self.limits,
+                engine,
+                context,
+                origin,
+                arguments,
+                outer=outer,
+                source=text,
+                caller_run_id=caller_run_id,
+            )
         # A nested start's ledger is already owned by its outer invocation.
         return await _attend_with_cost(engine, origin, op, context, self.limits, inside=outer is not None)
 
@@ -494,7 +506,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             await _receive_workflow_cost(engine.store, run.run_id, origin)
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
-        reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
+        call = current_tool_call()
+        caller_run_id = (call.context.run_id or None) if call is not None else None
+        reopen = partial(
+            engine.reopen,
+            run.run_id,
+            context,
+            limits=self.limits,
+            owner=origin,
+            caller_run_id=caller_run_id,
+            **request,
+        )
         # An explicit resume owns its ledger even if the run was originally nested.
         return await _attend_with_cost(engine, origin, reopen, context, self.limits, run_id=run.run_id)
 

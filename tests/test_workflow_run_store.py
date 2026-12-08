@@ -1126,6 +1126,34 @@ def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenSt
     assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
 
 
+def test_invocation_caller_link_migrates_without_a_schema_bump(open_store: OpenStore, tmp_path: Path) -> None:
+    """Opening the older invocation table preserves its rows and adds an indexed caller association."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="old", origin_job_id="old"))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    with store.write_transaction() as connection:
+        connection.execute("DROP INDEX workflow_invocations_caller_idx")
+        connection.execute("ALTER TABLE workflow_invocations DROP COLUMN caller_run_id")
+    version = _schema_version(path)
+    store.close()
+
+    upgraded = open_store(path)
+    assert _schema_version(path) == version
+    assert upgraded.invocation_cost(_RUN_A, "old") == InvocationCost(0.25, False)
+    ended = set_run(upgraded, _RUN_A, state=WorkflowRunState.COMPLETED)
+    upgraded.update_run(
+        _RUN_A,
+        ended.epoch,
+        when=TERMINAL_RUN_STATES,
+        state=WorkflowRunState.STARTING,
+        owner="inline:resume",
+        caller_run_id="caller",
+    )
+    assert upgraded.caller_invocation_costs(("caller",)) == {"wf:inline:resume": InvocationCost(None, True)}
+    assert not upgraded.caller_invocation_costs(("other",))
+
+
 def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:
     """Opening a database that someone else is still creating waits for them, as every other statement does."""
     path = tmp_path / "w.sqlite3"

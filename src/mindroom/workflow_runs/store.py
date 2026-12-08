@@ -13,6 +13,7 @@ from datetime import datetime
 from threading import Condition, local
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.script_runs.models import utc_timestamp
@@ -38,7 +39,7 @@ from mindroom.workflow_runs.models import (
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, parent_group, result_digest, split_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -197,6 +198,7 @@ class WorkflowRunStore:
         run: WorkflowRun,
         *,
         max_active: int | None = None,
+        caller_run_id: str | None = None,
     ) -> tuple[WorkflowRun, bool]:
         """Store *run*, or return the run its `origin_job_id` already reserved and `False`.
 
@@ -228,7 +230,7 @@ class WorkflowRunStore:
                     msg = f"Workflow run {run.run_id} already exists."
                     raise WorkflowRunConflictError(msg) from exc
                 if run.owner is not None:
-                    _mark_invocation(connection, run.run_id, run.owner)
+                    _mark_invocation(connection, run.run_id, run.owner, caller_run_id)
         return run, row is None
 
     def delete_intent(self, run_id: str, owner: str | None, epoch: int) -> bool:
@@ -275,6 +277,7 @@ class WorkflowRunStore:
         rerun: Iterable[str] = (),
         max_active: int | None = None,
         turn_restrictions: TurnRestrictions | None = None,
+        caller_run_id: str | None = None,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -316,7 +319,7 @@ class WorkflowRunStore:
             moves = "state" in changes and not {run.state, changes["state"]} <= SERVED_RUN_STATES
             updated = _write_run(connection, run, changes | ({"epoch": epoch + 1} if moves else {}))
             if changes.get("owner") is not None and updated.owner is not None:
-                _mark_invocation(connection, run_id, updated.owner)
+                _mark_invocation(connection, run_id, updated.owner, caller_run_id)
             return updated
 
     def list_runs(
@@ -609,29 +612,35 @@ class WorkflowRunStore:
             )
             return [json.loads(raw) for (raw,) in rows]
 
-    def invocation_cost(self, run_id: str, owner: str) -> InvocationCost | None:
-        """Return the spend assigned to this invocation, regardless of who owns the run now."""
+    def invocation_usage_entries(self, run_id: str, owner: str) -> tuple[list[dict[str, Any]], bool]:
+        """Read one invocation's entries and whether legacy spend could not be assigned to it."""
         with self.read_connection() as connection, connection:
             connection.execute("BEGIN")
-            costs, unknown = _priced_usage(
-                connection.execute(
-                    "SELECT usage_json FROM workflow_usage_owners JOIN workflow_usage USING (run_id, key, generation, turn) "
-                    "WHERE owner_run_id = ? AND owner = ?",
-                    (run_id, owner),
-                ),
+            return _invocation_usage_entries(connection, run_id, owner)
+
+    def invocation_cost(self, run_id: str, owner: str) -> InvocationCost | None:
+        """Return the spend assigned to this invocation, regardless of who owns the run now."""
+        return _invocation_cost(*self.invocation_usage_entries(run_id, owner))
+
+    def caller_invocation_costs(self, caller_run_ids: Sequence[str]) -> dict[str, InvocationCost]:
+        """Recover inline workflow receipts for caller turns, including calls that are still spending."""
+        if not caller_run_ids:
+            return {}
+        costs: dict[str, InvocationCost] = {}
+        with self.read_connection() as connection, connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT i.run_id, i.owner, r.owner, r.state FROM workflow_invocations i "
+                "JOIN workflow_runs r ON i.run_id = r.run_id "
+                "WHERE i.caller_run_id IN (SELECT value FROM json_each(?))",
+                (_dumps(tuple(caller_run_ids)),),
             )
-            marked = connection.execute(
-                "SELECT 1 FROM workflow_invocations WHERE run_id = ? AND owner = ?",
-                (run_id, owner),
-            ).fetchone()
-            if marked is None:
-                has_owned_usage = bool(costs) or unknown
-                legacy_costs, legacy_unknown = _legacy_invocation_usage(connection, run_id, owner, has_owned_usage)
-                costs.extend(legacy_costs)
-                unknown |= legacy_unknown
-        if not costs and not unknown:
-            return None
-        return InvocationCost(usd=math.fsum(costs) if costs else None, unknown=unknown)
+            for run_id, owner, current_owner, state in rows:
+                entries, legacy_unknown = _invocation_usage_entries(connection, run_id, owner)
+                unknown = legacy_unknown or (owner == current_owner and state in LIVE_RUN_STATES)
+                if (cost := _invocation_cost(entries, unknown)) is not None:
+                    costs[f"{WORKFLOW_RECEIPT_PREFIX}{owner}"] = cost
+        return costs
 
     def usage_summary(
         self,
@@ -965,8 +974,12 @@ def _dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
-def _mark_invocation(connection: sqlite3.Connection, run_id: str, owner: str) -> None:
-    connection.execute("INSERT OR IGNORE INTO workflow_invocations (run_id, owner) VALUES (?, ?)", (run_id, owner))
+def _mark_invocation(connection: sqlite3.Connection, run_id: str, owner: str, caller_run_id: str | None) -> None:
+    connection.execute(
+        "INSERT INTO workflow_invocations (run_id, owner, caller_run_id) VALUES (?, ?, ?) "
+        "ON CONFLICT(run_id, owner) DO UPDATE SET caller_run_id = COALESCE(workflow_invocations.caller_run_id, excluded.caller_run_id)",
+        (run_id, owner, caller_run_id),
+    )
 
 
 def _usage_owner(connection: sqlite3.Connection, run_id: str) -> tuple[str, str] | None:
@@ -987,24 +1000,37 @@ def _usage_owner(connection: sqlite3.Connection, run_id: str) -> tuple[str, str]
     return None
 
 
-def _priced_usage(rows: Iterable[tuple[str]]) -> tuple[list[float], bool]:
-    costs: list[float] = []
-    unknown = False
-    for (raw,) in rows:
-        entry = json.loads(raw)
-        cost = entry.get("cost_usd")
-        if cost is not None:
-            costs.append(cost)
-        unknown |= cost is None or entry.get("cost_unknown") is True
-    return costs, unknown
+def _invocation_cost(entries: Sequence[dict[str, Any]], legacy_unknown: bool) -> InvocationCost | None:
+    if not entries and not legacy_unknown:
+        return None
+    costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
+    unknown = (
+        legacy_unknown or len(costs) != len(entries) or any(entry.get("cost_unknown") is True for entry in entries)
+    )
+    return InvocationCost(usd=math.fsum(costs) if costs else None, unknown=unknown)
 
 
-def _legacy_invocation_usage(
+def _invocation_usage_entries(
     connection: sqlite3.Connection,
     run_id: str,
     owner: str,
-    has_owned_usage: bool,
-) -> tuple[list[float], bool]:
+) -> tuple[list[dict[str, Any]], bool]:
+    entries = [
+        json.loads(raw)
+        for (raw,) in connection.execute(
+            "SELECT usage_json FROM workflow_usage_owners JOIN workflow_usage USING (run_id, key, generation, turn) "
+            "WHERE owner_run_id = ? AND owner = ?",
+            (run_id, owner),
+        )
+    ]
+    if (
+        connection.execute(
+            "SELECT 1 FROM workflow_invocations WHERE run_id = ? AND owner = ?",
+            (run_id, owner),
+        ).fetchone()
+        is not None
+    ):
+        return entries, False
     # LEGACY_COMPAT: Stores through v2026.12.277 have no usage owners or invocation markers.
     # Unowned rows can only be assigned to the original invocation; a legacy resume reports a lower bound.
     # Coverage: tests/test_workflow_run_store.py::test_preupgrade_live_resume_keeps_new_spend_as_a_lower_bound.
@@ -1013,17 +1039,20 @@ def _legacy_invocation_usage(
         (run_id,),
     ).fetchone()
     if run is None:
-        return [], False
+        return entries, False
     origin = owner == run["origin_job_id"]
-    if not (origin or has_owned_usage or owner == run["owner"] or owner in json.loads(run["claims_json"])):
-        return [], False
+    if not (origin or entries or owner == run["owner"] or owner in json.loads(run["claims_json"])):
+        return entries, False
     rows = connection.execute(
         "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
         "SELECT usage_json FROM workflow_usage JOIN runs ON workflow_usage.run_id = id "
         "LEFT JOIN workflow_usage_owners USING (run_id, key, generation, turn) WHERE workflow_usage_owners.run_id IS NULL",
         (run_id,),
     )
-    return _priced_usage(rows) if origin else ([], rows.fetchone() is not None)
+    if origin:
+        entries.extend(json.loads(raw) for (raw,) in rows)
+        return entries, False
+    return entries, rows.fetchone() is not None
 
 
 def _copy_decoded_json[T](value: T) -> T:
@@ -1269,6 +1298,14 @@ def _count_progress(connection: sqlite3.Connection, run_id: str, state: Workflow
 def _create_schema(connection: sqlite3.Connection) -> None:
     for statement in _SCHEMA_STATEMENTS:
         connection.execute(statement)
+    # LEGACY_COMPAT: Early invocation tables lack the caller link (no schema version change needed).
+    # Coverage: tests/test_workflow_run_store.py::test_invocation_caller_link_migrates_without_a_schema_bump.
+    if "caller_run_id" not in {row[1] for row in connection.execute("PRAGMA table_info(workflow_invocations)")}:
+        connection.execute("ALTER TABLE workflow_invocations ADD COLUMN caller_run_id TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS workflow_invocations_caller_idx "
+        "ON workflow_invocations(caller_run_id) WHERE caller_run_id IS NOT NULL",
+    )
 
 
 _SCHEMA_STATEMENTS = (
@@ -1294,6 +1331,7 @@ _SCHEMA_STATEMENTS = (
     CREATE TABLE IF NOT EXISTS workflow_invocations (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
         owner TEXT NOT NULL,
+        caller_run_id TEXT,
         PRIMARY KEY (run_id, owner)
     )
     """,

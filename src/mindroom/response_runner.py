@@ -1512,8 +1512,20 @@ class ResponseRunner:
                     runtime.receipt_jobs if runtime is not None else lambda ids: saved_jobs(journal(), receipt_ids=ids)
                 )
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
-                received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
-                carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
+                received = await carried_job_cost(turn.ran, load_jobs)
+                inline_costs = await asyncio.to_thread(
+                    self.deps.runtime.orchestrator.workflow_engine.store.caller_invocation_costs,
+                    tuple(turn.ran),
+                )
+                for receipt_id, cost in inline_costs.items():
+                    received.record_receipt(receipt_id, cost.usd, unknown=cost.unknown)
+                carried = (
+                    with_prior_usage(
+                        {CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received.to_metadata()},
+                        turn.usage,
+                    )
+                    or {}
+                )
                 request = replace(
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},

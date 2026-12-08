@@ -298,6 +298,10 @@ async def test_redelivered_inline_resume_reads_its_own_report_and_cost(stack: Wo
         assert await resume("first-resume") == "first-resume"
         assert await resume("first-resume") == "first-resume"
     assert replayed.workflows_usd == 0.125
+    # The original tool call and both independent resumes are durably tied to their model turn.
+    linked = stack.store.caller_invocation_costs(("run",))
+    assert sorted(cost.usd or 0.0 for cost in linked.values()) == [0.125, 0.25, 0.5]
+    assert all(not cost.unknown for cost in linked.values())
 
 
 async def test_recovery_carries_only_acknowledged_workflow_cost_and_can_reattach(

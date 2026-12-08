@@ -132,6 +132,14 @@ class SubagentCost:
         """Merge another view of what the turn received into this one."""
         self.receipts.update({key: max(usd, self.receipts.get(key, usd)) for key, usd in receipts.items()})
 
+    def record_receipt(self, receipt_id: str, usd: float | None, *, unknown: bool = False) -> None:
+        """Keep the largest known amount for this receipt and remember if it is incomplete."""
+        if usd is not None:
+            self.add({receipt_id: usd})
+        if usd is None or unknown:
+            self.unknown = True
+            self.received.add(receipt_id)
+
 
 _RECEIVING: ContextVar[SubagentCost | None] = ContextVar("received_subagent_cost", default=None)
 
@@ -162,11 +170,7 @@ def receive_subagent_cost(
                 execution_identity=direct.execution_identity,
                 storage_bindings=direct.storage_bindings,
             )
-        if usd is not None:
-            cost.add({delegation_id: usd})
-        if usd is None or unknown:
-            cost.unknown = True
-            cost.received.add(delegation_id)
+        cost.record_receipt(delegation_id, usd, unknown=unknown)
 
 
 def received_subagent_cost_usd() -> float | None:

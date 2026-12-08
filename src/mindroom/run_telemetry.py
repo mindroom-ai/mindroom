@@ -209,13 +209,16 @@ def workflow_reply_summary(
     payload: dict[str, Any] = {"version": AI_RUN_METADATA_VERSION, "run_id": run_id, "session_id": session_id}
     if origin is None or (run := store.run_at_origin(origin)) is None or run.owner != origin:
         return RunTelemetry(run_id=run_id), payload
-    entries = store.tree_usage_entries(run.run_id)
+    entries, legacy_unknown = store.invocation_usage_entries(run.run_id, origin)
     tokens = sum((TokenCounts(**entry.get("tokens", {})) for entry in entries), TokenCounts())
     provider_calls, calls_unknown = _workflow_provider_calls(entries, config)
     costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
     spend = sum(costs) if costs else None
     cost_unknown = (
-        len(costs) != len(entries) or calls_unknown or any(entry.get("cost_unknown") is True for entry in entries)
+        legacy_unknown
+        or len(costs) != len(entries)
+        or calls_unknown
+        or any(entry.get("cost_unknown") is True for entry in entries)
     )
     end = datetime.fromisoformat(run.finished_at) if run.finished_at else datetime.now(UTC)
     duration = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds())
