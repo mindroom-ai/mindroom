@@ -116,6 +116,14 @@ def _session_is_alive(state: MCPServerState) -> bool:
     return state.connected and state.session is not None and (owner_task is None or not owner_task.done())
 
 
+def _request_session_needs_refresh(state: MCPServerState, *, refresh_stale: bool) -> bool:
+    if state.catalog is None:
+        return True
+    if not _session_is_alive(state):
+        return state.config.auto_reconnect
+    return state.last_error is not None or (refresh_stale and state.stale)
+
+
 def _fresh_recorded_error(error: MCPError) -> MCPError:
     """Return a same-type copy of one recorded failure for raising again.
 
@@ -1138,21 +1146,14 @@ class MCPServerManager:
         refresh_stale: bool = True,
     ) -> None:
         """Discover or recover a session before request-time catalog use or dispatch."""
-        alive = _session_is_alive(state)
-        if state.catalog is not None:
-            if not alive and not state.config.auto_reconnect:
-                # The request's locked liveness check will report the unavailable session.
-                return
-            if alive and state.last_error is None and not (refresh_stale and state.stale):
-                return
-        # A tools-changed notification already has a deferred refresh that will report the change.
-        recovering = not alive and state.notified_catalog_hash is not None
-        await self._refresh_server_catalog(
-            state,
-            notify=authorization_lease is None and recovering and not state.stale,
-            auth_headers=authorization_lease.headers if authorization_lease is not None else None,
-            authorization_lease=authorization_lease,
-        )
+        if _request_session_needs_refresh(state, refresh_stale=refresh_stale):
+            await self._refresh_server_catalog(
+                state,
+                notify=False,
+                auth_headers=authorization_lease.headers if authorization_lease is not None else None,
+                authorization_lease=authorization_lease,
+                request_refresh_stale=refresh_stale,
+            )
 
     async def _request_catalog_with_lock(
         self,
@@ -1268,7 +1269,9 @@ class MCPServerManager:
         expected_refresh_revision: int | None = None,
         auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
+        request_refresh_stale: bool | None = None,
     ) -> bool:
+        """Refresh the catalog, rechecking the need under the state lock for request-driven refreshes."""
         self._require_desired_oauth_lease(state, authorization_lease)
         self._require_active_state(state)
         changed = False
@@ -1279,6 +1282,19 @@ class MCPServerManager:
             self._require_active_state(state)
             if expected_refresh_revision is not None and state.refresh_revision != expected_refresh_revision:
                 return False
+            if request_refresh_stale is not None and not _request_session_needs_refresh(
+                state,
+                refresh_stale=request_refresh_stale,
+            ):
+                return False
+            # Tool-list notifications already have a deferred refresh that will report the change.
+            notify = notify or (
+                request_refresh_stale is not None
+                and authorization_lease is None
+                and not _session_is_alive(state)
+                and not state.stale
+                and state.notified_catalog_hash is not None
+            )
             state.refresh_revision += 1
             state.stale = False
             async with state.call_lock.write():

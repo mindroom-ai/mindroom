@@ -182,11 +182,16 @@ async def test_open_sse_interpolates_headers_and_passes_timeouts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("close_after", [None, 0.1, -1.0], ids=["fallback", "deadline", "expired"])
+@pytest.mark.parametrize(
+    ("close_after", "close_timeout_seconds"),
+    [(None, 0.25), (0.1, 0.25), (-1.0, 0.25), (None, 4.0)],
+    ids=["fallback", "deadline", "expired", "between-io-timeouts"],
+)
 async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_http_client(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     close_after: float | None,
+    close_timeout_seconds: float,
 ) -> None:
     """Preserve active HTTP timeouts, but shorten them before the SDK sends its teardown DELETE."""
     runtime_paths = _runtime_paths(tmp_path)
@@ -208,8 +213,14 @@ async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_
         yield read_stream, write_stream
         # The SDK sends its session-termination DELETE at this point, with the client still open.
         assert not http_client.is_closed
-        budget = server_config.close_timeout_seconds if close_after is None else max(0.01, close_after)
-        assert all(value is not None and 0 < value <= budget for value in http_client.timeout.as_dict().values())
+        if close_after is None:
+            assert http_client.timeout == httpx2.Timeout(
+                min(3.5, close_timeout_seconds),
+                read=min(4.5, close_timeout_seconds),
+            )
+        else:
+            budget = max(0.01, close_after)
+            assert all(value is not None and 0 < value <= budget for value in http_client.timeout.as_dict().values())
 
     monkeypatch.setattr(transport_module, "streamable_http_client", fake_streamable_http_client)
     server_config = MCPServerConfig(
@@ -218,7 +229,7 @@ async def test_open_streamable_http_interpolates_headers_and_passes_timeouts_on_
         headers={"X-Token": "${API_TOKEN}"},
         startup_timeout_seconds=3.5,
         call_timeout_seconds=4.5,
-        close_timeout_seconds=0.25,
+        close_timeout_seconds=close_timeout_seconds,
     )
 
     loop = asyncio.get_running_loop()

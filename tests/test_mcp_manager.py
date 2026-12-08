@@ -1040,6 +1040,7 @@ async def test_mcp_manager_does_not_replay_ambiguous_call_after_authorization_ch
         expected_refresh_revision: int | None = None,
         auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
+        request_refresh_stale: bool | None = None,
     ) -> bool:
         nonlocal replaced
         if expected_refresh_revision is not None and not replaced:
@@ -1060,6 +1061,7 @@ async def test_mcp_manager_does_not_replay_ambiguous_call_after_authorization_ch
             expected_refresh_revision=expected_refresh_revision,
             auth_headers=auth_headers,
             authorization_lease=authorization_lease,
+            request_refresh_stale=request_refresh_stale,
         )
 
     monkeypatch.setattr(manager, "_refresh_server_catalog", replace_before_reconnect)
@@ -5373,6 +5375,42 @@ async def test_mcp_call_recovers_when_session_owner_exits(
         if pending is not None:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_concurrent_calls_share_recovered_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A second caller waiting for recovery can dispatch without draining the first call."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.parallel_call_gate = asyncio.Event()
+    _FakeClientSession.parallel_call_target_count = 2
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [pong, pong]
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test", max_concurrent_calls=2)
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": server}))
+        owner = manager._states["demo"].session_owner_task
+        assert owner is not None
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+
+        # The fake holds the first dispatch open until the second one starts.
+        async with asyncio.timeout(1):
+            results = await asyncio.gather(
+                manager.call_tool("demo", "echo", {}),
+                manager.call_tool("demo", "echo", {}),
+            )
+        assert [result.content for result in results] == ["pong", "pong"]
+        assert len(_FakeClientSession.sessions) == 2
+        assert not _FakeClientSession.sessions[1].closed
+    finally:
         await manager.shutdown()
 
 

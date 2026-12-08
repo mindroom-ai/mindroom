@@ -186,7 +186,8 @@ async def _streamable_http_client(
             remaining = close_timeout_seconds
             if close_request is not None and close_request.done() and not close_request.cancelled():
                 remaining = close_request.result() - asyncio.get_running_loop().time()
-            http_client.timeout = httpx2.Timeout(min(timeout, sse_read_timeout, max(0.001, remaining)))
+            budget = max(0.001, remaining)
+            http_client.timeout = httpx2.Timeout(min(timeout, budget), read=min(sse_read_timeout, budget))
 
 
 @contextmanager
