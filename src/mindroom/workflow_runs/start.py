@@ -215,7 +215,7 @@ async def reserve_workflow(
     if outer is not None and created:
         await engine.nest(run)
     if budget is not None:
-        engine.bind_run_budget(run, budget)
+        engine.bind_run_budget(run, budget, prior_spend_usd=0.0)
     return run
 
 

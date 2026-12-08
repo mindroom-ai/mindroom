@@ -18,7 +18,7 @@ from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
-    lookup_workflow_budget,
+    lookup_workflow_budget_binding,
     mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
+    from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
@@ -475,7 +476,30 @@ def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRunti
     return None
 
 
-async def launch_child(  # noqa: C901
+def _admit_node_budget(run: WorkflowRun, node: WorkflowNode, *, is_correction: bool) -> RunCostBudget | None:
+    """Return the workflow's live ledger, or refuse a turn with no budget left to spend."""
+    if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
+        budget, parent, scope_key = binding.budget, binding.parent_child_id, binding.scope_key
+    else:
+        budget, parent, scope_key = current_run_cost_budget(), running_child_id(), None
+    if budget is None:
+        return None
+    cap_parent = scope_key or parent
+    exhausted = budget.children_exhausted if cap_parent is None else budget.remaining_for_child(cap_parent) <= 0
+    if exhausted or (
+        is_correction
+        and budget.workflow_correction_exhausted(
+            (run.run_id, node.key, node.generation),
+            parent=parent,
+            scope_key=scope_key,
+        )
+    ):
+        mark_workflow_budget_stopped(run.run_id)
+        raise AgentNodeError(budget.child_refusal())
+    return budget
+
+
+async def launch_child(
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -501,16 +525,7 @@ async def launch_child(  # noqa: C901
     *correction*: it is authorized as the first was, and is a job and a ledger entry of its own. *made* says
     whether an earlier turn started a tool call, which the node keeps.
     """
-    budget = lookup_workflow_budget(run.run_id) or current_run_cost_budget()
-    if budget is not None and (
-        budget.children_exhausted
-        or (
-            correction is not None
-            and budget.workflow_correction_exhausted((run.run_id, node.key, node.generation), parent=running_child_id())
-        )
-    ):
-        mark_workflow_budget_stopped(run.run_id)
-        raise AgentNodeError(budget.child_refusal())
+    budget = _admit_node_budget(run, node, is_correction=correction is not None)
     context, runtime = engine.authorize(run), engine.agents()
     if context is None:
         raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)

@@ -1488,6 +1488,36 @@ async def test_child_request_is_charged_before_grandchild_admission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("tokens", "wraps"), [(95_000, True), (100_000, False)])
+async def test_standalone_child_wraps_only_below_its_hard_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+    wraps: bool,
+) -> None:
+    """An uncapped lead's $0.10 child can synthesize tool-free at $0.095 but cannot request again at $0.10."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["worker"] = priced_model("worker")
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", task="Look", model="worker", max_cost_usd=0.10)), answer("Done")],
+    )
+    worker = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "probe", args="echo probe"), metrics=usage(tokens, 0)),
+            answer("Partial"),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look")).text == "Done"
+
+    assert [bool(request.tools) for request in worker.requests] == ([True, False] if wraps else [True])
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(tokens / 1_000_000)
+    assert ("Partial" in report["result"]) is wraps
+
+
+@pytest.mark.asyncio
 async def test_session_and_per_send_cost_limits_both_apply(monkeypatch: pytest.MonkeyPatch) -> None:
     """The final text is kept at the cap, and a spent session cannot launch another model request."""
     model = ScriptedModel(

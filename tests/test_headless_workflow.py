@@ -1531,23 +1531,27 @@ def main(args):
 
 
 @pytest.mark.asyncio
-async def test_inline_workflow_budget_crosses_rpc_without_changing_validated_output(
+async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A node with no inherited scope still wraps up via the registry and returns clean JSON."""
+    """An RPC node wraps at the workflow cap, and a resume uses only the unspent part of its new total cap."""
     config = _config("workflow", "shell")
     config["models"]["worker"] = priced_model("worker")
     lead = ScriptedModel(
         [
-            calls(tool_call("workflow_write", "start", action="start", source=_BUDGET_SCHEMA_SOURCE, max_cost_usd=10)),
+            calls(
+                tool_call("workflow_write", "start", action="start", source=_BUDGET_SCHEMA_SOURCE, max_cost_usd=0.10),
+            ),
             answer("Final synthesis"),
         ],
     )
     worker = ScriptedModel(
         [
-            calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(770_000, 0)),
+            calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(110_000, 0)),
             answer('{"count": 2}'),
+            calls(tool_call("run_shell_command", "work-resumed", args="echo 3"), metrics=usage(40_000, 0)),
+            answer('{"count": 3}'),
         ],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
@@ -1559,20 +1563,43 @@ async def test_inline_workflow_budget_crosses_rpc_without_changing_validated_out
             return await launch_child(*args, **kwargs)
 
     monkeypatch.setattr(agent_nodes, "launch_child", rpc_without_caller_context)
-    result = await run_turn(config, agent="coder", prompt="Run workflow", storage=tmp_path, max_cost_usd=1)
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, max_cost_usd=2) as session:
+        result = await session.send("Run workflow", max_cost_usd=1)
+        assert result.text == "Final synthesis"
+        report = json.loads(_last_tool_result(lead.requests[-1]))
+        run_id = report["run_id"]
+        assert (report["status"], report["report"]) == ("completed", {"count": 2})
+        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+        assert "synthesize now" in report["budget_stopped"]["guidance"]
+        assert lookup_workflow_budget(run_id) is None
+        lead.turns.extend(
+            [
+                calls(
+                    tool_call(
+                        "workflow_write",
+                        "resume",
+                        action="resume",
+                        run_id=run_id,
+                        max_cost_usd=0.15,
+                        rerun=["n1"],
+                    ),
+                ),
+                answer("Resumed synthesis"),
+            ],
+        )
+        resumed = await session.send("Resume workflow", max_cost_usd=1)
 
-    assert result.text == "Final synthesis"
-    assert len(worker.requests) == 2
-    assert not worker.requests[-1].tools
+    assert [bool(request.tools) for request in worker.requests] == [True, False, True, False]
+    assert resumed.text == "Resumed synthesis"
+    assert resumed.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.04)
+    assert resumed.run_metadata["run_cost_budget"]["run_remaining_usd"] == pytest.approx(0.96)
     report = json.loads(_last_tool_result(lead.requests[-1]))
-    assert (report["status"], report["report"]) == ("completed", {"count": 2})
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.77)
-    assert "synthesize now" in report["budget_stopped"]["guidance"]
-    assert lookup_workflow_budget(report["run_id"]) is None
+    assert (report["status"], report["report"]) == ("completed", {"count": 3})
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.04)
+    assert lookup_workflow_budget(run_id) is None
     with closing(WorkflowRunStore(tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3")) as store:
-        run = store.get_run(report["run_id"])
-        assert run.max_cost_usd == pytest.approx(0.75)
-        assert [node.result for node in store.nodes(run.run_id) if node.kind == "agent"] == [{"count": 2}]
+        assert store.get_run(run_id).max_cost_usd == pytest.approx(0.15)
+        assert [node.result for node in store.nodes(run_id) if node.kind == "agent"] == [{"count": 3}]
 
 
 @pytest.mark.asyncio

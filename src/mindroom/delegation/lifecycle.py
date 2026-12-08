@@ -23,7 +23,7 @@ from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     RunCostBudget,
     current_run_cost_budget,
-    lookup_workflow_budget,
+    lookup_workflow_budget_binding,
     mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
@@ -551,20 +551,20 @@ def budget_for_child_admission(
 
     Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
     answering; inline tools use the live record, whose usage the loop already updated before dispatch.
-    A nested workflow RPC without a bound budget looks up its parent's budget by run ID.
+    A workflow script's RPC uses its workflow's binding when there is no running child in context.
     """
     budget = current_run_cost_budget()
-    if budget is None:
-        if parent_workflow_id is not None and (found := lookup_workflow_budget(parent_workflow_id)) is not None:
-            return found, found.remaining_child_usd
-        return None, inf
     observation = running_child_run()
-    if observation is None:
-        return budget, budget.remaining_child_usd
-    caller = observation.running if record is None else record
-    if observation.owns(caller):
-        _record_child_spend(budget, observation.child, caller, config)
-    return budget, budget.remaining_for_child(observation.child.delegation_id)
+    if budget is not None and observation is not None:
+        caller = observation.running if record is None else record
+        if observation.owns(caller):
+            _record_child_spend(budget, observation.child, caller, config)
+        return budget, budget.remaining_for_child(observation.child.delegation_id)
+    if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
+        budget = binding.budget
+        if (cap_parent := binding.scope_key or binding.parent_child_id) is not None:
+            return budget, budget.remaining_for_child(cap_parent)
+    return budget, inf if budget is None else budget.remaining_child_usd
 
 
 def child_usage_hook(config: Config) -> BeforeRequestHook:
@@ -808,17 +808,7 @@ async def child_run_context(
         retained_attachment_ids=retained.attachment_ids,
     )
     _open_feed(observation, context)
-    budget = current_run_cost_budget()
-    parent_key = None if parent is None or budget is None else parent.child.delegation_id
-    if budget is None and child.max_cost_usd is not None:
-        budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
-    if budget is not None:
-        budget.register_child(
-            child.delegation_id,
-            parent_key,
-            child.max_cost_usd,
-            workflow_branch=child.workflow_branch,
-        )
+    budget = _register_child_budget(child, parent)
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
@@ -870,6 +860,28 @@ async def child_run_context(
                 # An attempt cancelled during a tool call reaches no further request and hands over no record.
                 _publish_usage(observation, config)
                 _publish_exit(child, cancelled=cancelled, reason=reason)
+
+
+def _register_child_budget(child: DelegationChild, parent: ChildRunObservation | None) -> RunCostBudget | None:
+    """Keep a workflow node under its scope cap, and ordinary delegates under their running parent."""
+    binding = None if child.workflow_run_id is None else lookup_workflow_budget_binding(child.workflow_run_id)
+    budget = current_run_cost_budget() if binding is None else binding.budget
+    parent_key = parent.child.delegation_id if parent is not None else None
+    if parent_key is None and binding is not None:
+        parent_key = binding.parent_child_id
+    if budget is None:
+        if child.max_cost_usd is None:
+            return None
+        budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
+        parent_key = None
+    budget.register_child(
+        child.delegation_id,
+        parent_key,
+        child.max_cost_usd,
+        workflow_branch=child.workflow_branch,
+        cap_parent=None if binding is None else binding.scope_key,
+    )
+    return budget
 
 
 def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunObservation, config: Config) -> None:

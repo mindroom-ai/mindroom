@@ -20,6 +20,7 @@ __all__ = [
     "RunCostBudget",
     "current_run_cost_budget",
     "lookup_workflow_budget",
+    "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
     "register_workflow_budget",
     "run_cost_budget_scope",
@@ -100,18 +101,35 @@ class RunCostBudget:
         explicit_cap_usd: float | None,
         *,
         workflow_branch: _WorkflowBranch | None = None,
+        cap_parent: str | None = None,
     ) -> None:
-        """Keep each child's ancestry for subtree caps and count only active branch roots as siblings."""
+        """Track branch ownership through the parent, and cap ancestry through any intervening workflow scope."""
         if self._session is not None:
-            self._session.register_child(key, parent, explicit_cap_usd, workflow_branch=workflow_branch)
+            self._session.register_child(
+                key,
+                parent,
+                explicit_cap_usd,
+                workflow_branch=workflow_branch,
+                cap_parent=cap_parent,
+            )
         with self._lock:
             self._branch[key] = self._branch_owner(workflow_branch or key, parent)
             if parent is None:
                 self._active.add(key)
-            else:
-                self._parents[key] = parent
+            if (ancestor := cap_parent if cap_parent is not None else parent) is not None:
+                self._parents[key] = ancestor
             if explicit_cap_usd is not None:
                 self._explicit_caps[key] = explicit_cap_usd
+
+    def register_workflow_scope(self, scope_key: str, *, parent: str | None, explicit_cap_usd: float | None) -> None:
+        """Insert a shared cap into node ancestry without claiming a branch in the fair-share cohort."""
+        if self._session is not None:
+            self._session.register_workflow_scope(scope_key, parent=parent, explicit_cap_usd=explicit_cap_usd)
+        with self._lock:
+            if parent is not None:
+                self._parents[scope_key] = parent
+            if explicit_cap_usd is not None:
+                self._explicit_caps[scope_key] = explicit_cap_usd
 
     def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
         """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
@@ -197,14 +215,25 @@ class RunCostBudget:
     def _branch_owner(self, root: _BranchKey, parent: str | None) -> _BranchKey:
         return root if parent is None else self._branch.get(parent, parent)
 
-    def workflow_correction_exhausted(self, branch: _WorkflowBranch, *, parent: str | None) -> bool:
+    def workflow_correction_exhausted(
+        self,
+        branch: _WorkflowBranch,
+        *,
+        parent: str | None,
+        scope_key: str | None = None,
+    ) -> bool:
         """Check a node's cumulative share before starting another attempt of the same generation."""
         with self._lock:
             _, remaining = self._remaining(*self._totals())
             owner = self._branch_owner(branch, parent)
-            exhausted = remaining <= 0 or self._share_exhausted(owner, remaining)
+            exhausted = (
+                remaining <= 0
+                or (scope_key is not None and self._explicit_headroom(scope_key) <= 0)
+                or self._share_exhausted(owner, remaining)
+            )
         return exhausted or (
-            self._session is not None and self._session.workflow_correction_exhausted(branch, parent=parent)
+            self._session is not None
+            and self._session.workflow_correction_exhausted(branch, parent=parent, scope_key=scope_key)
         )
 
     def _share_exhausted(self, branch: _BranchKey, remaining: float) -> bool:
@@ -220,14 +249,19 @@ class RunCostBudget:
         # Add back the active branches' charges before dividing: each branch can spend its own share once.
         return limit_reached(branch_spend, (remaining + active_spend) / len(active))
 
-    def _child_limits(self, key: str) -> tuple[bool, bool]:
+    def _child_limits(self, key: str) -> tuple[bool, bool, bool]:
         with self._lock:
             run, children = self._totals()
-            wrap = run < 0.90 * self.max_cost_usd
+            wrap_threshold = 0.90 * self.max_cost_usd
+            can_wrap = run < wrap_threshold
             _, remaining = self._remaining(run, children)
-            if remaining <= 0 or self._explicit_headroom(key) <= 0:
-                return True, wrap
-            return self._share_exhausted(self._branch.get(key, key), remaining), wrap
+            hard_over = (
+                remaining <= 0
+                or self._explicit_headroom(key) <= 0
+                or self._share_exhausted(self._branch.get(key, key), remaining)
+            )
+            soft_wrap = not hard_over and self.child_pool_usd >= wrap_threshold and not can_wrap
+            return hard_over, soft_wrap, can_wrap
 
     def child_limit_decision(
         self,
@@ -236,19 +270,19 @@ class RunCostBudget:
         request_index: int,
     ) -> Literal["allow", "wrap_up", "stop"]:
         """Allow a request, one tool-free wrap-up if safe, or no further requests for a registered child."""
-        over, wrap = self._child_limits(child_key)
+        hard_over, soft_wrap, can_wrap = self._child_limits(child_key)
         if self._session is not None:
-            session_over, session_wrap = self._session._child_limits(child_key)
-            over, wrap = over or session_over, wrap and session_wrap
+            session_hard, session_soft, session_can_wrap = self._session._child_limits(child_key)
+            hard_over |= session_hard
+            soft_wrap = not hard_over and (soft_wrap or session_soft)
+            can_wrap &= session_can_wrap
         with self._lock:
             if child_key in self._wrapped:
                 return "stop"
-            if not over:
-                return "allow"
-            if request_index > 0 and wrap:
+            if soft_wrap or (hard_over and request_index > 0 and can_wrap):
                 self._wrapped.add(child_key)
                 return "wrap_up"
-            return "stop"
+            return "stop" if hard_over else "allow"
 
     def format_budget_status(self, *, stopped: bool = False) -> dict[str, float | bool | str]:
         """Return JSON-ready spend diagnostics and, when stopped, guidance for the caller."""
@@ -279,6 +313,8 @@ class RunCostBudget:
 class _WorkflowBudgetRegistration:
     budget: RunCostBudget
     report: set[str] | None
+    parent_child_id: str | None = None
+    scope_key: str | None = None
 
 
 _CURRENT: ContextVar[RunCostBudget | None] = ContextVar("run_cost_budget", default=None)
@@ -302,9 +338,15 @@ def run_cost_budget_scope(budget: RunCostBudget | None) -> Iterator[None]:
         _CURRENT.reset(token)
 
 
-def register_workflow_budget(run_id: str, budget: RunCostBudget) -> object:
+def register_workflow_budget(
+    run_id: str,
+    budget: RunCostBudget,
+    *,
+    parent_child_id: str | None = None,
+    scope_key: str | None = None,
+) -> object:
     """Bridge a workflow RPC to its caller's budget and return this registration's cleanup token."""
-    entry = _WorkflowBudgetRegistration(budget, _REPORT.get())
+    entry = _WorkflowBudgetRegistration(budget, _REPORT.get(), parent_child_id, scope_key)
     with _WORKFLOW_LOCK:
         _WORKFLOWS[run_id] = entry
     return entry
@@ -312,9 +354,14 @@ def register_workflow_budget(run_id: str, budget: RunCostBudget) -> object:
 
 def lookup_workflow_budget(run_id: str) -> RunCostBudget | None:
     """Look up the budget of a live workflow across a loopback RPC boundary."""
+    entry = lookup_workflow_budget_binding(run_id)
+    return entry.budget if entry is not None else None
+
+
+def lookup_workflow_budget_binding(run_id: str) -> _WorkflowBudgetRegistration | None:
+    """Look up the live workflow's ledger and ancestry across a loopback RPC boundary."""
     with _WORKFLOW_LOCK:
-        entry = _WORKFLOWS.get(run_id)
-        return entry.budget if entry is not None else None
+        return _WORKFLOWS.get(run_id)
 
 
 def unregister_workflow_budget(run_id: str, token: object) -> None:

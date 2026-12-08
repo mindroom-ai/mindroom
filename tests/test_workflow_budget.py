@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -11,6 +12,14 @@ import pytest_asyncio
 
 from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget, run_cost_budget_scope
 from mindroom.config.models import ModelPricing
+from mindroom.delegation.lifecycle import (
+    budget_for_child_admission,
+    child_run_context,
+    detached_child_run_scope,
+    prepare_child_turn,
+    running_child_id,
+    start_child_turn,
+)
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
@@ -23,6 +32,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.start import reserve_workflow
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
 from tests.workflow_helpers import CallFailed, NodeFailed, WorkflowStack, tool_args, workflow_stack
@@ -1267,3 +1277,74 @@ async def test_resume_clamps_cumulative_workflow_cap_to_already_spent_plus_child
         lambda: stack.store.get_run(run_id).state in (WorkflowRunState.COMPLETED, WorkflowRunState.INTERRUPTED),
     )
     assert lookup_workflow_budget(run_id) is None
+
+
+@pytest.mark.asyncio
+async def test_workflow_rpc_charges_the_enclosing_delegated_subtree(stack: WorkflowStack) -> None:
+    """Under A -> B -> workflow -> node, a Matrix gateway request doesn't inherit B's context but does charge its cap."""
+    config, paths, owner = stack.context.config, stack.context.runtime_paths, stack.context.execution_identity
+    budget = RunCostBudget(1)
+    model = stack.child_script(
+        calls(tool_call("append", "probe", line="work"), metrics=_usd(0.05)),
+        answer("Partial"),
+    )
+    async with AsyncExitStack() as children:
+        children.enter_context(run_cost_budget_scope(budget))
+        parent_run_id = None
+        ids = []
+        for depth, cap in enumerate((0.50, 0.20)):
+            child = prepare_child_turn(
+                "watcher",
+                "watcher",
+                "Delegate work",
+                owner=owner,
+                config=config,
+                runtime_paths=paths,
+                depth=depth,
+                budget_monitor=None,
+                model=None,
+                agent_mode="standard",
+                previous=None,
+                persona=None,
+                max_cost_usd=cap,
+            )
+            await start_child_turn(
+                child,
+                parent_run_id=parent_run_id,
+                config=config,
+                runtime_paths=paths,
+                caller_execution_identity=owner,
+            )
+            await children.enter_async_context(child_run_context(child, config=config, runtime_paths=paths))
+            ids.append(child.delegation_id)
+            parent_run_id = child.run_id
+        a, b = ids
+        budget.record_spend(b, 0.12, is_child=True)
+        run = await reserve_workflow(
+            WorkflowLimits(),
+            stack.engine,
+            stack.context,
+            "child-workflow",
+            {"source": "def main(args): return 1", "max_cost_usd": 0.07},
+        )
+        stack.run_id = run.run_id
+        assert run.max_cost_usd == pytest.approx(0.07)
+        await stack.engine.launch(run.run_id, stack.context)
+        # Work in B's other subtree reduces the headroom to $0.04, below the workflow's own $0.07 cap.
+        budget.register_child("other-child-of-b", b, None)
+        budget.record_spend("other-child-of-b", 0.04, is_child=True)
+
+        with detached_child_run_scope(), run_cost_budget_scope(None):
+            assert running_child_id() is None
+            found, remaining = budget_for_child_admission(config, parent_workflow_id=run.run_id)
+            assert found is budget
+            assert remaining == pytest.approx(0.04)
+            async with stack.http() as client:
+                response = await client.post("nodes", json={"key": "@0", "kind": "agent", "args": {"prompt": "Probe"}})
+                assert response.status_code == 200, response.text
+            await _settled(stack, "@0")
+
+        assert [bool(request.tools) for request in model.requests] == [True, False]
+        assert budget.remaining_for_child(b) == 0
+        assert budget.remaining_for_child(a) == pytest.approx(0.29)
+        assert budget.child_spend_usd == pytest.approx(0.21)

@@ -73,6 +73,42 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.child_limit_decision("branch", request_index=1) == "allow"
 
 
+def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> None:
+    """Parallel nodes keep independent shares while they and their delegates share one workflow cap."""
+    session = RunCostBudget(1)
+    budget = session.for_send(None, 0.75)
+    budget.register_workflow_scope("outer", parent=None, explicit_cap_usd=0.6)
+    budget.register_workflow_scope("inner", parent="outer", explicit_cap_usd=0.5)
+    left, right = ("wf", "left", 1), ("wf", "right", 1)
+    budget.register_child("left", None, 0.4, workflow_branch=left, cap_parent="outer")
+    budget.register_child("right", None, None, workflow_branch=right, cap_parent="inner")
+    budget.register_child("grandchild", "right", None)
+    budget.record_spend("left", 0.31, is_child=True)
+    assert budget.child_limit_decision("left", request_index=1) == "allow"
+    assert budget.remaining_for_child("left") == pytest.approx(0.09)
+    assert budget.remaining_for_child("grandchild") == pytest.approx(0.29)
+
+    budget.record_spend("grandchild", 0.29, is_child=True)
+    assert session.remaining_for_child("inner") == 0
+    assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("grandchild", request_index=1) == "wrap_up"
+    assert budget.workflow_correction_exhausted(right, parent=None, scope_key="inner")
+
+
+@pytest.mark.parametrize(
+    ("spend", "request_index", "expected"),
+    [(0.089, 1, "allow"), (0.095, 1, "wrap_up"), (0.095, 0, "wrap_up"), (0.10, 1, "stop")],
+)
+def test_full_child_pool_wraps_below_the_hard_cap(spend: float, request_index: int, expected: str) -> None:
+    """A standalone child gets one synthesis request between the soft and hard limits, even on resume."""
+    budget = RunCostBudget(0.10, child_budget_fraction=1)
+    budget.register_child("child", None, 0.10)
+    budget.record_spend("child", spend, is_child=True)
+    assert budget.child_limit_decision("child", request_index=request_index) == expected
+    if expected == "wrap_up":
+        assert budget.child_limit_decision("child", request_index=request_index + 1) == "stop"
+
+
 def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
     """Restoring a pause adds missing receipts once, not inclusive totals for live-accounted descendants."""
     budget = RunCostBudget(2)

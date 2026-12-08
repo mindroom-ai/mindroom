@@ -4320,6 +4320,7 @@ path = "mindroom.workflow_runs.engine"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.cancellation",
+    "mindroom.delegation.lifecycle",
     "mindroom.delegation.personas",
     "mindroom.tool_jobs.resources",
     "mindroom.workflow_runs.agent_nodes",
@@ -14142,6 +14143,7 @@ visibility = [
     "mindroom.delegation.continuation",
     "mindroom.loop_hooks",
     "mindroom.workflow_runs.agent_nodes",
+    "mindroom.workflow_runs.engine",
     "mindroom._headless_workflow",
     "mindroom.headless",
     "mindroom.workflow_runs.start",
@@ -15780,6 +15782,7 @@ expose = [
     "RunCostBudget",
     "current_run_cost_budget",
     "lookup_workflow_budget",
+    "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
     "register_workflow_budget",
     "run_cost_budget_scope",

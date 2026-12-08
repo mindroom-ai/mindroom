@@ -24,11 +24,12 @@ from mindroom.background_tasks import (
 )
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
-    lookup_workflow_budget,
+    lookup_workflow_budget_binding,
     register_workflow_budget,
     unregister_workflow_budget,
 )
 from mindroom.cancellation import current_task_is_process_shutdown
+from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -40,7 +41,15 @@ from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, works
-from mindroom.workflow_runs.limits import WorkflowLimits, budget_exceeded, ceiling, limit_reached, run_usage, usd
+from mindroom.workflow_runs.limits import (
+    WorkflowLimits,
+    budget_exceeded,
+    ceiling,
+    limit_reached,
+    remaining_cost_usd,
+    run_usage,
+    usd,
+)
 from mindroom.workflow_runs.models import (
     ATTEMPT_DURABLE_WAITS,
     LIVE_NODE_STATES,
@@ -209,10 +218,36 @@ class WorkflowEngine:
         self._inline_runs: dict[str, str] = {}
         self._budget_bindings: dict[str, object] = {}
 
-    def bind_run_budget(self, run: WorkflowRun, budget: RunCostBudget) -> None:
-        """Make the owning call's scope available to workflow jobs dispatched through RPC."""
-        if run.state not in TERMINAL_RUN_STATES:
-            self._budget_bindings[run.run_id] = register_workflow_budget(run.run_id, budget)
+    def bind_run_budget(self, run: WorkflowRun, budget: RunCostBudget | None, *, prior_spend_usd: float) -> None:
+        """Make the owning call's ledger and the workflow's live cap available across RPC."""
+        if run.state in TERMINAL_RUN_STATES or run.run_id in self._budget_bindings:
+            return
+        parent_child_id = scope_parent = running_child_id()
+        if (
+            parent_child_id is None
+            and run.parent_run_id is not None
+            and (outer := lookup_workflow_budget_binding(run.parent_run_id)) is not None
+        ):
+            budget = outer.budget
+            parent_child_id = outer.parent_child_id
+            scope_parent = outer.scope_key or parent_child_id
+        if budget is None:
+            return
+        scope_key = None
+        if run.max_cost_usd is not None:
+            # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
+            scope_key = f"workflow:{run.run_id}:{run.epoch}"
+            budget.register_workflow_scope(
+                scope_key,
+                parent=scope_parent,
+                explicit_cap_usd=remaining_cost_usd(prior_spend_usd, run.max_cost_usd),
+            )
+        self._budget_bindings[run.run_id] = register_workflow_budget(
+            run.run_id,
+            budget,
+            parent_child_id=parent_child_id,
+            scope_key=scope_key,
+        )
 
     def unbind_run_budget(self, run_id: str) -> None:
         """Release this engine's binding, leaving any successor's binding alone."""
@@ -1096,8 +1131,8 @@ class WorkflowEngine:
         limits: WorkflowLimits | None = None,
         *,
         max_cost_usd: float | None = None,
-    ) -> frozenset[str]:
-        """Check a resume before anything changes, and return the keys of the calls *rerun* names.
+    ) -> tuple[frozenset[str], float]:
+        """Check a resume, returning the rerun keys and the spend already counted against its cost limit.
 
         A live run is refused, an ID that names no call of the run is refused by name, a run that already reached its
         cost limit requires a higher `max_cost_usd`, and a resume that `admit` gives no attempt now is refused.
@@ -1107,6 +1142,7 @@ class WorkflowEngine:
             msg = f"Run {run_id} is still running. Cancel it first."
             raise WorkflowRunStoreError(msg)
         effective_limit = run.max_cost_usd if max_cost_usd is None else max_cost_usd
+        spent = 0.0
         if effective_limit is not None:
             spent = run_usage(self.store, run_id)["cost_usd"]
             if limit_reached(spent, effective_limit):
@@ -1121,7 +1157,7 @@ class WorkflowEngine:
             raise WorkflowRunStoreError(str(exc)) from exc
         if not isinstance(admitted := self.admit(run, caller, limits), tuple):
             raise WorkflowRunStoreError(admitted or OWNER_NOT_READY)
-        return keys
+        return keys, spent
 
     async def reopen(
         self,
@@ -1157,12 +1193,13 @@ class WorkflowEngine:
         while job_id is not None and self.admit(run, context, limits) is None:  # noqa: ASYNC110 - access has no event
             await asyncio.sleep(RECHECK_SECONDS)
         text = run.source if source is None else source
+        rerun_keys, prior_spend_usd = self.resumable(run_id, context, rerun, limits, max_cost_usd=max_cost_usd)
         take = partial(
             self.store.update_run,
             run_id,
             run.epoch if epoch is None else epoch,
             when=TERMINAL_RUN_STATES,
-            rerun=self.resumable(run_id, context, rerun, limits, max_cost_usd=max_cost_usd),
+            rerun=rerun_keys,
             max_active=limits.max_concurrent_runs,
             state=WorkflowRunState.STARTING,
             source=text,
@@ -1185,11 +1222,7 @@ class WorkflowEngine:
             async with self.condition(run_id):
                 # Waited for also by a caller that is cancelled here, so the run it finds says whether it took it.
                 reopened = await run_blocking_until_complete(take)
-                budget = current_run_cost_budget()
-                if budget is None and reopened.parent_run_id is not None:
-                    budget = lookup_workflow_budget(reopened.parent_run_id)
-                if budget is not None:
-                    self.bind_run_budget(reopened, budget)
+                self.bind_run_budget(reopened, current_run_cost_budget(), prior_spend_usd=prior_spend_usd)
                 return reopened
         except SupersededAttemptError:
             raise WorkflowRunStoreError(_TAKEN.format(run_id)) from None
