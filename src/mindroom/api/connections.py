@@ -158,6 +158,7 @@ class ConnectionStatus(BaseModel):
     reset_required: bool
     issue: OAuthConnectionIssue | None = None
     issue_detail: str | None = None
+    has_saved_grant: bool = False
     account_label: str | None
     service_account: bool
 
@@ -540,6 +541,7 @@ async def status(agent_name: str, provider_id: str, request: Request, context: _
         reset_required=view.reset_required,
         issue=view.issue,
         issue_detail=view.issue_detail,
+        has_saved_grant=view.has_saved_grant,
         account_label=view.account_label,
         service_account=result.has_service_account_config,
     )

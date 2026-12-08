@@ -174,6 +174,7 @@ describe("Connect all", () => {
       service("google_sheets"),
       service("google_docs"),
       service("google_tasks"),
+      service("google_calendar"),
     ]);
     renderGroup(agent, {
       ...statusesFor("google_drive"),
@@ -188,6 +189,11 @@ describe("Connect all", () => {
       google_tasks: {
         ...unconnected("google_tasks"),
         issue: "destination_mismatch",
+      },
+      google_calendar: {
+        ...unconnected("google_calendar"),
+        issue: "reauth_required",
+        has_saved_grant: true,
       },
     });
     expect(

@@ -184,20 +184,23 @@ it("rechecks a temporary connection failure without reconnecting", async () => {
   expect(requests(`${mailPath}/connect`)).toBe(0);
 });
 
-it("uses the normal confirmation to disconnect a mismatched destination", async () => {
-  installApi({
-    [`${mailPath}/status`]: async () =>
-      json({ ...status, issue: "destination_mismatch" }),
-  });
-  render(<Connections />);
-  await expandAgent();
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Disconnect for Mail" }),
-  );
-  expect(requests(`${mailPath}/disconnect`)).toBe(0);
-  await pressInDialog("Disconnect");
-  await waitFor(() => expect(requests(`${mailPath}/disconnect`)).toBe(1));
-});
+it.each(["destination_mismatch", "reauth_required"])(
+  "uses the normal confirmation to disconnect a saved grant with %s",
+  async (issue) => {
+    installApi({
+      [`${mailPath}/status`]: async () =>
+        json({ ...status, issue, has_saved_grant: true }),
+    });
+    render(<Connections />);
+    await expandAgent();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+    );
+    expect(requests(`${mailPath}/disconnect`)).toBe(0);
+    await pressInDialog("Disconnect");
+    await waitFor(() => expect(requests(`${mailPath}/disconnect`)).toBe(1));
+  },
+);
 
 it("requires the shared-account confirmation before reconnecting", async () => {
   const popup = {

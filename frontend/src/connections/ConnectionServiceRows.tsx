@@ -326,7 +326,9 @@ export function ConnectionServiceRows({
                           )}
                         {(status.connected ||
                           status.issue === "temporarily_unavailable" ||
-                          status.issue === "destination_mismatch") && (
+                          status.issue === "destination_mismatch" ||
+                          (status.issue === "reauth_required" &&
+                            status.has_saved_grant)) && (
                           <Button
                             size="sm"
                             variant="outline"

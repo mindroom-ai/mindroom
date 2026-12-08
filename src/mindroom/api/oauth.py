@@ -1546,24 +1546,30 @@ async def atlassian_verification_tool_settings(
     agent_name: str | None,
 ) -> Mapping[str, object] | None:
     """Resolve the built-in tool's settings in its actual execution scope, not the OAuth token's scope."""
-    if context.provider.id != "atlassian" or context.provider.access_verifier is None:
+    provider = context.provider
+    # A separate Agent Keys account is not used by the toolkit.
+    if (
+        provider.id != "atlassian"
+        or provider.credential_service != "atlassian_oauth"
+        or provider.access_verifier is None
+    ):
         return None
     config = config_lifecycle.last_good_runtime_config(request)
     worker_target = None
     overrides = None
     shared_services = None
-    if config is not None and agent_name is not None:
+    if agent_name is not None:
+        entry = (
+            next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == "atlassian"), None)
+            if config is not None
+            else None
+        )
+        if config is None or entry is None:
+            return None  # Without the toolkit, verify the grant without a destination pin.
         # The token follows the requester across agents. Only its identity is relevant to tool settings.
         identity = context.worker_target.execution_identity if context.worker_target is not None else None
         worker_target = resolve_agent_execution(agent_name, config, context.runtime_paths, identity).worker_target
-        overrides = next(
-            (
-                entry.tool_config_overrides
-                for entry in authored_tool_entries(config, agent_name)
-                if entry.name == "atlassian"
-            ),
-            None,
-        )
+        overrides = entry.tool_config_overrides
         if worker_target.worker_scope is not None:
             shared_services = config.get_worker_grantable_credentials()
     settings = await asyncio.to_thread(
@@ -1589,6 +1595,7 @@ class PersonalConnectionView:
     account_label: str | None
     issue: OAuthConnectionIssue | None = None
     issue_detail: str | None = None
+    has_saved_grant: bool = False
 
 
 def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -> PersonalConnectionView:
@@ -1609,6 +1616,7 @@ def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -
         account_label=result.account_label if personal and (can_manage or connected) else None,
         issue=result.issue if show_issue else None,
         issue_detail=result.issue_detail if show_issue else None,
+        has_saved_grant=show_issue and result.has_saved_grant,
     )
 
 

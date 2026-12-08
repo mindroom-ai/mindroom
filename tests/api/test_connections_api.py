@@ -24,7 +24,7 @@ from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth import service as oauth_service
-from mindroom.oauth.providers import OAuthConsentGroup, OAuthProviderError
+from mindroom.oauth.providers import OAuthAccessVerificationResult, OAuthConsentGroup, OAuthProviderError
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.conftest import (
@@ -656,6 +656,7 @@ def test_shared_service_account_is_not_a_personal_connection(portal: dict[str, A
         "connected": False,
         "can_connect": False,
         "reset_required": False,
+        "has_saved_grant": False,
         "issue": None,
         "issue_detail": None,
         "account_label": None,
@@ -811,11 +812,13 @@ def test_agent_user_sees_shared_connection_without_management(
     assert viewer["issue"] is None
     assert viewer["issue_detail"] is None
     assert viewer["account_label"] is None
+    assert viewer["has_saved_grant"] is False
     manager = client.get(f"{base}/status", headers=headers["alice"]).json()
     assert manager["connected"] is False
     assert manager["issue"] == "temporarily_unavailable"
     assert manager["issue_detail"]
     assert manager["account_label"] == "alice@example.com"
+    assert manager["has_saved_grant"] is True
 
 
 @pytest.mark.parametrize("requester_provider", [False, True])
@@ -1546,6 +1549,28 @@ def test_group_connect_leaves_a_saved_grant_with_a_failed_refresh_alone(
     assert response.json()["provider"] == "google_sheets"
     assert _requested_scopes(response) == {"sheets.scope"}
     refresh.assert_awaited_once()
+
+
+def test_group_connect_leaves_a_saved_grant_that_failed_access_verification_alone(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live status flags a retained grant, but group selection skips it without a live check."""
+    portal = google_group_portal
+    _connect_one(portal, "alice", "google_drive")
+    verify = AsyncMock(return_value=OAuthAccessVerificationResult("reauth_required"))
+    _use_providers(portal, monkeypatch, replace(_drive(), access_verifier=verify), _sheets())
+
+    response = portal["client"].get(
+        "/api/connections/agents/personal/google_drive/status",
+        headers=portal["headers"]["alice"],
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["connected"] is False
+    assert response.json()["issue"] == "reauth_required"
+    assert response.json()["has_saved_grant"] is True
+    assert _requested_scopes(_group_connect(portal, "alice")) == {"sheets.scope"}
+    verify.assert_awaited_once()
 
 
 @pytest.mark.parametrize("difference", ["oauth_client", "authorization_url", "token_url"])

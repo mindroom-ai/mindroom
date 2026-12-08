@@ -47,7 +47,8 @@ function connectableGroups(
       !status.can_connect ||
       status.reset_required ||
       status.issue === "temporarily_unavailable" ||
-      status.issue === "destination_mismatch"
+      status.issue === "destination_mismatch" ||
+      (status.issue === "reauth_required" && status.has_saved_grant)
     )
       continue;
     const entry = groups.get(service.consent_group.key) ?? {

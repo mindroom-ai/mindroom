@@ -26,6 +26,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt,
     trusted_upstream_jwt_key,
 )
+from tests.api.test_connections_api import _enable_egress_broker
 from tests.api.test_oauth_api import (
     _publish_stored_oauth_credentials,
     _runtime_paths,
@@ -386,6 +387,49 @@ def test_atlassian_forbidden_callback_preserves_prior_grant(
     assert _status(portal, provider.id)["connected"] is True
 
 
+def test_agent_keys_ignores_unused_atlassian_tool_pin(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broker grant for an agent without the Atlassian toolkit does not inherit a leftover tool pin."""
+    portal = atlassian_portal
+    portal["payload"]["agents"]["personal"]["tools"] = ["shell", "egress_credentials"]
+    portal["payload"]["egress_broker"] = {
+        "services": {
+            "jira": {
+                "oauth_provider": "atlassian",
+                "oauth_on_shared_workers": True,
+                "rules": [{"host": "api.atlassian.com", "auth": {"type": "bearer"}}],
+            },
+        },
+    }
+    _enable_egress_broker(portal)
+    provider = portal["providers"]["atlassian"]
+    paths = portal["paths"]
+    get_runtime_credentials_manager(paths).for_primary_runtime_scope(ALICE, "personal").save_credentials(
+        "atlassian",
+        {"site_url": OTHER_SITE_URL},
+    )
+    portal["gateway"].sites_by_token["broker-access"] = [site(scopes=JIRA_SCOPES)]
+    _mock_token_endpoint(monkeypatch, provider, issued="broker-access")
+
+    client, headers = portal["client"], portal["headers"]["alice"]
+    connect = client.post("/api/connections/egress/agents/personal/jira/connect", headers=headers, json={})
+    assert connect.status_code == 200, connect.text
+    state = parse_qs(urlparse(connect.json()["auth_url"]).query)["state"][0]
+    callback = client.get(
+        "/api/oauth/atlassian/callback",
+        params={"code": "test-code", "state": state},
+        headers=headers,
+        follow_redirects=False,
+    )
+
+    assert callback.status_code == 307, callback.text
+    assert len(portal["gateway"].requests) == 1
+    stored = _stored_oauth_credentials(provider, paths, agent_name="personal")
+    assert stored is not None
+
+
 @pytest.mark.parametrize(
     ("resources", "callback_code", "issue"),
     [
@@ -490,6 +534,7 @@ def test_atlassian_live_check_does_not_undo_token_rotation(
     assert status["issue"] == issue
     assert status["connected"] is False
     assert status["reset_required"] is False
+    assert status["has_saved_grant"] is True
     assert message not in status["issue_detail"]
     assert OTHER_SITE_URL not in status["issue_detail"]
     assert token_requests[0]["grant_type"] == ["refresh_token"]
