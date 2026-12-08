@@ -69,7 +69,7 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.remaining_for_child("leaf") == pytest.approx(0.02)
     budget.record_spend("leaf", 0.03, is_child=True)
     assert budget.remaining_for_child("capped") == 0
-    assert budget.child_limit_decision("leaf", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("leaf", request_index=1) == "stop"
     assert budget.child_limit_decision("branch", request_index=1) == "allow"
 
 
@@ -90,8 +90,8 @@ def test_workflow_cap_spans_parallel_nodes_without_taking_a_branch_share() -> No
 
     budget.record_spend("grandchild", 0.29, is_child=True)
     assert session.remaining_for_child("inner") == 0
-    assert budget.child_limit_decision("left", request_index=1) == "wrap_up"
-    assert budget.child_limit_decision("grandchild", request_index=1) == "wrap_up"
+    assert budget.child_limit_decision("left", request_index=1) == "stop"
+    assert budget.child_limit_decision("grandchild", request_index=1) == "stop"
     assert budget.workflow_correction_exhausted(right, parent=None, scope_key="inner")
 
 
@@ -128,21 +128,15 @@ def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
     assert budget.remaining_for_child("parent") == pytest.approx(0.1)
 
 
-@pytest.mark.parametrize(
-    ("root_spend", "request_index", "expected"),
-    [(0.25, 1, "wrap_up"), (0.65, 1, "stop"), (0, 0, "stop")],
-)
-def test_explicit_cap_wraps_only_after_work_and_with_root_headroom(
-    root_spend: float,
-    request_index: int,
-    expected: str,
-) -> None:
-    """The explicit cap tightens the share; no wrap-up at 90% of the run cap or before any request."""
-    budget = RunCostBudget(1)
-    budget.register_child("child", None, 0.25)
-    budget.record_spend("root", root_spend, is_child=False)
-    budget.record_spend("child", 0.25, is_child=True)
-    assert budget.child_limit_decision("child", request_index=request_index) == expected
+@pytest.mark.parametrize(("spend", "expected"), [(0.089, "allow"), (0.092, "wrap_up"), (0.10, "stop"), (0.11, "stop")])
+def test_explicit_cap_stops_even_when_outer_run_has_headroom(spend: float, expected: str) -> None:
+    """An enclosing session's explicit cap allows synthesis only below that cap, even across sends."""
+    session = RunCostBudget(1)
+    session.register_workflow_scope("scope", parent=None, explicit_cap_usd=0.10)
+    session.register_child("child", None, None, cap_parent="scope")
+    session.record_spend("child", spend, is_child=True)
+    send = session.for_send(0.4, 0.75)
+    assert send.child_limit_decision("child", request_index=1) == expected
 
 
 @pytest.mark.asyncio

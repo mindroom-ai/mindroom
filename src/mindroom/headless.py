@@ -100,7 +100,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
-from mindroom.workflow_runs.limits import run_usage, validate_max_cost_usd
+from mindroom.workflow_runs.limits import run_usage, workflow_cost_limit
 from mindroom.workflow_runs.start import validate_max_concurrent
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SchemaError, check_schema, extract_json, schema_prompt, validation_error
@@ -1502,7 +1502,7 @@ def _workflow_arguments(
     ):
         msg = "max_wall_seconds must be positive and finite."
         raise WorkflowRunStoreError(msg)
-    cost = validate_max_cost_usd(max_cost_usd)
+    cost = workflow_cost_limit(max_cost_usd)
     try:
         script_args = json.loads(json.dumps(dict(args) if args is not None else {}, allow_nan=False))
     except (TypeError, ValueError, RecursionError) as exc:

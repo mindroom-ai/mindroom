@@ -24,7 +24,7 @@ from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, workflow_cost_limit
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.saved import source_description
@@ -144,7 +144,7 @@ async def reserve_workflow(
     title = arguments.get("title")
     raw_max_concurrent = arguments.get("max_concurrent")
     max_concurrent = validate_max_concurrent(16 if raw_max_concurrent is None else raw_max_concurrent)
-    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
+    max_cost = workflow_cost_limit(arguments.get("max_cost_usd"))
     # The operator's ceiling is the most a start may ask for.
     max_concurrent = min(max_concurrent, limits.max_concurrent_agents or max_concurrent)
     if max_concurrent.bit_length() > 63:  # SQLite stores signed 64-bit integers.
@@ -214,8 +214,7 @@ async def reserve_workflow(
     run, created = await run_blocking_or_compensate(reserve, take_back)
     if outer is not None and created:
         await engine.nest(run)
-    if budget is not None:
-        engine.bind_run_budget(run, budget, prior_spend_usd=0.0)
+    engine.bind_run_budget(run, budget, prior_spend_usd=0.0)
     return run
 
 

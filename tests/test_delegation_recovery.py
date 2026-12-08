@@ -240,6 +240,21 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stopped_in_snapshot", [False, True])
+async def test_recovery_keeps_budget_stop_from_either_snapshot(tmp_path: Path, stopped_in_snapshot: bool) -> None:
+    """Settling a stale job view preserves evidence of a budget stop from the retained turn or the job itself."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    retained = replace(_child(), budget_stopped=stopped_in_snapshot)
+    stale = replace(retained, budget_stopped=not stopped_in_snapshot)
+    await reserve_child_turn(retained, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await _start(retained, config, paths)
+
+    await interrupt_child(stale, config=config, runtime_paths=paths, reason="Restarted")
+
+    assert stale.budget_stopped
+
+
+@pytest.mark.asyncio
 async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_path: Path) -> None:
     """Advancing an attempt on the same budgeted model does not turn the downgrade into a model switch."""
     paths = test_runtime_paths(tmp_path)

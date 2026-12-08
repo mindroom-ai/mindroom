@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
+from mindroom.budgets.limits import remaining_cost_usd, validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -164,6 +165,7 @@ _NAME_LABELS = (
 )
 _CORRECTION = "Your answer did not match the schema: {error}. Reply with only the corrected fenced json block."
 _NO_MATCH = "Agent '{name}' did not return JSON matching the schema after {turns} attempts. Last error: {error}."
+_BUDGET_SCHEMA_FAILURE = "The cost-limited agent's final answer did not match the requested schema."
 _CORRECTING = "The agent of this call is correcting its answer. Try again in a moment."
 _EARLIER_TURN = "cut:"
 _TIMED_OUT = "The agent did not finish in time and was stopped."
@@ -326,12 +328,16 @@ def _node_persona_cap(run: WorkflowRun, owner: ToolExecutionIdentity) -> Subagen
     return cap
 
 
-def _node_delegation_arguments(source: dict[str, object]) -> tuple[dict[str, object], float | None]:
+def _node_delegation_arguments(
+    source: dict[str, object],
+    correction_cap_usd: float | None,
+) -> tuple[dict[str, object], float | None]:
     arguments = {_RENAMED.get(name, name): value for name, value in source.items() if name in _OPTIONS}
     try:
-        return arguments, delegation_cost_limit(arguments.get("max_cost_usd"))
+        cap = delegation_cost_limit(arguments.get("max_cost_usd") if correction_cap_usd is None else correction_cap_usd)
     except ValueError as exc:
         raise AgentNodeError(str(exc)) from exc
+    return arguments, cap
 
 
 def _prepare_turn_spec(
@@ -346,12 +352,13 @@ def _prepare_turn_spec(
     session: WorkflowNode | None,
     follow_up: DelegationChild | None,
     correction: str | None,
+    correction_cap_usd: float | None,
     previous: DelegationChild | None,
 ) -> tuple[DelegationTarget, DelegationChild, JobSpec]:
     """Resolve a fresh or continued child target, authorize it under `workflow`, and build its job spec."""
     config, paths, caller = context.current_config, context.runtime_paths, run.agent_name
     source = session.request if session is not None else node.request
-    arguments, max_cost_usd = _node_delegation_arguments(source)
+    arguments, max_cost_usd = _node_delegation_arguments(source, correction_cap_usd)
     if session is not None:
         arguments["task"] = prompt
     if correction is None and follow_up is not None:
@@ -508,6 +515,7 @@ async def launch_child(
     timeout: float | None = None,  # noqa: ASYNC109 - seconds of work the turn gets, not a call deadline.
     turn: int = 1,
     correction: str | None = None,
+    correction_cap_usd: float | None = None,
     made: bool = False,
     follow_up: DelegationChild | None = None,
     jobs: ToolJobRuntime | None = None,
@@ -573,6 +581,7 @@ async def launch_child(
             session=session,
             follow_up=follow_up,
             correction=correction,
+            correction_cap_usd=correction_cap_usd,
             previous=previous,
         )
         handle = DispatchHandle(
@@ -1036,7 +1045,7 @@ def _answer_outcome(
     if last:
         said = _NO_MATCH.format(name=node.name or node.label, turns=SCHEMA_TURNS, error=wrong)
     elif budget_stopped:
-        said = "The cost-limited agent's final answer did not match the requested schema."
+        said = _BUDGET_SCHEMA_FAILURE
     else:
         return _CORRECTION.format(error=wrong)
     return unless_proven(node, made, (WorkflowNodeState.FAILED, None, {"kind": "schema", "message": said}), said)
@@ -1248,6 +1257,17 @@ async def _correct(
     saved = engine.store.get_node(node.run_id, node.key)
     current = saved.handle if saved is not None and saved.generation == node.generation else None
     handle = current or cast("DispatchHandle", node.handle)
+    session = engine.store.get_node(run.run_id, node.session_key) if node.session_key else None
+    source = session.request if session is not None else node.request
+    cap = validate_max_cost_usd(source.get("max_cost_usd"))
+    if cap is not None:
+        summary = await asyncio.to_thread(engine.store.usage_summary, run.run_id)
+        spent = summary.by_generation.get((node.key, node.generation), {}).get("cost_usd", 0.0)
+        cap = remaining_cost_usd(spent, cap)
+        if cap <= 0:
+            mark_workflow_budget_stopped(run.run_id)
+            failed: Outcome = WorkflowNodeState.FAILED, None, {"kind": "schema", "message": _BUDGET_SCHEMA_FAILURE}
+            return unless_proven(node, made, failed, _BUDGET_SCHEMA_FAILURE)
     while True:
         left = handle.work_left if handle.work_until is None else max(0.0, handle.work_until - time.time())
         try:
@@ -1257,6 +1277,7 @@ async def _correct(
                 engine.store.get_run(node.run_id),
             )
             if reason is not None:
+                mark_workflow_budget_stopped(run.run_id)
                 stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": reason}
                 return unless_proven(node, made, stopped)
             return await launch_child(
@@ -1267,6 +1288,7 @@ async def _correct(
                 timeout=left,
                 turn=turn,
                 correction=correction,
+                correction_cap_usd=cap,
                 made=made,
             )
         except ScriptRuntimeUnavailableError:

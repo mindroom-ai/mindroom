@@ -439,7 +439,7 @@ async def execute_tool_workflow(
         limits=limits,
         resume=resume,
     ) as (run, store):
-        await receive_workflow_attempt_cost(store, run)
+        await receive_workflow_attempt_cost(store, run, nested=False)
         outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
         return json.dumps({"run_id": run.run_id, "status": run.state.value, **outcome}, ensure_ascii=False)
 

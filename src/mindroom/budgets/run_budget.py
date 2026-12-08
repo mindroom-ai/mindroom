@@ -10,7 +10,7 @@ from math import inf
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.workflow_runs.limits import limit_reached, remaining_cost_usd, validate_max_cost_usd
+from mindroom.budgets.limits import limit_reached, remaining_cost_usd, validate_max_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -197,15 +197,16 @@ class RunCostBudget:
             yield key
             key = self._parents.get(key)
 
-    def _explicit_headroom(self, key: str) -> float:
-        """Compute remaining spend under the child's cap and each enclosing subtree cap (with the lock held)."""
-        remaining = inf
+    def _explicit_usage(self, key: str) -> Iterator[tuple[float, float]]:
+        """Yield known spend and each cap in the child's ancestry, with the lock held."""
         for ancestor in self._ancestors(key):
             cap = self._explicit_caps.get(ancestor)
             if cap is not None:
                 spent = sum(usd for child, usd in self._child_spend.items() if ancestor in self._ancestors(child))
-                remaining = min(remaining, remaining_cost_usd(spent, cap))
-        return remaining
+                yield spent, cap
+
+    def _explicit_headroom(self, key: str) -> float:
+        return min((remaining_cost_usd(spent, cap) for spent, cap in self._explicit_usage(key)), default=inf)
 
     def remaining_for_child(self, key: str) -> float:
         """Return headroom for descendants of this child under its subtree and the shared caps."""
@@ -250,19 +251,19 @@ class RunCostBudget:
         # Add back the active branches' charges before dividing: each branch can spend its own share once.
         return limit_reached(branch_spend, (remaining + active_spend) / len(active))
 
-    def _child_limits(self, key: str) -> tuple[bool, bool, bool]:
+    def _child_limits(self, key: str) -> tuple[bool, bool, bool, bool, bool]:
         with self._lock:
             run, children = self._totals()
             wrap_threshold = 0.90 * self.max_cost_usd
-            can_wrap = run < wrap_threshold
-            _, remaining = self._remaining(run, children)
-            hard_over = (
-                remaining <= 0
-                or self._explicit_headroom(key) <= 0
-                or self._share_exhausted(self._branch.get(key, key), remaining)
-            )
-            soft_wrap = not hard_over and self.child_pool_usd >= wrap_threshold and not can_wrap
-            return hard_over, soft_wrap, can_wrap
+            run_remaining, remaining = self._remaining(run, children)
+            hard_stop = run_remaining <= 0
+            explicit_wrap = False
+            for spent, cap in self._explicit_usage(key):
+                hard_stop |= limit_reached(spent, cap)
+                explicit_wrap |= limit_reached(spent, 0.90 * cap)
+            pool_over = remaining <= 0 or self._share_exhausted(self._branch.get(key, key), remaining)
+            pool_wrap = self.child_pool_usd >= wrap_threshold and run >= wrap_threshold
+            return hard_stop, pool_over, explicit_wrap, pool_wrap, run < wrap_threshold
 
     def child_limit_decision(
         self,
@@ -271,19 +272,23 @@ class RunCostBudget:
         request_index: int,
     ) -> Literal["allow", "wrap_up", "stop"]:
         """Allow a request, one tool-free wrap-up if safe, or no further requests for a registered child."""
-        hard_over, soft_wrap, can_wrap = self._child_limits(child_key)
+        hard_stop, pool_over, explicit_wrap, pool_wrap, can_wrap = self._child_limits(child_key)
         if self._session is not None:
-            session_hard, session_soft, session_can_wrap = self._session._child_limits(child_key)
-            hard_over |= session_hard
-            soft_wrap = not hard_over and (soft_wrap or session_soft)
+            session_stop, session_over, session_explicit, session_pool, session_can_wrap = self._session._child_limits(
+                child_key,
+            )
+            hard_stop |= session_stop
+            pool_over |= session_over
+            explicit_wrap |= session_explicit
+            pool_wrap |= session_pool
             can_wrap &= session_can_wrap
         with self._lock:
-            if child_key in self._wrapped:
+            if hard_stop or child_key in self._wrapped:
                 return "stop"
-            if soft_wrap or (hard_over and request_index > 0 and can_wrap):
+            if explicit_wrap or (pool_wrap and not pool_over) or (pool_over and request_index > 0 and can_wrap):
                 self._wrapped.add(child_key)
                 return "wrap_up"
-            return "stop" if hard_over else "allow"
+            return "stop" if pool_over else "allow"
 
     def format_budget_status(self, *, stopped: bool = False) -> dict[str, float | bool | str]:
         """Return JSON-ready spend diagnostics and, when stopped, guidance for the caller."""

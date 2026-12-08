@@ -500,7 +500,8 @@ A script can start agents and runs through `tool()` as well.
 Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)`.
 
 - When `cost_usd`, the sum over every attempt and every run inside the run, reaches the limit, no new work or blocking wait can start.
-  Active calls finish, and if all calls settled successfully, the script can still format and return its report.
+  In-flight model requests can finish, but active nodes cannot start another paid request at the limit.
+  If all calls settled successfully, the script can still format and return its report.
   If a call was refused at the limit or the calls did not all settle successfully, the run ends `interrupted` once its active calls have finished, with `Stopped at the cost limit ($X of $Y).` on its card and in its delivered report.
   An amount under a cent is written with up to six decimal places.
 - A nested run is under its ancestors' limits too: before starting new work, it checks every ancestor run that has a `max_cost_usd`.
@@ -510,7 +511,10 @@ Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)
   Calling `workflow_write(action="resume", ...)` on a run that has reached its limit without a higher `max_cost_usd` is refused with `Run <id> has already spent $<spent> (limit $<limit>). Pass max_cost_usd above $<spent> to resume it.`
   A card Resume control (`io.mindroom.workflow_control`) without `max_cost_usd` on a run stopped at its limit raises `max_cost_usd` to `spent + max_cost_usd` (one more allowance of the same size).
 - A turn on a model without a price adds nothing to `cost_usd`, so a limit cannot stop a run of unpriced models.
-- The limit is checked before starting new work and when a call ends, so the run can pass it by what the calls already running cost.
+- `agent(..., max_cost_usd=...)` caps spending for that node, including descendants and schema corrections.
+  `spawn(..., max_cost_usd=...)` applies that cap separately to each `ask()` node.
+  Below a cap, an agent near the limit can get one tool-free synthesis request; at the cap it stops.
+- The limit is checked before starting new work, between model requests, and when a call ends. Work already in flight can overshoot it.
   A further turn of a [`schema`](#structured-output) call is new spending too: at the limit it does not start, and the run ends `interrupted`.
   The check reads what the run has spent from the store, so it holds after a resume and after a restart of MindRoom.
 

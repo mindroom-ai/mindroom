@@ -1548,9 +1548,9 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     )
     worker = ScriptedModel(
         [
-            calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(110_000, 0)),
+            calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(92_000, 0)),
             answer('{"count": 2}'),
-            calls(tool_call("run_shell_command", "work-resumed", args="echo 3"), metrics=usage(40_000, 0)),
+            calls(tool_call("run_shell_command", "work-resumed", args="echo 3"), metrics=usage(54_000, 0)),
             answer('{"count": 3}'),
         ],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
@@ -1569,7 +1569,7 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
         report = json.loads(_last_tool_result(lead.requests[-1]))
         run_id = report["run_id"]
         assert (report["status"], report["report"]) == ("completed", {"count": 2})
-        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
         assert "synthesize now" in report["budget_stopped"]["guidance"]
         assert lookup_workflow_budget_binding(run_id) is None
         lead.turns.extend(
@@ -1591,11 +1591,11 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
 
     assert [bool(request.tools) for request in worker.requests] == [True, False, True, False]
     assert resumed.text == "Resumed synthesis"
-    assert resumed.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.04)
-    assert resumed.run_metadata["run_cost_budget"]["run_remaining_usd"] == pytest.approx(0.96)
+    assert resumed.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.054)
+    assert resumed.run_metadata["run_cost_budget"]["run_remaining_usd"] == pytest.approx(0.946)
     report = json.loads(_last_tool_result(lead.requests[-1]))
     assert (report["status"], report["report"]) == ("completed", {"count": 3})
-    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.04)
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.054)
     assert lookup_workflow_budget_binding(run_id) is None
     with closing(WorkflowRunStore(tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3")) as store:
         assert store.get_run(run_id).max_cost_usd == pytest.approx(0.15)
@@ -1749,7 +1749,7 @@ async def test_workflow_delegate_tool_preserves_explicit_child_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A delegate tool call converted to an agent node wraps up at its own cap, below the shared pool."""
+    """A delegate tool call converted to an agent node wraps up below its own cap, below the shared pool."""
     source = """\
 from mindroom.workflow import tool
 
@@ -1760,7 +1760,7 @@ def main(args):
     config["models"]["worker"] = priced_model("worker")
     lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
     worker = ScriptedModel(
-        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(110_000, 0)), answer("Two")],
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(92_000, 0)), answer("Two")],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
@@ -1768,7 +1768,7 @@ def main(args):
         await session.send("Run workflow")
         report = json.loads(_last_tool_result(lead.requests[-1]))
         assert (report["status"], report["report"]) == ("completed", "Two"), report
-        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+        assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.092)
         lead.turns.extend(
             [
                 calls(
@@ -1792,11 +1792,11 @@ def main(args):
 
 
 @pytest.mark.asyncio
-async def test_standalone_workflow_leaves_ambient_budget_outside_active_calls(
+async def test_standalone_workflow_enforces_its_own_budget_between_requests(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The standalone budget still lets an active agent finish even when both limits would be exceeded."""
+    """A standalone workflow stops the next paid request at its cap without charging an ambient budget."""
     config = _config("workflow", "shell")
     config["models"]["default"]["pricing"] = {"input": 1, "output": 1}
     worker = ScriptedModel(
@@ -1814,9 +1814,9 @@ async def test_standalone_workflow_leaves_ambient_budget_outside_active_calls(
             source='from mindroom.workflow import agent\ndef main(args): return agent("Go")',
             max_cost_usd=0.5,
         )
-    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Ready"), result.error
-    assert len(worker.requests) == 2
-    assert worker.requests[-1].tools
+    assert result.state is not WorkflowRunState.COMPLETED
+    assert len(worker.requests) == 1
+    assert result.usage.cost_usd == pytest.approx(0.8)
     assert ambient.child_spend_usd == pytest.approx(0.8)
 
 

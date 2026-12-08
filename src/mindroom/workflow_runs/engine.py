@@ -22,7 +22,9 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.budgets.limits import limit_reached, remaining_cost_usd
 from mindroom.budgets.run_budget import (
+    RunCostBudget,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
     mark_workflow_budget_stopped,
@@ -46,8 +48,6 @@ from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     budget_exceeded,
     ceiling,
-    limit_reached,
-    remaining_cost_usd,
     run_usage,
     usd,
 )
@@ -74,7 +74,6 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
@@ -232,16 +231,14 @@ class WorkflowEngine:
             budget = outer.budget
             parent_child_id = outer.parent_child_id
             scope_parent = outer.scope_key or parent_child_id
+        cap = None if run.max_cost_usd is None else remaining_cost_usd(prior_spend_usd, run.max_cost_usd)
         if budget is None:
-            return
+            if cap is None or cap <= 0:
+                return
+            budget = RunCostBudget(cap, child_budget_fraction=1)
         # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
         scope_key = run.budget_scope_key
-        cap = run.max_cost_usd
-        budget.register_workflow_scope(
-            scope_key,
-            parent=scope_parent,
-            explicit_cap_usd=None if cap is None else remaining_cost_usd(prior_spend_usd, cap),
-        )
+        budget.register_workflow_scope(scope_key, parent=scope_parent, explicit_cap_usd=cap)
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
             budget,

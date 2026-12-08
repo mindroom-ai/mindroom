@@ -12,6 +12,7 @@ import pytest_asyncio
 
 from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import ModelPricing
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import (
     budget_for_child_admission,
     child_run_context,
@@ -217,6 +218,24 @@ async def test_call_after_clean_over_budget_drain_is_refused(
     assert len(model.requests) == 1
     assert stack.counting_tool.lines == []
     assert _questions(stack) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_spend", [0.10, 0.04], ids=["exhausted", "headroom"])
+async def test_schema_retries_share_explicit_node_cap(stack: WorkflowStack, first_spend: float) -> None:
+    """Settled usage from the first answer reduces or forbids a schema correction's own cap."""
+    await stack.start()
+    model = stack.child_script(answer("wrong", _usd(first_spend)), answer('{"ok": true}', _usd(0.01)))
+    request = {"prompt": "Answer with JSON", "schema": {"type": "object"}, "max_cost_usd": 0.10}
+    if first_spend == 0.10:
+        with pytest.raises(NodeFailed, match="cost-limited agent") as failure:
+            await stack.result("@0", "agent", request)
+        assert failure.value.kind == "schema"
+        assert len(model.requests) == 1
+    else:
+        assert await stack.result("@0", "agent", request) == {"ok": True}
+        assert len(model.requests) == 2
+        assert delegation_child(stack.node_job("@0")).max_cost_usd == pytest.approx(0.06)
 
 
 @pytest.mark.asyncio
@@ -1375,9 +1394,9 @@ async def test_workflow_rpc_charges_the_enclosing_delegated_subtree(stack: Workf
             async with stack.http() as client:
                 response = await client.post("nodes", json={"key": "@0", "kind": "agent", "args": {"prompt": "Probe"}})
                 assert response.status_code == 200, response.text
-            await _settled(stack, "@0")
+            await stack.until(lambda: stack.store.get_node(run.run_id, "@0").state is WorkflowNodeState.INDETERMINATE)
 
-        assert [bool(request.tools) for request in model.requests] == [True, False]
+        assert [bool(request.tools) for request in model.requests] == [True]
         assert budget.remaining_for_child(b) == 0
         assert budget.remaining_for_child(a) == pytest.approx(0.29)
         assert budget.child_spend_usd == pytest.approx(0.21)

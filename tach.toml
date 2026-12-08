@@ -4087,6 +4087,7 @@ expose = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
 [[modules]]
 path = "mindroom.workflow_runs.agent_nodes"
 depends_on = [
+    "mindroom.budgets.limits",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai_policy",
     "mindroom.ai",
@@ -4221,6 +4222,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.limits"
 depends_on = [
+    "mindroom.budgets.limits",
     "mindroom.delegation.cost",
     "mindroom.delegation.state",
     "mindroom.workflow_runs.graph",
@@ -4236,13 +4238,11 @@ expose = [
     "ceiling",
     "duration_seconds",
     "fits_ceiling",
-    "limit_reached",
     "receive_workflow_attempt_cost",
-    "remaining_cost_usd",
     "run_usage",
     "run_usage_with_breakdown",
     "usd",
-    "validate_max_cost_usd",
+    "workflow_cost_limit",
 ]
 
 [[modules]]
@@ -4320,6 +4320,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.engine"
 depends_on = [
+    "mindroom.budgets.limits",
     "mindroom.ai_policy",
     "mindroom.cancellation",
     "mindroom.delegation.lifecycle",
@@ -4446,6 +4447,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.custom_tools.workflow"
 depends_on = [
+    "mindroom.budgets.limits",
     "mindroom.delegation.state",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.main",
@@ -5644,7 +5646,7 @@ depends_on = [
     "mindroom.judgment.observation",
     "mindroom.matrix.guarded_rooms",
     "mindroom.script_runs.launch_contract",
-    "mindroom.workflow_runs.limits",
+    "mindroom.budgets.limits",
 ]
 
 [[modules]]
@@ -14124,7 +14126,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",
     "mindroom.budgets.run_budget",
-    "mindroom.workflow_runs.limits",
+    "mindroom.budgets.limits",
 ]
 visibility = [
     "mindroom.workflow_runs.peer_delivery",
@@ -15140,7 +15142,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
-    "mindroom.workflow_runs.limits",
+    "mindroom.budgets.limits",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
 
@@ -15775,7 +15777,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.budgets.run_budget"
-depends_on = ["mindroom.workflow_runs.limits"]
+depends_on = ["mindroom.budgets.limits"]
 
 [[interfaces]]
 from = ["mindroom.budgets.run_budget"]
@@ -15792,6 +15794,14 @@ expose = [
     "workflow_budget_reporting",
     "workflow_budget_stopped",
 ]
+
+[[modules]]
+path = "mindroom.budgets.limits"
+depends_on = []
+
+[[interfaces]]
+from = ["mindroom.budgets.limits"]
+expose = ["limit_reached", "remaining_cost_usd", "validate_max_cost_usd"]
 
 [[modules]]
 path = "mindroom.budgets.caps"

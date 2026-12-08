@@ -305,6 +305,7 @@ class DelegationChild:
         self.run_id = retained.run_id
         self.model_name = retained.model_name
         self.requested_model_name = retained.requested_model_name
+        self.budget_stopped |= retained.budget_stopped
 
     @property
     def cost_unknown(self) -> bool:

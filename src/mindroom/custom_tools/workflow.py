@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
     workflow_budget_reporting,
@@ -58,11 +59,10 @@ from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     ceiling,
     duration_seconds,
-    limit_reached,
     receive_workflow_attempt_cost,
     run_usage,
     run_usage_with_breakdown,
-    validate_max_cost_usd,
+    workflow_cost_limit,
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
@@ -367,7 +367,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
             op = partial(reserve_workflow, self.limits, engine, context, origin, arguments, outer=outer, source=text)
-        return await _inline_delivery(engine, await engine.attend(origin, op, context, self.limits))
+        return await _inline_delivery(
+            engine,
+            await engine.attend(origin, op, context, self.limits),
+            nested=outer is not None,
+        )
 
     async def _help(self) -> str:
         config, agent_name, room_id, paths = self._authoring_context
@@ -521,7 +525,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
-        return await _inline_delivery(engine, await engine.attend(origin, reopen, context, self.limits))
+        return await _inline_delivery(engine, await engine.attend(origin, reopen, context, self.limits), nested=False)
 
     async def _reopen_headless(
         self,
@@ -637,7 +641,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             max_cost_usd=await _resume_cost_limit(
                 engine,
                 child,
-                validate_max_cost_usd(arguments.get("max_cost_usd")),
+                workflow_cost_limit(arguments.get("max_cost_usd")),
                 context.config,
             ),
             limits=self.limits,
@@ -649,9 +653,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         return reopened
 
 
-async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun) -> str:
+async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: bool) -> str:
     report = await engine.delivery(run)
-    await receive_workflow_attempt_cost(engine.store, run)
+    await receive_workflow_attempt_cost(engine.store, run, nested=nested)
     budget = current_run_cost_budget()
     if budget is None or not workflow_budget_stopped(run.run_id):
         return report
@@ -738,7 +742,7 @@ async def _resumption(
     call, took it before, and the write that takes a run refuses it a second time.
     """
     source, path, rerun = arguments.get("source"), arguments.get("path"), arguments.get("rerun") or ()
-    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
+    max_cost = workflow_cost_limit(arguments.get("max_cost_usd"))
     if source is not None and path is not None:
         raise WorkflowRunStoreError(_AT_MOST_ONE_SOURCE)
     run = _owned(engine.store, context, str(arguments.get("run_id")))

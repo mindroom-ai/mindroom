@@ -20,6 +20,7 @@ from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.models import ModelPricing
 from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError, ScriptToolBroker
 from mindroom.script_runs.models import ScriptCallState, ScriptRunState
@@ -27,7 +28,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
+from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
@@ -329,6 +330,61 @@ async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack)
     # The run inside ended long ago for the retention pass, and its outer run lives: what it spent stays counted.
     assert stack.store.prune("9999-01-01T00:00:00Z") == 0
     assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+async def test_independent_resume_receives_only_new_spend_from_formerly_nested_run(stack: WorkflowStack) -> None:
+    """A standalone caller of resume gets the new attempt's receipt, despite its original nesting in storage."""
+    await stack.start()
+    parent = stack.run_id
+    stack.child_script(calls(_START), answer("inside", usage(300_000, 0)), answer("done"))
+    receipt = await stack.submit("@0", "agent", _PROMPT)
+    nested = await _nested(stack, parent)
+    stack.run_id = nested.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work"}, {"name": "work"}) == "inside"
+    await stack.finish_attempt(result="nested")
+    stack.run_id = parent
+    assert (await stack.settled(receipt)).result == "done"
+    await stack.finish_attempt(result="parent")
+
+    stack.child_script(answer("new spend", usage(200_000, 0)))
+    cost = SubagentCost()
+    async with asyncio.TaskGroup() as group:
+        with receiving_subagent_cost(cost):
+            report = group.create_task(
+                stack.call("workflow_write", depth=1, action="resume", run_id=nested.run_id, rerun=["n1"]),
+            )
+        await stack.until(lambda: report.done() or stack.store.get_run(nested.run_id).attempt == 2)
+        stack.run_id = nested.run_id
+        assert await stack.result("@0", "agent", {"prompt": "Work"}, {"name": "work"}) == "new spend"
+        await stack.finish_attempt(result="resumed")
+
+    assert "resumed" in report.result()
+    run = stack.store.get_run(nested.run_id)
+    assert (run.parent_run_id, run.state, run.result) == (parent, WorkflowRunState.COMPLETED, "resumed")
+    assert cost.receipts == {run.budget_scope_key: pytest.approx(0.20)}
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_workflow_attempt_without_known_spend_records_only_unknown_cost(
+    stack: WorkflowStack,
+    unknown: bool,
+) -> None:
+    """Zero known spend isn't a receipt; an unpriced attempt still leaves evidence of incomplete cost."""
+    await stack.start()
+    run = stack.store.get_run(stack.run_id)
+    if unknown:
+        stack.store.add_usage(run.run_id, "@0", 1, 1, run.attempt, {"cost_unknown": True}, epoch=run.epoch)
+    await stack.finish_attempt(result="done")
+    run = stack.store.get_run(run.run_id)
+    cost = SubagentCost()
+    with receiving_subagent_cost(cost):
+        await receive_workflow_attempt_cost(stack.store, run, nested=False)
+    assert cost.usd is None
+    assert cost.unknown is unknown
+    assert cost.received == ({run.budget_scope_key} if unknown else set())
 
 
 @pytest.mark.asyncio
