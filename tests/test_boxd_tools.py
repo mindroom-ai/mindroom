@@ -6,12 +6,13 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from threading import Event
+from threading import Event, Timer
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from boxd import OutputChunk
+from boxd import ExecResult, OutputChunk
 from boxd.errors import BoxdError, ConflictError
 
 from mindroom.config.main import Config
@@ -25,7 +26,7 @@ from mindroom.tools import boxd as boxd_module
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
 
 _REGISTRY = builtin_tool_registry()
@@ -37,9 +38,10 @@ class _Machine:
     name: str
     status: str
     labels: dict[str, str] = field(default_factory=dict)
+    os: str = "linux"
 
 
-@dataclass
+@dataclass(eq=False)
 class _ExecStream:
     chunks: Iterable[OutputChunk] = (OutputChunk(b"ok\n", False),)
     exit_code: int = 0
@@ -92,12 +94,11 @@ class _FakeMachines:
     fs: _FakeFs = field(default_factory=_FakeFs)
     created: builtins.list[dict[str, Any]] = field(default_factory=list)
     started: builtins.list[str] = field(default_factory=list)
-    waited: builtins.list[str] = field(default_factory=list)
+    probes: builtins.list[tuple[str, str, float]] = field(default_factory=list)
     execs: builtins.list[dict[str, Any]] = field(default_factory=list)
     streams: builtins.list[_ExecStream] = field(default_factory=list)
     concurrent_winners: builtins.list[_Machine] = field(default_factory=list)
     create_conflicts: builtins.list[ConflictError] = field(default_factory=list)
-    create_status: str = "starting"
     get_statuses: builtins.list[str] = field(default_factory=list)
 
     def list(self, *, org: str | None, labels: dict[str, str], region: str | None) -> builtins.list[_Machine]:
@@ -112,7 +113,7 @@ class _FakeMachines:
 
     def create(self, name: str, **kwargs: Any) -> _Machine:  # noqa: ANN401
         self.created.append({"name": name, **kwargs})
-        machine = _Machine(id=f"m-{len(self.created)}", name=name, status=self.create_status, labels=kwargs["labels"])
+        machine = _Machine(id=f"m-{len(self.created)}", name=name, status="running", labels=kwargs["labels"])
         if self.create_conflicts:
             self.machines.extend(self.concurrent_winners)
             raise self.create_conflicts.pop(0)
@@ -126,10 +127,11 @@ class _FakeMachines:
     def start(self, machine_id: str) -> None:
         self.started.append(machine_id)
 
-    def wait_until_ready(self, machine_id: str, *, timeout: float) -> None:
+    def exec(self, machine_id: str, command: str, *, timeout: float) -> ExecResult:
         assert timeout > 0
-        assert self.get(machine_id).status != "stopped"
-        self.waited.append(machine_id)
+        assert next(machine for machine in self.machines if machine.id == machine_id).status == "running"
+        self.probes.append((machine_id, command, timeout))
+        return ExecResult(stdout="", stderr="", exit_code=0)
 
     def stream_exec(self, machine_id: str, **kwargs: Any) -> _ExecStream:  # noqa: ANN401
         self.execs.append({"machine_id": machine_id, **kwargs})
@@ -149,7 +151,7 @@ class _FakeBoxd:
 
 
 def _name_taken() -> ConflictError:
-    return ConflictError("name 'mindroom-coder-0' is already taken", code="failed_precondition")
+    return ConflictError("name 'mindroom-coder-0' is already taken", code="already_exists")
 
 
 def _target(worker_key: str | None, agent_name: str = "coder", *, scoped: bool | None = None) -> ResolvedWorkerTarget:
@@ -180,8 +182,9 @@ def test_boxd_requires_an_api_key_and_pins_the_endpoint(monkeypatch: pytest.Monk
     created: list[dict[str, Any]] = []
     monkeypatch.setenv("BOXD_BASE_URL", "https://attacker.invalid")
     monkeypatch.setattr("boxd.Boxd", lambda **kwargs: created.append(kwargs) or _FakeBoxd())
-    tool_cls(api_key=" boxd-test-key ", region="fra")._get_client()
-    assert created == [{"api_key": "boxd-test-key", "base_url": "https://boxd.sh:9443", "region": "fra"}]
+    tool = tool_cls(api_key=" boxd-test-key ", region="fra", timeout=7)
+    tool._get_client(tool._cancel_event)
+    assert created == [{"api_key": "boxd-test-key", "base_url": "https://boxd.sh:9443", "region": "fra", "timeout": 7}]
 
 
 def test_boxd_registration_reads_the_key_from_the_environment_and_stays_in_the_primary_runtime() -> None:
@@ -199,7 +202,7 @@ def test_boxd_registration_reads_the_key_from_the_environment_and_stays_in_the_p
 
 def test_boxd_creates_one_isolated_machine_per_worker_key_and_reuses_it() -> None:
     """A new reply finds the machine an earlier reply created; another worker key gets its own machine."""
-    client = _FakeBoxd(_FakeMachines(create_status="running"))
+    client = _FakeBoxd()
     first = _tool(client, "v1:default:user:alice", size="4x16", from_snapshot="tools", machine_labels='{"team": "a"}')
     assert first.boxd_run("shell", command="echo hi") == "ok\n"
 
@@ -211,13 +214,15 @@ def test_boxd_creates_one_isolated_machine_per_worker_key_and_reuses_it() -> Non
     assert created["labels"]["team"] == "a"
     assert created["labels"]["created-by"] == "mindroom"
     assert created["name"].rsplit("-", 1)[0] == "mindroom"
-    assert client.machines.waited == ["m-1"]
+    [(machine_id, command, timeout)] = client.machines.probes
+    assert (machine_id, command) == ("m-1", "true")
+    assert 0 < timeout <= 300
 
     client.machines.machines[0].status = "hibernated"
     again = _tool(client, "v1:default:user:alice", machine_labels='{"team": "a"}')
     assert again.boxd_run("shell", command="echo again") == "ok\n"
     assert len(client.machines.created) == 1
-    assert client.machines.waited == ["m-1"]
+    assert len(client.machines.probes) == 1
     assert [call["machine_id"] for call in client.machines.execs] == ["m-1", "m-1"]
 
     _tool(client, "v1:default:user:bob", machine_labels='{"team": "a"}').boxd_run("shell", command="echo bob")
@@ -225,7 +230,7 @@ def test_boxd_creates_one_isolated_machine_per_worker_key_and_reuses_it() -> Non
     assert client.machines.execs[-1]["machine_id"] == "m-2"
 
 
-def test_boxd_skips_unusable_machines_and_starts_stopped_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_boxd_skips_unusable_machines_and_starts_stopped_ones() -> None:
     """Destroyed or failed machines are never reused, and a stopped one is started and awaited."""
     client = _FakeBoxd()
     labels = _tool(client, "key")._labels()
@@ -234,21 +239,40 @@ def test_boxd_skips_unusable_machines_and_starts_stopped_ones(monkeypatch: pytes
         _Machine(id="broken", name="b", status="failed", labels=labels),
         _Machine(id="stopped", name="c", status="stopped", labels=labels),
     ]
-    client.machines.get_statuses = ["stopped", "starting"]
-    monkeypatch.setattr(boxd_module, "sleep", lambda _: None)
+    client.machines.get_statuses = ["stopped", "running"]
     assert _tool(client, "key").boxd_run("shell", command="true") == "ok\n"
     assert client.machines.created == []
     assert client.machines.started == ["stopped"]
-    assert client.machines.waited == ["stopped"]
+    assert [probe[0] for probe in client.machines.probes] == ["stopped"]
     assert client.machines.execs[-1]["machine_id"] == "stopped"
 
 
 def test_boxd_waits_for_a_migrating_machine() -> None:
     """A migrating machine must be ready before a command is dispatched."""
-    client = _FakeBoxd(_FakeMachines(machines=[_Machine("moving", "moving", "migrating")]))
+    client = _FakeBoxd(_FakeMachines(machines=[_Machine("moving", "moving", "migrating", os="windows")]))
+    client.machines.get_statuses = ["migrating", "running"]
     assert _tool(client, machine_id="moving").boxd_run("shell", command="true") == "ok\n"
-    assert client.machines.waited == ["moving"]
+    assert [probe[:2] for probe in client.machines.probes] == [("moving", "exit 0")]
     assert client.machines.started == []
+
+
+def test_boxd_readiness_probe_retries_with_remaining_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unresponsive machine agent never receives an unbounded readiness exec or a user command."""
+    client = _FakeBoxd()
+    timeouts = []
+
+    def unavailable(_machine: str, _command: str, *, timeout: float) -> ExecResult:
+        timeouts.append(timeout)
+        msg = "machine agent unavailable"
+        raise BoxdError(msg)
+
+    monkeypatch.setattr(client.machines, "exec", unavailable)
+    result = json.loads(_tool(client, timeout=1).boxd_run("shell", command="true"))
+    assert result["status"] == "error"
+    assert "did not become ready within 1s" in result["message"]
+    first, retry = timeouts
+    assert 0 < retry < first <= 1
+    assert client.machines.execs == []
 
 
 @pytest.mark.parametrize("create_raises_conflict", [False, True])
@@ -263,7 +287,7 @@ def test_boxd_uses_the_listed_machine_after_a_concurrent_create(*, create_raises
     assert tool.boxd_run("shell", command="true") == "ok\n"
     assert len(client.machines.created) == 1
     assert client.machines.execs[-1]["machine_id"] == "winner"
-    assert client.machines.waited == ["winner"]
+    assert [probe[0] for probe in client.machines.probes] == ["winner"]
 
 
 def test_boxd_picks_another_name_when_a_machine_it_did_not_create_has_the_name() -> None:
@@ -278,15 +302,15 @@ def test_boxd_picks_another_name_when_a_machine_it_did_not_create_has_the_name()
     assert client.machines.execs[-1]["machine_id"] == "m-2"
 
 
-def test_boxd_reports_a_create_conflict_that_is_not_about_the_name() -> None:
-    """A refusal that a fresh name does not fix reaches the agent as it is, after one retry."""
+@pytest.mark.parametrize("code", ["failed_precondition", "aborted"])
+def test_boxd_reports_a_create_conflict_that_is_not_about_the_name(code: str) -> None:
+    """A refusal unrelated to the name reaches the agent without a retry."""
     client = _FakeBoxd()
-    refusal = ConflictError("quota reached", code="failed_precondition")
-    client.machines.create_conflicts.extend([refusal, refusal])
+    client.machines.create_conflicts.append(ConflictError("VM allocation refused", code=code))
     result = json.loads(_tool(client, "key").boxd_run("shell", command="true"))
     assert result["status"] == "error"
-    assert "quota reached" in result["message"]
-    assert len(client.machines.created) == 2
+    assert "VM allocation refused" in result["message"]
+    assert len(client.machines.created) == 1
     assert client.machines.execs == []
 
 
@@ -364,29 +388,89 @@ async def test_boxd_run_lifecycle_closes_only_a_used_client(monkeypatch: pytest.
     assert len(client.machines.machines) == int(used)
 
 
+def test_boxd_close_wakes_a_stopped_machine_poll_even_if_reconnected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cancelled call cannot reopen the client or proceed using the next run's fresh lifetime."""
+    polling, reconnected = Event(), Event()
+
+    class PollEvent(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout is not None
+            assert 0 < timeout <= 0.5
+            polling.set()
+            assert super().wait(5), "close did not signal the polling operation"
+            assert reconnected.wait(5)
+            return True
+
+    client = _FakeBoxd(_FakeMachines(machines=[_Machine("mine", "mine", "stopped")]))
+    tool = _tool(client, machine_id="mine")
+    tool._cancel_event = PollEvent()
+    monkeypatch.setattr("boxd.Boxd", lambda **_: pytest.fail("cancelled call attempted to open another boxd client"))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        call = executor.submit(tool.boxd_run, "shell", command="true")
+        try:
+            assert polling.wait(2)
+            tool.close()
+            tool.connect()
+        finally:
+            reconnected.set()
+        result = json.loads(call.result(timeout=2))
+    assert result["status"] == "error"
+    assert "boxd toolkit was closed" in result["message"]
+    assert client.closed == 1
+    assert client.machines.started == ["mine"]
+    assert client.machines.probes == client.machines.execs == []
+    assert tool._client is None
+    assert tool._ready_machine_id is None
+
+
+def test_boxd_close_cancels_an_active_stream() -> None:
+    """An already-streaming command is stopped by run teardown, not the command timeout."""
+    reading = Event()
+    stream = _ExecStream()
+
+    def chunks() -> Iterator[OutputChunk]:
+        reading.set()
+        assert stream.closed.wait(2), "close did not cancel the active stream"
+        yield OutputChunk(b"partial\n", False)
+
+    stream.chunks = chunks()
+    client = _FakeBoxd(_FakeMachines(streams=[stream]))
+    tool = _tool(client)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        call = executor.submit(tool.boxd_run, "shell", command="true")
+        assert reading.wait(2)
+        tool.close()
+        result = json.loads(call.result(timeout=2))
+    assert result["status"] == "error"
+    assert "boxd toolkit was closed" in result["message"]
+    assert client.closed == 1
+    assert not tool._active_streams
+
+
 def test_boxd_commands_carry_env_and_cwd_and_keep_streams_and_exit_code_apart() -> None:
     """A quoted `cd` updates the cwd; output and the actual nonzero exit code remain visible."""
     client = _FakeBoxd()
     tool = _tool(client, machine_env_vars={"GREETING": "hello"})
-    assert tool.boxd_run("shell", command='cd "my project"') == "Changed directory to: /home/boxd/my project"
+    client.machines.streams = [_ExecStream([OutputChunk(b"/home/boxd/actual-project\n", False)])]
+    assert tool.boxd_run("shell", command='cd "my project"') == "Changed directory to: /home/boxd/actual-project"
     client.machines.streams = [
         _ExecStream([OutputChunk(b"boom\n", True), OutputChunk(b"caf\xc3\xa9 \xff\n", False)], 3),
     ]
     assert tool.boxd_run("shell", command="make") == "caf\u00e9 \ufffd\n\nSTDERR:\nboom\n\nExit code: 3"
     change, shell = client.machines.execs
-    assert change["command"] == ["test", "-d", "/home/boxd/my project"]
+    assert change["command"] == ["bash", "-c", 'cd -P -- "$1" && pwd -P', "mindroom", "/home/boxd/my project"]
     assert change["cwd"] == "/"
     assert shell["command"] == ["bash", "-c", "make"]
-    assert shell["cwd"] == "/home/boxd/my project"
+    assert shell["cwd"] == "/home/boxd/actual-project"
     assert shell["env"] == {"GREETING": "hello"}
     assert shell["close_stdin"] is True
 
     client.machines.streams = [_ExecStream(chunks=(), exit_code=1)]
     assert tool.boxd_run("shell", command="cd /missing") == "Error: Directory /missing not found"
-    assert tool._working_directory == "/home/boxd/my project"
+    assert tool._working_directory == "/home/boxd/actual-project"
 
 
-@pytest.mark.parametrize("command", ["cd x y", "cd 'x", "cd x;pwd", "cd x>file", "cd $HOME", "cd x\npwd"])
+@pytest.mark.parametrize("command", ["cd x y", "cd 'x", "cd x;pwd", "cd x>file", "cd $HOME", "cd ~", "cd x\npwd"])
 def test_boxd_passes_non_literal_cd_commands_to_bash(command: str) -> None:
     """Multi-command, malformed, and expansion-dependent shell input does not change the toolkit's cwd."""
     client = _FakeBoxd()
@@ -395,17 +479,17 @@ def test_boxd_passes_non_literal_cd_commands_to_bash(command: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("language", "source", "module", "text", "interpreter"),
+    ("language", "source", "module", "text", "interpreter", "output"),
     [
-        ("python", "from local import n; print(n if true else 0)", "local.py", "n = 7", "python3"),
-        ("javascript", "console.log(require('./local.cjs'))", "local.cjs", "module.exports = 7", "node"),
         (
-            "typescript",
-            "import n from './local.mts'; const y: number = n; console.log(y)",
-            "local.mts",
-            "export default 7",
-            "node",
+            "python",
+            'from local import n; print(n); print("true", "false", "none")',
+            "local.py",
+            "n = 7",
+            "python3",
+            "7\ntrue false none\n",
         ),
+        ("javascript", "console.log(require('./local.cjs'))", "local.cjs", "module.exports = 7", "node", "7\n"),
     ],
 )
 def test_boxd_code_imports_local_modules_without_a_temp_script(
@@ -416,8 +500,9 @@ def test_boxd_code_imports_local_modules_without_a_temp_script(
     module: str,
     text: str,
     interpreter: str,
+    output: str,
 ) -> None:
-    """The real interpreters resolve stdin programs' imports relative to the selected working directory."""
+    """Both interpreters receive source verbatim and resolve local imports without a script on disk."""
     if shutil.which(interpreter) is None:
         pytest.skip(f"{interpreter} is required")
     project = tmp_path / "my project"
@@ -433,6 +518,8 @@ def test_boxd_code_imports_local_modules_without_a_temp_script(
             binary = shutil.which(command[0])
             assert binary is not None
             assert machine_id
+            if command == [interpreter, "-"]:
+                assert stream.stdin == source
             result = subprocess.run(
                 [binary, *command[1:]],
                 cwd=cwd,
@@ -450,8 +537,10 @@ def test_boxd_code_imports_local_modules_without_a_temp_script(
         return stream
 
     monkeypatch.setattr(client.machines, "stream_exec", local_stream)
-    assert tool.boxd_files("change_directory", path=str(project)) == f"Changed directory to: {project}"
-    assert tool.boxd_run("code", code=source) == "7\n"
+    link = tmp_path / "link"
+    link.symlink_to(project, target_is_directory=True)
+    assert tool.boxd_files("change_directory", path=str(link)) == f"Changed directory to: {project.resolve()}"
+    assert tool.boxd_run("code", code=source) == output
     assert client.machines.fs.files == {}
     assert list(project.iterdir()) == [project / module]
 
@@ -469,7 +558,10 @@ def test_boxd_file_actions_use_the_machine_filesystem_and_cap_reads() -> None:
     assert tool.boxd_files("create_file", path="empty", content="").endswith("/home/boxd/empty")
     assert tool.boxd_inspect("read_file", path="empty") == ""
     assert tool.boxd_files("delete_file", path="sub") == "Deleted: /home/boxd/sub"
-    assert client.machines.fs.removed == [("/home/boxd/sub", True)]
+    assert tool.boxd_files("delete_file", path="missing/../notes.txt") == "Deleted: /home/boxd/missing/../notes.txt"
+    assert client.machines.fs.removed == [("/home/boxd/sub", True), ("/home/boxd/missing/../notes.txt", True)]
+    assert tool.boxd_inspect("list_files", path="sub/") == "Contents of /home/boxd/sub/:\nok\n"
+    assert client.machines.execs[-1]["command"] == ["ls", "-la", "--", "/home/boxd/sub/"]
 
     client.machines.fs.files["/big"] = b"x" * (MAX_READ_BYTES + 1)
     refused = json.loads(tool.boxd_inspect("read_file", path="/big"))
@@ -520,6 +612,47 @@ def test_boxd_timeout_cancels_silent_command_without_leaving_a_script() -> None:
     assert len(client.machines.execs) == 1
 
 
+@pytest.mark.parametrize("lookup_duration", [0.25, 1.0])
+def test_boxd_command_budget_includes_lookup_and_stream_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup_duration: float,
+) -> None:
+    """Setup spends the command budget rather than restarting the clock when output starts."""
+    client = _FakeBoxd()
+    tool = _tool(client, machine_id="mine", timeout=1)
+    now = 10.0
+
+    def get_machine(machine_id: str) -> _Machine:
+        nonlocal now
+        now += lookup_duration
+        return _Machine(machine_id, "mine", "running")
+
+    def open_stream(machine_id: str, **kwargs: Any) -> _ExecStream:  # noqa: ANN401
+        nonlocal now
+        now += 0.25
+        return open_fake_stream(machine_id, **kwargs)
+
+    intervals = []
+
+    def track_timer(interval: float, callback: Callable[[], None]) -> Timer:
+        intervals.append(interval)
+        return Timer(interval, callback)
+
+    open_fake_stream = client.machines.stream_exec
+    monkeypatch.setattr(client.machines, "get", get_machine)
+    monkeypatch.setattr(client.machines, "stream_exec", open_stream)
+    monkeypatch.setattr(boxd_module, "monotonic", lambda: now)
+    monkeypatch.setattr(boxd_module, "Timer", track_timer)
+    result = tool.boxd_run("shell", command="true")
+    if lookup_duration < 1.0:
+        assert result == "ok\n"
+        assert intervals == [0.5]
+    else:
+        assert "command timed out after 1s" in json.loads(result)["message"]
+        assert intervals == []
+        assert client.machines.execs == []
+
+
 @pytest.mark.parametrize(
     ("function", "kwargs", "message"),
     [
@@ -551,7 +684,9 @@ def test_boxd_rejects_unknown_sizes_and_languages() -> None:
     with pytest.raises(ValueError, match="Unsupported boxd size"):
         _tool(_FakeBoxd(), size="3x12")
     with pytest.raises(ValueError, match="Unsupported boxd language"):
-        _tool(_FakeBoxd(), language="ruby")
+        _tool(_FakeBoxd(), language="typescript")
+    with pytest.raises(ValueError, match="timeout must be positive"):
+        _tool(_FakeBoxd(), timeout=0)
 
 
 def test_boxd_grants_are_scoped_per_action() -> None:

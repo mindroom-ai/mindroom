@@ -6,9 +6,10 @@ import hashlib
 import posixpath
 import re
 import shlex
-from threading import Event, Timer
-from time import monotonic, sleep
-from typing import TYPE_CHECKING, Literal
+from contextlib import suppress
+from threading import Event, Lock, Timer
+from time import monotonic
+from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import uuid4
 
 from mindroom.logging_config import get_logger
@@ -24,13 +25,14 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.worker_routing import normal_worker_key, worker_key_agent_name
-from mindroom.tools.native_helpers import prepare_python_code, status_error_json, validate_action_params
+from mindroom.tools.native_helpers import status_error_json, validate_action_params
 from mindroom.tools.string_mapping import parse_string_mapping
 
 if TYPE_CHECKING:
     from collections.abc import Collection
 
-    from boxd import Boxd, Machine
+    from boxd import Boxd, ExecStream, Machine
+    from boxd.resources.machines import Machines
 
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -48,7 +50,7 @@ _HOME = "/home/boxd"
 _STDIN_CHUNK_CHARS = 1 << 16
 _CREATED_BY_LABEL = ("created-by", "mindroom")
 _REUSE_LABEL = "mindroom-worker"
-_LANGUAGES = {"python": "python3", "javascript": "node", "typescript": "node"}
+_LANGUAGES = {"python": "python3", "javascript": "node"}
 _SIZES: dict[str, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
 _NOT_READY_STATUSES = frozenset({"pending", "starting", "migrating"})
@@ -82,11 +84,22 @@ def _reuse_key(worker_target: ResolvedWorkerTarget | None) -> str | None:
     return normal_worker_key(worker_target) if worker_target is not None else None
 
 
-def _format_exec_result(stdout: bytearray, stderr: bytearray, exit_code: int) -> str:
-    out, err = stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
-    if not err and exit_code == 0:
-        return out
-    return "\n".join(filter(None, (out, f"STDERR:\n{err}" if err else "", f"Exit code: {exit_code}")))
+class _CommandResult(NamedTuple):
+    stdout: str
+    stderr: str
+    exit_code: int
+
+    def display(self) -> str:
+        if not self.stderr and self.exit_code == 0:
+            return self.stdout
+        err = f"STDERR:\n{self.stderr}" if self.stderr else ""
+        return "\n".join(filter(None, (self.stdout, err, f"Exit code: {self.exit_code}")))
+
+
+def _remaining(deadline: float, message: str) -> float:
+    if (remaining := deadline - monotonic()) <= 0:
+        raise TimeoutError(message)
+    return remaining
 
 
 def _standalone_cd(command: str) -> str | None:
@@ -103,7 +116,7 @@ def _standalone_cd(command: str) -> str | None:
 class _BoxdTools(Toolkit):
     """Execute code, shell commands, and file operations on a boxd cloud machine."""
 
-    requires_connect = True  # Toolkit.connect is a no-op; only calls that use boxd open a client.
+    requires_connect = True
 
     def __init__(
         self,
@@ -126,6 +139,9 @@ class _BoxdTools(Toolkit):
         if not isinstance(api_key, str) or not api_key.strip():
             msg = "boxd API key is required."
             raise ValueError(msg)
+        if timeout <= 0:
+            msg = "boxd timeout must be positive"
+            raise ValueError(msg)
 
         self.api_key = api_key.strip()
         self.org = _optional_text(org)
@@ -144,6 +160,10 @@ class _BoxdTools(Toolkit):
         self._client: Boxd | None = None
         self._ready_machine_id: str | None = None
         self._working_directory = _HOME
+        self._lock = Lock()
+        self._closed = False
+        self._cancel_event = Event()
+        self._active_streams: set[ExecStream] = set()
 
         resolved_instructions = (
             instructions.strip() if isinstance(instructions, str) and instructions.strip() else _DEFAULT_INSTRUCTIONS
@@ -154,17 +174,38 @@ class _BoxdTools(Toolkit):
             tools=[self.boxd_run, self.boxd_inspect, self.boxd_files],
         )
 
-    def _get_client(self) -> Boxd:
-        if self._client is None:
-            from boxd import Boxd
+    def _check_open(self, cancel_event: Event) -> None:
+        if self._closed or cancel_event.is_set():
+            msg = "boxd toolkit was closed"
+            raise RuntimeError(msg)
 
-            self._client = Boxd(api_key=self.api_key, base_url=_BASE_URL, region=self.region)
-        return self._client
+    def _get_client(self, cancel_event: Event) -> Boxd:
+        with self._lock:
+            self._check_open(cancel_event)
+            if self._client is None:
+                from boxd import Boxd
+
+                self._client = Boxd(api_key=self.api_key, base_url=_BASE_URL, region=self.region, timeout=self.timeout)
+            return self._client
+
+    def connect(self) -> None:
+        """Open a fresh run lifetime; the client still opens only on first use."""
+        with self._lock:
+            self._closed = False
+            self._cancel_event = Event()
 
     def close(self) -> None:
         """Close the run's client, leaving the persistent machine and working directory intact."""
-        client, self._client = self._client, None
-        self._ready_machine_id = None
+        with self._lock:
+            self._closed = True
+            self._cancel_event.set()
+            streams = tuple(self._active_streams)
+            self._active_streams.clear()
+            client, self._client = self._client, None
+            self._ready_machine_id = None
+        for stream in streams:
+            with suppress(Exception):
+                stream.close()
         if client is not None:
             client.close()
 
@@ -182,19 +223,18 @@ class _BoxdTools(Toolkit):
         prefix = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-") or "mindroom"
         return prefix[:50].rstrip("-") + f"-{labels[_REUSE_LABEL][:8]}"
 
-    def _find_machine(self, labels: dict[str, str]) -> Machine | None:
-        machines = self._get_client().machines.list(org=self.org, labels=labels, region=self.region)
+    def _find_machine(self, labels: dict[str, str], cancel_event: Event) -> Machine | None:
+        machines = self._get_client(cancel_event).machines.list(org=self.org, labels=labels, region=self.region)
         return next((machine for machine in machines if machine.status not in _UNUSABLE_STATUSES), None)
 
-    def _create_machine(self, labels: dict[str, str]) -> Machine:
+    def _create_machine(self, labels: dict[str, str], cancel_event: Event) -> Machine:
         from boxd.errors import ConflictError
 
         vcpu, memory = _SIZES[self.size] if self.size else (None, None)
         name = self._machine_name(labels)
-        machines = self._get_client().machines
 
         def create(machine_name: str) -> Machine:
-            return machines.create(
+            return self._get_client(cancel_event).machines.create(
                 machine_name,
                 org=self.org,
                 from_snapshot=self.from_snapshot,
@@ -208,10 +248,12 @@ class _BoxdTools(Toolkit):
 
         try:
             created = create(name)
-        except ConflictError:
+        except ConflictError as exc:
+            if exc.code not in (None, "already_exists"):
+                raise
             created = None
         # A concurrent reply may have created this worker's machine under the same name first; the listed one is used.
-        machine = self._find_machine(labels) or created
+        machine = self._find_machine(labels, cancel_event) or created
         if machine is None:
             # The name belongs to a machine this toolkit did not create, such as another MindRoom installation's.
             # A conflict on the new name is not about the name, so it is raised as it is.
@@ -220,97 +262,166 @@ class _BoxdTools(Toolkit):
         logger.info("boxd_machine_resolved_after_create", machine_id=machine.id, machine_name=name)
         return machine
 
-    def _get_machine_id(self) -> str:
+    def _get_machine_id(self, cancel_event: Event, *, deadline: float) -> str:
         """Resolve the machine once per run, allowing sleeping machines to wake on demand."""
-        if self._ready_machine_id is not None:
-            return self._ready_machine_id
+        with self._lock:
+            self._check_open(cancel_event)
+            if self._ready_machine_id is not None:
+                return self._ready_machine_id
         created = False
         if self.machine_id:
-            machine = self._get_client().machines.get(self.machine_id)
+            machine = self._get_client(cancel_event).machines.get(self.machine_id)
         else:
             labels = self._labels()
-            machine = self._find_machine(labels)
+            machine = self._find_machine(labels, cancel_event)
             if machine is None:
-                machine = self._create_machine(labels)
+                machine = self._create_machine(labels, cancel_event)
                 created = True
-        machines = self._get_client().machines
-        timeout = float(self.timeout)
         was_stopped = machine.status == "stopped"
-        if was_stopped:
-            deadline = monotonic() + timeout
-            machines.start(machine.id)
-            # start() does not return a new status; the SDK's readiness probe treats "stopped" as terminal.
-            while monotonic() < deadline:
-                machine = machines.get(machine.id)
-                if machine.status != "stopped":
-                    break
-                sleep(min(0.5, max(0, deadline - monotonic())))
-            if (timeout := deadline - monotonic()) <= 0:
-                msg = f"machine {machine.id} did not finish starting within {self.timeout}s"
-                raise TimeoutError(msg)
         if created or was_stopped or machine.status in _NOT_READY_STATUSES:
-            machines.wait_until_ready(machine.id, timeout=timeout)
-        self._ready_machine_id = machine.id
+            machines = self._get_client(cancel_event).machines
+            if was_stopped:
+                _remaining(deadline, f"machine {machine.id} did not become ready within {self.timeout}s")
+                machines.start(machine.id)
+            self._wait_until_ready(
+                machines,
+                machine,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                allow_stopped=was_stopped,
+            )
+        with self._lock:
+            self._check_open(cancel_event)
+            self._ready_machine_id = machine.id
         return machine.id
 
-    def _exec(self, command: list[str], *, cwd: str | None = None, source: str | None = None) -> tuple[int, str]:
+    def _wait_until_ready(
+        self,
+        machines: Machines,
+        machine: Machine,
+        *,
+        deadline: float,
+        cancel_event: Event,
+        allow_stopped: bool,
+    ) -> None:
         from boxd.errors import BoxdError
 
-        machine_id = self._get_machine_id()
-        stdout, stderr = bytearray(), bytearray()
+        timeout_message = f"machine {machine.id} did not become ready within {self.timeout}s"
+        while True:
+            self._check_open(cancel_event)
+            remaining = _remaining(deadline, timeout_message)
+            status = machine.status
+            if status in _UNUSABLE_STATUSES or (status == "stopped" and not allow_stopped):
+                msg = f"machine {machine.id} entered terminal state {status!r} while waiting"
+                raise RuntimeError(msg)
+            if status == "running":
+                probe = "exit 0" if machine.os == "windows" else "true"
+                with suppress(BoxdError):
+                    if machines.exec(machine.id, probe, timeout=remaining).exit_code == 0:
+                        self._check_open(cancel_event)
+                        _remaining(deadline, timeout_message)
+                        return
+            cancel_event.wait(min(0.5, max(0.0, deadline - monotonic())))
+            if status != "running":
+                self._check_open(cancel_event)
+                _remaining(deadline, timeout_message)
+                machine = machines.get(machine.id)
+
+    def _exec(
+        self,
+        command: list[str],
+        cancel_event: Event,
+        *,
+        cwd: str | None = None,
+        source: str | None = None,
+    ) -> _CommandResult:
+        deadline = monotonic() + self.timeout
+        machine_id = self._get_machine_id(cancel_event, deadline=deadline)
+        machines = self._get_client(cancel_event).machines
         # exec() collects the whole response. Use the cancellable stream instead, and never replay a command.
-        stream = self._get_client().machines.stream_exec(
+        _remaining(deadline, f"command timed out after {self.timeout}s")
+        stream = machines.stream_exec(
             machine_id,
             command=command,
             env=self.machine_env_vars,
             cwd=cwd or self._working_directory,
             close_stdin=source is None,
         )
+        try:
+            with stream:
+                with self._lock:
+                    self._check_open(cancel_event)
+                    self._active_streams.add(stream)
+                return self._collect_output(stream, source, deadline=deadline, cancel_event=cancel_event)
+        finally:
+            with self._lock:
+                self._active_streams.discard(stream)
+
+    def _collect_output(
+        self,
+        stream: ExecStream,
+        source: str | None,
+        *,
+        deadline: float,
+        cancel_event: Event,
+    ) -> _CommandResult:
+        from boxd.errors import BoxdError
+
+        stdout, stderr = bytearray(), bytearray()
         expired = Event()
+        timeout_message = f"command timed out after {self.timeout}s"
+        self._check_open(cancel_event)
 
         def cancel() -> None:
             expired.set()
             stream.close()  # Cancels the RPC and the server terminates the remote process group.
 
-        timer = Timer(self.timeout, cancel)
+        timer = Timer(_remaining(deadline, timeout_message), cancel)
         timer.daemon = True
         timer.start()
         try:
-            with stream:
-                if source is not None:
-                    for offset in range(0, len(source), _STDIN_CHUNK_CHARS):
-                        stream.write(source[offset : offset + _STDIN_CHUNK_CHARS])
-                    stream.write_eof()
-                for chunk in stream.iter_chunks():
-                    if len(stdout) + len(stderr) + len(chunk.data) > MAX_READ_BYTES:
-                        msg = f"command output exceeds {MAX_READ_BYTES >> 20} MiB"
-                        raise ValueError(msg)
-                    (stderr if chunk.is_stderr else stdout).extend(chunk.data)
+            if source is not None:
+                for offset in range(0, len(source), _STDIN_CHUNK_CHARS):
+                    stream.write(source[offset : offset + _STDIN_CHUNK_CHARS])
+                stream.write_eof()
+            for chunk in stream.iter_chunks():
+                if len(stdout) + len(stderr) + len(chunk.data) > MAX_READ_BYTES:
+                    stream.close()
+                    msg = f"command output exceeds {MAX_READ_BYTES >> 20} MiB"
+                    raise ValueError(msg)
+                (stderr if chunk.is_stderr else stdout).extend(chunk.data)
         except (BoxdError, RuntimeError):
             # Cancellation interrupts the SDK reader (or a pending stdin write).
+            self._check_open(cancel_event)
             if not expired.is_set():
                 raise
         finally:
             timer.cancel()
             timer.join()
-        if expired.is_set():
-            msg = f"command timed out after {self.timeout}s"
-            raise TimeoutError(msg)
+        self._check_open(cancel_event)
+        _remaining(deadline, timeout_message)
         if (exit_code := stream.exit_code) is None:
             msg = "command stream ended without an exit code"
             raise RuntimeError(msg)
-        return exit_code, _format_exec_result(stdout, stderr, exit_code)
+        return _CommandResult(
+            stdout.decode("utf-8", errors="replace"),
+            stderr.decode("utf-8", errors="replace"),
+            exit_code,
+        )
 
     def _resolve_path(self, raw_path: str) -> str:
-        return posixpath.normpath(posixpath.join(self._working_directory, raw_path))
+        return posixpath.join(self._working_directory, raw_path)
 
-    def _change_dir(self, raw_dir: str) -> str:
+    def _change_dir(self, raw_dir: str, cancel_event: Event) -> str:
         target = self._resolve_path(raw_dir)
-        exit_code, _ = self._exec(["test", "-d", target], cwd="/")
-        if exit_code != 0:
+        result = self._exec(["bash", "-c", 'cd -P -- "$1" && pwd -P', "mindroom", target], cancel_event, cwd="/")
+        if result.exit_code != 0:
             return f"Error: Directory {target} not found"
-        self._working_directory = target
-        return f"Changed directory to: {target}"
+        directory = result.stdout.removesuffix("\n")
+        with self._lock:
+            self._check_open(cancel_event)
+            self._working_directory = directory
+        return f"Changed directory to: {directory}"
 
     def boxd_run(
         self,
@@ -324,6 +435,7 @@ class _BoxdTools(Toolkit):
         - `code`: execute `code` in the configured language (default Python).
         - `shell`: execute bash `command` in the current working directory (standalone `cd <dir>` updates cwd).
         """
+        cancel_event = self._cancel_event
         if error := validate_action_params(
             "boxd_run",
             action,
@@ -337,12 +449,11 @@ class _BoxdTools(Toolkit):
             if action == "code":
                 assert code is not None
                 # Stdin programs resolve imports from cwd and need no script to clean up on cancellation.
-                source = prepare_python_code(code) if self.language == "python" else code
-                return self._exec([_LANGUAGES[self.language], "-"], source=source)[1]
+                return self._exec([_LANGUAGES[self.language], "-"], cancel_event, source=code).display()
             assert command is not None
             if target := _standalone_cd(command.strip()):
-                return self._change_dir(target)
-            return self._exec(["bash", "-c", command])[1]
+                return self._change_dir(target, cancel_event)
+            return self._exec(["bash", "-c", command], cancel_event).display()
         except Exception as exc:
             return status_error_json(f"Error in boxd_run ({action}): {exc}")
 
@@ -357,6 +468,7 @@ class _BoxdTools(Toolkit):
         - `read_file`: read contents of `path` (relative to working directory or absolute).
         - `list_files`: list entries in `path` (defaults to current working directory).
         """
+        cancel_event = self._cancel_event
         if error := validate_action_params(
             "boxd_inspect",
             action,
@@ -369,15 +481,17 @@ class _BoxdTools(Toolkit):
         try:
             if action == "read_file":
                 assert path is not None
-                machine_id = self._get_machine_id()
+                machine_id = self._get_machine_id(cancel_event, deadline=monotonic() + self.timeout)
                 target = self._resolve_path(path)
-                data = self._get_client().machines.fs.read(machine_id, target, length=MAX_READ_BYTES + 1)
+                data = self._get_client(cancel_event).machines.fs.read(machine_id, target, length=MAX_READ_BYTES + 1)
+                self._check_open(cancel_event)
                 if len(data) > MAX_READ_BYTES:
                     return status_error_json(f"Error reading file: {target} exceeds {MAX_READ_BYTES >> 20} MiB")
                 return data.decode("utf-8", errors="replace")
             target = self._resolve_path(path) if path else self._working_directory
-            exit_code, listing = self._exec(["ls", "-la", target])
-            if exit_code != 0:
+            result = self._exec(["ls", "-la", "--", target], cancel_event)
+            listing = result.display()
+            if result.exit_code != 0:
                 return status_error_json(f"Error listing directory: {listing}")
         except Exception as exc:
             return status_error_json(f"Error in boxd_inspect ({action}): {exc}")
@@ -397,6 +511,7 @@ class _BoxdTools(Toolkit):
         - `delete_file`: remove file or directory at `path`.
         - `change_directory`: switch the current working directory to `path`.
         """
+        cancel_event = self._cancel_event
         if error := validate_action_params(
             "boxd_files",
             action,
@@ -410,15 +525,17 @@ class _BoxdTools(Toolkit):
             return status_error_json("Error creating file: content is required")
         try:
             if action == "change_directory":
-                return self._change_dir(path)
+                return self._change_dir(path, cancel_event)
             target = self._resolve_path(path)
-            machine_id = self._get_machine_id()
-            fs = self._get_client().machines.fs
+            machine_id = self._get_machine_id(cancel_event, deadline=monotonic() + self.timeout)
+            fs = self._get_client(cancel_event).machines.fs
             if action == "create_file":
                 assert content is not None
                 fs.write(machine_id, target, content.encode("utf-8"))
+                self._check_open(cancel_event)
                 return f"File created/updated: {target}"
             fs.remove(machine_id, target, recursive=True)
+            self._check_open(cancel_event)
         except Exception as exc:
             return status_error_json(f"Error in boxd_files ({action}): {exc}")
         else:
@@ -527,7 +644,7 @@ class _BoxdTools(Toolkit):
             required=False,
             default="python",
             placeholder="python",
-            description="Language for the code action (python, javascript, typescript)",
+            description="Language for the code action (python, javascript)",
         ),
         ConfigField(
             name="timeout",

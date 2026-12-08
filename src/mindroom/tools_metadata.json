@@ -2084,7 +2084,7 @@
         {
           "authored_override": true,
           "default": "python",
-          "description": "Language for the code action (python, javascript, typescript)",
+          "description": "Language for the code action (python, javascript)",
           "env": [],
           "label": "Language",
           "name": "language",
