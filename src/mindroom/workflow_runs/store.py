@@ -606,6 +606,12 @@ class WorkflowRunStore:
         """Read one invocation's usage and whether older usage cannot safely be attributed."""
         with self.read_connection() as connection, connection:
             connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT origin_job_id, owner, claims_json FROM workflow_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return [], True  # The job still has an outcome, but its workflow ledger is gone.
             entries = [
                 json.loads(raw)
                 for (raw,) in connection.execute(
@@ -637,11 +643,11 @@ class WorkflowRunStore:
             ).fetchall()
             if not unowned:
                 return entries, False
-            origin, current, claims = connection.execute(
-                "SELECT origin_job_id, owner, claims_json FROM workflow_runs WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-        if origin != owner or current not in (None, owner) or set(json.loads(claims)) - {"null", owner}:
+        origin, current, claims = row
+        claim_keys = set(json.loads(claims)) - {"null"}
+        if owner not in {origin, current, *claim_keys}:
+            return entries, False  # A refused job never owned any of this older spend.
+        if origin != owner or current not in (None, owner) or claim_keys - {owner}:
             return entries, True
         entries.extend(json.loads(raw) for raw, attached in unowned if attached)
         return entries, any(not attached for _, attached in unowned)

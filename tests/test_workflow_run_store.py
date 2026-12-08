@@ -939,6 +939,7 @@ def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_store: Ope
     store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.0625})
     assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.5, True)
     assert store.invocation_cost(_RUN_A, "resume") == InvocationCost(0.0625, True)
+    assert store.invocation_cost(_RUN_A, "refused-resume") is None
 
 
 def test_large_result_spills_to_a_file_and_prune_removes_it(open_store: OpenStore, tmp_path: Path) -> None:

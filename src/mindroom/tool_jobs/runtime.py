@@ -26,7 +26,6 @@ from mindroom.background_tasks import (
 )
 from mindroom.constants import (
     JOB_ACKNOWLEDGED_BY_KEY,
-    WORKFLOW_COST_KEY,
     WORKFLOW_RECEIPT_PREFIX,
     WORKFLOW_SCOPE_RECEIPT_PREFIX,
 )
@@ -209,7 +208,6 @@ class BackgroundOutcome:
     result: str | None = None
     # The adapter's full result, saved beside the job; the job keeps only a summary of `result`.
     result_payload: EncodedResultPayload | None = None
-    adapter_patch: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -347,7 +345,7 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     elif job.kind == "workflow":
-        ignored.update((JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY))
+        ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
@@ -856,6 +854,7 @@ class ToolJobRuntime:
         continues: _Continues = lambda _job: False,
         source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
+        workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
         self._store = store
@@ -867,6 +866,7 @@ class ToolJobRuntime:
         self._source_turn = source_turn
         # Reads whether a job's reply recorded a Stop since the job began; the reply's record is a Stop's authority.
         self._reply_stopped = reply_stopped
+        self._workflow_cost = workflow_cost
         self._entries: dict[str, _Entry] = {}
         # Conversation lookups read this instead of scanning every entry; `_add_entry` and `_remove_entry` keep it.
         # Jobs are keyed by their recipient, room, thread, and requester.
@@ -896,6 +896,10 @@ class ToolJobRuntime:
         if self._closed or (accepting and self._shutdown_task is not None):
             msg = "Tool job runtime is closed." if self._closed else "Tool job runtime is shutting down."
             raise JobAccessError(msg)
+
+    async def workflow_job_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+        """Read priced spend and completeness for a claimed workflow result, without owning its ledger."""
+        return await self._workflow_cost(job) if self._workflow_cost is not None else None
 
     def retained_jobs(self) -> tuple[BackgroundJob, ...]:
         """Return every job this runtime retains, unfiltered by access, for the coordinator's own passes."""
@@ -1237,7 +1241,7 @@ class ToolJobRuntime:
         path that ends such a job instead of continuing it publishes here.
         """
         if outcome.status == "interrupted" and entry.control.reply_stopped and self._continues(entry.job):
-            outcome = BackgroundOutcome("interrupted", _REPLY_STOPPED_REASON, adapter_patch=outcome.adapter_patch)
+            outcome = BackgroundOutcome("interrupted", _REPLY_STOPPED_REASON)
         text = outcome.result
         job = _updated(
             entry.job,
@@ -1247,10 +1251,8 @@ class ToolJobRuntime:
             has_result_payload=outcome.result_payload is not None,
         )
         try:
-            await self._publish(entry, job, outcome.result_payload, adapter_patch=outcome.adapter_patch)
+            await self._publish(entry, job, outcome.result_payload)
         except Exception:
-            if outcome.adapter_patch:
-                job = replace(job, adapter={**job.adapter, **outcome.adapter_patch})
             self._apply_published(entry, job, saved=False, payload=outcome.result_payload)
             self.changed.set()
             raise

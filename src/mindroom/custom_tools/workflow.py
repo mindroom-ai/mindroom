@@ -20,7 +20,6 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import (
-    WORKFLOW_COST_KEY,
     WORKFLOW_SCOPE_RECEIPT_PREFIX,
     RuntimePaths,  # resolved by tool contract introspection
 )
@@ -918,7 +917,7 @@ def _run_job(
         try:
             if resume is not None:
                 await engine.reopen(run_id, context, limits=limits, owner=job_id, job_id=job_id, **resume)
-            outcome = await _workflow_job_outcome(engine, await engine.wait(run_id, launch, job_id), owner=job_id)
+            outcome = await _workflow_job_outcome(engine, await engine.wait(run_id, launch, job_id))
         except WorkflowRunStoreError as exc:
             # Another call took the run: this job owns nothing of it, waits for none of its reports, and says so.
             return BackgroundOutcome("failed", str(exc), encode_result_payload(ToolResultPayload(value=str(exc))))
@@ -968,7 +967,7 @@ async def stopped_workflow_job(
         return None
     # A run of another owner is left: a resume that never took it, or a job whose run was resumed since.
     ended = run.owner == job.job_id and run.state in TERMINAL_RUN_STATES
-    return await _workflow_job_outcome(engine, run, owner=job.job_id) if ended else None
+    return await _workflow_job_outcome(engine, run) if ended else None
 
 
 async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutcome:
@@ -982,21 +981,19 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
     engine, context = _runtime()
     run = engine.store.get_run(str(job.adapter.get("workflow")))
     if run.owner == job.job_id and run.state in TERMINAL_RUN_STATES:
-        return await _workflow_job_outcome(engine, run, owner=job.job_id)
+        return await _workflow_job_outcome(engine, run)
     await engine.ensure_run_budget(run)
     limits = workflow_limits(context, run.agent_name)
     return _run_job(engine, run, job.job_id, context, limits, resume=job.adapter.get("resume"))
 
 
-async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun, *, owner: str) -> BackgroundOutcome:
+async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> BackgroundOutcome:
     """Return how the job of an ended run ends: with what the run delivers."""
     if run.state not in TERMINAL_RUN_STATES:
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
     text = await engine.delivery(run)
-    cost = await asyncio.to_thread(engine.store.invocation_cost, run.run_id, owner)
-    patch = {WORKFLOW_COST_KEY: {"usd": cost.usd, "unknown": cost.unknown}} if cost is not None else None
-    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)), adapter_patch=patch)
+    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:

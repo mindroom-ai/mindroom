@@ -335,6 +335,7 @@ class ToolJobRuntimeCoordinator:
                 continues=_continues,
                 source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
+                workflow_cost=self._workflow_cost,
             )
         self._initialized = True
 
@@ -345,6 +346,15 @@ class ToolJobRuntimeCoordinator:
             msg = "Background tool jobs are not running."
             raise RuntimeError(msg)
         return self._runtime
+
+    async def _workflow_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+        """Resolve this job's invocation in the workflow ledger when its result is claimed."""
+        if job.kind != "workflow" or self.workflow_engine is None:
+            return None
+        if not isinstance(run_id := job.adapter.get("workflow"), str) or not run_id:
+            return None
+        cost = await asyncio.to_thread(self.workflow_engine().store.invocation_cost, run_id, job.job_id)
+        return None if cost is None else (cost.usd, cost.unknown)
 
     async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:
         """Settle a stopped job's own cleanup and reconcile a subagent's child; the save of its end denies its cards."""

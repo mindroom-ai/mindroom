@@ -15,6 +15,7 @@ from mindroom.config.models import ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY, JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import carried_job_cost
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
+from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_turn import TurnSinks
 from mindroom.script_runs import manager
@@ -253,6 +254,9 @@ async def test_recovery_carries_only_acknowledged_workflow_cost(
     handle = await _started(stack, call_id="same-start")
     job_id = handle["job_id"]
     _charge(stack, 0.375, unknown=True)
+    poll = tool_call("job", "poll", action="wait", job_id=job_id, wait_timeout=0)
+    _script_turn(stack, monkeypatch, calls(poll), answer("Still running"))
+    assert "cost" not in await _reply(stack, "polls-report")
     await stack.finish_attempt("Saved report")
     await wait_for_status(stack.jobs, job_id, "completed")
     receipt = f"{WORKFLOW_RECEIPT_PREFIX}{job_id}"
@@ -279,6 +283,63 @@ async def test_recovery_carries_only_acknowledged_workflow_cost(
         source=stack.store.get_run(handle["run_id"]).source,
         call_id="same-start",
     )
+
+
+async def test_collecting_a_workflow_cancelled_after_restart_before_its_next_attempt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restored job can be cancelled before attaching its live cancel handler or starting another attempt."""
+    stack.continues = _continues
+    handle = await _started(stack)
+    _charge(stack, 0.25)
+    await stack.restart()
+    job_id = handle["job_id"]
+    await stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0)
+    await wait_for_status(stack.jobs, job_id, "cancelled")
+    assert stack.store.get_run(handle["run_id"]).attempt == 1
+
+    _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
+    assert (await _reply(stack, "reads-cancelled"))["cost"] == {"workflows_usd": "0.25"}
+
+
+@pytest.mark.parametrize("ledger", ["legacy", "multi-owner", "pruned"])
+async def test_uncollected_workflow_job_reads_cost_from_its_ledger(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    ledger: str,
+) -> None:
+    """An unacknowledged job keeps its original adapter and can read legacy or missing usage."""
+    handle = await _started(stack)
+    job_id, run_id = handle["job_id"], handle["run_id"]
+    admitted = stack.jobs.retained_job(job_id)
+    assert admitted is not None
+    adapter = dict(admitted.adapter)
+    _charge(stack, 0.25)
+    await stack.finish_attempt("Saved report")
+    await wait_for_status(stack.jobs, job_id, "completed")
+
+    if ledger == "multi-owner":
+        await stack.call("workflow_write", action="resume", run_id=run_id)
+        await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
+        _charge(stack, 0.125)
+        await stack.finish_attempt("Another report")
+    if ledger == "pruned":
+        assert stack.store.prune("9999-01-01T00:00:00Z") == 1
+    else:
+        with stack.store.write_transaction() as connection:
+            connection.execute("DROP TABLE workflow_usage_owners")
+        await stack.restart()
+    job = stack.jobs.retained_job(job_id)
+    assert job is not None
+    assert not job.consumed
+    assert job.adapter == adapter
+
+    read = tool_call("job", "read", action="wait", job_id=job_id)
+    _script_turn(stack, monkeypatch, calls(read), answer("Read report"))
+    payload = await _reply(stack, "reads-report")
+    assert payload.get("cost") == ({"workflows_usd": "0.25"} if ledger == "legacy" else None)
+    assert payload.get("cost_unknown", False) is (ledger != "legacy")
 
 
 async def test_fast_workflow_tool_return_includes_the_job_receipt(

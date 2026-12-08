@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY, WORKFLOW_RECEIPT_PREFIX
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.parent_updates import grant_parent_attachments, parent_channel_result
@@ -451,15 +450,12 @@ class StagedConsumptions:
                 )
                 else None
             )
-            if job.kind == "workflow" and not job.consumed:
-                raw_cost = job.adapter.get(WORKFLOW_COST_KEY)
-                if isinstance(raw_cost, Mapping):
-                    usd = raw_cost.get("usd")
-                    subagent_cost = (
-                        f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}",
-                        float(usd) if type(usd) in (int, float) else None,
-                        bool(raw_cost.get("unknown", False)),
-                    )
+            if (
+                job.kind == "workflow"
+                and not job.consumed
+                and (workflow_cost := await runtime.workflow_job_cost(job)) is not None
+            ):
+                subagent_cost = (f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}", *workflow_cost)
         except BaseException:
             await runtime.release_wait(job.job_id, claim)
             raise
