@@ -6,15 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
-from mindroom.script_runs.reasons import (
-    AGENT_ISOLATION_CHANGED,
-    MAX_RUNTIME_EXCEEDED,
-    PLUGIN_TOOLS_CHANGED,
-    RUNTIME_RESTARTED,
-    RUNTIME_SHUTDOWN,
-    SUPERVISOR_UNAVAILABLE,
-    WORKER_CONFIGURATION_CHANGED,
-)
+from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState, nested_owner_parent
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -28,20 +20,7 @@ __all__ = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
 
 logger = get_logger(__name__)
 
-# The reasons an attempt ends for that say nothing about its run: the run gets its next attempt on its own.
-AUTO_RESUME_REASONS = frozenset(
-    {
-        RUNTIME_RESTARTED,
-        RUNTIME_SHUTDOWN,
-        PLUGIN_TOOLS_CHANGED,
-        WORKER_CONFIGURATION_CHANGED,
-        AGENT_ISOLATION_CHANGED,
-        SUPERVISOR_UNAVAILABLE,
-        MAX_RUNTIME_EXCEEDED,
-    },
-)
-
-
+AUTO_RESUME_REASONS = WORKFLOW_AUTO_RESUME_REASONS
 NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 

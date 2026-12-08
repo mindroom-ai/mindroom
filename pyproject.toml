@@ -799,3 +799,4 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "WorkerTerminals",
 ]
 "mindroom.workflow_runs.peers" = [ "is_sandboxed_workflow_request" ]
+"mindroom.workflow_runs.recovery" = [ "AUTO_RESUME_REASONS" ]

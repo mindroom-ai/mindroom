@@ -47,6 +47,7 @@ from mindroom.script_runs.reasons import (
     PLUGIN_TOOLS_CHANGED,
     RUNTIME_RESTARTED,
     RUNTIME_SHUTDOWN,
+    WORKFLOW_AUTO_RESUME_REASONS,
     WORKFLOW_TOOL_REMOVED,
 )
 from mindroom.startup_errors import PermanentStartupError
@@ -62,7 +63,6 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
@@ -613,9 +613,9 @@ async def _interrupt(stack: WorkflowStack, reason: str) -> None:
 
 def test_automatic_resume_follows_infrastructure_interruptions_only() -> None:
     """A removed tool, a removed agent and revoked access end a run; what MindRoom itself interrupted goes on."""
-    assert PLUGIN_TOOLS_CHANGED in AUTO_RESUME_REASONS
-    assert {RUNTIME_RESTARTED, RUNTIME_SHUTDOWN, MAX_RUNTIME_EXCEEDED} <= AUTO_RESUME_REASONS
-    assert WORKFLOW_TOOL_REMOVED not in AUTO_RESUME_REASONS
+    assert PLUGIN_TOOLS_CHANGED in WORKFLOW_AUTO_RESUME_REASONS
+    assert {RUNTIME_RESTARTED, RUNTIME_SHUTDOWN, MAX_RUNTIME_EXCEEDED} <= WORKFLOW_AUTO_RESUME_REASONS
+    assert WORKFLOW_TOOL_REMOVED not in WORKFLOW_AUTO_RESUME_REASONS
 
 
 @pytest.mark.asyncio

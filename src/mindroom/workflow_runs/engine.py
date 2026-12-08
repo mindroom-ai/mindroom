@@ -39,6 +39,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_FINISH_ACK_LOST_EXIT_CODE
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
+from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
@@ -66,7 +67,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
 )
-from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS, NO_ACCESS
+from mindroom.workflow_runs.recovery import NO_ACCESS
 from mindroom.workflow_runs.replay import CALLING_NODE, OUT_OF_TIME, OWNER_NOT_READY, RUN_ENDED, TIMED_PREFIX, receipt
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 
@@ -1328,9 +1329,9 @@ class WorkflowEngine:
     ) -> WorkflowRun:
         """Reserve, launch and wait for a run that is no job, as one of the calls of *origin* that wait for it.
 
-        When the last waiter leaves, the engine cancels its run unless shutdown or bot replacement hands the reply
-        to a successor. *origin* is the owner recorded at reservation: a run taken by another invocation is neither
-        waited for nor cancelled.
+        When the last waiter leaves, the engine cancels its run unless shutdown, bot replacement or an
+        auto-resumable workflow attempt handoff leaves it for recovery. *origin* is the owner recorded at
+        reservation: a run taken by another invocation is neither waited for nor cancelled.
         """
         self._attending[origin] += 1
         reserving = asyncio.ensure_future(reserve())
@@ -1374,7 +1375,7 @@ class WorkflowEngine:
             return run
         current = await run_blocking_until_complete(self.store.get_run, run.run_id)
         state, error = _run_outcome(current, attempt)
-        if replay and state is WorkflowRunState.INTERRUPTED and error in AUTO_RESUME_REASONS:
+        if replay and state is WorkflowRunState.INTERRUPTED and error in WORKFLOW_AUTO_RESUME_REASONS:
             # The attempt is over and the run is not: its nodes are settled, and the next attempt runs the same script.
             return await self.end_run(
                 run,

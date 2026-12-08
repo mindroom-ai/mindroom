@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import asdict
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -18,13 +18,15 @@ import pytest_asyncio
 
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import SubagentPersona
-from mindroom.script_runs.broker import ScriptRuntimeUnavailableError, ScriptToolBroker
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError, ScriptToolBroker, drain_script_tool_cleanup
 from mindroom.script_runs.models import ScriptCallState, ScriptRunState
+from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, OWNER_AGENT_REMOVED, PLUGIN_TOOLS_CHANGED
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
@@ -32,6 +34,7 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -92,9 +95,13 @@ async def gated(
             yield opened
 
 
-async def _nested(stack: WorkflowStack, parent: str) -> WorkflowRun:
-    """Wait until the run *parent* has one run inside it that runs, and return that run."""
-    await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
+async def _nested(
+    stack: WorkflowStack,
+    parent: str,
+    state: WorkflowRunState = WorkflowRunState.RUNNING,
+) -> WorkflowRun:
+    """Wait until the run *parent* has one run inside it in the given state, and return that run."""
+    await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [state])
     return stack.store.child_runs(parent)[0]
 
 
@@ -807,6 +814,125 @@ async def test_restart_during_a_scripts_nested_run_ends_its_call_indeterminate(s
     assert cut_short.value.kind == "indeterminate"
     inside = [(run.run_id, run.state) for run in stack.store.child_runs(parent)]
     assert inside == [(child.run_id, WorkflowRunState.RUNNING)]
+
+
+async def _retire_attempts(stack: WorkflowStack, *runs: WorkflowRun, reason: str) -> None:
+    """Revoke the selected live attempts, then confirm their processes have stopped."""
+    assert stack.context.orchestrator is not None
+    assert stack.context.orchestrator.running
+    assert not stack.engine.closed
+    attempts = []
+    for run in runs:
+        assert run.script_run_id is not None
+        attempts.append(run.script_run_id)
+        await stack.scripts.revoke(run.script_run_id, reason=reason)
+    for attempt in attempts:
+        await stack.scripts.reconcile_durable(run_id=attempt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "reason", "child_state"),
+    [
+        pytest.param("start", PLUGIN_TOOLS_CHANGED, WorkflowRunState.RUNNING, id="start-plugin-reload"),
+        pytest.param("resume", PLUGIN_TOOLS_CHANGED, WorkflowRunState.RUNNING, id="resume-plugin-reload"),
+        pytest.param("start", MAX_RUNTIME_EXCEEDED, WorkflowRunState.STARTING, id="timeout-while-starting"),
+        pytest.param("start", OWNER_AGENT_REMOVED, WorkflowRunState.RUNNING, id="start-owner-removed"),
+        pytest.param("resume", OWNER_AGENT_REMOVED, WorkflowRunState.RUNNING, id="resume-owner-removed"),
+    ],
+)
+async def test_attempt_revocation_of_a_script_waiting_inline(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    reason: str,
+    child_state: WorkflowRunState,
+) -> None:
+    """Ending only an attempt hands its inline work to recovery; permanent revocation still stops it."""
+    target = None
+    if action == "resume":
+        target = await stack.start(_SOURCE)
+        await stack.finish_attempt("First report")
+    parent = await stack.start(_SOURCE)
+    with monkeypatch.context() as patch:
+        if child_state is WorkflowRunState.STARTING:
+            # Keep the first launch waiting for its owner's access, without affecting the parent's tool call.
+            access = stack.engine.owner_access
+            patch.setattr(stack.engine, "owner_access", lambda run: "pending" if run.parent_run_id else access(run))
+        if target is None:
+            await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+            child = await _nested(stack, parent.run_id, child_state)
+        else:
+            resume = tool_args("workflow", "workflow_write", action="resume", run_id=target.run_id)
+            await stack.submit("@0", "tool", resume)
+            await stack.until(lambda: stack.store.get_run(target.run_id).state is child_state)
+            child = stack.store.get_run(target.run_id)
+        assert stack.engine.attended(child.owner)
+        runs = (child, parent) if reason == PLUGIN_TOOLS_CHANGED else (parent,)
+        await _retire_attempts(stack, *runs, reason=reason)
+
+    assert not stack.engine.attended(child.owner)
+    preserved = stack.store.get_run(child.run_id).state
+    if reason == OWNER_AGENT_REMOVED:
+        assert preserved is WorkflowRunState.CANCELLED
+    else:
+        recovered = await stack.maintain()
+        assert (preserved, set(recovered)) == (child_state, {parent.run_id, child.run_id})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_replaced", [False, True], ids=["reply-attended", "reply-open"])
+async def test_plugin_reload_of_a_reply_whose_script_waits_inline(stack: WorkflowStack, bot_replaced: bool) -> None:
+    """An attended reply's child restarts; an open reply left to replay keeps both runs pending."""
+    owner = "turn:reply:delivery"
+    root = stack.reserve(_SOURCE, owner=owner)
+
+    async def reserve() -> WorkflowRun:
+        return root
+
+    async def reply_open(entity: str, reply_id: str, delivery_id: str) -> bool:
+        assert (entity, reply_id, delivery_id) == (root.agent_name, "reply", "delivery")
+        return True
+
+    reply = asyncio.create_task(stack.engine.attend(owner, reserve, stack.context))
+    try:
+        await stack.until(lambda: stack.store.get_run(root.run_id).state is WorkflowRunState.RUNNING)
+        parent = stack.store.get_run(root.run_id)
+        await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+        child = await _nested(stack, parent.run_id)
+        await _retire_attempts(stack, child, parent, reason=PLUGIN_TOOLS_CHANGED)
+        if bot_replaced:
+            request_task_cancel(reply, process_shutdown=True)
+            with pytest.raises(asyncio.CancelledError):
+                await reply
+        recovered = await stack.maintain(reply_open=reply_open)
+        nested = stack.store.get_run(child.run_id)
+        if bot_replaced:
+            assert (recovered, nested.state, nested.attempt) == ([], WorkflowRunState.STARTING, 1)
+            assert stack.store.get_run(parent.run_id).state is WorkflowRunState.STARTING
+        else:
+            assert (recovered, nested.state, nested.attempt) == ([child.run_id], WorkflowRunState.RUNNING, 2)
+            await stack.until(lambda: stack.store.get_run(parent.run_id).attempt == 2)
+    finally:
+        if not reply.done():
+            request_task_cancel(reply, process_shutdown=True)
+        with suppress(asyncio.CancelledError):
+            await reply
+
+
+@pytest.mark.asyncio
+async def test_broker_detach_of_a_script_waiting_inline(stack: WorkflowStack) -> None:
+    """Detaching the broker before the engine closes leaves the nested run for recovery."""
+    parent = await stack.start(_SOURCE)
+    await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+    child = await _nested(stack, parent.run_id)
+    attempt = stack.attempt.run_id
+
+    await stack.broker.detach_runs({attempt}, timeout_seconds=0)
+    assert await drain_script_tool_cleanup(stack.broker, timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+
+    assert not stack.engine.attended(child.owner)
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING
 
 
 @pytest.mark.asyncio
