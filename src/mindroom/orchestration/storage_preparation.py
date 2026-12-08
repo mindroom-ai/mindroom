@@ -59,8 +59,7 @@ def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
 async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
-    before_conversion: Callable[[], object] | None = None,
-    configure_sessions: Callable[[], Awaitable[None]] | None = None,
+    before_conversion: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, ...]:
     """Run pre-config startup migrations in the order they depend on.
 
@@ -93,9 +92,7 @@ async def prepare_runtime_storage(
         partial(migrate_legacy_sync_continuity_files, runtime_paths.storage_root, blockers=blockers),
     )
     if before_conversion is not None:
-        before_conversion()
-    if configure_sessions is not None:
-        await configure_sessions()
+        await before_conversion()
     if session_database_settings(runtime_paths).backend == "sqlite":
         await migrate_conversation_storage(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(

@@ -28919,6 +28919,22 @@ See [Bot Runtime Architecture](https://docs.mindroom.chat/architecture/bot-runti
 If an upgraded MindRoom release requires session columns that an agent's or team's session database lacks, MindRoom moves that `sessions/` directory aside to `sessions.incompatible-<id>/` and starts a fresh conversation history.
 The archive is kept intact for inspection or manual recovery; back it up and delete it when you no longer need it.
 
+## Conversation history and usage
+
+Conversation history and its usage ledger use SQLite by default.
+With the `postgres` extra installed, `session_storage.backend: postgres` selects a separate PostgreSQL store for agent and team history and for agent, team, and system usage.
+Restart MindRoom to switch backends. This does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
+Keep the old SQLite files if you need to return to that ledger.
+Memory auto-flush, knowledge graph ingestion, and exploration track their progress separately for each ledger, so switching back resumes the previous ledger's progress.
+
+Set `session_storage.postgres_schema` to a dedicated schema for this installation; if unset, MindRoom uses `database.postgres_schema` or the connection's current schema.
+Without `session_storage.expected_generation`, MindRoom can initialize an empty target and mint a new generation UUID.
+To prevent an accidental switch to another ledger, set `session_storage.expected_generation` to the UUID in that schema's `ss_schema` singleton row.
+Startup then refuses a missing or mismatched generation without initializing the target.
+
+Back up the entire PostgreSQL schema, including `ss_schema`, along with the local storage directory and any separate state volumes.
+Restore the schema with its generation intact. The generation check identifies the ledger; it does not tell you how recent a backup is.
+
 ## Workflow runs
 
 Workflow runs use SQLite by default. With `workflow_runs.backend: postgres`, use a separate workflow schema for each orchestrator's event journal.

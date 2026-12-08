@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
+from threading import Barrier
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock, PropertyMock
 from uuid import UUID, uuid4
 
 import pytest
 
-from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.postgres_utils import PostgresPoolSettings
+from mindroom.session_storage.postgres_backend import PostgresBackend as SessionPostgresBackend
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState
-from mindroom.workflow_runs.postgres_backend import PostgresConnection
+from mindroom.workflow_runs.postgres_backend import PostgresConnection, _dict_connection
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
 from tests.support.postgres import postgres_schema_target
 from tests.test_workflow_run_store import _node, _run
@@ -37,12 +41,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_gen")
     schema = f"{target.schema}_new"  # An explicitly configured schema that doesn't exist yet.
     path = tmp_path / "unused.sqlite3"
-    settings = ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=schema,
-        pool=PostgresPoolSettings(),
-    )
+    settings = replace(target.store_database(), postgres_schema=schema)
     required = replace(
         settings,
         database_url=make_conninfo(target.database_url, options="-c default_transaction_read_only=on"),
@@ -77,17 +76,65 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
     assert not path.exists()
 
 
+def test_both_stores_can_bootstrap_the_same_absent_schema(tmp_path: Path, postgres_journal_url: str) -> None:
+    """Concurrent first opens share the namespace, but each creates its own tables and metadata."""
+    import psycopg  # noqa: PLC0415 - optional postgres extra
+
+    target = postgres_schema_target(postgres_journal_url, prefix="store_bootstrap")
+    schema = f"{target.schema}_new"
+    settings = replace(target.store_database(), postgres_schema=schema)
+    with psycopg.connect(target.database_url) as raw:
+        assert raw.execute("SELECT to_regnamespace(%s)", (schema,)).fetchone() == (None,)
+    barrier = Barrier(2, timeout=10)
+
+    def open_workflows() -> None:
+        barrier.wait()
+        with closing(WorkflowRunStore.from_database(settings, sqlite_path=tmp_path / "unused.sqlite3")) as store:
+            assert store.list_runs() == []
+
+    def open_sessions() -> None:
+        barrier.wait()
+        with closing(SessionPostgresBackend.open(settings)) as backend:
+            assert backend.stores() == []
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        workflows = workers.submit(open_workflows)
+        sessions = workers.submit(open_sessions)
+        workflows.result()
+        sessions.result()
+
+
+@pytest.mark.parametrize("cleanup_failure", ["broken", "dirty", "restore"])
+def test_dirty_workflow_connection_is_discarded_without_masking_the_failure(cleanup_failure: str) -> None:
+    """A rollback or restoration failure must not shadow the failing workflow write."""
+    from psycopg import ProgrammingError  # noqa: PLC0415 - optional postgres extra
+    from psycopg.pq import TransactionStatus  # noqa: PLC0415
+
+    status = TransactionStatus.INERROR if cleanup_failure == "dirty" else TransactionStatus.IDLE
+    raw = Mock(closed=False, broken=cleanup_failure == "broken", info=SimpleNamespace(transaction_status=status))
+    isolation = PropertyMock(side_effect=[None, None, ProgrammingError("isolation level could not be restored")])
+    type(raw).isolation_level = isolation
+    raw.transaction.return_value = nullcontext()
+    pool = Mock()
+    pool.connection.return_value = nullcontext(raw)
+
+    msg = "write failed"
+    with pytest.raises(RuntimeError, match=msg), _dict_connection(pool, write=True):
+        raise RuntimeError(msg)
+
+    raw.close.assert_called_once_with()
+    assert isolation.call_count == (3 if cleanup_failure == "restore" else 2)
+
+
 def test_schema_isolation_pool_ownership_and_disabled_prepares(tmp_path: Path, postgres_journal_url: str) -> None:
     """Two explicit schemas share a pool without sharing rows or prepared statements."""
     from psycopg.conninfo import make_conninfo  # noqa: PLC0415 - optional postgres extra
 
     a = postgres_schema_target(postgres_journal_url, prefix="workflow_a")
     b = postgres_schema_target(postgres_journal_url, prefix="workflow_b")
-    settings = ResolvedStoreDatabase(
-        backend="postgres",
+    settings = replace(
+        a.store_database(pool=PostgresPoolSettings(max_size=1, statement_timeout_ms=0, prepared_statements=False)),
         database_url=make_conninfo(a.database_url, options=r"-c default_transaction_isolation=repeatable\ read"),
-        postgres_schema=a.schema,
-        pool=PostgresPoolSettings(max_size=1, statement_timeout_ms=0, prepared_statements=False),
     )
     path = tmp_path / "unused.sqlite3"
     with (
@@ -129,12 +176,7 @@ def test_write_retries_restore_transaction_and_publish_once(
 ) -> None:
     """A server-raised retryable error rolls back the whole operation, not just the final statement."""
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_retry")
-    db = ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=target.schema,
-        pool=PostgresPoolSettings(max_size=1),
-    )
+    db = target.store_database(pool=PostgresPoolSettings(max_size=1))
     path = tmp_path / "unused.sqlite3"
     with closing(WorkflowRunStore.from_database(db, sqlite_path=path)) as store:
         run, _ = store.reserve_run(_run())
@@ -193,12 +235,7 @@ def test_store_opens_using_pinned_settings_before_the_latest_config(tmp_path: Pa
 def test_delete_starting_run_cascades_its_spill_chunks(tmp_path: Path, postgres_journal_url: str) -> None:
     """The same database owns the spill and can clean it on any parent deletion, not only prune."""
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_cascade")
-    database = ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=target.schema,
-        pool=PostgresPoolSettings(),
-    )
+    database = target.store_database()
     with closing(WorkflowRunStore.from_database(database, sqlite_path=tmp_path / "unused.sqlite3")) as store:
         run, _ = store.reserve_run(_run())
         node = store.put_node(_node(state=WorkflowNodeState.COMPLETED, result="x" * (8 * 1024 * 1024)), run.epoch)

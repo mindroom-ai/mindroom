@@ -1,5 +1,7 @@
 """Disposable Postgres infrastructure for store parity tests."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import re
@@ -10,9 +12,6 @@ import tempfile
 import time
 import uuid
 import warnings
-from collections.abc import (
-    Iterator,
-)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,7 +21,13 @@ import pytest
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from uuid import UUID
+
     from xdist.workermanage import WorkerController
+
+    from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.postgres_utils import PostgresPoolSettings
 
 
 _POSTGRES_STARTUP_TIMEOUT_SECONDS = 30
@@ -362,7 +367,7 @@ def _remove_postgres_container(docker: str, container_name: str) -> None:
     raise RuntimeError(msg)
 
 
-def configure_postgres_worker(node: "WorkerController") -> None:
+def configure_postgres_worker(node: WorkerController) -> None:
     """Own the shared Postgres server's run from the xdist controller.
 
     The controller holds the owner pipe rather than a worker because it is the
@@ -463,6 +468,24 @@ class PostgresSchemaTarget:
     database_url: str = field(repr=False)
     schema: str
     scoped_url: str = field(repr=False)
+
+    def store_database(
+        self,
+        *,
+        pool: PostgresPoolSettings | None = None,
+        expected_generation: UUID | None = None,
+    ) -> ResolvedStoreDatabase:
+        """Resolve this target for a store that explicitly qualifies its relations."""
+        from mindroom.config.database import ResolvedStoreDatabase  # noqa: PLC0415
+        from mindroom.postgres_utils import PostgresPoolSettings  # noqa: PLC0415
+
+        return ResolvedStoreDatabase(
+            backend="postgres",
+            database_url=self.database_url,
+            postgres_schema=self.schema,
+            pool=pool if pool is not None else PostgresPoolSettings(),
+            expected_generation=expected_generation,
+        )
 
 
 def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaTarget:

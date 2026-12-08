@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from time import monotonic
@@ -340,11 +341,10 @@ async def execute_workflow(
     context = replace(context, authority=replace(authority, workflow_host=None))
     context = with_derived_turn_restrictions(context, None)
     limits = limits or workflow_limits(context, context.agent_name)
-    assert paths.control_state_root is not None
-    directory = paths.control_state_root / "workflow_runs"
     store = open_workflow_run_store(paths, config=context.config)
     stack = AsyncExitStack()
     stack.callback(store.close)
+    settled = False
     try:
         owner = _Owner(context, store)
         if resume is not None:
@@ -385,9 +385,12 @@ async def execute_workflow(
                         engine.cancel(owner.run_id, owner=owner_id, reason="Headless workflow caller stopped."),
                     )
                 raise
-        yield await _run_root(stack, owner, engine, run, directory, bind, wall_deadline), store
+        run = await _run_root(stack, owner, engine, run, store.directory, bind, wall_deadline)
+        settled = True
+        yield run, store
     finally:
-        await run_coroutine_until_complete(stack.aclose())
+        # Pass admission/execution failures to the owner lock, not errors from the caller consuming a settled run.
+        await run_coroutine_until_complete(stack.aclose() if settled else stack.__aexit__(*sys.exc_info()))
 
 
 async def _open_gateway(

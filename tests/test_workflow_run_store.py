@@ -1395,7 +1395,7 @@ def test_light_group_members_are_bounded_by_bytes(open_store: OpenStore, tmp_pat
     member = "界" * ((524288 - 5) // 3)  # JSON quotes/brackets and an optional ASCII byte to land on the limit.
     payload = json.dumps([member + "x"], ensure_ascii=False, separators=(",", ":"))
     assert len(payload.encode()) == 524288
-    with store.write_transaction(_RUN_A) as connection:
+    with store.write_transaction() as connection:
         connection.execute("UPDATE workflow_nodes SET members_json = ? WHERE key = '@0'", (payload,))
         connection.execute("UPDATE workflow_nodes SET members_json = ? WHERE key = '@1'", (payload + " ",))
 

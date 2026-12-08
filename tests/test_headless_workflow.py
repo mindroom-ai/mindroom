@@ -8,6 +8,8 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
+from functools import partial
+from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -18,7 +20,7 @@ import nio
 import pytest
 import pytest_asyncio
 
-from mindroom import _headless_workflow, headless, logging_config
+from mindroom import _headless_config, _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.models import TOOL_PRESETS
@@ -386,6 +388,45 @@ async def test_headless_workflow_tool_receives_the_active_send_correlation(
     [(owner_id, turn_id)] = correlations
     assert owner_id
     assert owner_id == turn_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_storage", [False, True], ids=["temporary", "explicit"])
+async def test_headless_workflow_tool_uses_postgres_only_with_explicit_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_journal_url: str,
+    *,
+    explicit_storage: bool,
+) -> None:
+    """A temporary session keeps its workflow rows beside its invocation-owned recovery markers."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_session")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    monkeypatch.setattr(_headless_config, "TemporaryDirectory", partial(TemporaryDirectory, dir=tmp_path))
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+    model = ScriptedModel(
+        [
+            calls(tool_call("workflow_write", "start", action="start", source="def main(args): return 42")),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path if explicit_storage else None) as session:
+        assert (await session.send("Start a workflow")).completed
+        outcome = json.loads(_last_tool_result(model.requests[-1]))
+        assert (outcome["status"], outcome["report"]) == ("completed", 42)
+        local_databases = list(tmp_path.rglob("workflow_runs.sqlite3"))
+        if explicit_storage:
+            assert local_databases == []
+            store = WorkflowRunStore.from_database(target.store_database(), sqlite_path=tmp_path / "unused.sqlite3")
+        else:
+            (database,) = local_databases
+            store = WorkflowRunStore(database)
+        with closing(store):
+            assert store.is_postgres is explicit_storage
+            assert store.get_run(outcome["run_id"]).result == 42
+    if not explicit_storage:
+        assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
@@ -1556,6 +1597,32 @@ def test_postgres_owner_marker_must_be_durable_before_admission(
         assert not marker.exists()
     finally:
         os.close(directory)
+
+
+@pytest.mark.asyncio
+async def test_postgres_headless_failure_after_reservation_keeps_owner_marker(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed run that fails before launch still has a marker for the next invocation to recover it."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_failed_admit")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+
+    async def fail_to_launch(*_args: object) -> None:
+        msg = "lost workflow launcher"
+        raise OSError(msg)
+
+    monkeypatch.setattr(_headless_workflow, "_run_root", fail_to_launch)
+    with pytest.raises(OSError, match="lost workflow launcher"):
+        await run_workflow(config, agent="coder", storage=tmp_path, source="def main(args): return 42")
+
+    directory = tmp_path / "control_state" / "workflow_runs"
+    with closing(WorkflowRunStore.from_database(target.store_database(), sqlite_path=directory / "unused")) as store:
+        (run,) = store.list_runs(include_finished=False)
+    assert run.state is WorkflowRunState.STARTING
+    assert (directory / "locks" / f"{run.owner}.lock").is_file()
 
 
 @pytest.mark.asyncio

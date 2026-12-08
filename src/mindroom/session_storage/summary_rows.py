@@ -374,7 +374,7 @@ def attach_native_after_checkpoint(
             return False
         return save_native_after_checkpoint(connection, names, session_id, runs[-1].run_id, answer.id, checkpoint)
 
-    return storage.write_log(session_id, write, session=session)
+    return storage.write_transaction(session_id, write, session=session)
 
 
 def append_summary(
@@ -438,7 +438,7 @@ def append_summary(
     if initial_session is not None and initial_session.session_id != session_id:
         msg = "Summary owner must be in the same session"
         raise ValueError(msg)
-    row_id, created = storage.write_log(session_id, write, session=session)
+    row_id, created = storage.write_transaction(session_id, write, session=session)
     if created and initial_session is not None:
         report_created_row(initial_session)
     return row_id
@@ -568,7 +568,7 @@ def cut_at_event(
         _cut(connection, names, session_id, basis.rows, basis.runs, holder)
         return True
 
-    return storage.write_log(session_id, write, session=session)
+    return storage.write_transaction(session_id, write, session=session)
 
 
 # LEGACY_COMPAT: Content-free summaries of history compacted before the archive existed.
@@ -609,7 +609,7 @@ def cut_at_legacy_row(storage: ConversationStore, *, session: ConversationSessio
                 legacy[0].key,
             )
 
-    storage.write_log(session_id, write, session=session)
+    storage.write_transaction(session_id, write, session=session)
 
 
 def _legacy_in_force(rows: Sequence[SummaryRow]) -> list[SummaryRow]:
@@ -636,7 +636,7 @@ def retire(storage: ConversationStore, *, session: ConversationSession, scope_ke
         )
         _remove_runs(connection, names, session_id, {row.fold_run_id for row in rows if row.fold_run_id is not None})
 
-    storage.write_log(session_id, write, session=session)
+    storage.write_transaction(session_id, write, session=session)
 
 
 def _cut(

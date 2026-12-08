@@ -791,6 +791,23 @@ def _redaction_basis(store: ConversationStore) -> RedactionBasis:
         return read_redaction_basis(connection, store.names, session_id="s1", scope_key=_AGENT)
 
 
+@pytest.mark.parametrize("conversation_database", ["sqlite"], indirect=True)
+def test_redaction_decodes_summary_event_ids_stored_as_sqlite_blobs(store: ConversationStore) -> None:
+    """SQLite summary provenance may contain serialized JSON in a BLOB rather than TEXT."""
+    _save(store, _run("first"))
+    assert _chunk(store, ["first"], "S1") is not None
+    with store.transaction(write=True, session_id="s1") as connection:
+        connection.execute(
+            "UPDATE code_sessions_log_summaries SET event_ids = ?, fold_event_ids = ?, fold_seen_event_ids = ?",
+            (b'["$covered"]', b'["$answered"]', b'["$seen"]'),
+        )
+    basis = _redaction_basis(store)
+    (row,) = basis.rows
+    assert row.event_ids == {"$covered"}
+    assert {"$answered", "$seen"} <= basis.candidates()
+    assert basis.first_removed_seq(["$seen"]) == row.through + 1
+
+
 def test_a_cut_takes_a_run_that_folded_on_both_sides_of_its_pause_whole(store: ConversationStore) -> None:
     """Redacting a turn the resumed run folded removes that run, its earlier fold, and everything after it.
 

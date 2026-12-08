@@ -121,11 +121,12 @@ def _resolve_sources(runtime_paths: RuntimePaths, *, require_config: bool = Fals
         session_storage = pinned.session_storage
     elif config_error is not None:
         session_error = config_error
-    elif config_source.get("session_storage"):
+    elif (raw_session := config_source.get("session_storage")) is not None:
+        raw_database = config_source.get("database")
         try:
             session_storage = resolve_database_target(
-                DatabaseDefaultsConfig.model_validate(config_source.get("database") or {}),
-                StoreDatabaseConfig.model_validate(config_source["session_storage"]),
+                DatabaseDefaultsConfig.model_validate({} if raw_database is None else raw_database),
+                StoreDatabaseConfig.model_validate(raw_session),
                 runtime_paths,
                 "session_storage",
             )

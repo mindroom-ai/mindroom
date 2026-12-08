@@ -67,13 +67,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
 )
-from mindroom.workflow_runs.peers import (
-    is_sandboxed_workflow_request,
-    script_op,
-    session_turn_message,
-    valid_wait_seconds,
-    withdraw_unread,
-)
+from mindroom.workflow_runs.peers import script_op, session_turn_message, valid_wait_seconds, withdraw_unread
 from mindroom.workflow_runs.replay import (
     CALLING_NODE,
     DIRTY_DIGEST,
@@ -99,6 +93,7 @@ from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
     WorkflowRunStoreError,
     WorkflowRunWorker,
+    is_sandboxed_workflow_request,
 )
 
 if TYPE_CHECKING:

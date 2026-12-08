@@ -2382,24 +2382,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         startup_config: Config | None = None
 
-        async def configure_sessions() -> None:
-            nonlocal startup_config
-            startup_config = await load_startup_config(runtime_paths, api_enabled=api)
-            try:
-                pin_database_settings(startup_config, runtime_paths)
-            except ValueError as exc:
-                raise PermanentStartupError(str(exc)) from exc
-            runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
-
         # The first start after an upgrade converts every conversation database before the API binds, which can take
         # minutes, so probes meanwhile see a live process that is not ready yet instead of a closed port.
         with ExitStack() as probes:
-            pre_blockers = await prepare_runtime_storage(
-                runtime_paths,
-                configure_sessions=configure_sessions,
-                before_conversion=(
-                    partial(
-                        probes.enter_context,
+
+            async def before_conversion() -> None:
+                nonlocal startup_config
+                if api:
+                    probes.enter_context(
                         serve_startup_probes(
                             api_host,
                             api_port,
@@ -2407,10 +2397,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
                             socket_holder=api_socket_holder,
                         ),
                     )
-                    if api
-                    else None
-                ),
-            )
+                startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+                try:
+                    pin_database_settings(startup_config, runtime_paths)
+                except ValueError as exc:
+                    raise PermanentStartupError(str(exc)) from exc
+                runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
+
+            pre_blockers = await prepare_runtime_storage(runtime_paths, before_conversion=before_conversion)
             assert startup_config is not None
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 

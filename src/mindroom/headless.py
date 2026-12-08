@@ -625,9 +625,11 @@ async def _open_session(
     async with AsyncExitStack() as stack:
         root = Path(stack.enter_context(headless_storage(storage)))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
-        if storage is None and config.session_storage.backend == "postgres":
+        if storage is None and "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
             # Closing the invocation can delete its SQLite files, not rows in a shared database.
-            config = config.model_copy(update={"session_storage": StoreDatabaseConfig()})
+            config = config.model_copy(
+                update={"session_storage": StoreDatabaseConfig(), "workflow_runs": StoreDatabaseConfig()},
+            )
         name = identity.agent_name
         scope = HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name)
         if session_database_settings(paths, config).backend == "postgres":
@@ -748,9 +750,9 @@ class _RunTeamOptions(_RuntimeOptions, total=False):
 class HeadlessSession:
     """An async context manager for sequential, steerable turns in one headless conversation.
 
-    Omit storage for invocation-local SQLite history in a temporary directory. A configured PostgreSQL conversation
-    store is used only with an explicit storage path. An optional approval callback decides only the foreground call it
-    receives; it cannot pause a run for approval in another process.
+    Omit storage for invocation-local SQLite history and workflow runs in a temporary directory. Configured PostgreSQL
+    stores are used only with an explicit storage path. An optional approval callback decides only the foreground call
+    it receives; it cannot pause a run for approval in another process.
     """
 
     def __init__(

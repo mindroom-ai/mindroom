@@ -1012,6 +1012,35 @@ def test_cli_reports_journal_errors_when_the_postgres_url_is_not_configured(
     assert "turns: error, 0 items (PostgreSQL event journal requires" in result.output
 
 
+@pytest.mark.parametrize(
+    "section",
+    [
+        "session_storage: false",
+        "session_storage: []",
+        "session_storage: {}\ndatabase: false",
+        "session_storage: {}\ndatabase: []",
+    ],
+)
+def test_cli_reports_invalid_falsy_session_database_settings(tmp_path: Path, section: str) -> None:
+    """A falsy section of the wrong type must not silently route the report to SQLite."""
+    config = tmp_path / "config.yaml"
+    _write_config(config)
+    config.write_text(config.read_text(encoding="utf-8") + section + "\n", encoding="utf-8")
+    storage = tmp_path / "storage"
+    _seed_general_runs(storage)
+    output = tmp_path / "backend.json"
+
+    result = runner.invoke(
+        app,
+        ["debug-report", "-r", ROOM, "-t", "$root", "-c", str(config), "-s", str(storage), "-o", str(output)],
+    )
+
+    assert result.exit_code == 0, result.output
+    runs = json.loads(output.read_text(encoding="utf-8"))["sources"]["runs"]
+    assert (runs["status"], runs["items"]) == ("error", [])
+    assert runs["error"] == "PostgreSQL session storage configuration could not be resolved"
+
+
 def _write_request_log(directory: Path, request_log_id: str) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "llm-requests-2026-10-03.jsonl").write_text(

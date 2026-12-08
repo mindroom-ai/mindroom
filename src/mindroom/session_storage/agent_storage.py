@@ -8,8 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.database import ResolvedStoreDatabase, resolve_store_database
-from mindroom.database_runtime import get_pinned_database_settings
+from mindroom.database_runtime import effective_store_database
 from mindroom.history.types import HistoryScope
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
 from mindroom.session_storage.legacy_agno3_conversion import (
@@ -35,6 +34,7 @@ if TYPE_CHECKING:
     import sqlite3
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_resolution import ResolvedAgentExecution
@@ -53,13 +53,7 @@ _PREPARED: dict[Path, tuple[int, int] | None] = {}
 
 def session_database_settings(runtime_paths: RuntimePaths, config: Config | None = None) -> ResolvedStoreDatabase:
     """Use startup's backend even when a caller only knows the runtime paths or has reloaded config."""
-    pinned = get_pinned_database_settings(runtime_paths)
-    if pinned is not None:
-        return pinned.session_storage
-    return resolve_store_database(config, runtime_paths, "session_storage") if config is not None else _SQLITE
-
-
-_SQLITE = ResolvedStoreDatabase(backend="sqlite")
+    return effective_store_database(runtime_paths, "session_storage", config)
 
 
 def state_store_key(storage_name: str, owner: HistoryScope) -> StoreKey:
@@ -129,21 +123,9 @@ def _file_identity(path: Path) -> tuple[int, int] | None:
     return database.st_dev, database.st_ino
 
 
-def create_agent_state_storage(
-    agent_name: str,
-    state_root: Path,
-    *,
-    runtime_paths: RuntimePaths | None = None,
-    config: Config | None = None,
-) -> ConversationStore:
-    """Open a shared agent's conversation store, or a local SQLite store when given only a path."""
-    return create_state_storage(
-        agent_name,
-        state_root,
-        HistoryScope(kind="agent", scope_id=agent_name),
-        runtime_paths=runtime_paths,
-        config=config,
-    )
+def create_agent_state_storage(agent_name: str, state_root: Path) -> ConversationStore:
+    """Open a shared agent's local conversation store."""
+    return create_state_storage(agent_name, state_root, HistoryScope(kind="agent", scope_id=agent_name))
 
 
 def prepare_conversation_database(path: Path, names: TableNames, owner: HistoryScope) -> None:
@@ -203,7 +185,6 @@ def probe_agent_postgres_storage(
         TableNames(agent_name).database_path(resolved.session_state_root),
         session_database_settings(runtime_paths, config),
         agent_store_key(agent_name, resolved.execution),
-        read_only=True,
     )
 
 
@@ -211,12 +192,8 @@ def postgres_state_storage(
     path: Path,
     settings: ResolvedStoreDatabase,
     key: StoreKey,
-    *,
-    read_only: bool,
 ) -> ConversationStore | None:
-    """Open a logical PostgreSQL store; a probe never creates even the schema."""
-    if not read_only:
-        return ConversationStore.from_database(path, settings, key)
+    """Open a read-only PostgreSQL store without creating its schema."""
     backend = get_postgres_backend(settings, initialize=False)
     return None if backend is None else ConversationStore(path, read_only=True, postgres=backend, store_key=key)
 

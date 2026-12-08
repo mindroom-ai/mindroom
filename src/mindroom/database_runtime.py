@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from mindroom.config.database import resolve_store_database
+from mindroom.config.database import ResolvedStoreDatabase, resolve_store_database
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 __all__ = [
     "PinnedDatabaseSettings",
     "clear_pinned_database_settings",
+    "effective_store_database",
     "get_pinned_database_settings",
     "pending_database_restart",
     "pin_database_settings",
@@ -41,6 +41,7 @@ def _resolve_settings(config: Config, runtime_paths: RuntimePaths) -> PinnedData
 
 _PINNED_SETTINGS: dict[Path, PinnedDatabaseSettings] = {}
 _PINNED_SETTINGS_LOCK = threading.Lock()
+_SQLITE = ResolvedStoreDatabase(backend="sqlite")
 
 
 def pin_database_settings(config: Config, runtime_paths: RuntimePaths) -> PinnedDatabaseSettings:
@@ -57,6 +58,18 @@ def get_pinned_database_settings(runtime_paths: RuntimePaths) -> PinnedDatabaseS
     root = runtime_paths.storage_root.resolve()
     with _PINNED_SETTINGS_LOCK:
         return _PINNED_SETTINGS.get(root)
+
+
+def effective_store_database(
+    runtime_paths: RuntimePaths,
+    store_name: Literal["session_storage", "workflow_runs"],
+    config: Config | None = None,
+) -> ResolvedStoreDatabase:
+    """Prefer startup's pinned settings, then the supplied config, then local SQLite."""
+    pinned = get_pinned_database_settings(runtime_paths)
+    if pinned is not None:
+        return pinned.session_storage if store_name == "session_storage" else pinned.workflow_runs
+    return resolve_store_database(config, runtime_paths, store_name) if config is not None else _SQLITE
 
 
 def clear_pinned_database_settings(runtime_paths: RuntimePaths) -> None:

@@ -21,7 +21,6 @@ from starlette.requests import ClientDisconnect
 import mindroom.api.main as api_main
 from mindroom.api.script_gateway import serve_script_gateway_listener
 from mindroom.api.workflow_gateway import router as workflow_router
-from mindroom.config.database import ResolvedStoreDatabase
 from mindroom.constants import RuntimePaths
 from mindroom.custom_tools.workflow import _serialize_full_node_detail
 from mindroom.postgres_utils import PostgresPoolSettings
@@ -40,6 +39,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from starlette.types import Message, Receive, Scope, Send
+
+    from mindroom.config.database import ResolvedStoreDatabase
 
 
 _MEBIBYTE = 1024 * 1024
@@ -435,10 +436,7 @@ async def test_postgres_spill_send_does_not_hold_the_pool_slot(
 ) -> None:
     """The same gateway can answer a second request while a client's first body send is stalled."""
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_stream")
-    database = ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=target.schema,
+    database = target.store_database(
         pool=PostgresPoolSettings(
             max_size=1,
             acquire_timeout_seconds=2,

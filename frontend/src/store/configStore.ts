@@ -782,6 +782,14 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       if (latestState.loadConfigRequestId != loadConfigRequestId) {
         return;
       }
+      const committedLoad = {
+        committedGeneration: generation,
+        loadedConfig: normalizedConfig,
+        isLoading: false,
+        configUsesIncludes: usesIncludes,
+        configPendingRestart: pendingRestart,
+        configJournalPendingRestart: journalPendingRestart,
+      };
       // An edited structured draft stays; an edited recovery draft is replaced.
       if (
         draftEdited(latestState) &&
@@ -789,13 +797,8 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         latestState.recoveryConfigSource == null
       ) {
         set({
-          committedGeneration: generation,
-          loadedConfig: normalizedConfig,
-          isLoading: false,
+          ...committedLoad,
           diagnostics: retainedDraftDiagnostics(latestState.diagnostics),
-          configUsesIncludes: usesIncludes,
-          configPendingRestart: pendingRestart,
-          configJournalPendingRestart: journalPendingRestart,
         });
         return;
       }
@@ -803,8 +806,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       const nextDraft = nextDraftVersion(latestState.draftVersion);
 
       set({
-        committedGeneration: generation,
-        loadedConfig: normalizedConfig,
+        ...committedLoad,
         config: normalizedConfig,
         recoveryConfigSource: null,
         recoveryConfigSourceOriginal: null,
@@ -815,14 +817,10 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         agentPoliciesByAgent,
         agentPoliciesStale,
         agentPoliciesRequestId: nextAgentPoliciesRequestId,
-        isLoading: false,
         syncStatus: "synced",
         isDirty: false,
         dirtyRoots: [],
         diagnostics,
-        configUsesIncludes: usesIncludes,
-        configPendingRestart: pendingRestart,
-        configJournalPendingRestart: journalPendingRestart,
         privateWorkerScopeBackups: {},
       });
     } catch (error) {

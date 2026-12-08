@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from time import time
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -48,8 +48,10 @@ from mindroom.session_storage.postgres_backend import PostgresSession
 from mindroom.session_storage.store import ConversationStore, delete_runs_in_transaction, save_compaction_usage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.usage import stats_storage
 from mindroom.usage.stats_storage import (
     UsageSessionRow,
+    UsageStorageDiagnostic,
     UsageStorageSource,
     discover_admin_usage_sources,
     discover_private_usage_sources,
@@ -65,7 +67,6 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.session_storage.dialect import Connection
-    from mindroom.usage.stats_storage import UsageStorageDiagnostic
 
 _OWNER = HistoryScope(kind="agent", scope_id="code")
 _ALICE = "@alice:example.org"
@@ -173,6 +174,21 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
         assert not store.path.exists()
 
 
+@pytest.mark.parametrize("provider_data", [["opaque", 42], "opaque"])
+def test_round_trips_non_mapping_message_provider_data(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+    provider_data: object,
+) -> None:
+    store = _store(tmp_path, conversation_database)
+    message = Message.from_dict({"role": "assistant", "content": "done", "provider_data": provider_data})
+    assert store.save_run(_session(), _run("one", messages=[message]), record_usage=False) == "written"
+    run = store.get_run("one")
+    assert run is not None
+    (loaded,) = run.messages or []
+    assert loaded.to_dict() == message.to_dict()
+
+
 def test_checkpoint_fold_wake_and_tool_recall(tmp_path: Path, conversation_database: ResolvedStoreDatabase) -> None:
     store = _store(tmp_path, conversation_database)
     session = _session()
@@ -265,12 +281,7 @@ def test_concurrent_writers_keep_unique_gap_free_allocations(
 @pytest.fixture
 def pg_database(postgres_journal_url: str) -> ResolvedStoreDatabase:
     target = postgres_schema_target(postgres_journal_url, prefix="ss_contract")
-    return ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=target.schema,
-        pool=PostgresPoolSettings(),
-    )
+    return target.store_database()
 
 
 def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedStoreDatabase) -> None:
@@ -465,6 +476,61 @@ def _usage(sources: tuple[UsageStorageSource | UsageStorageDiagnostic, ...], sin
         for row in iter_usage_storage_rows(source, since=since)
         if isinstance(row, UsageSessionRow)
     ]
+
+
+@pytest.mark.parametrize("conversation_database", ["postgres"], indirect=True)
+def test_usage_discovery_ignores_uninitialized_private_postgres_stores(runtime: tuple[Config, RuntimePaths]) -> None:
+    config, paths = runtime
+    identity = build_requester_execution_identity(agent_name="code", runtime_paths=paths, requester_id=_ALICE)
+    (source,) = discover_self_usage_sources(
+        agent_name="code",
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+    )
+    assert isinstance(source, UsageStorageDiagnostic)
+    assert source.status == "absent"
+    assert discover_private_usage_sources(requester_id=_ALICE, config=config, runtime_paths=paths) == ()
+    assert discover_admin_usage_sources(config=config, runtime_paths=paths) == ()
+
+
+@pytest.mark.parametrize("conversation_database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("stage", ["lookup", "catalog"])
+@pytest.mark.parametrize("oserror", [False, True], ids=["pool-timeout", "os-error"])
+def test_postgres_usage_discovery_reports_unavailable_sources(
+    runtime: tuple[Config, RuntimePaths],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    *,
+    oserror: bool,
+) -> None:
+    from psycopg_pool import PoolTimeout  # noqa: PLC0415 - optional postgres extra
+
+    config, paths = runtime
+    identity = build_requester_execution_identity(agent_name="code", runtime_paths=paths, requester_id=_ALICE)
+    error_type = OSError if oserror else PoolTimeout
+    unavailable = Mock(side_effect=error_type("internal connection details"))
+    if stage == "lookup":
+        monkeypatch.setattr(stats_storage, "get_postgres_backend", unavailable)
+        self_sources = discover_self_usage_sources(
+            agent_name="code",
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+        )
+    else:
+        store = create_session_storage("code", config, paths, execution_identity=identity)
+        assert store.postgres is not None
+        monkeypatch.setattr(type(store.postgres), "stores", unavailable)
+        self_sources = ()  # Self discovery needs the backend, not its catalog.
+
+    private = discover_private_usage_sources(requester_id=_ALICE, config=config, runtime_paths=paths)
+    admin = discover_admin_usage_sources(config=config, runtime_paths=paths)
+    assert private
+    assert admin
+    for source in (*self_sources, *private, *admin):
+        assert isinstance(source, UsageStorageDiagnostic)
+        assert (source.status, source.detail) == ("partial", "source discovery unavailable")
 
 
 @pytest.mark.asyncio

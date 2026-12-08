@@ -1249,7 +1249,6 @@ depends_on = [
 path = "mindroom.session_storage.agent_storage"
 depends_on = [
     "mindroom.background_tasks",
-    "mindroom.config.database",
     "mindroom.database_runtime",
     "mindroom.history.types",
     "mindroom.runtime_resolution",
@@ -4024,12 +4023,11 @@ visibility = ["mindroom.workflow_runs.store", "mindroom.workflow_runs.peers"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.postgres_backend"]
-expose = ["RESULT_CHUNK_BYTES", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+expose = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
 [[modules]]
 path = "mindroom.workflow_runs.store"
 depends_on = [
-    "mindroom.config.database",
     "mindroom.database_runtime",
     "mindroom.postgres_utils",
     "mindroom.workflow_runs.postgres_backend",
@@ -20920,6 +20918,7 @@ expose = [
     "advisory_lock_key",
     "close_all_postgres_pools",
     "describe_postgres_connection",
+    "ensure_postgres_schema",
     "qualify_identifier",
     "release_postgres_pool",
     "run_with_retry",
@@ -20935,6 +20934,7 @@ from = ["mindroom.database_runtime"]
 expose = [
     "PinnedDatabaseSettings",
     "clear_pinned_database_settings",
+    "effective_store_database",
     "get_pinned_database_settings",
     "pending_database_restart",
     "pin_database_settings",

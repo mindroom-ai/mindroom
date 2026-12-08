@@ -8,7 +8,7 @@ import os
 import stat
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -442,7 +442,7 @@ async def test_startup_gate_runs_before_migrations_probe_and_lock(tmp_path: Path
     outside.mkdir()
     paths.storage_root.mkdir()
     (paths.storage_root / "tracking").symlink_to(outside, target_is_directory=True)
-    probe = Mock()
+    probe = AsyncMock()
     with pytest.raises(StorageFormatError):
         await prepare_runtime_storage(paths, before_conversion=probe)
     probe.assert_not_called()

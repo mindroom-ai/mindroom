@@ -13,8 +13,7 @@ from datetime import datetime
 from threading import Condition, local
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.config.database import ResolvedStoreDatabase, resolve_store_database
-from mindroom.database_runtime import get_pinned_database_settings
+from mindroom.database_runtime import effective_store_database
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.postgres_utils import release_postgres_pool, run_with_retry
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -38,18 +37,14 @@ from mindroom.workflow_runs.models import (
     WorkflowRunState,
     validated_workflow_run_id,
 )
-from mindroom.workflow_runs.postgres_backend import (
-    RESULT_CHUNK_BYTES,
-    PostgresBackend,
-    PostgresConnection,
-    PostgresSchemaError,
-)
+from mindroom.workflow_runs.postgres_backend import PostgresBackend, PostgresConnection, PostgresSchemaError
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, parent_group, result_digest, split_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -78,6 +73,7 @@ _BUSY_TIMEOUT_SECONDS = 10
 # The first SQLite release with a built-in ``octet_length``.
 _OCTET_LENGTH_VERSION = (3, 43, 0)
 _MAX_INLINE_RESULT_BYTES = 8 * 1024 * 1024
+_RESULT_CHUNK_BYTES = 1024 * 1024
 _RESULT_READ_BATCH_PARTS = 4
 _MAX_LIGHT_MEMBERS_BYTES = 512 * 1024
 _RESULT_PREVIEW_BYTES = 64 * 1024
@@ -169,31 +165,7 @@ class _ThreadConnection(local):
 class WorkflowRunStore:
     """Persist runs and their nodes with the same transaction contract on either backend."""
 
-    def __init__(self, path: Path) -> None:
-        self._init(path, None)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        try:
-            with self._sqlite_connection() as connection:
-                enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_SECONDS)
-            self._migrate()
-        except BaseException:
-            self.close()
-            raise
-
-    @classmethod
-    def from_database(cls, settings: ResolvedStoreDatabase, *, sqlite_path: Path) -> WorkflowRunStore:
-        """Open the resolved backend. PostgreSQL does not use or create *sqlite_path*."""
-        if settings.backend == "sqlite":
-            return cls(sqlite_path)
-        try:
-            backend = PostgresBackend.open(settings)
-        except PostgresSchemaError as exc:
-            raise WorkflowRunStoreError(str(exc)) from exc
-        store = cls.__new__(cls)
-        store._init(sqlite_path, backend)
-        return store
-
-    def _init(self, path: Path, postgres: PostgresBackend | None) -> None:
+    def __init__(self, path: Path, *, postgres: PostgresBackend | None = None) -> None:
         self.database_path = path
         self.directory = path.parent
         self._postgres = postgres
@@ -211,6 +183,26 @@ class WorkflowRunStore:
         ] = OrderedDict()
         self._active = 0
         self._closed = False
+        if postgres is None:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            try:
+                with self._sqlite_connection() as connection:
+                    enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_SECONDS)
+                self._migrate()
+            except BaseException:
+                self.close()
+                raise
+
+    @classmethod
+    def from_database(cls, settings: ResolvedStoreDatabase, *, sqlite_path: Path) -> WorkflowRunStore:
+        """Open the resolved backend. PostgreSQL does not use or create *sqlite_path*."""
+        if settings.backend == "sqlite":
+            return cls(sqlite_path)
+        try:
+            backend = PostgresBackend.open(settings)
+        except PostgresSchemaError as exc:
+            raise WorkflowRunStoreError(str(exc)) from exc
+        return cls(sqlite_path, postgres=backend)
 
     @property
     def is_postgres(self) -> bool:
@@ -261,6 +253,13 @@ class WorkflowRunStore:
         values = _run_values(run, postgres=self.is_postgres)
 
         def reserve(connection: WorkflowConnection) -> tuple[WorkflowRun, bool]:
+            if isinstance(connection, PostgresConnection):
+                # Total lock order: origin, quota, then run.
+                if run.origin_job_id is not None:
+                    connection.advisory_lock("wf_origin", run.origin_job_id)
+                if run.parent_run_id is None:
+                    connection.advisory_lock("wf_quota", run.agent_name, run.owner_user_id)
+                connection.advisory_lock("wf_run", run.run_id)
             row = None
             if run.origin_job_id is not None:
                 row = connection.execute(
@@ -284,13 +283,7 @@ class WorkflowRunStore:
                 raise WorkflowRunConflictError(msg) from exc
             return run, True
 
-        return self.write(
-            reserve,
-            origin=run.origin_job_id,
-            quota=(run.agent_name, run.owner_user_id) if run.parent_run_id is None else None,
-            run_id=run.run_id,
-            creating=True,
-        )
+        return self.write(reserve)
 
     def delete_intent(self, run_id: str, owner: str | None, epoch: int) -> bool:
         """Delete a run that never got an attempt and is still *owner*'s at *epoch*; return whether one was deleted."""
@@ -330,7 +323,7 @@ class WorkflowRunStore:
         """Read the reservation for a durable invocation without checking its source or arguments again."""
         return next(iter(self._select_runs("origin_job_id = ?", (origin,), limit=1)), None)
 
-    def update_run(
+    def update_run(  # noqa: C901 - Keep the quota lock, epoch check and updates in one retryable operation.
         self,
         run_id: str,
         epoch: int,
@@ -356,8 +349,20 @@ class WorkflowRunStore:
             msg = f"Workflow runs have no field to update named {', '.join(sorted(unknown))}."
             raise WorkflowRunStoreError(msg)
         rerun_keys = list(rerun)
+        quota_for_run = max_active is not None or changes.get("state") in LIVE_RUN_STATES or "parent_run_id" in changes
 
         def update(connection: WorkflowConnection) -> WorkflowRun:
+            if isinstance(connection, PostgresConnection):
+                if quota_for_run:
+                    # The quota identity is immutable; read it without locking the run before its quota.
+                    identity = connection.execute(
+                        "SELECT agent_name, owner_user_id FROM workflow_runs WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()
+                    if identity is None:
+                        raise WorkflowRunNotFoundError(run_id)
+                    connection.advisory_lock("wf_quota", identity["agent_name"], identity["owner_user_id"])
+                connection.lock_run(run_id)
             edits = changes.copy()  # A retry must compute policy and claims from the newly locked row.
             run = _select_run(connection, run_id)
             _check_fence(run_id, epoch, run.epoch, run.state, when)
@@ -390,14 +395,7 @@ class WorkflowRunStore:
             moves = "state" in edits and not {run.state, edits["state"]} <= SERVED_RUN_STATES
             return _write_run(connection, run, edits | ({"epoch": epoch + 1} if moves else {}))
 
-        return self.write(
-            update,
-            run_id=run_id,
-            changed=run_id,
-            quota_for_run=(
-                max_active is not None or changes.get("state") in LIVE_RUN_STATES or "parent_run_id" in changes
-            ),
-        )
+        return self.write(update, changed=run_id)
 
     def list_runs(
         self,
@@ -508,18 +506,17 @@ class WorkflowRunStore:
             msg = f"A node stamp cannot set {sorted(changes)}; outcomes go through settle_node."
             raise WorkflowRunStoreError(msg)
         values = _node_row_values(changes, postgres=self.is_postgres)
+        if self.is_postgres and "links" in changes:
+            values["has_event_link"] = _has_event_link(changes["links"])
         unsettled = " AND state IN ('queued', 'running', 'waiting')" if "state" in changes else ""
 
         def stamp(connection: WorkflowConnection) -> bool:
             _fenced(connection, run_id, epoch)
-            fields_to_write = values
-            if isinstance(connection, PostgresConnection) and "links" in changes:
-                fields_to_write = values | {"has_event_link": _has_event_link(changes["links"])}
             updated = connection.execute(
-                f"UPDATE workflow_nodes SET {', '.join(f'{column} = ?' for column in fields_to_write)} "  # noqa: S608
+                f"UPDATE workflow_nodes SET {', '.join(f'{column} = ?' for column in values)} "  # noqa: S608
                 f"WHERE run_id = ? AND key = ? AND generation = ?{unsettled}"
                 + (" RETURNING attempt" if dirty_after else ""),
-                (*fields_to_write.values(), run_id, key, generation),
+                (*values.values(), run_id, key, generation),
             )
             if dirty_after:
                 row = updated.fetchone()
@@ -703,7 +700,7 @@ class WorkflowRunStore:
                 raise FileNotFoundError(node.result_file)
         else:
             with (self.directory / node.result_file).open("rb") as file:
-                yield from iter(lambda: file.read(RESULT_CHUNK_BYTES), b"")
+                yield from iter(lambda: file.read(_RESULT_CHUNK_BYTES), b"")
 
     def whole_result(self, node: WorkflowNode) -> object:
         """Return the whole result, fetching the spill when the row only keeps a preview."""
@@ -1140,13 +1137,8 @@ class WorkflowRunStore:
                     self._clear_read_caches()
 
     @contextmanager
-    def write_transaction(
-        self,
-        changed: str | None = None,
-        *,
-        run_id: str | None = None,
-    ) -> Iterator[WorkflowConnection]:
-        """Borrow a write transaction. *changed* only controls the post-commit notification."""
+    def write_transaction(self, *, run_id: str | None = None) -> Iterator[WorkflowConnection]:
+        """Borrow a write transaction, optionally locking one run before mutations."""
         if (postgres := self._postgres) is not None:
             with self._using_store(), postgres.transaction(write=True) as connection:
                 if run_id is not None:
@@ -1155,11 +1147,6 @@ class WorkflowRunStore:
         else:
             with self._sqlite_transaction() as connection:
                 yield connection
-        self._notify_change(changed)
-
-    def _notify_change(self, changed: str | None) -> None:
-        if changed is not None and self.on_change is not None:
-            self.on_change(changed)
 
     def write[T](
         self,
@@ -1167,73 +1154,30 @@ class WorkflowRunStore:
         *,
         run_id: str | None = None,
         changed: str | None = None,
-        origin: str | None = None,
-        quota: tuple[str, str] | None = None,
-        quota_for_run: bool = False,
-        creating: bool = False,
     ) -> T:
         """Run a retry-safe DB operation, publishing a local change only after the successful commit."""
 
         def transact() -> T:
-            with self.write_transaction() as connection:
-                if isinstance(connection, PostgresConnection):
-                    _lock_write(connection, run_id, origin, quota, quota_for_run=quota_for_run, creating=creating)
+            with self.write_transaction(run_id=run_id) as connection:
                 return operation(connection)
 
         result = run_with_retry(transact) if self.is_postgres else transact()
-        self._notify_change(changed)
+        if changed is not None and self.on_change is not None:
+            self.on_change(changed)
         return result
-
-
-def _lock_write(
-    connection: PostgresConnection,
-    run_id: str | None,
-    origin: str | None,
-    quota: tuple[str, str] | None,
-    *,
-    quota_for_run: bool,
-    creating: bool,
-) -> None:
-    if origin is not None:
-        connection.advisory_lock("wf_origin", origin)
-    if quota_for_run:
-        # The two quota identity columns are immutable; don't lock the row until we hold the quota lock.
-        identity = connection.execute(
-            "SELECT agent_name, owner_user_id FROM workflow_runs WHERE run_id = ?",
-            (run_id,),
-        ).fetchone()
-        if identity is None:
-            assert run_id is not None
-            raise WorkflowRunNotFoundError(run_id)
-        quota = (identity["agent_name"], identity["owner_user_id"])
-    if quota is not None:
-        connection.advisory_lock("wf_quota", *quota)
-    if run_id is not None:
-        if creating:
-            connection.advisory_lock("wf_run", run_id)
-        else:
-            connection.lock_run(run_id)
 
 
 def open_workflow_run_store(
     runtime_paths: RuntimePaths,
     *,
     config: Config | None = None,
-    sqlite_path: Path | None = None,
     require_existing: bool = False,
 ) -> WorkflowRunStore:
     """Use in-force settings if pinned, otherwise resolve the standalone config (defaulting to SQLite)."""
-    pinned = get_pinned_database_settings(runtime_paths)
-    if pinned is not None:
-        settings = pinned.workflow_runs
-    elif config is not None:
-        settings = resolve_store_database(config, runtime_paths, "workflow_runs")
-    else:
-        settings = ResolvedStoreDatabase(backend="sqlite")
-    if sqlite_path is None:
-        root = runtime_paths.control_state_root
-        assert root is not None
-        sqlite_path = root / "workflow_runs" / "workflow_runs.sqlite3"
+    settings = effective_store_database(runtime_paths, "workflow_runs", config)
+    root = runtime_paths.control_state_root
+    assert root is not None
+    sqlite_path = root / "workflow_runs" / "workflow_runs.sqlite3"
     if require_existing and settings.backend == "sqlite" and not sqlite_path.is_file():
         raise FileNotFoundError(sqlite_path)
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
@@ -1399,7 +1343,8 @@ def _write_spill(
     if encoded is not None:
         assert isinstance(connection, PostgresConnection)
         chunks = (
-            encoded[start : start + RESULT_CHUNK_BYTES].encode() for start in range(0, len(encoded), RESULT_CHUNK_BYTES)
+            encoded[start : start + _RESULT_CHUNK_BYTES].encode()
+            for start in range(0, len(encoded), _RESULT_CHUNK_BYTES)
         )
         connection.write_chunks(run_id, seq, generation, chunks)
 
@@ -1759,27 +1704,27 @@ def _byte_len_sql(column: str, *, postgres: bool = False) -> str:
     return f"length(CAST({column} AS BLOB))"
 
 
-# A light read keeps only the group's operation and a bounded member list from potentially large inputs/results.
-_LIGHT = {
-    "request_json": "json_object('op', json_extract(request_json, '$.op'))",
-    "result_json": "'null'",
-    "members_json": (
-        f"CASE WHEN kind = 'group' AND {_byte_len_sql('members_json')} <= {_MAX_LIGHT_MEMBERS_BYTES} "
-        "THEN members_json ELSE 'null' END"
-    ),
-}
 _NODE_COLUMNS = tuple(
     _column(field.name, _NODE_JSON_FIELDS) for field in fields(WorkflowNode) if field.name != "result_size_bytes"
 )
-_LIGHT_COLUMNS = ", ".join(f"{_LIGHT[column]} AS {column}" if column in _LIGHT else column for column in _NODE_COLUMNS)
-_PG_LIGHT = _LIGHT | {
-    "request_json": "light_request_json",
-    "members_json": _LIGHT["members_json"].replace(_byte_len_sql("members_json"), "octet_length(members_json)"),
-}
-_PG_LIGHT_COLUMNS = ", ".join(
-    f"{_PG_LIGHT[column]} AS {column}" if column in _PG_LIGHT else column
-    for column in (*_NODE_COLUMNS, "result_size_bytes")
-)
+
+
+def _light_columns(*, postgres: bool) -> str:
+    """Keep just the group's operation and a bounded member list from potentially large inputs/results."""
+    light = {
+        "request_json": "light_request_json" if postgres else "json_object('op', json_extract(request_json, '$.op'))",
+        "result_json": "'null'",
+        "members_json": (
+            f"CASE WHEN kind = 'group' AND {_byte_len_sql('members_json', postgres=postgres)} <= {_MAX_LIGHT_MEMBERS_BYTES} "
+            "THEN members_json ELSE 'null' END"
+        ),
+    }
+    columns = (*_NODE_COLUMNS, "result_size_bytes") if postgres else _NODE_COLUMNS
+    return ", ".join(f"{light[column]} AS {column}" if column in light else column for column in columns)
+
+
+_LIGHT_COLUMNS = _light_columns(postgres=False)
+_PG_LIGHT_COLUMNS = _light_columns(postgres=True)
 
 
 def _octet_length(value: object) -> int | None:

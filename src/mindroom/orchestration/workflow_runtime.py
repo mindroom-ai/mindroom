@@ -134,12 +134,7 @@ def build_workflow_runtime(
     reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
 ) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
-    control_root = script_runtime.store.database_path.parents[1]
-    store = open_workflow_run_store(
-        script_runtime.runtime_paths,
-        config=script_runtime.config_provider(),
-        sqlite_path=control_root / "workflow_runs" / "workflow_runs.sqlite3",
-    )
+    store = open_workflow_run_store(script_runtime.runtime_paths, config=script_runtime.config_provider())
     engine = WorkflowEngine(store, script_runtime.manager, script_runtime.broker)
 
     def client(account: str) -> nio.AsyncClient | None:

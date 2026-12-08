@@ -171,8 +171,10 @@ def barrier_key(rows: Sequence[SummaryRow]) -> LogKey:
     return next((row.key for row in reversed(rows) if row.summary is None), (0, 0))
 
 
-def _decoded(raw_event_ids: str | list[str] | None) -> frozenset[str]:
-    return frozenset(json.loads(raw_event_ids) if isinstance(raw_event_ids, str) else raw_event_ids or ())
+def _decoded(raw_event_ids: str | bytes | bytearray | list[str] | None) -> frozenset[str]:
+    if isinstance(raw_event_ids, (str, bytes, bytearray)):
+        return frozenset(json.loads(raw_event_ids))
+    return frozenset(raw_event_ids or ())
 
 
 def summary_rows(

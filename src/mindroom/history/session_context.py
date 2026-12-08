@@ -213,7 +213,6 @@ def probe_scope_postgres_storage(
         names.database_path(_team_session_state_root(names.storage_name, runtime_paths)),
         session_database_settings(runtime_paths, config),
         state_store_key(names.storage_name, scope),
-        read_only=True,
     )
 
 

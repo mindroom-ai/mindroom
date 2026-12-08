@@ -18,14 +18,12 @@ from mindroom.workflow_runs.postgres_backend import PostgresConnection
 from mindroom.workflow_runs.store import (
     WorkflowRunStore,
     WorkflowRunStoreError,
+    is_sandboxed_workflow_request,
     redact_json_text,
-)
-from mindroom.workflow_runs.store import (
-    is_sandboxed_workflow_request as _sandboxed_request,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 
     from mindroom.workflow_runs.store import WorkflowConnection, WorkflowRow
 
@@ -104,23 +102,17 @@ def _once(
     effect: Callable[[WorkflowConnection], object],
     changed: str | None = None,
 ) -> object:
-    return store.write(lambda conn: _record_once(conn, run_id, op_id, effect), run_id=run_id, changed=changed)
+    def record(conn: WorkflowConnection) -> object:
+        q = "SELECT result_json FROM workflow_peer_calls WHERE run_id = ? AND op_id = ?"
+        if (row := conn.execute(q, (run_id, op_id)).fetchone()) is not None:
+            return json.loads(row["result_json"])
+        if (result := effect(conn)) is _SKIP:
+            return _SKIP
+        encoded = json.dumps(result, separators=(",", ":"))
+        conn.execute("INSERT INTO workflow_peer_calls VALUES (?, ?, ?)", (run_id, op_id, encoded))
+        return result
 
-
-def _record_once(
-    conn: WorkflowConnection,
-    run_id: str,
-    op_id: str,
-    effect: Callable[[WorkflowConnection], object],
-) -> object:
-    q = "SELECT result_json FROM workflow_peer_calls WHERE run_id = ? AND op_id = ?"
-    if (row := conn.execute(q, (run_id, op_id)).fetchone()) is not None:
-        return json.loads(row["result_json"])
-    if (result := effect(conn)) is _SKIP:
-        return _SKIP
-    encoded = json.dumps(result, separators=(",", ":"))
-    conn.execute("INSERT INTO workflow_peer_calls VALUES (?, ?, ?)", (run_id, op_id, encoded))
-    return result
+    return store.write(record, run_id=run_id, changed=changed)
 
 
 def _unread_query(
@@ -430,11 +422,6 @@ def script_op(store: WorkflowRunStore, node: WorkflowNode) -> tuple[bool, object
         )
     msg = f"Unknown state operation '{op}'."
     raise WorkflowRunStoreError(msg)
-
-
-def is_sandboxed_workflow_request(request: Mapping[str, object]) -> bool:
-    """Return whether a workflow agent or session lacks a peer inbox and tools."""
-    return _sandboxed_request(request)
 
 
 def session_turn_message(

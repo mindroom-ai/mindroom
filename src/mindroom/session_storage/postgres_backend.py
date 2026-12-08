@@ -8,15 +8,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, LiteralString, cast
-from uuid import uuid4
 
 from mindroom.postgres_utils import (
     acquire_postgres_pool,
     advisory_lock_key,
+    ensure_postgres_schema,
     qualify_identifier,
     release_postgres_pool,
     run_with_retry,
-    validate_postgres_schema_name,
 )
 
 if TYPE_CHECKING:
@@ -113,8 +112,9 @@ class PostgresBackend:
         assert settings.pool is not None
         pool = acquire_postgres_pool(settings.database_url, settings.pool)
         try:
-            backend = _open(pool, settings, initialize=True, owns_pool=True)
+            backend = run_with_retry(lambda: _initialize(pool, settings, initialize=True))
             assert backend is not None
+            backend.owns_pool = True
         except BaseException:
             release_postgres_pool(pool)
             raise
@@ -233,7 +233,7 @@ def get_postgres_backend(
             pool = acquire_postgres_pool(*pool_key)
         backend = None
         try:
-            backend = _open(pool, settings, initialize=initialize)
+            backend = run_with_retry(lambda: _initialize(pool, settings, initialize=initialize))
         finally:
             if acquired and backend is None:
                 release_postgres_pool(pool)
@@ -245,70 +245,25 @@ def get_postgres_backend(
         return backend
 
 
-def _open(
-    pool: ConnectionPool,
-    settings: ResolvedStoreDatabase,
-    *,
-    initialize: bool,
-    owns_pool: bool = False,
-) -> PostgresBackend | None:
-    return run_with_retry(lambda: _initialize(pool, settings, initialize=initialize, owns_pool=owns_pool))
-
-
 def _initialize(
     pool: ConnectionPool,
     settings: ResolvedStoreDatabase,
     *,
     initialize: bool,
-    owns_pool: bool,
 ) -> PostgresBackend | None:
-    expected = settings.expected_generation
-    write = initialize and expected is None
-    with _transaction(pool, write=write) as raw:
-        schema = settings.postgres_schema
-        if schema is None:
-            row = raw.execute("SELECT current_schema()").fetchone()
-            if row is None or row[0] is None:
-                msg = "PostgreSQL session storage needs a current schema or an explicit postgres_schema."
-                raise ValueError(msg)
-            schema = row[0]
-        schema = validate_postgres_schema_name(schema)
-        if write:
-            _execute(raw, "SELECT pg_advisory_xact_lock(?)", (advisory_lock_key("ms_schema", schema),))
-        namespace = qualify_identifier(None, schema)
-        table = qualify_identifier(schema, "ss_schema")
-        catalog = _execute(raw, "SELECT to_regnamespace(?), to_regclass(?)", (namespace, table)).fetchone()
-        assert catalog is not None
-        metadata = (
-            _execute(raw, f"SELECT version, generation FROM {table} WHERE singleton = 1").fetchone()  # noqa: S608
-            if catalog[1] is not None
-            else None
+    with _transaction(pool, write=initialize and settings.expected_generation is None) as raw:
+        target = ensure_postgres_schema(
+            raw,
+            schema=settings.postgres_schema,
+            schema_table="ss_schema",
+            current_version=_PG_SCHEMA_VERSION,
+            ddl=_schema,
+            expected=settings.expected_generation,
+            initialize=initialize,
+            label="session storage",
+            error_type=ValueError,
         )
-        _validate_metadata(metadata, expected)
-        if metadata is None:
-            if not write:
-                return None
-            if catalog[0] is None:
-                _execute(raw, f"CREATE SCHEMA IF NOT EXISTS {namespace}")
-            for statement in _schema(schema):
-                _execute(raw, statement)
-            generation = str(uuid4())
-            _execute(raw, f"INSERT INTO {table} VALUES (1, ?, ?)", (_PG_SCHEMA_VERSION, generation))  # noqa: S608
-        else:
-            _, generation = metadata
-    return PostgresBackend(pool, schema, generation, owns_pool)
-
-
-def _validate_metadata(metadata: tuple[int, str] | None, expected: UUID | None) -> None:
-    if metadata is not None and metadata[0] > _PG_SCHEMA_VERSION:
-        msg = f"PostgreSQL session storage is from a newer MindRoom (schema {metadata[0]})."
-        raise ValueError(msg)
-    if expected is not None and (metadata is None or metadata[1] != str(expected)):
-        msg = "PostgreSQL session storage generation is missing or does not match expected_generation."
-        raise ValueError(msg)
-    if metadata is not None and metadata[0] != _PG_SCHEMA_VERSION:
-        msg = f"Unsupported PostgreSQL session storage schema {metadata[0]}."
-        raise ValueError(msg)
+    return None if target is None else PostgresBackend(pool, *target)
 
 
 @lru_cache(maxsize=32)

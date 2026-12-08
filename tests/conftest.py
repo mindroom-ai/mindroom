@@ -218,16 +218,9 @@ def _parity_database(request: pytest.FixtureRequest, *, prefix: str) -> "Resolve
     if request.param == "sqlite":
         return ResolvedStoreDatabase(backend="sqlite")
 
-    from mindroom.postgres_utils import PostgresPoolSettings  # noqa: PLC0415
     from tests.support.postgres import postgres_schema_target  # noqa: PLC0415
 
-    target = postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix=prefix)
-    return ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=target.schema,
-        pool=PostgresPoolSettings(),
-    )
+    return postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix=prefix).store_database()
 
 
 @pytest.fixture(params=("sqlite", "postgres"))

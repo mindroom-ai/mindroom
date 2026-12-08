@@ -186,7 +186,12 @@ def discover_self_usage_sources(
         scope = "shared_agent"
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
-        backend = get_postgres_backend(settings, initialize=False)
+        from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+
+        try:
+            backend = get_postgres_backend(settings, initialize=False)
+        except (Error, OSError):
+            return (_discovery_unavailable(relative.as_posix(), scope),)
         if backend is None:
             return (UsageStorageDiagnostic(relative.as_posix(), "absent", "database absent", scope),)
         key = agent_store_key(agent_name, resolved.execution)
@@ -235,6 +240,8 @@ def discover_private_usage_sources(
                 agent_sources = (_discovery_unavailable("self"),)
             for source in agent_sources:
                 if isinstance(source, UsageStorageDiagnostic):
+                    if source.status == "absent":
+                        continue
                     diagnostic = replace(
                         source,
                         path_label=f"private discovery:{agent_name}:{user_id}",
@@ -256,11 +263,18 @@ def _discard_unowned_postgres_sources(
         return
     backend = pg_sources[0].postgres
     assert backend is not None
-    allowed = {
-        key.store_key
-        for key in backend.stores(keys=[s.store_key for s in pg_sources if s.store_key is not None])
-        if key.source_class == "private_agent" and key.private_requester in requester_ids
-    }
+    from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+
+    try:
+        allowed = {
+            key.store_key
+            for key in backend.stores(keys=[s.store_key for s in pg_sources if s.store_key is not None])
+            if key.source_class == "private_agent" and key.private_requester in requester_ids
+        }
+    except (Error, OSError):
+        allowed = set()
+        diagnostic = _discovery_unavailable("private discovery", "private_agent")
+        sources[diagnostic.path_label] = diagnostic
     for source in pg_sources:
         if source.store_key not in allowed:
             del sources[source.path_label]
@@ -275,10 +289,17 @@ def discover_admin_usage_sources(
     root = _session_root(runtime_paths)
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
-        backend = get_postgres_backend(settings, initialize=False)
-        if backend is None:
-            return ()
-        return tuple(sorted(_postgres_sources(backend, root, config), key=lambda item: item.path_label))
+        from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+
+        try:
+            backend = get_postgres_backend(settings, initialize=False)
+            return (
+                ()
+                if backend is None
+                else tuple(sorted(_postgres_sources(backend, root, config), key=lambda item: item.path_label))
+            )
+        except (Error, OSError):
+            return (_discovery_unavailable("admin"),)
     sources = _shared_agent_sources(root, config)
     sources.extend(_private_agent_sources(root, config, runtime_paths.storage_root))
     sources.extend(_team_sources(root, config))
@@ -575,8 +596,6 @@ def _load_stored_usage(
     except sqlite3.Error as error:
         return _sqlite_diagnostic(source, error)
     except OSError:
-        stored = None
-    if stored is None:
         return _source_diagnostic(source, "partial", "database unavailable")
     return _source_diagnostic(source, "unsupported_schema", stored) if isinstance(stored, str) else stored
 

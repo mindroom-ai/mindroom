@@ -37,7 +37,6 @@ from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.postgres_utils import PostgresPoolSettings
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
@@ -1087,12 +1086,7 @@ async def test_postgres_orchestrator_rejects_foreign_maintenance_with_a_live_job
 ) -> None:
     """With separate control volumes and job journals, the second primary cannot start maintenance."""
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_journal_owner")
-    database = ResolvedStoreDatabase(
-        backend="postgres",
-        database_url=target.database_url,
-        postgres_schema=target.schema,
-        pool=PostgresPoolSettings(),
-    )
+    database = target.store_database()
     config = Config(workflow_runs=StoreDatabaseConfig(backend="postgres", postgres_schema=target.schema))
 
     def primary(paths: RuntimePaths) -> _MultiAgentOrchestrator:

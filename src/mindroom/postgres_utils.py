@@ -1,7 +1,4 @@
-"""Shared infrastructure for optional PostgreSQL stores.
-
-The pool, retry and SQL helper APIs are staged for the upcoming store backends.
-"""
+"""Shared infrastructure for optional PostgreSQL stores."""
 
 from __future__ import annotations
 
@@ -13,11 +10,13 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
+    from uuid import UUID
 
     from psycopg import Connection
     from psycopg_pool import ConnectionPool
@@ -30,6 +29,7 @@ __all__ = [
     "advisory_lock_key",
     "close_all_postgres_pools",
     "describe_postgres_connection",
+    "ensure_postgres_schema",
     "qualify_identifier",
     "release_postgres_pool",
     "run_with_retry",
@@ -119,6 +119,67 @@ def advisory_lock_key(namespace: str, *parts: str) -> int:
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
     return int.from_bytes(digest.digest(), "big", signed=True)
+
+
+def ensure_postgres_schema(  # noqa: C901 - Keep bootstrap and ordered metadata checks in one transaction.
+    raw: Connection[Any],
+    *,
+    schema: str | None,
+    schema_table: str,
+    current_version: int,
+    ddl: Callable[[str], Iterable[str]],
+    expected: UUID | None,
+    initialize: bool,
+    label: str,
+    error_type: type[ValueError],
+) -> tuple[str, str] | None:
+    """Check one store's metadata, optionally bootstrapping in a READ COMMITTED write transaction."""
+    from psycopg.rows import tuple_row  # noqa: PLC0415 - optional postgres extra
+
+    write = initialize and expected is None
+    with raw.cursor(row_factory=tuple_row) as cursor:
+        if schema is None:
+            (schema,) = cursor.execute("SELECT current_schema()").fetchone() or (None,)
+            if schema is None:
+                msg = f"PostgreSQL {label} needs a current schema or an explicit postgres_schema."
+                raise error_type(msg)
+        table = qualify_identifier(schema, schema_table)
+        namespace = qualify_identifier(None, schema)
+        if write:
+            # Both stores may be the first to create this namespace.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (advisory_lock_key("pg_schema", schema),))
+        catalog = cursor.execute("SELECT to_regnamespace(%s), to_regclass(%s)", (namespace, table)).fetchone()
+        assert catalog is not None
+        metadata = (
+            cursor.execute(
+                cast("LiteralString", f"SELECT version, generation FROM {table} WHERE singleton = 1"),  # noqa: S608
+            ).fetchone()
+            if catalog[1] is not None
+            else None
+        )
+        if metadata is not None and metadata[0] > current_version:
+            msg = f"PostgreSQL {label} is from a newer MindRoom (schema {metadata[0]})."
+            raise error_type(msg)
+        if expected is not None and (metadata is None or metadata[1] != str(expected)):
+            msg = f"PostgreSQL {label} generation is missing or does not match expected_generation."
+            raise error_type(msg)
+        if metadata is not None:
+            if metadata[0] != current_version:
+                msg = f"Unsupported PostgreSQL {label} schema {metadata[0]}."
+                raise error_type(msg)
+            return schema, metadata[1]
+        if not write:
+            return None
+        if catalog[0] is None:
+            cursor.execute(cast("LiteralString", f"CREATE SCHEMA IF NOT EXISTS {namespace}"))
+        for statement in ddl(schema):
+            cursor.execute(cast("LiteralString", statement))
+        generation = str(uuid4())
+        cursor.execute(
+            cast("LiteralString", f"INSERT INTO {table} (singleton, version, generation) VALUES (1, %s, %s)"),  # noqa: S608
+            (current_version, generation),
+        )
+        return schema, generation
 
 
 @dataclass(frozen=True, slots=True)

@@ -211,9 +211,7 @@ class ConversationStore:
 
     @classmethod
     def from_database(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
-        """Use the process-owned PostgreSQL backend, or an already prepared SQLite database."""
-        if settings.backend == "sqlite":
-            return cls(path)
+        """Return a handle on the process-owned PostgreSQL backend."""
         backend = get_postgres_backend(settings)
         assert backend is not None
         return cls(path, postgres=backend, store_key=key)
@@ -441,41 +439,22 @@ class ConversationStore:
             summary=_replay_summary(connection, summaries, session_id, owner.key),
         )
 
-    def write_transaction[T](self, session_id: str, write: Callable[[Connection], T]) -> T:
-        """Run a retry-safe write, returning its result only after commit."""
-
-        def attempt() -> T:
-            with self.transaction(write=True, session_id=session_id) as connection:
-                return write(connection)
-
-        return run_with_retry(attempt) if self.is_postgres else attempt()
-
-    @contextmanager
-    def log_transaction(
-        self,
-        session_id: str,
-        *,
-        session: ConversationSession | None = None,
-    ) -> Iterator[Connection]:
-        """Change a session's log and optionally adopt its replay view from the same transaction."""
-        with self.transaction(write=True, session_id=session_id) as connection:
-            yield connection
-            loaded = self.read_log(connection, session_id) if session is not None else None
-        if session is not None:
-            _adopt_log(session, loaded)
-
-    def write_log[T](
+    def write_transaction[T](
         self,
         session_id: str,
         write: Callable[[Connection], T],
         *,
         session: ConversationSession | None = None,
     ) -> T:
-        """Run a retry-safe log mutation and publish the changed replay view only after commit."""
+        """Run a retry-safe write, optionally adopting its replay view after commit."""
 
         def attempt() -> T:
-            with self.log_transaction(session_id, session=session) as connection:
-                return write(connection)
+            with self.transaction(write=True, session_id=session_id) as connection:
+                result = write(connection)
+                loaded = self.read_log(connection, session_id) if session is not None else None
+            if session is not None:
+                _adopt_log(session, loaded)
+            return result
 
         return run_with_retry(attempt) if self.is_postgres else attempt()
 
@@ -1624,7 +1603,8 @@ def _pg_messages(
             m.get("role"),
             m.get("tool_call_id"),
             isinstance(m.get("content"), str),
-            (m.get("provider_data") or {}).get("mindroom_runtime_event") == "wake",
+            isinstance(provider_data := m.get("provider_data"), dict)
+            and provider_data.get("mindroom_runtime_event") == "wake",
         )
         for m, position, text, digest in rows
     ]

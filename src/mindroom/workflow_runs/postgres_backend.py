@@ -12,10 +12,10 @@ from uuid import uuid4
 from mindroom.postgres_utils import (
     acquire_postgres_pool,
     advisory_lock_key,
+    ensure_postgres_schema,
     qualify_identifier,
     release_postgres_pool,
     run_with_retry,
-    validate_postgres_schema_name,
 )
 
 if TYPE_CHECKING:
@@ -27,10 +27,9 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
 
-__all__ = ["RESULT_CHUNK_BYTES", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+__all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
 _PG_SCHEMA_VERSION = 1
-RESULT_CHUNK_BYTES = 1024 * 1024
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -87,12 +86,10 @@ class PostgresConnection:
         self,
         statement: str,
         params: tuple[object, ...],
-        *,
-        rows_per_fetch: int = 4,
     ) -> Iterator[ServerCursor[dict[str, Any]]]:
         """Use a non-holdable cursor (closed before returning the connection)."""
         with self.connection.cursor(name=f"workflow_{uuid4().hex}") as cursor:
-            cursor.itersize = rows_per_fetch
+            cursor.itersize = 4
             cursor.execute(_render(self.schema, statement), params)
             yield cursor
 
@@ -144,7 +141,8 @@ class PostgresBackend:
 
 @contextmanager
 def _dict_connection(pool: ConnectionPool, *, write: bool) -> Iterator[Connection[dict[str, Any]]]:
-    from psycopg import IsolationLevel  # noqa: PLC0415 - optional postgres extra
+    from psycopg import Error, IsolationLevel  # noqa: PLC0415 - optional postgres extra
+    from psycopg.pq import TransactionStatus  # noqa: PLC0415
     from psycopg.rows import dict_row  # noqa: PLC0415
 
     with pool.connection() as raw:
@@ -163,54 +161,32 @@ def _dict_connection(pool: ConnectionPool, *, write: bool) -> Iterator[Connectio
         finally:
             raw.row_factory = original_factory
             if write and not raw.closed:
-                raw.isolation_level = original_isolation  # Other stores share this pool.
+                if raw.broken or raw.info.transaction_status != TransactionStatus.IDLE:
+                    raw.close()
+                else:
+                    try:
+                        raw.isolation_level = original_isolation  # Other stores share this pool.
+                    except Error:
+                        raw.close()
 
 
 def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None) -> PostgresBackend:
     with _dict_connection(pool, write=expected is None) as raw:
         if expected is not None:
             raw.execute("SET TRANSACTION READ ONLY")
-        schema = validate_postgres_schema_name(schema if schema is not None else _current_schema(raw))
-        connection = PostgresConnection(raw, schema)
-        if expected is None:
-            connection.advisory_lock("wf_schema")
-        catalog = connection.execute(
-            "SELECT to_regnamespace(?) AS namespace, to_regclass(?) AS relation",
-            (qualify_identifier(None, schema), qualify_identifier(schema, "workflow_schema")),
-        ).fetchone()
-        assert catalog is not None
-        metadata = (
-            connection.execute("SELECT version, generation FROM workflow_schema WHERE singleton = 1").fetchone()
-            if catalog["relation"] is not None
-            else None
+        target = ensure_postgres_schema(
+            raw,
+            schema=schema,
+            schema_table="workflow_schema",
+            current_version=_PG_SCHEMA_VERSION,
+            ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
+            expected=expected,
+            initialize=True,
+            label="workflow store",
+            error_type=PostgresSchemaError,
         )
-        if metadata is not None and metadata["version"] > _PG_SCHEMA_VERSION:
-            msg = f"PostgreSQL workflow store is from a newer MindRoom (schema {metadata['version']})."
-            raise PostgresSchemaError(msg)
-        if expected is not None and (metadata is None or metadata["generation"] != str(expected)):
-            msg = "PostgreSQL workflow store generation is missing or does not match expected_generation."
-            raise PostgresSchemaError(msg)
-        if metadata is None:
-            if catalog["namespace"] is None:
-                raw.execute(cast("LiteralString", f"CREATE SCHEMA IF NOT EXISTS {qualify_identifier(None, schema)}"))
-            for statement in _SCHEMA:
-                connection.execute(statement)
-            connection.execute(
-                "INSERT INTO workflow_schema (singleton, version, generation) VALUES (1, ?, ?)",
-                (_PG_SCHEMA_VERSION, str(uuid4())),
-            )
-        elif metadata["version"] != _PG_SCHEMA_VERSION:
-            msg = f"Unsupported PostgreSQL workflow store schema {metadata['version']}."
-            raise PostgresSchemaError(msg)
-    return PostgresBackend(pool, schema)
-
-
-def _current_schema(raw: Connection[dict[str, Any]]) -> str:
-    row = raw.execute("SELECT current_schema() AS schema").fetchone()
-    if row is None or row["schema"] is None:
-        msg = "PostgreSQL workflow store needs a current schema or an explicit postgres_schema."
-        raise PostgresSchemaError(msg)
-    return row["schema"]
+    assert target is not None
+    return PostgresBackend(pool, target[0])
 
 
 # Frozen v1, including the peer receipts and worker admissions present at the
