@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from xdist.workermanage import WorkerController
 
     from mindroom.authorization import _ReplyAuthorizationDecision
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.session_storage.store import ConversationStore
@@ -209,6 +210,29 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     from tests.support import postgres  # noqa: PLC0415
 
     yield from postgres.postgres_journal_server(worker_id, testrun_uid)
+
+
+def _parity_database(request: pytest.FixtureRequest, *, prefix: str) -> "ResolvedStoreDatabase":
+    from mindroom.config.database import ResolvedStoreDatabase  # noqa: PLC0415
+
+    if request.param == "sqlite":
+        return ResolvedStoreDatabase(backend="sqlite")
+
+    from tests.support.postgres import postgres_schema_target  # noqa: PLC0415
+
+    return postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix=prefix).store_database()
+
+
+@pytest.fixture(params=("sqlite", "postgres"))
+def conversation_database(request: pytest.FixtureRequest) -> "ResolvedStoreDatabase":
+    """Use SQLite or a separate PostgreSQL schema per conversation parity case."""
+    return _parity_database(request, prefix="session")
+
+
+@pytest.fixture(params=("sqlite", "postgres"))
+def workflow_database(request: pytest.FixtureRequest) -> "ResolvedStoreDatabase":
+    """Use SQLite or a separate PostgreSQL schema per workflow parity case."""
+    return _parity_database(request, prefix="workflow")
 
 
 @pytest_asyncio.fixture(params=("sqlite", "postgres"), ids=("sqlite", "postgres"))

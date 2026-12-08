@@ -474,7 +474,7 @@ def _script_gateway(
     """Answer every submission with one receipt in *state*, and return the submissions."""
     submitted: list[dict[str, object]] = []
 
-    def open_request(_self, request) -> BytesIO:
+    def open_request(_self, request, **_options: float) -> BytesIO:
         assert request.headers["Authorization"] == "Bearer script-token"
         if request.method != "POST" and on_poll is not None:
             return on_poll(request)
@@ -615,7 +615,7 @@ def test_a_background_script_call_the_gateway_refused_failed(capsys, monkeypatch
 
     _in_background_script(monkeypatch, tmp_path)
 
-    def open_request(_self, request) -> BytesIO:
+    def open_request(_self, request, **_options: float) -> BytesIO:
         # A tool outside the run's grants is refused before the gateway records the call.
         raise HTTPError(request.full_url, 404, "Not Found", Message(), BytesIO(b'{"detail":"unavailable"}'))
 

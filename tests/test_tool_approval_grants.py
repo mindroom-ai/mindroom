@@ -20,7 +20,11 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.runtime import (
+    validate_config_with_runtime,
+    validate_config_with_runtime_tools,
+    validate_tool_registry,
+)
 from mindroom.event_journal import approval_calls, approval_grants
 from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
@@ -1293,6 +1297,420 @@ def test_retired_consolidated_approval_rules_fail_closed(
     }
     loaded = validate_config_with_runtime(updated_data, runtime_paths)
     assert loaded.tool_approval.rules[0].match == new_name
+
+
+@pytest.mark.parametrize(
+    ("arguments", "default", "override_action", "reject"),
+    [
+        pytest.param({"action": "unsnooze"}, "require_approval", None, True, id="added-action"),
+        pytest.param(
+            {"action": ["other", "un*"], "thread_id": "$target"},
+            "require_approval",
+            None,
+            True,
+            id="glob-list-with-residual-filter",
+        ),
+        pytest.param({"action": [None, "other"]}, "require_approval", None, False, id="no-matching-action"),
+        pytest.param({"thread_id": "$target"}, "require_approval", None, False, id="unchanged-filter"),
+        pytest.param(
+            {"action": "unsnooze", "thread_id": "$target"},
+            "auto_approve",
+            None,
+            False,
+            id="same-as-default",
+        ),
+        pytest.param({"action": "unsnooze"}, "require_approval", "unsnooze", False, id="explicit-override"),
+        pytest.param({"action": "unsnooze"}, "require_approval", "snooze", True, id="unrelated-override"),
+    ],
+)
+def test_consolidation_compares_approval_filters_for_the_mapped_action(
+    tmp_path: Path,
+    arguments: dict[str, object],
+    default: str,
+    override_action: str | None,
+    reject: bool,
+) -> None:
+    """A glob shared by both names can start matching calls once an action argument is added."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    rules: list[dict[str, object]] = [{"match": "*snooze*", "arguments": arguments, "action": "auto_approve"}]
+    if override_action is not None:
+        rules.insert(
+            0,
+            {
+                "match": "thread_snooze",
+                "arguments": {"action": override_action},
+                "action": "auto_approve",
+            },
+        )
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {"default": default, "rules": rules},
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"thread_snooze.*unsnooze_thread"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(
+    ("notes_tools", "include_defaults", "reject"),
+    [
+        pytest.param(["memory"], False, False, id="other-agent-only"),
+        pytest.param(["memory", {"slack": {"include_tools": ["slack_read"]}}], False, False, id="filtered"),
+        pytest.param(["memory", {"slack": {"write": False}}], False, False, id="read-only-slack"),
+        pytest.param(["memory", {"slack": {"write": True}}], False, True, id="writable-slack"),
+        pytest.param(["memory"], True, True, id="inherited-default"),
+    ],
+)
+def test_consolidation_checks_only_agents_with_the_replacement_function(
+    tmp_path: Path,
+    notes_tools: list[object],
+    include_defaults: bool,
+    reject: bool,
+) -> None:
+    """An action-specific wildcard matters only if its agent can call the replacement."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "defaults": {"tools": ["slack"]},
+        "agents": {
+            "notes": {"display_name": "Notes", "tools": notes_tools, "include_default_tools": include_defaults},
+            "chat": {"display_name": "Chat", "tools": ["slack"], "include_default_tools": False},
+        },
+        "tool_approval": {
+            "rules": [
+                {
+                    "agents": ["notes"],
+                    "match": "*",
+                    "arguments": {"action": "delete"},
+                    "action": "require_approval",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"slack_manage.*slack_delete"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(
+    ("agent_scope", "template_tools", "reject"),
+    [
+        pytest.param("mind_alice", "base", True, id="future-name"),
+        pytest.param("mind_a*", "base", True, id="future-glob"),
+        pytest.param("mind_a*", "override", True, id="user-override"),
+        pytest.param("mind_a*", "defaults", True, id="inherited-default"),
+        pytest.param("notes", "base", False, id="concrete-unrelated-agent"),
+        pytest.param("mind_notes", "base", False, id="concrete-agent-with-template-like-name"),
+    ],
+)
+def test_consolidation_checks_personal_agent_probe_tools(
+    tmp_path: Path,
+    agent_scope: str,
+    template_tools: str,
+    reject: bool,
+) -> None:
+    """Startup and plugin reload consider template tool availability only for unknown agent probes."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "defaults": {"tools": ["thread_snooze"] if template_tools == "defaults" else []},
+        "agents": {
+            name: {"display_name": "Notes", "tools": ["memory"], "include_default_tools": False}
+            for name in ("notes", "mind_notes")
+        },
+        "personal_agents": {
+            "mind": {
+                "agent": {
+                    "display_name": "Mind",
+                    "tools": ["thread_snooze"] if template_tools == "base" else [],
+                    "include_default_tools": template_tools == "defaults",
+                },
+                "users": {"@alice:example.org": {"tools": ["thread_snooze"]}} if template_tools == "override" else {},
+            },
+        },
+        "tool_approval": {
+            "rules": [{"agents": agent_scope, "match": "unsnooze_thread", "action": "require_approval"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(data)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_config_with_runtime(data, runtime_paths)
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_tool_registry(config, builtin_tool_registry())
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+        validate_tool_registry(config, builtin_tool_registry())
+
+
+@pytest.mark.parametrize(
+    ("created_tool", "creator_cap"),
+    [
+        pytest.param("memory", 1, id="memory"),
+        pytest.param("thread_snooze", 1, id="thread-snooze"),
+        pytest.param("memory", 0, id="over-cap"),
+    ],
+)
+def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(
+    tmp_path: Path,
+    created_tool: str,
+    creator_cap: int,
+) -> None:
+    """Startup and plugin reload reserve roster-created names even when the creator's cap skips them."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+    from mindroom.config.personal_agents import PersonalAgentRoster  # noqa: PLC0415
+
+    name = "mind_alice_helper"
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "creator": {
+                "display_name": "Creator",
+                "tools": ["memory", "thread_snooze"],
+                "include_default_tools": False,
+                "created_agents_per_owner": creator_cap,
+            },
+        },
+        "personal_agents": {
+            "mind": {"agent": {"display_name": "Mind", "tools": ["thread_snooze"], "include_default_tools": False}},
+        },
+        "tool_approval": {
+            "rules": [{"agents": name, "match": "unsnooze_thread", "action": "require_approval"}],
+        },
+    }
+    roster = PersonalAgentRoster.model_validate(
+        {
+            "created": [
+                {
+                    "agent_name": name,
+                    "creator": "creator",
+                    "owner": "@alice:example.org",
+                    "edits": {"tools": [created_tool]},
+                },
+            ],
+        },
+    )
+    runtime_paths = test_runtime_paths(tmp_path)
+    if created_tool == "thread_snooze":
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_config_with_runtime(data, runtime_paths, roster=roster)
+    else:
+        config, tools, _ = validate_config_with_runtime_tools(data, runtime_paths, roster=roster)
+        if creator_cap == 0:
+            assert name not in config.agents
+        else:
+            assert [entry.name for entry in config.agents[name].tools] == ["memory"]
+        validate_tool_registry(config, tools)
+
+
+@pytest.mark.parametrize(
+    ("options", "reject"),
+    [
+        pytest.param({"write": False}, False, id="read-only"),
+        pytest.param({"write": True}, True, id="writable"),
+        pytest.param({"write": True, "jira_spaces": []}, False, id="jira-disabled"),
+    ],
+)
+def test_consolidation_checks_atlassian_write_functions_only_when_enabled(
+    tmp_path: Path,
+    options: dict[str, object],
+    reject: bool,
+) -> None:
+    """A wildcard action rule only changes policy if the Jira write function is offered."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "a": {
+                "display_name": "A",
+                "tools": [{"atlassian": options}],
+                "include_default_tools": False,
+            },
+        },
+        "tool_approval": {
+            "rules": [{"match": "jira_*", "arguments": {"action": "update"}, "action": "require_approval"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"jira_write.*jira_update_issue"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+def test_consolidation_allows_explicit_override_before_unreachable_wildcard(tmp_path: Path) -> None:
+    """The exact Jira rule decides OPS updates before the wildcard sees them."""
+    arguments = {"action": "update", "issue_key": "OPS-*"}
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["atlassian"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "jira_write", "arguments": arguments, "action": "auto_approve"},
+                {"match": "*", "arguments": arguments, "action": "require_approval"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("later_key", "reject"),
+    [pytest.param("OPS-*", False, id="string-glob"), pytest.param(["OPS-*", 7], True, id="includes-number")],
+)
+def test_consolidation_prunes_narrower_glob_after_universal_string_glob(
+    tmp_path: Path,
+    later_key: str | list[str | int],
+    reject: bool,
+) -> None:
+    """An earlier string wildcard decides every issue matched by OPS-*, but never a number."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "a": {
+                "display_name": "A",
+                "tools": [{"atlassian": {"include_tools": ["jira_write"]}}],
+                "include_default_tools": False,
+            },
+        },
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "jira_*", "arguments": {"issue_key": "*"}, "action": "require_approval"},
+                {
+                    "match": "*",
+                    "arguments": {"action": "update", "issue_key": later_key},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"jira_write.*jira_update_issue"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+def test_consolidation_preserves_the_remaining_approval_conditions(tmp_path: Path) -> None:
+    """Projecting a known action must leave thread_id conditional, not make the rule unconditional."""
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "rules": [
+                {
+                    "match": "*snooze*",
+                    "arguments": {"action": "un*", "thread_id": "$target"},
+                    "action": "require_approval",
+                },
+                {"match": "unsnooze_thread", "arguments": {"thread_id": "$target"}, "action": "require_approval"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+def test_consolidation_allows_explicit_override_that_shadows_a_shared_rule(tmp_path: Path) -> None:
+    """Only replacement calls can match the explicit rule; other calls still reach the shared rule."""
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {
+                    "match": "thread_snooze",
+                    "arguments": {"action": "unsnooze", "thread_id": "$target"},
+                    "action": "require_approval",
+                },
+                {"match": "*snooze*", "arguments": {"thread_id": "$target"}, "action": "auto_approve"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("first_thread", "later_thread", "reject"),
+    [
+        pytest.param("$target", "$target", False, id="shadowed"),
+        pytest.param("$tar*", "$target", False, id="shadowed-by-glob"),
+        pytest.param("$oth*", "$target", True, id="unshadowed-by-glob"),
+        pytest.param("$other", "$target", True, id="unshadowed"),
+        pytest.param(["$oth*", "$tar*"], "$target", False, id="shadowed-by-glob-list"),
+        pytest.param(["$oth*", "$tar*"], ["$target", "$other"], False, id="fully-shadowed-list"),
+        pytest.param("$tar*", ["$target", "$other"], True, id="partially-shadowed-list"),
+    ],
+)
+def test_consolidation_respects_first_matching_approval_rule(
+    tmp_path: Path,
+    first_thread: str | list[str],
+    later_thread: str | list[str],
+    reject: bool,
+) -> None:
+    """The projected rule is unreachable only if an earlier rule covers every thread it matches."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "*snooze*", "arguments": {"thread_id": first_thread}, "action": "require_approval"},
+                {
+                    "match": "*snooze*",
+                    "arguments": {"thread_id": later_thread, "action": "unsnooze"},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"thread_snooze.*unsnooze_thread"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(("pattern", "reject"), [("slack_*", True), ("slack_read", False)])
+def test_slack_read_approval_only_shape_change(tmp_path: Path, pattern: str, reject: bool) -> None:
+    """An action filter can start matching even when the function name was kept."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": [{"slack": {"include_tools": ["slack_read"]}}]}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [{"match": pattern, "arguments": {"action": "read"}, "action": "auto_approve"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"slack_read now takes action='read'"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
 
 
 def test_retired_consolidated_approval_rules_fail_closed_across_agents_sharing_name(tmp_path: Path) -> None:
@@ -3234,7 +3652,7 @@ async def test_expiring_one_paused_replys_cards_leaves_the_others_waiting(
         ("gmail", "gmail_send", ("send", "reply")),
         ("gmail", "gmail_manage", ("star", "apply_label", "delete_custom_label")),
         ("google_calendar", "google_calendar_read", ("list_events", "check_availability")),
-        ("google_calendar", "google_calendar_write", ("create_event", "delete_event")),
+        ("google_calendar", "google_calendar_write", ("create_event", "add_attendees", "delete_event")),
         ("github", "github_read_repo", ("list_repositories", "get_file_content")),
         ("github", "github_read_issues_prs", ("list_issues", "get_pull_request")),
         ("github", "github_write_issues", ("create_issue", "close_issue")),
@@ -4706,7 +5124,7 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
 
     def _cfg(
         tools: list[object],
-        rules: list[dict[str, str]] | None = None,
+        rules: list[dict[str, object]] | None = None,
         *,
         default: str = "auto_approve",
     ) -> dict[str, object]:
@@ -4732,6 +5150,23 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
             _cfg(["partner_atlassian"], [{"match": "partner_confluence_*", "script": "check.py"}]),
             runtime_paths,
         )
+    with pytest.raises(ConfigRuntimeValidationError, match=r"partner_confluence_write.*partner_confluence_create_page"):
+        validate_config_with_runtime(
+            _cfg(
+                ["partner_atlassian"],
+                [{"match": "partner_confluence_*", "arguments": {"action": "create"}, "action": "auto_approve"}],
+                default="require_approval",
+            ),
+            runtime_paths,
+        )
+    validate_config_with_runtime(
+        _cfg(
+            [{"partner_atlassian": {"write": False}}],
+            [{"match": "partner_confluence_*", "arguments": {"action": "create"}, "action": "auto_approve"}],
+            default="require_approval",
+        ),
+        runtime_paths,
+    )
     validate_config_with_runtime(
         _cfg(["partner_atlassian"], [{"match": "partner_jira_search_issues", "action": "require_approval"}]),
         runtime_paths,

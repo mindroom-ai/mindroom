@@ -56,6 +56,7 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_function import ToolGate
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.support.postgres import postgres_schema_target
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _sent
 from tests.test_tool_approval_aliases import _PLUGIN_TOOLS
@@ -1236,6 +1237,42 @@ async def test_session_storage_override_applies_only_to_explicit_storage(
     assert ("Original prompt" in _sent(model.requests[-1], "user")) == explicit_storage
     assert ("First answer" in _sent(model.requests[-1], "assistant")) == explicit_storage
     assert bool(list(override.rglob("*.db"))) == explicit_storage
+
+
+@pytest.mark.parametrize("explicit_storage", [False, True])
+async def test_postgres_history_requires_explicit_storage(
+    temp_roots: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_journal_url: str,
+    explicit_storage: bool,
+) -> None:
+    """Reopening the same session ID replays PostgreSQL history only for caller-owned storage."""
+    target = postgres_schema_target(postgres_journal_url, prefix="headless_session")
+    monkeypatch.setenv("TEST_DATABASE_URL", target.database_url)
+    config = _config() | {
+        "session_storage": {
+            "backend": "postgres",
+            "database_url_env": "TEST_DATABASE_URL",
+            "postgres_schema": target.schema,
+        },
+    }
+    model = ScriptedModel([answer("First answer"), answer("Second answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    monkeypatch.setenv("HOME", str(tmp_path))
+    storage = "~/provided" if explicit_storage else None
+    session_id = "headless:" + "a" * 32
+
+    for prompt, text in [("Original prompt", "First answer"), ("Next prompt", "Second answer")]:
+        async with HeadlessSession(config, agent="coder", storage=storage, session_id=session_id) as session:
+            result = await session.send(prompt)
+            assert result.text == text
+            assert bool(list(temp_roots.rglob("coder.db"))) != explicit_storage
+        assert not list(temp_roots.iterdir())
+
+    assert ("Original prompt" in _sent(model.requests[-1], "user")) == explicit_storage
+    assert ("First answer" in _sent(model.requests[-1], "assistant")) == explicit_storage
+    assert not list(tmp_path.rglob("coder.db"))
 
 
 async def test_team_preflight_checks_all_members_and_their_delegatees(temp_roots: Path) -> None:

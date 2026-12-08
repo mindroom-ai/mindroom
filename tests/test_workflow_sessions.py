@@ -24,17 +24,26 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.agent_nodes import _turn_job_id
 from mindroom.workflow_runs.graph import graph_rows
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState
 from tests.fakes.scripted_model import Await, answer, usage
 from tests.scripted_agent_helpers import raising
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, WorkflowStack, completed, sdk_env, workflow_stack
+from tests.workflow_helpers import (
+    FakeWorkflowGateway,
+    NodeFailed,
+    WorkflowStack,
+    assert_workflow_store_off_loop,
+    completed,
+    sdk_env,
+    workflow_stack,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
     from types import ModuleType
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.provider import ModelRequest
 
 
@@ -373,28 +382,47 @@ async def test_moved_earlier_turn_reruns_later_turn_in_sibling_lane(stack: Workf
 
 
 @pytest.mark.asyncio
-async def test_session_ask_supports_schema_correction_on_later_turns(stack: WorkflowStack) -> None:
-    """A session turn with `schema` retries invalid JSON on the same child and returns parsed JSON."""
+async def test_session_ask_supports_schema_correction_on_later_turns(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session turn retries invalid JSON on the same child without blocking the loop on store I/O."""
     schema = {"type": "object", "required": ["verdict"], "properties": {"verdict": {"type": "string"}}}
-    stack.child_script(answer("draft ready"), answer("not json"), answer('{"verdict": "APPROVE"}'))
-
-    await stack.result("@0", "session", {"name": "reviewer"}, meta={"name": "reviewer"})
-    assert (
-        await stack.result("@1", "turn", _turn_args("@0", 1, "Read diff"), meta={"name": "reviewer"}) == "draft ready"
-    )
-    verdict = await stack.result(
-        "@2",
-        "turn",
-        _turn_args("@0", 2, "Give verdict", schema=schema),
-        meta={"name": "reviewer"},
-    )
-    assert verdict == {"verdict": "APPROVE"}
-    assert (
-        stack.store.get_node(stack.run_id, "@2").links["subagent_id"]
-        == (  # type: ignore[union-attr]
-            stack.store.get_node(stack.run_id, "@1").links["subagent_id"]  # type: ignore[union-attr]
-        )
-    )
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        try:
+            stack.script_agents(monkeypatch)
+            run = await stack.start()
+            respond = asyncio.Event()
+            stack.child_script(
+                answer("draft ready"),
+                (Await(respond.wait), *answer("not json")),
+                answer('{"verdict": "APPROVE"}'),
+            )
+            await stack.result("@0", "session", {"name": "reviewer"})
+            assert await stack.result("@1", "turn", _turn_args("@0", 1, "Read diff")) == "draft ready"
+            attempt = stack.attempt
+            request = NodeRequest("@2", "turn", _turn_args("@0", 2, "Give verdict", schema=schema), {})
+            with assert_workflow_store_off_loop(stack.store, monkeypatch):
+                started = await nodes_module.submit_node(stack.engine, attempt, request)
+                prompt = await stack.engine.node_prompt(run.run_id, request.key, 1)
+                assert prompt is not None
+                assert "Give verdict" in prompt
+                respond.set()
+                verdict = await nodes_module.node_receipt(
+                    stack.engine,
+                    attempt,
+                    started.id,
+                    wait=SETTLE_TIMEOUT_SECONDS,
+                )
+            assert (verdict.state, verdict.result) == ("completed", {"verdict": "APPROVE"})
+            first, second = (stack.store.get_node(stack.run_id, key) for key in ("@1", "@2"))
+            assert first is not None
+            assert second is not None
+            assert second.links["subagent_id"] == first.links["subagent_id"]
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio

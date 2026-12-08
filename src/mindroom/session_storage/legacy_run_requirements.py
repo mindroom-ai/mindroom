@@ -18,9 +18,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.delegation.state import DELEGATION_FUNCTIONS, DELEGATION_STATE_KEY
 from mindroom.llm.runs import RunStatus
-from mindroom.session_storage.codec import decode_json
+from mindroom.session_storage.codec import decode_json, decoded_mapping
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.store import decoded_mapping
 
 if TYPE_CHECKING:
     import sqlite3

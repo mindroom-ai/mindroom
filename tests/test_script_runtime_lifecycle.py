@@ -784,8 +784,8 @@ async def test_effective_worker_script_mode_requires_reachable_gateway_with_dedi
     backend: str,
     execution_mode: str | None,
 ) -> None:
-    """Explicit worker modes and implicit dedicated backends require a reachable gateway."""
-    process_env = {"MINDROOM_WORKER_BACKEND": backend}
+    """A listener port alone does not give worker scripts a reachable callback URL."""
+    process_env = {"MINDROOM_WORKER_BACKEND": backend, "MINDROOM_SCRIPT_GATEWAY_PORT": "8767"}
     if execution_mode is not None:
         process_env["MINDROOM_SANDBOX_EXECUTION_MODE"] = execution_mode
     runtime_paths = _runtime_paths(tmp_path, **process_env)
@@ -804,6 +804,86 @@ async def test_static_runner_workers_require_an_explicit_reachable_gateway(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hostname", ["host.docker.internal", "HOST.DOCKER.INTERNAL"])
+async def test_explicit_docker_gateway_skips_primary_dns_for_host_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hostname: str,
+) -> None:
+    """Managed Docker workers get a hosts entry the primary does not have."""
+    configured_url = f"http://{hostname}:8767/api/script-gateway"
+    runtime_paths = _runtime_paths(
+        tmp_path,
+        MINDROOM_WORKER_BACKEND="docker",
+        MINDROOM_SCRIPT_GATEWAY_URL=configured_url,
+    )
+    resolve = MagicMock(side_effect=socket.gaierror)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    assert await _script_gateway_url(runtime_paths, host="127.0.0.1", port=8765) == configured_url
+    resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured_url",
+    [
+        "http://host.docker.internal:8767/api/script-gateway?token=x",
+        "http://host.docker.internal:8767/api/script-gateway#fragment",
+        "http://user:password@host.docker.internal:8767/api/script-gateway",
+        "http://host.docker.internal:65536/api/script-gateway",
+    ],
+)
+async def test_explicit_docker_gateway_host_alias_still_requires_valid_url(tmp_path: Path, configured_url: str) -> None:
+    """The Docker alias exemption applies to DNS, not syntax."""
+    runtime_paths = _runtime_paths(
+        tmp_path,
+        MINDROOM_WORKER_BACKEND="docker",
+        MINDROOM_SCRIPT_GATEWAY_URL=configured_url,
+    )
+
+    with pytest.raises(ValueError, match=r"valid HTTP\(S\) URL"):
+        await _script_gateway_url(runtime_paths, host="127.0.0.1", port=8765)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "environment_name", "hostname"),
+    [
+        ("docker", "MINDROOM_PUBLIC_URL", "host.docker.internal"),
+        ("static_runner", "MINDROOM_SCRIPT_GATEWAY_URL", "host.docker.internal"),
+        ("kubernetes", "MINDROOM_SCRIPT_GATEWAY_URL", "host.docker.internal"),
+        ("docker", "MINDROOM_SCRIPT_GATEWAY_URL", "gateway.test"),
+        ("docker", "MINDROOM_SCRIPT_GATEWAY_URL", "host.docker.internal."),
+    ],
+)
+async def test_worker_gateway_requires_primary_dns_outside_explicit_docker_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    environment_name: str,
+    hostname: str,
+) -> None:
+    """Every other worker callback must still resolve on the primary."""
+    backend_env = _STATIC_RUNNER_ENV if backend == "static_runner" else {"MINDROOM_WORKER_BACKEND": backend}
+    configured_url = f"http://{hostname}:8767"
+    if environment_name == "MINDROOM_SCRIPT_GATEWAY_URL":
+        configured_url += "/api/script-gateway"
+    runtime_paths = _runtime_paths(tmp_path, **backend_env, **{environment_name: configured_url})
+    resolve = MagicMock(side_effect=socket.gaierror)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    with pytest.raises(ValueError, match="non-loopback"):
+        await _script_gateway_url(runtime_paths, host="127.0.0.1", port=8765)
+    resolve.assert_called_once_with(hostname, 8767, type=socket.SOCK_STREAM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend_env",
+    [_STATIC_RUNNER_ENV, {"MINDROOM_WORKER_BACKEND": "docker"}],
+    ids=["static-runner", "docker"],
+)
 @pytest.mark.parametrize(
     ("environment_name", "configured_url"),
     [
@@ -813,11 +893,12 @@ async def test_static_runner_workers_require_an_explicit_reachable_gateway(tmp_p
 )
 async def test_worker_gateway_rejects_explicit_loopback_urls(
     tmp_path: Path,
+    backend_env: dict[str, str],
     environment_name: str,
     configured_url: str,
 ) -> None:
     """An explicit callback URL must still be reachable outside the primary process."""
-    runtime_paths = _runtime_paths(tmp_path, **_STATIC_RUNNER_ENV, **{environment_name: configured_url})
+    runtime_paths = _runtime_paths(tmp_path, **backend_env, **{environment_name: configured_url})
 
     with pytest.raises(ValueError, match="non-loopback"):
         await _script_gateway_url(runtime_paths, host="0.0.0.0", port=8765)  # noqa: S104
@@ -4010,7 +4091,7 @@ async def test_stalled_workflow_maintenance_never_skips_script_pruning(tmp_path:
 
     # An engine with one unfinished run, whose look at that run's ended attempt never returns.
     run = SimpleNamespace(run_id="wf-1", job_id=None, owner=None, attempt=1)
-    runs = SimpleNamespace(list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
+    runs = SimpleNamespace(is_postgres=False, list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
     engine = SimpleNamespace(settle=stall, store=runs, started_at="")
     workflows = WorkflowRuntimeLifecycle(engine=engine, script_runtime=runtime)  # type: ignore[arg-type]
     await workflows.start()

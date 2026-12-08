@@ -47,11 +47,20 @@ export interface IntegrationScope {
   executionScope?: WorkerScope | null;
 }
 
+export interface IntegrationConnectOptions {
+  /** An existing connection cannot confirm that this new flow completed. */
+  reauthorize?: boolean;
+}
+
 export interface IntegrationProvider {
   loadStatus(scope?: IntegrationScope): Promise<IntegrationStatus>;
 
   /** Start the provider's own connection flow; providers set up in a dialog have none. */
-  connect?(scope?: IntegrationScope): Promise<void>;
+  connect?(
+    scope?: IntegrationScope,
+    signal?: AbortSignal,
+    options?: IntegrationConnectOptions,
+  ): Promise<void>;
 
   disconnect(scope?: IntegrationScope): Promise<void>;
 

@@ -754,7 +754,7 @@ async def _prepare_extension_cached_entry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["extension", "cdp"])
-async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_navigation(
+async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_navigation(  # noqa: PLR0915
     tmp_path: Path,
     mode: str,
 ) -> None:
@@ -763,7 +763,7 @@ async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_naviga
     server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     guarded, unguarded = (f"{base}/{path}" for path in ("guarded", "unguarded"))
-    flags = ("--enable-features=BackForwardCache",)
+    flags = ("--enable-features=BackForwardCache", "--disable-features=BackForwardCacheMemoryControls")
     async with server, AsyncExitStack() as stack:
         if mode == "extension":
             _, sim, provider = await stack.enter_async_context(
@@ -781,7 +781,7 @@ async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_naviga
                 allow_loopback=True,
             )
             stack.push_async_callback(provider.close)
-            original = await provider.execute("open", {"targetUrl": guarded})
+            original = await provider.execute("open", {"targetUrl": guarded, "focus": True})
             await provider.execute("stop", {})
             async with async_playwright() as playwright:
                 browser = await playwright.chromium.connect_over_cdp(cdp_url, no_defaults=True)
@@ -800,7 +800,8 @@ async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_naviga
         navigation_hits = [path for path in hits if path in {"/guarded", "/unguarded"}]
         assert navigation_hits.count("/unguarded") == 1
         await tab.page.go_forward(wait_until="commit")
-        await tab.page.wait_for_function("window.restoredFromCache === true")
+        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == navigation_hits
+        await tab.page.wait_for_function("window.restoredFromCache === true", polling=50)
         assert tab.page.url == unguarded
         await wait_for_condition(lambda: not provider.tab_is_admitted(tab))
         async with tab.page.expect_console_message(lambda message: message.text == "restored cached entry"):
@@ -812,13 +813,17 @@ async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_naviga
         assert all(entry["targetId"] != target_id for entry in tabs)
         assert (await provider.execute("console", {})).payload["entries"] == []
         assert await tab.page.evaluate("history.length") == history_length
+        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == navigation_hits
 
         await tab.page.go_back(wait_until="commit")
         assert tab.page.url == guarded
+        post_back_hits = [path for path in hits if path in {"/guarded", "/unguarded"}]
+        # On BFCache eviction, go_back may refetch /guarded because Playwright routing disables the HTTP cache.
+        assert post_back_hits in (navigation_hits, [*navigation_hits, "/guarded"])
         with pytest.raises(PlaywrightBrowserError, match="admission policy"):
             await provider.execute("snapshot", params)
         assert await tab.page.evaluate("history.length") == history_length
-        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == navigation_hits
+        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == post_back_hits
 
 
 @pytest.mark.asyncio

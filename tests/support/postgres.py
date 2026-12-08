@@ -1,4 +1,6 @@
-"""Disposable Postgres infrastructure for journal tests."""
+"""Disposable Postgres infrastructure for store parity tests."""
+
+from __future__ import annotations
 
 import hashlib
 import os
@@ -10,9 +12,7 @@ import tempfile
 import time
 import uuid
 import warnings
-from collections.abc import (
-    Iterator,
-)
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,7 +21,13 @@ import pytest
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from uuid import UUID
+
     from xdist.workermanage import WorkerController
+
+    from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.postgres_utils import PostgresPoolSettings
 
 
 _POSTGRES_STARTUP_TIMEOUT_SECONDS = 30
@@ -361,7 +367,7 @@ def _remove_postgres_container(docker: str, container_name: str) -> None:
     raise RuntimeError(msg)
 
 
-def configure_postgres_worker(node: "WorkerController") -> None:
+def configure_postgres_worker(node: WorkerController) -> None:
     """Own the shared Postgres server's run from the xdist controller.
 
     The controller holds the owner pipe rather than a worker because it is the
@@ -455,6 +461,46 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
             shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
 
 
+@dataclass(frozen=True, slots=True)
+class PostgresSchemaTarget:
+    """One isolated schema, usable with explicit qualification or a scoped test DSN."""
+
+    database_url: str = field(repr=False)
+    schema: str
+    scoped_url: str = field(repr=False)
+
+    def store_database(
+        self,
+        *,
+        pool: PostgresPoolSettings | None = None,
+        expected_generation: UUID | None = None,
+    ) -> ResolvedStoreDatabase:
+        """Resolve this target for a store that explicitly qualifies its relations."""
+        from mindroom.config.database import ResolvedStoreDatabase  # noqa: PLC0415
+        from mindroom.postgres_utils import PostgresPoolSettings  # noqa: PLC0415
+
+        return ResolvedStoreDatabase(
+            backend="postgres",
+            database_url=self.database_url,
+            postgres_schema=self.schema,
+            pool=pool if pool is not None else PostgresPoolSettings(),
+            expected_generation=expected_generation,
+        )
+
+
+def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaTarget:
+    """Create a fresh schema on the shared Postgres test server."""
+    from psycopg import connect, sql  # noqa: PLC0415
+
+    from mindroom.postgres_utils import validate_postgres_schema_name  # noqa: PLC0415
+
+    schema = validate_postgres_schema_name(f"{prefix}_{uuid.uuid4().hex}")
+    with connect(database_url, autocommit=True) as db:
+        db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    separator = "&" if "?" in database_url else "?"
+    return PostgresSchemaTarget(database_url, schema, f"{database_url}{separator}options=-csearch_path%3D{schema}")
+
+
 def postgres_journal_schema_url(database_url: str) -> str:
     """Return a DSN onto one fresh, empty schema of ``database_url``.
 
@@ -464,11 +510,4 @@ def postgres_journal_schema_url(database_url: str) -> str:
     than with a connection, two stores opened from the same string see the
     same tables -- which is what a test about two connections racing needs.
     """
-    import psycopg  # noqa: PLC0415
-    from psycopg import sql  # noqa: PLC0415
-
-    schema = f"journal_{uuid.uuid4().hex}"
-    with psycopg.connect(database_url, autocommit=True) as db:
-        db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-    separator = "&" if "?" in database_url else "?"
-    return f"{database_url}{separator}options=-csearch_path%3D{schema}"
+    return postgres_schema_target(database_url, prefix="journal").scoped_url

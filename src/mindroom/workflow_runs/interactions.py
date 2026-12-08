@@ -8,6 +8,7 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -91,7 +92,7 @@ async def retry_question_cards(engine: WorkflowEngine, root: str) -> None:
     for run_id in await asyncio.to_thread(live_tree, root):
         async with engine.condition(run_id):
             with suppress(WorkflowRunNotFoundError):
-                run = engine.store.get_run(run_id)
+                run = await run_blocking_until_complete(engine.store.get_run, run_id)
                 if run.state in TERMINAL_RUN_STATES:
                     continue
                 for node in await asyncio.to_thread(engine.store.unposted_questions, run_id):
@@ -144,7 +145,8 @@ async def ask_child_question(
     ask_key = f"{parent.key}?{parent.generation}:{result_digest([question, options])[:12]}"
     req: dict[str, object] = {"question": question, "options": options}
     async with (cond := engine.condition(run_id)):
-        run, saved = engine.store.get_run(run_id), engine.store.get_node(run_id, ask_key)
+        run = await run_blocking_until_complete(engine.store.get_run, run_id)
+        saved = await run_blocking_until_complete(engine.store.get_node, run_id, ask_key)
         if saved is not None and saved.state in (WorkflowNodeState.COMPLETED, WorkflowNodeState.WAITING):
             if saved.attempt != run.attempt or saved.stale:
                 await engine.stamp(saved, run.epoch, ignore=True, attempt=run.attempt, stale=False)
@@ -199,7 +201,8 @@ async def answer(engine: WorkflowEngine, run_id: str, key: str, generation: int,
     runs: the next attempt reads it back and does not ask again.
     """
     async with (cond := engine.condition(run_id)):
-        run, node = engine.store.get_run(run_id), engine.store.get_node(run_id, key)
+        run = await run_blocking_until_complete(engine.store.get_run, run_id)
+        node = await run_blocking_until_complete(engine.store.get_node, run_id, key)
         waits = node is not None and (node.state, node.waiting_on) == (WorkflowNodeState.WAITING, "user")
         # An answer is an act of the run, to a card somebody was shown: both are checked as they are now.
         context = engine.authorize(run)
@@ -246,7 +249,7 @@ async def _await_peer_mail(
     while True:
         if (found := await asyncio.to_thread(read_fn, record_empty=False)) is not None:
             return found
-        if engine.run_ended(run_id):
+        if await engine.run_ended(run_id):
             return {"messages": []}
         if (remaining := deadline - engine.clock()) <= 0:
             note = f"No message arrived within {wait_seconds:g} s."
@@ -270,16 +273,17 @@ async def wait_for_messages(
     async with cond:
         if (found := await asyncio.to_thread(read_fn, record_empty=wait_seconds <= 0)) is not None:
             return found
-        if engine.run_ended(run_id):
+        if await engine.run_ended(run_id):
             return {"messages": []}
-        node = engine.store.get_node(run_id, reader.key)
+        node = await run_blocking_until_complete(engine.store.get_node, run_id, reader.key)
         same = node if node is not None and node.generation == reader.generation else None
 
         async def stamp_state(state: WorkflowNodeState, waiting_on: str | None = None) -> None:
             if same is None:
                 return
             with suppress(WorkflowRunNotFoundError):
-                if (cur := engine.store.get_run(run_id)).state not in TERMINAL_RUN_STATES:
+                cur = await run_blocking_until_complete(engine.store.get_run, run_id)
+                if cur.state not in TERMINAL_RUN_STATES:
                     await engine.stamp(same, cur.epoch, ignore=True, state=state, waiting_on=waiting_on)
 
         await stamp_state(WorkflowNodeState.WAITING, "peer")

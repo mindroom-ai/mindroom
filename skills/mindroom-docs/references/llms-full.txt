@@ -17324,7 +17324,7 @@ If an agent calls either tool before the account is connected, the tool returns 
 `google_calendar` exposes two risk-scoped functions:
 
 - `google_calendar_read(action, ...)`: `list_events`, `get_event`, `fetch_all_events`, `search_events`, `get_event_attendees`, `list_calendars`, `check_availability`, and `find_available_slots`.
-- `google_calendar_write(action, ...)`: `create_event`, `update_event`, `delete_event`, `quick_add_event`, `move_event`, and `respond_to_event`.
+- `google_calendar_write(action, ...)`: `create_event`, `update_event`, `add_attendees`, `delete_event`, `quick_add_event`, `move_event`, and `respond_to_event`.
 
 `google_calendar_read(action="find_available_slots", ...)` finds weekday openings around the user's timed events, within working hours inferred from their Google Calendar locale rather than their custom working-hours setting; all-day events do not block slots.
 It reads dates and working hours in the calendar's own timezone and returns ISO timestamps with that timezone's offset, falling back to UTC only when the calendar's timezone cannot be loaded; the result's `timezone` field names the one used.
@@ -17361,6 +17361,10 @@ google_calendar_write(
 
 `google_calendar_write(action="create_event", ...)` reads times without an offset in its `timezone` argument, which defaults to UTC rather than MindRoom's configured `timezone`, so pass the user's IANA timezone or include an offset.
 `google_calendar_write(action="create_event", ...)` emails invitations to attendees only when called with `notify_attendees=True`; by default guests are added without an email.
+
+Use `google_calendar_write(action="add_attendees", event_id="...", attendees=["guest@example.com"], send_updates="all")` to add guests without replacing the guest list or changing existing RSVPs.
+Choose `send_updates="all"` to notify all guests, `"externalOnly"` to notify only guests who don't use Google Calendar, or `"none"` (the default) to send no email. Do not pass `notify_attendees` with this action.
+An instance ID targets just that occurrence. A series master ID targets the series unless you also pass `occurrence_start` with the occurrence's original `YYYY-MM-DD` date for an all-day event or ISO datetime (preferably with an offset) for a timed event.
 
 If the Google Calendar connection lacks any required Calendar permission, the tool stays unavailable until the user reconnects and grants it.
 
@@ -20181,6 +20185,7 @@ Kubernetes mounts such knowledge read-only, because kubelet follows links inside
 The primary treats everything inside a mounted workspace as worker-controlled.
 Files it reads or writes there, such as skills, subagent profiles, context files, workspace template copies, delegation records, knowledge sources, call transcripts, callback scripts, script-run snapshots, todo templates, scheduled-run receipts, workspace knowledge links, thread exports, the files `prompt_curation` measures, the memory files, staging copies, reports, verdicts, and thread-export `index.json` files `dreaming` reads, and the files chat clients list, read, and save through the [workspace file routes](https://docs.mindroom.chat/workspace-files/), are reached from the workspace root without following links, never written through a file that has another hard link, opened non-blocking so a FIFO cannot stall the primary, and published by atomic replacement or exclusive creation.
 Callback script cleanup uses a pinned workspace directory and does not follow symlinks.
+The optional empty first-attempt marker in a script-run snapshot changes only the workflow's initial connection retry budget; the shim checks its file type without following links or reading its contents.
 The primary never takes a file lock inside a workspace, because worker code could hold it forever.
 Primary `filesystem` edits, writes, and deletes of the same resolved path serialize in memory within one primary process.
 `dreaming` writes each run's agenda, staging copy of `memory/`, and patch under `.mindroom/dreaming/runs/`, and deletes finished staging and old runs without following links.
@@ -28937,6 +28942,31 @@ See [Bot Runtime Architecture](https://docs.mindroom.chat/architecture/bot-runti
 
 If an upgraded MindRoom release requires session columns that an agent's or team's session database lacks, MindRoom moves that `sessions/` directory aside to `sessions.incompatible-<id>/` and starts a fresh conversation history.
 The archive is kept intact for inspection or manual recovery; back it up and delete it when you no longer need it.
+
+## Conversation history and usage
+
+Conversation history and its usage ledger use SQLite by default.
+With the `postgres` extra installed, `session_storage.backend: postgres` selects a separate PostgreSQL store for agent and team history and for agent, team, and system usage.
+Restart MindRoom to switch backends. This does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
+Keep the old SQLite files if you need to return to that ledger.
+Memory auto-flush, knowledge graph ingestion, and exploration track their progress separately for each ledger, so switching back resumes the previous ledger's progress.
+
+Set `session_storage.postgres_schema` to a dedicated schema for this installation; if unset, MindRoom uses `database.postgres_schema` or the connection's current schema.
+Without `session_storage.expected_generation`, MindRoom can initialize an empty target and mint a new generation UUID.
+To prevent an accidental switch to another ledger, set `session_storage.expected_generation` to the UUID in that schema's `ss_schema` singleton row.
+Startup then refuses a missing or mismatched generation without initializing the target.
+
+Back up the entire PostgreSQL schema, including `ss_schema`, along with the local storage directory and any separate state volumes.
+Restore the schema with its generation intact. The generation check identifies the ledger; it does not tell you how recent a backup is.
+
+## Workflow runs
+
+Workflow runs use SQLite by default. With `workflow_runs.backend: postgres`, use a separate workflow schema for each orchestrator's event journal.
+On startup the first orchestrator binds the schema to its journal, which owns the jobs and replies that drive workflow recovery.
+An orchestrator with a different journal cannot start against that schema. Keep the event journal, control-state volume, and workflow database together when moving or restoring an installation.
+
+Headless workflows still keep their ownership locks under `control_state/workflow_runs/locks/` with PostgreSQL.
+If a headless pod is replaced without its control-state volume, the new pod cannot safely reclaim the old pod's abandoned runs: they remain live in the database and can count against the workflow quota.
 
 ## Event Journal
 

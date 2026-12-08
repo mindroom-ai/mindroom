@@ -6,7 +6,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import LEGACY_COST_ID
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, LEGACY_COST_ID, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationTerminalStatus
 
 __all__ = [
-    "ACKNOWLEDGED_BY",
     "DELEGATION_VETOED_KEY",
     "carried_job_cost",
     "child_snapshot",
@@ -31,7 +30,6 @@ __all__ = [
     "reconcile_delegation",
 ]
 
-ACKNOWLEDGED_BY = "acknowledged_by_run"
 DELEGATION_VETOED_KEY = "delegation_vetoed"
 
 
@@ -49,24 +47,25 @@ def delegation_child(job: BackgroundJob) -> DelegationChild:
 
 
 def _job_acknowledgers(jobs: Iterable[BackgroundJob]) -> dict[str, str | None]:
-    """Return the run that acknowledged each subagent job, by the delegation id its saved child names.
-
-    Its adapter keeps the parent run whose saved result first acknowledged it (``ACKNOWLEDGED_BY``); None stands for a
-    job none acknowledged yet, or one a release that kept no such record acknowledged. Nothing else of a child is read,
-    so one no reader decodes stops no replay; a job whose adapter or child is no mapping, or names no id, is no receipt's.
-    """
-    return {
-        did: by if isinstance(by := (job.adapter.get(ACKNOWLEDGED_BY) if job.consumed else None), str) else None
-        for job in jobs
-        if (did := job_delegation_id_from_payload(job.kind, job.adapter)) is not None
-    }
+    """Return the saved acknowledging run per receipt; None means no acknowledgement was recorded."""
+    acknowledgers: dict[str, str | None] = {}
+    for job in jobs:
+        receipt = (
+            f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}"
+            if job.kind == "workflow"
+            else job_delegation_id_from_payload(job.kind, job.adapter)
+        )
+        if receipt is not None:
+            by = job.adapter.get(JOB_ACKNOWLEDGED_BY_KEY) if job.consumed else None
+            acknowledgers[receipt] = by if isinstance(by, str) else None
+    return acknowledgers
 
 
 async def carried_job_cost(
     ran: Mapping[str, Mapping[str, Any] | None],
     load_jobs: Callable[[Sequence[str]], Awaitable[Iterable[BackgroundJob]]],
 ) -> SubagentCost:
-    """Return what cut-short runs received, loading only the named delegation jobs."""
+    """Return what cut-short runs received, loading only the jobs named by their receipts."""
     received = SubagentCost.from_metadata(*ran.values())
     received.receipts.pop(LEGACY_COST_ID, None)
     ids = received.receipts.keys() | received.received

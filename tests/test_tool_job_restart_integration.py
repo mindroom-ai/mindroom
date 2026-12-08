@@ -15,8 +15,9 @@ from mindroom.agent_loop.spec import AgentSpec, RunContext
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY
 from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, delegation_outcome
+from mindroom.delegation.background import _job_acknowledgers, delegation_outcome
 from mindroom.delegation.state import DelegationChild
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.run_checkpoint import checkpoint_hooks
@@ -402,7 +403,7 @@ async def test_crash_after_checkpoint_preserves_mid_turn_consumption_across_rest
 
         deleg = await lookup(restored, "deleg-1", owner=owner, depth=0)
         assert deleg.consumed
-        assert deleg.adapter[ACKNOWLEDGED_BY] == "scheduled-run"
+        assert deleg.adapter[JOB_ACKNOWLEDGED_BY_KEY] == "scheduled-run"
         assert restored.retained_jobs() == ()
         assert _job_acknowledgers(await restored.delegation_jobs(("deleg-1",))) == {"deleg-1": "scheduled-run"}
 

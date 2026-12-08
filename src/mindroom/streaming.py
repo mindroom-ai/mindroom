@@ -174,7 +174,7 @@ class _CommittedDeliveryState:
     rendered_body: str
     visible_body_state: Literal["placeholder_only", "visible_body"]
     tool_trace_version: int = 0
-    ai_run_version: tuple[int, str | None] | None = None
+    ai_run_version: tuple[int, str | None, str | None, bool] | None = None
 
 
 def _normalize_stream_accumulated_text(text: str) -> str:
@@ -232,7 +232,7 @@ class _StreamingDeliverySnapshot:
     allowed_entity_names: frozenset[str] | None
     chars_since_last_update: int
     tool_trace_version: int = 0
-    ai_run_version: tuple[int, str | None] | None = None
+    ai_run_version: tuple[int, str | None, str | None, bool] | None = None
 
 
 def _progress_state(prepared: _PreparedStreamingDelivery) -> ProgressState:

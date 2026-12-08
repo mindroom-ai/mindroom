@@ -7,10 +7,12 @@ import contextlib
 import gc
 import hashlib
 import json
+import runpy
 import socket
 import sqlite3
 import sys
 import time
+import traceback
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,6 +20,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
+from urllib.error import URLError
 
 import httpx
 import nio
@@ -58,6 +61,7 @@ from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
     _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
     _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
@@ -66,11 +70,13 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.redaction import REDACTED
 from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptRuntimeWorkerAuthority, ScriptToolBroker
+from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, RUN_ID_ENV, TOKEN_PATH_ENV
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
+from mindroom.script_runs.transport import GatewayTransportError, ScriptGatewayTransport
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
 from mindroom.tool_system.authoring import Toolkit
@@ -92,6 +98,7 @@ from tests.support.turn_inputs import bound_worker_launch_config
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+    from urllib.request import Request
 
     from mindroom.bot import AgentBot
     from mindroom.reactive_triggers.models import ScriptCheckRuntime
@@ -638,6 +645,45 @@ def test_output_excerpt_handles_supervisor_sections(sections: str, expected: str
     """Either section order works, and an empty envelope falls back to its status, not a heading."""
     status = "Status: FINISHED (exit code 0, ran for 0.1s)"
     assert sanitize_script_check_output_excerpt(f"{status}\n{sections}") == (expected or status)
+
+
+def test_failed_tick_shows_safe_transport_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker bootstrap cannot report a result if check-input is unreachable; preserve its stderr diagnosis."""
+    script, token = tmp_path / "bootstrap.py", tmp_path / "capability"
+    script.write_text(SCRIPT_CHECK_BOOTSTRAP_SOURCE, encoding="utf-8")
+    capability, digest = mint_script_capability()
+    token.write_text(capability, encoding="utf-8")
+    url = "http://127.0.0.1:8765/private-gateway"
+    monkeypatch.setenv(GATEWAY_URL_ENV, url)
+    monkeypatch.setenv(RUN_ID_ENV, "script-tick")
+    monkeypatch.setenv(TOKEN_PATH_ENV, str(token))
+
+    def timeout(_self: ScriptGatewayTransport, request: Request, **_options: float) -> None:
+        raise URLError(TimeoutError(request.full_url))
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", timeout)
+    with pytest.raises(GatewayTransportError) as caught:
+        runpy.run_path(str(script), run_name="__main__")
+    stderr = "".join(traceback.format_exception(caught.value))
+
+    final = ScriptRunRecord(
+        run_id="script-tick",
+        agent_name="coder",
+        owner_user_id=_OWNER,
+        room_id=_ROOM,
+        source_digest=_DIGEST,
+        grants=(),
+        token_hash=digest,
+        state=ScriptRunState.FAILED,
+        exit_code=1,
+        output=f"Status: FINISHED\nStderr:\n{stderr}\nOutput:\n",
+    )
+    slot = ScriptCheckTickSlot(source=_SRC, source_digest=_DIGEST, initial_state={})
+    outcome = sc_mod._evaluate_outcome(final.run_id, slot, final, timed_out=False)
+    assert outcome.error_code == "process_exited_without_result"
+    assert outcome.error_message is not None
+    assert outcome.error_message.endswith("URLError / TimeoutError (timed out)")
+    assert all(canary not in stderr for canary in (url, capability, str(token)))
 
 
 @_LINUX_ONLY

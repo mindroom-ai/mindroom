@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/select";
 import { useToast } from "@/components/ui/use-toast";
 import { apiErrorMessageFromResponse } from "@/lib/api";
+import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   useTools,
@@ -341,6 +342,9 @@ export function Integrations() {
     integrations: [],
   });
   const [loading, setLoading] = useState(false);
+  // A flow can still check for completion after the action settles.
+  const connectRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => connectRef.current?.abort(), []);
   const loadRequestIdRef = useRef(0);
   const currentScopeKeyRef = useRef(currentScopeKey);
   useLayoutEffect(() => {
@@ -486,6 +490,7 @@ export function Integrations() {
   useEffect(() => {
     reloadIntegrations();
   }, [backendTools, currentScopeKey]);
+  useEffect(() => subscribeOAuthConnected(() => void reloadIntegrations()), []);
 
   // OAuth cards connect for the selected agent's scope; other credentials stay shared-only.
   const blocksScopedDashboardCredentials = (integration: Integration) =>
@@ -601,21 +606,28 @@ export function Integrations() {
       }
 
       if (provider.connect) {
+        connectRef.current?.abort();
+        const controller = new AbortController();
+        connectRef.current = controller;
         setLoading(true);
         try {
-          await provider.connect(scope);
-          await loadIntegrations(); // Reload status
-        } catch (error) {
-          toast({
-            title: "Action Failed",
-            description:
-              error instanceof Error
-                ? error.message
-                : "Failed to perform action",
-            variant: "destructive",
+          await provider.connect(scope, controller.signal, {
+            reauthorize: integration.status === "connected",
           });
+          if (!controller.signal.aborted) await loadIntegrations();
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            toast({
+              title: "Action Failed",
+              description:
+                error instanceof Error
+                  ? error.message
+                  : "Failed to perform action",
+              variant: "destructive",
+            });
+          }
         } finally {
-          setLoading(false);
+          if (!controller.signal.aborted) setLoading(false);
         }
       }
     } else if (!openToolConfigDialog(integration)) {

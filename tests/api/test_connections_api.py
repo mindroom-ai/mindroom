@@ -35,6 +35,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
 )
 from tests.api.test_oauth_api import (
+    _expect_opener_notice,
     _fail_connection_status,
     _fake_provider,
     _runtime_paths,
@@ -1385,14 +1386,15 @@ def _oauth_callback(portal: dict[str, Any], user: str, state: str, provider: str
     )
 
 
-def _finish_group_connect(portal: dict[str, Any], user: str, *, agent: str = "personal") -> httpx.Response:
+def _finish_group_connect(portal: dict[str, Any], user: str, *, agent: str = "personal") -> tuple[httpx.Response, str]:
     """Start a group connect and complete its sign-in, as the popup does."""
     response = _group_connect(portal, user, agent=agent)
-    return _oauth_callback(portal, user, _auth_query(response)["state"][0], response.json()["provider"])
-
-
-# The script with which a popup's last page closes itself after telling its opener.
-_POPUP_SELF_CLOSE = "window.setTimeout(() => window.close(), 1500);"
+    state = _auth_query(response)["state"][0]
+    flow_id = response.json()["flow_id"]
+    assert isinstance(flow_id, str)
+    assert flow_id
+    assert flow_id != state
+    return _oauth_callback(portal, user, state, response.json()["provider"]), flow_id
 
 
 def _connect_one(portal: dict[str, Any], user: str, provider: str) -> None:
@@ -1439,12 +1441,17 @@ def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: 
 
 def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]) -> None:
     """One sign-in stores the account for every member, in the requester's own private scope."""
-    page = _finish_group_connect(google_group_portal, "alice")
+    page, flow_id = _finish_group_connect(google_group_portal, "alice")
     assert page.status_code == 200, page.text
     assert "<title>Google connected</title>" in page.text
     assert "Connected Test Drive, Test Sheets. You can close this window." in page.text
-    assert '"status": "connected", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="connected",
+        opener_origin="https://portal.example.org",
+        flow_id=flow_id,
+    )
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is True
         assert _connected(google_group_portal, "bob", "personal", provider) is False
@@ -1457,15 +1464,20 @@ def test_group_connect_names_a_service_the_user_did_not_grant(
     """A member whose scope the user unticked stays unconnected, and the page stays open to say so."""
     # The lead's exchange answers for the whole sign-in.
     _use_providers(google_group_portal, monkeypatch, _drive(granted_scopes=("drive.scope",)), _sheets())
-    page = _finish_group_connect(google_group_portal, "alice")
+    page, flow_id = _finish_group_connect(google_group_portal, "alice")
     assert page.status_code == 200, page.text
     assert (
         "Connected Test Drive. Not connected: Test Sheets (access was not granted). You can close this window."
         in page.text
     )
-    # The opener still hears that the flow connected, but the page leaves closing to the user.
-    assert '"status": "connected", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE not in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="connected",
+        opener_origin="https://portal.example.org",
+        flow_id=flow_id,
+        auto_close=False,
+    )
     assert _connected(google_group_portal, "alice", "personal", "google_drive") is True
     assert _connected(google_group_portal, "alice", "personal", "google_sheets") is False
 
@@ -1477,12 +1489,18 @@ def test_group_connect_that_connects_nothing_is_an_error_page(
     """When every member refuses the account, the page is an error that stays open, and its opener hears so."""
     refused = {"allowed_email_domains": ("other.example",)}
     _use_providers(google_group_portal, monkeypatch, _drive(**refused), _sheets(**refused))
-    page = _finish_group_connect(google_group_portal, "alice")
+    page, flow_id = _finish_group_connect(google_group_portal, "alice")
     assert page.status_code == 400, page.text
     assert "<title>Google not connected</title>" in page.text
     assert "Nothing was connected: Test Drive, Test Sheets (this account is not allowed)." in page.text
-    assert '"status": "error", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE not in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="error",
+        opener_origin="https://portal.example.org",
+        flow_id=flow_id,
+        auto_close=False,
+    )
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is False
 
@@ -1595,7 +1613,8 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
 
 def test_group_connect_with_nothing_to_connect_is_409(google_group_portal: dict[str, Any]) -> None:
     """A group with no member left to connect, or an unknown group, is refused; an unlisted agent is not found."""
-    assert _finish_group_connect(google_group_portal, "alice").status_code == 200
+    page, _ = _finish_group_connect(google_group_portal, "alice")
+    assert page.status_code == 200
     for response in (
         _group_connect(google_group_portal, "alice"),
         _group_connect(google_group_portal, "alice", group="microsoft"),
@@ -1626,7 +1645,8 @@ def test_group_connect_on_a_shared_agent_needs_a_credential_manager(google_group
     }
     publish_api_payload(main.app, google_group_portal["payload"])
     assert _group_connect(google_group_portal, "bob", agent="research").status_code == 409
-    assert _finish_group_connect(google_group_portal, "admin", agent="research").status_code == 200
+    page, _ = _finish_group_connect(google_group_portal, "admin", agent="research")
+    assert page.status_code == 200
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "bob", "research", provider) is True
 

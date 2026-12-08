@@ -90,6 +90,7 @@ export function ConnectionServiceRows({
     failure: string,
     action: (signal: AbortSignal) => Promise<unknown>,
   ) => {
+    operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
     setBusy(kind);
