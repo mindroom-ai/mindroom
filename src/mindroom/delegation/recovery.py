@@ -310,31 +310,32 @@ async def _cancel_delegations(
 ) -> None:
     """Cancel retained descendants without running any of their pending tools."""
     state = DelegationState.from_metadata(response.metadata)
-    verified: dict[str, DelegationChild] = {}
+    verified: dict[str, tuple[DelegationChild, ToolExecutionIdentity]] = {}
     for index, child in enumerate(state.children):
-        retained = await load_owned_subagent_turn(
+        match = await load_owned_subagent_turn(
             child,
             owners=parent_owners,
             parent_run_id=parent_run_id,
             runtime_paths=runtime_paths,
         )
-        if retained is None:
+        if match is None:
             continue
+        retained, _ = match
         state.children[index] = retained
         if retained.status not in TERMINAL_CHILD_STATUSES:
             await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
-        verified[retained.parent_requirement_id] = retained
+        verified[retained.parent_requirement_id] = match
     for pause_id, hook_state in state.hooks.items():
-        if matches_subagent_owner(hook_state.execution_identity, parent_owners):
-            verified_child = verified.get(pause_id)
+        if (match := verified.get(pause_id)) is None:
+            continue
+        retained, owner = match
+        if matches_subagent_owner(hook_state.execution_identity, (owner,)):
             await after_delegation(
                 hook_state,
                 config=config,
                 runtime_paths=runtime_paths,
-                result=verified_child.result if verified_child is not None else None,
-                error=asyncio.CancelledError(reason)
-                if verified_child is None or verified_child.status == "cancelled"
-                else None,
+                result=retained.result,
+                error=asyncio.CancelledError(reason) if retained.status == "cancelled" else None,
             )
     state.clear_pending()
     if (response.metadata or {}).get(DELEGATION_STATE_KEY):

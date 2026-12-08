@@ -259,20 +259,22 @@ async def load_owned_subagent_turn(
     parent_run_id: str,
     runtime_paths: RuntimePaths,
     parent_requirement_id: str | None = None,
-) -> DelegationChild | None:
-    """Resolve a worker-stored reference only through its exact primary-owned parent and requirement."""
-    expected_owners = [subagent_owner(owner) for owner in owners if owner.session_id]
+) -> tuple[DelegationChild, ToolExecutionIdentity] | None:
+    """Resolve a worker-stored reference through its primary-owned parent and requirement, returning its matched owner."""
+    expected_owners = [(subagent_owner(owner), owner) for owner in owners if owner.session_id]
     if not isinstance(parent_run_id, str) or not parent_run_id or not expected_owners:
         return None
 
-    def read() -> DelegationChild | None:
+    def read() -> tuple[DelegationChild, ToolExecutionIdentity] | None:
         try:
             payload = json.loads(_path(child.subagent_id, runtime_paths).read_text())
-            if (
-                not isinstance(payload, dict)
-                or payload.get("owner") not in expected_owners
-                or payload.get("parent_run_id") != parent_run_id
-            ):
+            if not isinstance(payload, dict) or payload.get("parent_run_id") != parent_run_id:
+                return None
+            matched_owner = next(
+                (owner for expected, owner in expected_owners if payload.get("owner") == expected),
+                None,
+            )
+            if matched_owner is None:
                 return None
             retained = DelegationChild.from_dict(payload["child"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -284,7 +286,7 @@ async def load_owned_subagent_turn(
             and retained.parent_requirement_id == child.parent_requirement_id
             and (parent_requirement_id is None or retained.parent_requirement_id == parent_requirement_id)
         ):
-            return retained
+            return retained, matched_owner
         return None
 
     return await asyncio.to_thread(read)
@@ -348,7 +350,7 @@ async def reserve_subagent_turn(  # noqa: C901
     *,
     owner: ToolExecutionIdentity,
     runtime_paths: RuntimePaths,
-    parent_run_id: str | None = None,
+    parent_run_id: str | None,
     expect_existing: bool = False,
 ) -> DelegationChild | None:
     """Reserve a fresh turn or return the retained snapshot for exact-owner reentry."""

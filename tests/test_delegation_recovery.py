@@ -255,7 +255,12 @@ async def test_recovery_keeps_budget_stop_from_either_snapshot(tmp_path: Path, s
     paths, config = test_runtime_paths(tmp_path), _config()
     retained = replace(_child(), budget_stopped=stopped_in_snapshot)
     stale = replace(retained, budget_stopped=not stopped_in_snapshot)
-    await reserve_child_turn(retained, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await reserve_child_turn(
+        retained,
+        owner=_identity("leader", "parent-session"),
+        runtime_paths=paths,
+        parent_run_id=None,
+    )
     await _start(retained, config, paths)
 
     await interrupt_child(stale, config=config, runtime_paths=paths, reason="Restarted")
@@ -270,10 +275,10 @@ async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_pat
     owner = _identity("leader", "parent-session")
     child = replace(_child(), model_name="budget-model", requested_model_name="requested-model")
     stale = replace(child, model_name="stale-model", requested_model_name="stale-request", status="paused")
-    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths, parent_run_id=None)
     note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
 
-    await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
+    await reserve_child_turn(stale, owner=owner, runtime_paths=paths, parent_run_id=None)
 
     assert (stale.run_id, stale.model_name, stale.requested_model_name) == (
         "advanced-run",

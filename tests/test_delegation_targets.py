@@ -199,7 +199,7 @@ async def test_follow_up_target_resolves_unique_prefix_once_to_full_id(tmp_path:
     owner = context.execution_identity
     assert owner is not None
     retained = replace(_retained(paths), status="completed", result="First answer", persona=None)
-    await reserve_subagent_turn(retained, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(retained, owner=owner, runtime_paths=paths, parent_run_id=None)
     prefix = retained.subagent_id[:8]
     common = {"owner": owner, "config": config, "runtime_paths": paths, "depth": 0}
 

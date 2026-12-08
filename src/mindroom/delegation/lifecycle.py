@@ -323,7 +323,7 @@ async def reserve_child_turn(
     *,
     owner: ToolExecutionIdentity,
     runtime_paths: RuntimePaths,
-    parent_run_id: str | None = None,
+    parent_run_id: str | None,
     expect_existing: bool = False,
 ) -> None:
     """Claim a turn and adopt an exact retained attempt if its parent snapshot is stale."""

@@ -21,6 +21,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.constants import primary_records_dir, subagent_sessions_dir
 from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
@@ -29,6 +30,7 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
+from mindroom.delegation.legacy_parent_runs import backfill_legacy_subagent_parent_runs
 from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
@@ -162,11 +164,12 @@ class _Conversation:
         context = _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY)
         await continue_stopped_jobs(self.runtime, self.config, self.paths, context)
 
-    async def kill(self, *, settle: bool) -> None:
+    async def kill(self, *, settle: bool, upgrade: bool = False) -> None:
         """End this process's tasks without an orderly shutdown, then recover and continue in the next one.
 
         With ``settle``, the tasks unwind as an event-loop teardown lets them, which settles each running child; without,
         the process dies before any of that code runs, and each child's turn stays as its last save left it.
+        An upgrade runs the parent binding migration before recovering jobs.
         """
         tasks = [entry.task for entry in self.runtime._entries.values() if entry.task is not None]
         with self.monkeypatch.context() as patch:
@@ -178,6 +181,8 @@ class _Conversation:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.runtime.close_journal()
         await self._start_runtime()
+        if upgrade:
+            await backfill_legacy_subagent_parent_runs(self.runtime.journal, self.config, self.paths)
         await self.runtime.recover()
         await self.continue_stopped()
 
@@ -1436,6 +1441,55 @@ async def test_a_subagent_that_waited_for_its_own_subagent_is_not_continued_afte
         assert "a run paused for a decision or a subagent" in reason
     finally:
         await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_settles_a_legacy_nested_job_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A detached job card has no reply continuation; its nested wait is bound from the primary audit snapshot."""
+    config = _config()
+    config.agents["code"].delegate_to = ["helper"]
+    config.agents["helper"] = AgentConfig(display_name="Helper", tools=["report"])
+    with_responder_access(config, "helper", users=[DELEGATING_REQUESTER])
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    with registered_report_tool() as report:
+        await conversation.open(calls(tool_call("run_subagent", "nested", task="Help", agent_name="helper")))
+        conversation.agents.models["helper"] = ScriptedModel([calls(tool_call("write_report", "write-once"))])
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        try:
+            record = await conversation.reply(_delegate("first", background_after=0), answer("Parent free"))
+            job_id = json.loads(str(answer_of(record, "first").content))["job_id"]
+            await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
+            assert (await conversation.job(job_id)).status == "awaiting_approval"
+            assert [run_id for run_id, _call_id, _tool in cards.requested] == [tool_job_run_id(job_id)]
+            assert await conversation.runtime.journal.approval_continuations() == ()
+            handles = subagent_sessions_dir(conversation.paths)
+            [grandchild_path] = [
+                path for path in handles.glob("*.json") if json.loads(path.read_text())["child"]["depth"] == 2
+            ]
+            for path in handles.glob("*.json"):
+                payload = json.loads(path.read_text())
+                del payload["parent_run_id"]
+                path.write_text(json.dumps(payload))
+            grandchild = json.loads(grandchild_path.read_text())["child"]
+            assert grandchild["status"] == "paused"
+            locator = grandchild["record_locator"]
+            audit_root = primary_records_dir(tmp_path / "agents" / "helper", conversation.paths)
+            audit_file = audit_root / "delegations" / locator["started_date"] / locator["delegation_id"] / "state.json"
+            audit = json.loads(audit_file.read_text())["run"]
+            assert audit["status"] == "paused"
+
+            await conversation.kill(settle=False, upgrade=True)
+
+            job = await conversation.job(job_id)
+            assert (job.status, job.result) == ("interrupted", RESTART_INTERRUPTION_REASON)
+            settled = json.loads(grandchild_path.read_text())
+            assert settled["parent_run_id"] == audit["parent_run_id"]
+            assert settled["child"]["status"] == "cancelled"
+            assert json.loads(audit_file.read_text())["run"]["status"] == "cancelled"
+            assert report.written == []
+        finally:
+            await conversation.close()
 
 
 @pytest.mark.asyncio

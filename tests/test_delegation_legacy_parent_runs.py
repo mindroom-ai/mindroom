@@ -6,7 +6,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -18,6 +18,7 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.types import HistoryScope
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.store import ConversationStore
 from tests.approval_continuation_helpers import (
@@ -170,17 +171,20 @@ async def test_startup_backfills_only_legacy_waits_named_by_the_journal(  # noqa
                 monkeypatch.setattr(legacy_parent_runs, "_PAGE_SIZE", 1)
         async with _open_journal(journal_path) as store:
             assert await store.hold_exclusively("install")
+            blockers: list[str] = []
             with patch.object(
                 ConversationStore,
                 "get_run",
                 side_effect=AssertionError("Backfill read conversation DB"),
             ):
-                await backfill_legacy_subagent_parent_runs(store, paths)
+                await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
             receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
             if action == "conflicting":
+                assert blockers == ["subagent_parent_runs: could not verify every legacy binding"]
                 assert not receipt.exists()
                 assert {path: path.read_bytes() for path in handles} == before
                 return
+            assert not blockers
             assert json.loads(receipt.read_text()) == {"version": 1}
             after = {path: path.read_bytes() for path in handles}
             with patch.object(
@@ -188,7 +192,7 @@ async def test_startup_backfills_only_legacy_waits_named_by_the_journal(  # noqa
                 "approval_continuations",
                 side_effect=AssertionError("Receipt ignored"),
             ):
-                await backfill_legacy_subagent_parent_runs(store, paths)
+                await backfill_legacy_subagent_parent_runs(store, config, paths)
             assert {path: path.read_bytes() for path in handles} == after
 
         if action == "cancel":
@@ -328,21 +332,124 @@ async def test_backfill_does_not_bind_a_completed_grandchild_to_its_parents_new_
 
     async with _open_journal(journal_path) as store:
         assert await store.hold_exclusively("install")
-        await backfill_legacy_subagent_parent_runs(store, paths)
+        await backfill_legacy_subagent_parent_runs(store, config, paths)
 
     assert json.loads(child_path.read_text()) == {**child, "parent_run_id": generation.run_id}
     assert grandchild_path.read_bytes() == before
 
 
 @pytest.mark.asyncio
+async def test_failed_binding_write_aborts_startup_with_ready_approval_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a partial write, a new startup can bind the remaining child and resume the same ready approval."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    identity = replace(_leader_identity(), transport_agent_name="leader")
+    ScriptedAgents(
+        {
+            "leader": ScriptedModel(
+                [calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report")), answer("Leader done")],
+            ),
+            "code": ScriptedModel(_child_script(nested=True, retry=False, siblings=1)),
+        },
+    ).install(monkeypatch)
+    journal_path = tmp_path / "journal.db"
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+    with registered_report_tool() as report:
+        paused = await respond("leader", "Delegate", run_id="parent-run", **options)
+        assert isinstance(paused, PausedAttempt)
+        [card] = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
+        child_id, grandchild_id, _ = card.tool_call_id.split(":")
+        child_path, grandchild_path = (
+            subagent_sessions_dir(paths) / f"{sid}.json" for sid in (child_id, grandchild_id)
+        )
+        for path in (child_path, grandchild_path):
+            payload = json.loads(path.read_text())
+            del payload["parent_run_id"]
+            path.write_text(json.dumps(payload))
+        decisions = {card.tool_call_id: True}
+        async with _open_journal(journal_path) as store:
+            ready = await _save_pause(
+                store,
+                approval_continuation(
+                    run_id=paused.run_id,
+                    session_id=paused.session_id,
+                    entity_name="leader",
+                    room_id=identity.room_id,
+                    thread_id=identity.thread_id,
+                    requester_id=identity.requester_id,
+                    execution_identity=identity,
+                    calls=decided_calls((card,), decisions),
+                ),
+            )
+            assert ready.state == "ready"
+
+        durable_write = legacy_parent_runs.write_json_file_durable
+
+        def fail_second(path: Path, payload: object, *, strict_atomic_replace: bool) -> None:
+            if path == grandchild_path:
+                msg = "Disk write failed"
+                raise OSError(msg)
+            durable_write(path, payload, strict_atomic_replace=strict_atomic_replace)
+
+        async with _open_journal(journal_path) as store:
+            runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+            with (
+                patch.object(runtime, "event_journal_store", return_value=store),
+                patch("mindroom.orchestrator.bind_event_journal", new=AsyncMock(return_value="install")),
+                patch.object(EventJournalStore, "load_approval_signals", new_callable=AsyncMock) as load_signals,
+                patch.object(legacy_parent_runs, "write_json_file_durable", side_effect=fail_second),
+                pytest.raises(OSError, match="Disk write failed"),
+            ):
+                await runtime._bind_event_journal()
+            load_signals.assert_not_awaited()
+            assert await store.principal(ready.approval_id).approvals.approval_continuation(ready.approval_id) == ready
+        bound_child = child_path.read_bytes()
+        assert json.loads(bound_child)["parent_run_id"] == paused.run_id
+        assert "parent_run_id" not in json.loads(grandchild_path.read_text())
+        assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+
+        async with _open_journal(journal_path) as store:
+            runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+            with (
+                patch.object(runtime, "event_journal_store", return_value=store),
+                patch("mindroom.orchestrator.bind_event_journal", new=AsyncMock(return_value="install")),
+            ):
+                await runtime._bind_event_journal()
+            assert child_path.read_bytes() == bound_child
+            assert (
+                json.loads(grandchild_path.read_text())["parent_run_id"] == json.loads(bound_child)["child"]["run_id"]
+            )
+            claimed = await claim_continuation(
+                store.principal(ready.approval_id),
+                ready.approval_id,
+                runtime_generation="retry",
+            )
+            assert claimed is not None
+        resumed = await resume(
+            approval_executor(config, paths),
+            paused,
+            claimed.calls,
+            agent_name="leader",
+            decisions=decisions,
+            **options,
+        )
+        assert isinstance(resumed, CompletedApprovalRun)
+        assert report.written == ["written"]
+
+
+@pytest.mark.asyncio
 async def test_an_empty_install_records_the_receipt_without_reading_approvals(tmp_path: Path) -> None:
     """Startup without session handles never needs to page the journal."""
     paths = _runtime_paths(tmp_path)
+    config = _config(paths)
     async with _open_journal(tmp_path / "journal.db") as store:
         with patch.object(
             EventJournalStore,
             "approval_continuations",
             side_effect=AssertionError("Unneeded journal scan"),
         ):
-            await backfill_legacy_subagent_parent_runs(store, paths)
+            await backfill_legacy_subagent_parent_runs(store, config, paths)
     assert json.loads((tracking_dir(paths) / "subagent_parent_runs_backfilled.json").read_text()) == {"version": 1}

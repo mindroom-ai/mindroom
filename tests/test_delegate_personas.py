@@ -713,7 +713,7 @@ async def test_native_follow_up_checks_the_current_config(tmp_path: Path) -> Non
         agent_mode="standard",
         previous=None,
     )
-    await reserve_subagent_turn(child, owner=identity, runtime_paths=paths)
+    await reserve_subagent_turn(child, owner=identity, runtime_paths=paths, parent_run_id=None)
     child.status = "completed"
     await update_subagent_turn(child, paths)
     follow_up = ToolExecution(

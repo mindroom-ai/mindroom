@@ -1680,14 +1680,16 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
     assert isinstance(result, CompletedApprovalRun)
     resumed = _parent_record(gated_config, paths, identity, "continue-run")
     assert resumed.status is RunStatus.completed
-    assert DelegationState.from_metadata(resumed.metadata).children[0].subagent_id == full_id
+    children = DelegationState.from_metadata(resumed.metadata).children
     tool_answer = next(m for m in resumed.messages if m.tool_call_id == "continue-gated")
     if prior == "busy":
+        assert children == []
         assert SUBAGENT_BUSY in str(tool_answer.content)
         assert tool_answer.tool_call_error
         assert handle.read_bytes() == competing_snapshot
         assert _record_files(tmp_path) == []
     else:
+        assert [child.subagent_id for child in children] == [full_id]
         assert "Follow-up done" in str(tool_answer.content)
         assert json.loads(handle.read_text())["parent_run_id"] == "continue-run"
 

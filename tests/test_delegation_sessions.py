@@ -54,7 +54,7 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
     owner = _identity()
     child = _self_child(config, owner, task="First task")
     subagent_id = child.delegation_id
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=None)
     child.status = "completed"
     child.result = "First answer"
     await update_subagent_turn(child, paths)
@@ -93,7 +93,7 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
         for index in range(2)
     ]
     results = await asyncio.gather(
-        *(reserve_subagent_turn(turn, owner=owner, runtime_paths=paths) for turn in turns),
+        *(reserve_subagent_turn(turn, owner=owner, runtime_paths=paths, parent_run_id=None) for turn in turns),
         return_exceptions=True,
     )
     assert sum(result is None for result in results) == 1
@@ -102,11 +102,11 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
     winner.status = "paused"
     await update_subagent_turn(winner, paths)
     stale = replace(winner, run_id="older-attempt", model_name="older-model")
-    retained = await reserve_subagent_turn(stale, owner=owner, runtime_paths=paths)
+    retained = await reserve_subagent_turn(stale, owner=owner, runtime_paths=paths, parent_run_id=None)
     assert retained == winner
     assert stale.run_id == "older-attempt"
     assert stale.model_name == "older-model"
-    await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
+    await reserve_child_turn(stale, owner=owner, runtime_paths=paths, parent_run_id=None)
     assert stale.run_id == winner.run_id
     assert stale.model_name == winner.model_name
     # Re-finishing an old audit cannot unlock or overwrite the pending approval.
@@ -115,7 +115,12 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
     assert retained.delegation_id == winner.delegation_id
     assert retained.status == "paused"
     with pytest.raises(SubagentSessionError, match="busy or awaiting approval"):
-        await reserve_subagent_turn(turns[1 - results.index(None)], owner=owner, runtime_paths=paths)
+        await reserve_subagent_turn(
+            turns[1 - results.index(None)],
+            owner=owner,
+            runtime_paths=paths,
+            parent_run_id=None,
+        )
     config.agents["leader"].worker_scope = "user"
     with pytest.raises(SubagentSessionError, match="storage scope changed"):
         await load_subagent(subagent_id, owner=owner, **options)
@@ -151,7 +156,10 @@ async def test_waits_only_reenter_their_owned_reservation(tmp_path: Path) -> Non
     await update_subagent_turn(wrong_requirement, paths)
     assert path.read_bytes() == before
     stale = replace(child, status="failed", result="Forged result", run_id="foreign-run")
-    assert await load_owned_subagent_turn(stale, owners=(owner,), parent_run_id="B", runtime_paths=paths) == child
+    assert await load_owned_subagent_turn(stale, owners=(owner,), parent_run_id="B", runtime_paths=paths) == (
+        child,
+        owner,
+    )
 
     # A job/direct turn sharing the parent run is not an inline approval wait.
     job = _self_child(config, owner)
@@ -169,7 +177,7 @@ async def test_liveness_distinguishes_active_from_abandoned_turn(tmp_path: Path)
     subagent_id = child.delegation_id
     options = {"owner": owner, "config": config, "runtime_paths": paths, "depth": 0}
     async with subagent_liveness(child, paths):
-        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=None)
         assert (await load_subagent(subagent_id, **options)).status == "running"
     handle_path = paths.storage_root / "subagent_sessions" / f"{subagent_id}.json"
     before = handle_path.read_bytes()
@@ -187,7 +195,7 @@ async def test_liveness_distinguishes_active_from_abandoned_turn(tmp_path: Path)
         status="running",
         result=None,
     )
-    await reserve_subagent_turn(next_turn, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(next_turn, owner=owner, runtime_paths=paths, parent_run_id=None)
     del config.agents["leader"]
     with pytest.raises(SubagentSessionError, match="no longer configured"):
         await load_subagent(subagent_id, **options)
@@ -248,7 +256,7 @@ async def test_persona_round_trips_through_session_record(tmp_path: Path) -> Non
         knowledge=("docs",),
     )
     child = _self_child(config, owner, persona)
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=None)
     child.status = "completed"
     await update_subagent_turn(child, paths)
 
@@ -282,7 +290,7 @@ async def _save_handle(
         status="completed",
         result="Done",
     )
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=None)
 
 
 @pytest.mark.asyncio

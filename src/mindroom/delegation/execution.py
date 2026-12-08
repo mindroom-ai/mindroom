@@ -702,15 +702,16 @@ async def _approved_child_tool(
         )
         if candidate is None:
             return None
-        descendant = await load_owned_subagent_turn(
+        match = await load_owned_subagent_turn(
             candidate,
             owners=(child_execution_identity(child),),
             parent_run_id=child.run_id,
             runtime_paths=runtime_paths,
         )
-        if descendant is None:
+        if match is None:
             return None
-        child, card_id = descendant, call_id
+        child, _ = match
+        card_id = call_id
     return None
 
 
@@ -1201,24 +1202,28 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     for index, candidate in enumerate(state.children):
         if candidate.parent_requirement_id != pause_id:
             continue
-        retained = await load_owned_subagent_turn(
+        match = await load_owned_subagent_turn(
             candidate,
             owners=(caller_identity,),
             parent_run_id=response.run_id,
             parent_requirement_id=pause_id,
             runtime_paths=runtime_paths,
         )
-        if retained is None:
+        if match is None:
             msg = "Saved delegation child no longer matches its retained session; retry the request"
             raise RuntimeError(msg)
+        retained, _ = match
         state.children[index] = retained
         break
-    saved_hook = state.hooks.get(pause_id)
-    if saved_hook is not None and not matches_subagent_owner(saved_hook.execution_identity, (caller_identity,)):
-        if retained is not None:
-            msg = "Saved delegation hook no longer matches its caller; retry the request"
-            raise RuntimeError(msg)
-        del state.hooks[pause_id]
+    if retained is None:
+        # A fresh call has not run its before hook; a saved hook cannot stand in for it.
+        state.hooks.pop(pause_id, None)
+    elif (saved_hook := state.hooks.get(pause_id)) is not None and not matches_subagent_owner(
+        saved_hook.execution_identity,
+        (caller_identity,),
+    ):
+        msg = "Saved delegation hook no longer matches its caller; retry the request"
+        raise RuntimeError(msg)
     # The retained child whose own approval this call waits on, the pause the presented decisions are about.
     waited_child = retained if retained and retained.delegation_id == previous.pending_child_id else None
     # What the decided calls answer for this call: its own card, or the calls of the child it waits on, which go to
@@ -1325,7 +1330,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             if waited_child is not None and on_event is not None:
                 _settle_pending_child_tools(previous.pending_tools, on_event, reason=authorization)
         result = resolve_result(authorization, failed=True)
-        if pause_id in state.hooks:
+        if retained is not None and pause_id in state.hooks:
             await after_delegation(
                 state.hooks[pause_id],
                 config=config,
@@ -1371,8 +1376,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
         except SubagentSessionError as error:
             return resolve_result(str(error), failed=True)
-    # Hook records live in storage worker code can write, so only a started child may reuse its stored gate.
-    if retained is None or pause_id not in state.hooks:
+    if pause_id not in state.hooks:
         state.hooks[pause_id] = await before_delegation(
             execution_identity=caller_identity,
             arguments=args,
@@ -1418,7 +1422,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             max_cost_usd=max_cost_usd,
         )
     channel = ParentChannelState()
-    reserved = not fresh and child.result is not None
+    reserved = False
 
     async def reserve() -> None:
         nonlocal reserved
@@ -1511,27 +1515,33 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 await persist(state)
                 raise
             except Exception as error:
-                if not reserved and not fresh:
-                    raise
                 # The cause reaches the parent model and the child's record, so credentials in it are redacted.
                 reason = redact_sensitive_text(failure_text(error))
-                if reserved:
-                    await interrupt_child(
-                        child,
+                if not reserved:
+                    if not fresh:
+                        raise
+                    result = resolve_result(reason, failed=True)
+                    await after_delegation(
+                        hook_state,
                         config=config,
                         runtime_paths=runtime_paths,
-                        reason=reason,
-                        status="failed",
+                        result=result,
                     )
-                else:
-                    child.status, child.result = "failed", reason
-                    state.children.append(child)
+                    await persist(state)
+                    return result
+                await interrupt_child(
+                    child,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                    reason=reason,
+                    status="failed",
+                )
                 if child_calls is not None and on_event is not None:
                     _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
             await persist(state)
 
         # Completed and failed children both close the parent call and its after hook.
-        receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths) if reserved else ""
+        receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     failed = child.status != "completed"

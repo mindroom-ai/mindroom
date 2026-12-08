@@ -18,12 +18,17 @@ from weakref import WeakValueDictionary
 
 from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import primary_records_dir
+from mindroom.constants import primary_records_dir, tracking_dir
 from mindroom.delegation.legacy_records import WorkspaceOnlyRecord, read_workspace_only_record
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, write_file_within_root
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_regular_file_at,
+    read_regular_file_within_root,
+    write_file_within_root,
+)
 from mindroom.redaction import redact_sensitive_data
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
 from mindroom.tool_system.output_files import current_tool_workdir
@@ -262,6 +267,22 @@ class DelegationRecordOwner:
         """Re-resolve and validate one record from its persisted identity."""
         return await run_blocking_until_complete(self._reopen, locator)
 
+    def read_primary_run(self, locator: DelegationRecordLocator) -> dict[str, object]:
+        """Read the primary state snapshot's run fields without replaying events or opening workspace exports."""
+        storage = resolve_agent_storage(
+            locator.child_agent_name,
+            self.config,
+            self.runtime_paths,
+            execution_identity=locator.child_execution_identity,
+        )
+        root = tracking_dir(self.runtime_paths)
+        state = self._primary_state_dir(storage.state_root) / _record_path(locator) / _STATE_FILE
+        payload = json.loads(read_regular_file_within_root(root, state.relative_to(root)))
+        if not isinstance(payload, dict) or not isinstance(run := payload.get("run"), dict):
+            msg = "Expected a primary delegation run snapshot"
+            raise TypeError(msg)
+        return run
+
     async def highest_event_index(self, handle: DelegationRecordHandle, prefix: str) -> int:
         """Return the largest integer a committed event id carries after ``prefix``, or 0 when none does."""
         return await run_blocking_until_complete(self._highest_event_index, handle, prefix)
@@ -459,8 +480,7 @@ class DelegationRecordOwner:
                 _write_state(handle, state)
 
     def _resolve_handle(self, locator: DelegationRecordLocator) -> DelegationRecordHandle:
-        delegation_id = _validated_id(locator.delegation_id)
-        started_date = _validated_date(locator.started_date)
+        record_path = _record_path(locator)
         child_workspace, child_state_root = _resolve_workspace(
             locator.child_agent_name,
             config=self.config,
@@ -475,14 +495,14 @@ class DelegationRecordOwner:
         )
         return DelegationRecordHandle(
             locator=locator,
-            scoped_path=(_DELEGATION_DIRECTORY / started_date / delegation_id).as_posix(),
+            scoped_path=(_DELEGATION_DIRECTORY / record_path).as_posix(),
             child_workspace=child_workspace,
             caller_workspace=caller_workspace,
-            state_dir=primary_records_dir(child_state_root, self.runtime_paths)
-            / "delegations"
-            / started_date
-            / delegation_id,
+            state_dir=self._primary_state_dir(child_state_root) / record_path,
         )
+
+    def _primary_state_dir(self, state_root: Path) -> Path:
+        return primary_records_dir(state_root, self.runtime_paths) / "delegations"
 
     def _validated_handle(self, handle: DelegationRecordHandle) -> DelegationRecordHandle:
         resolved = self._resolve_handle(handle.locator)
@@ -518,6 +538,10 @@ def _validated_date(value: object) -> str:
         msg = "Delegation started_date must be a canonical ISO date"
         raise ValueError(msg)
     return started_date
+
+
+def _record_path(locator: DelegationRecordLocator) -> Path:
+    return Path(_validated_date(locator.started_date), _validated_id(locator.delegation_id))
 
 
 def _parse_optional_execution_identity(

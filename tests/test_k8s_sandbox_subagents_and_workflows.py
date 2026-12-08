@@ -701,7 +701,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     with pytest.raises(_SandboxedSubagentUnavailableError, match="named_workers_max is 0"):
         child_placement(child, cfg, disabled_paths)
 
-    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths, parent_run_id=None)
     await start_child_turn(
         child,
         parent_run_id="parent-run",
@@ -711,7 +711,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     )
     tampered_rw = replace(child, worker_sandbox=WorkerSandboxConfig(mount_dir="repo", mount_read_only=False))
     with pytest.raises(RuntimeError, match="placement no longer matches its retained session"):
-        await reserve_child_turn(tampered_rw, owner=owner, runtime_paths=paths)
+        await reserve_child_turn(tampered_rw, owner=owner, runtime_paths=paths, parent_run_id=None)
 
     target = DelegationTarget("leader", "audit", dedicated_worker=True, resource_profile="small", sandbox=ro_sandbox)
     with pytest.raises(RuntimeError, match="worker placement no longer matches its parent requirement"):
@@ -751,7 +751,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
         worker_resource_profile="small",
         worker_sandbox=ro_sandbox,
     )
-    await reserve_child_turn(done_child, owner=ctx_owner, runtime_paths=paths)
+    await reserve_child_turn(done_child, owner=ctx_owner, runtime_paths=paths, parent_run_id=None)
     await start_child_turn(
         done_child,
         parent_run_id="parent-run",

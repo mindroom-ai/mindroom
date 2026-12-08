@@ -9,16 +9,19 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir, tracking_dir
+from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.sessions import subagent_owner
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, child_execution_identity
+from mindroom.delegation.storage import delegation_storage_config
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import AsyncIterator, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.store import EventJournalStore
@@ -66,7 +69,11 @@ def _read_session(path: Path) -> _Session:
     if child.subagent_id != path.stem or not isinstance(child.delegation_id, str) or not child.delegation_id:
         msg = "Invalid subagent or delegation ID"
         raise ValueError(msg)
-    return _Session(path, payload, child, subagent_owner(child_execution_identity(child)))
+    try:
+        child_identity = child_execution_identity(child)
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
+    return _Session(path, payload, child, subagent_owner(child_identity))
 
 
 def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
@@ -89,7 +96,7 @@ def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
     for path in paths:
         try:
             entry = _read_session(path)
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             logger.warning("subagent_parent_run_backfill_skipped", path=str(path), error=str(error))
             clean = False
             continue
@@ -138,6 +145,64 @@ def _claims(
                 break
 
 
+async def _journal_claims(
+    store: EventJournalStore,
+    sessions: Mapping[str, _Session],
+) -> AsyncIterator[tuple[_Session, str]]:
+    cursor: str | None = None
+    while page := await store.approval_continuations(limit=_PAGE_SIZE, after=cursor):
+        for _, continuation in page:
+            for claim in _claims(continuation, sessions):
+                yield claim
+        if len(page) < _PAGE_SIZE:
+            break
+        cursor = page[-1][1].approval_id
+
+
+def _audit_claims(
+    sessions: Mapping[str, _Session],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[list[tuple[_Session, str]], bool]:
+    claims: list[tuple[_Session, str]] = []
+    clean = True
+    for entry in sessions.values():
+        child = entry.child
+        if (
+            "parent_run_id" in entry.payload
+            or not child.parent_requirement_id
+            or child.status in TERMINAL_CHILD_STATUSES
+            or child.record_locator is None
+        ):
+            continue
+        try:
+            locator = DelegationRecordLocator.from_dict(child.record_locator)
+            owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
+            run = owner.read_primary_run(locator)
+        except FileNotFoundError:
+            # Pre-record waits may still have a journal claim.
+            continue
+        except (OSError, TypeError, ValueError, KeyError, RuntimeError) as error:
+            logger.warning("subagent_parent_run_backfill_audit_unreadable", path=str(entry.path), error=str(error))
+            clean = False
+            continue
+        parent_id, parent_run_id = run.get("parent_delegation_id"), run.get("parent_run_id")
+        if (
+            run.get("delegation_id") == child.delegation_id
+            and run.get("subagent_id") == child.subagent_id
+            and isinstance(parent_id, str)
+            and parent_id
+            and isinstance(parent_run_id, str)
+            and parent_run_id
+            and (parent := sessions.get(parent_id)) is not None
+            and parent.child.run_id == parent_run_id
+            and parent.child.status not in TERMINAL_CHILD_STATUSES
+            and entry.payload.get("owner") == parent.child_owner
+        ):
+            claims.append((entry, parent_run_id))
+    return claims, clean
+
+
 def _write_backfill(entry: _Session, parent_run_id: str) -> None:
     path = entry.path
     lock_path = path.with_suffix(".lock")
@@ -146,7 +211,7 @@ def _write_backfill(entry: _Session, parent_run_id: str) -> None:
         raise ValueError(msg)
     with advisory_file_lock(lock_path):
         payload = _read_json_object(path)
-        if "parent_run_id" in payload:
+        if payload.get("parent_run_id") == parent_run_id:
             return
         if payload != entry.payload:
             msg = "Subagent session changed during its backfill"
@@ -159,12 +224,8 @@ def _write_backfills(
     receipt: Path,
     clean: bool,
 ) -> None:
-    for path, (entry, parent_run_id) in backfills.items():
-        try:
-            _write_backfill(entry, parent_run_id)
-        except (OSError, ValueError, TypeError, RecursionError) as error:
-            logger.warning("subagent_parent_run_backfill_skipped", path=str(path), error=str(error))
-            clean = False
+    for entry, parent_run_id in backfills.values():
+        _write_backfill(entry, parent_run_id)
     if clean:
         try:
             write_json_file_durable(receipt, _VERSION, strict_atomic_replace=True)
@@ -172,29 +233,48 @@ def _write_backfills(
             logger.warning("subagent_parent_run_backfill_skipped", path=str(receipt), error=str(error))
 
 
-async def backfill_legacy_subagent_parent_runs(store: EventJournalStore, runtime_paths: RuntimePaths) -> None:
-    """Recover legacy inline waits from journal cards while startup holds the journal and no bots run."""
+# LEGACY_COMPAT: Legacy inline subagent turns without a parent run binding.
+# Legacy format: `subagent_sessions/<id>.json` stores the owner and child, but no top-level `parent_run_id`.
+# Last legacy release: v2026.12.306; the replacement writes `parent_run_id` at reservation (null for unbound turns).
+# Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
+# primary audit snapshots corroborated by the live parent handle. Never read workspace exports or conversation DBs.
+# Conflicting or unreadable records withhold the startup receipt; a failed binding write aborts startup for retry.
+# Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
+# tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
+# tests/test_background_subagent_behavior.py::test_recovery_settles_a_legacy_nested_job_wait.
+async def backfill_legacy_subagent_parent_runs(
+    store: EventJournalStore,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    blockers: list[str] | None = None,
+) -> None:
+    """Recover legacy inline waits while startup holds the journal and no bots run."""
     receipt = tracking_dir(runtime_paths) / _RECEIPT
     if await run_blocking_until_complete(_receipt_current, receipt):
         return
     sessions, clean = await run_blocking_until_complete(_scan_sessions, subagent_sessions_dir(runtime_paths))
     backfills: dict[Path, tuple[_Session, str]] = {}
+    conflicts: set[Path] = set()
+
+    def claim(entry: _Session, parent_run_id: str) -> None:
+        path = entry.path
+        if path in conflicts:
+            return
+        if path in backfills and backfills[path][1] != parent_run_id:
+            logger.warning("subagent_parent_run_backfill_conflict", path=str(path))
+            del backfills[path]
+            conflicts.add(path)
+        else:
+            backfills[path] = (entry, parent_run_id)
+
     if any("parent_run_id" not in entry.payload for entry in sessions.values()):
-        conflicts: set[Path] = set()
-        cursor: str | None = None
-        while page := await store.approval_continuations(limit=_PAGE_SIZE, after=cursor):
-            for _, continuation in page:
-                for entry, parent_run_id in _claims(continuation, sessions):
-                    if entry.path in conflicts:
-                        continue
-                    if entry.path in backfills and backfills[entry.path][1] != parent_run_id:
-                        logger.warning("subagent_parent_run_backfill_conflict", path=str(entry.path))
-                        del backfills[entry.path]
-                        conflicts.add(entry.path)
-                    else:
-                        backfills[entry.path] = (entry, parent_run_id)
-            if len(page) < _PAGE_SIZE:
-                break
-            cursor = page[-1][1].approval_id
-        clean = clean and not conflicts
+        async for entry, parent_run_id in _journal_claims(store, sessions):
+            claim(entry, parent_run_id)
+        audit_claims, audit_clean = await run_blocking_until_complete(_audit_claims, sessions, config, runtime_paths)
+        for entry, parent_run_id in audit_claims:
+            claim(entry, parent_run_id)
+        clean = clean and audit_clean and not conflicts
     await run_blocking_until_complete(_write_backfills, backfills, receipt, clean)
+    if blockers is not None and not clean:
+        blockers.append("subagent_parent_runs: could not verify every legacy binding")

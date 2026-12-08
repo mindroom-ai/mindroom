@@ -101,7 +101,12 @@ async def test_audit_snapshot_cannot_settle_child_or_release_followup(tmp_path: 
     config = _config()
     paths = test_runtime_paths(tmp_path)
     child = _child()
-    await reserve_subagent_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await reserve_subagent_turn(
+        child,
+        owner=_identity("leader", "parent-session"),
+        runtime_paths=paths,
+        parent_run_id=None,
+    )
     await _start(child, config, paths)
     before_child = asdict(child)
     handle_path = paths.storage_root / "subagent_sessions" / f"{child.subagent_id}.json"
@@ -227,7 +232,12 @@ async def test_interruption_recovery_keeps_a_settlement_saved_before_a_crash(tmp
     config = _config()
     paths = test_runtime_paths(tmp_path)
     child = _child()
-    await reserve_subagent_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    await reserve_subagent_turn(
+        child,
+        owner=_identity("leader", "parent-session"),
+        runtime_paths=paths,
+        parent_run_id=None,
+    )
     await _start(child, config, paths)
     # The job saved this running snapshot; then cancellation settled the child, and the process died.
     snapshot = replace(child)

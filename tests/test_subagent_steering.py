@@ -379,7 +379,12 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         )
         direct = replace(workflow, subagent_id=direct_id, workflow_run_id=None)
         for retained in (workflow, direct):
-            await reserve_subagent_turn(retained, owner=context.execution_identity, runtime_paths=conversation.paths)
+            await reserve_subagent_turn(
+                retained,
+                owner=context.execution_identity,
+                runtime_paths=conversation.paths,
+                parent_run_id=None,
+            )
         with tool_runtime_context(context):
             assert await toolkit.steer_subagent(spliced, "Probe") == hint
             assert await toolkit.steer_subagent(subagent_id + "0", "Probe") == hint
