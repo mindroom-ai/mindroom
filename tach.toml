@@ -1249,7 +1249,6 @@ depends_on = [
 path = "mindroom.session_storage.agent_storage"
 depends_on = [
     "mindroom.history.types",
-    "mindroom.requester_identity",
     "mindroom.runtime_resolution",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.legacy_agno3_conversion",
@@ -1258,7 +1257,6 @@ depends_on = [
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
     "mindroom.sqlite_utils",
-    "mindroom.tool_system.worker_routing",
 ]
 visibility = [
     "mindroom.knowledge_graph.legacy_ingestion",
@@ -5520,7 +5518,6 @@ visibility = [
     "mindroom.history.session_runs",
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",
-    "mindroom.session_storage.agent_storage",
 ]
 
 [[modules]]
@@ -11722,11 +11719,6 @@ expose = [
 from = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
-from = ["mindroom.session_storage.agent_storage"]
-expose = ["require_unambiguous_agent_progress_owner"]
-visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.memory.auto_flush"]
-
-[[interfaces]]
 expose = [
     "suggest_responder",
     "suggest_responder_for_message",
@@ -16726,8 +16718,11 @@ path = "mindroom.history.session_runs"
 depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.requester_identity",
+    "mindroom.runtime_resolution",
     "mindroom.session_storage.store",
     "mindroom.session_storage.summary_rows",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = [
     "mindroom.automations.exploration",

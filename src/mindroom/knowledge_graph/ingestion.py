@@ -26,6 +26,7 @@ from mindroom.history.session_runs import (
     back_off,
     caught_up,
     due_conversations,
+    require_unambiguous_agent_progress_owner,
     start_seq,
     unredacted,
 )
@@ -47,7 +48,7 @@ from mindroom.knowledge_graph.scope import graph_scopes
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
-from mindroom.session_storage.agent_storage import create_session_storage, require_unambiguous_agent_progress_owner
+from mindroom.session_storage.agent_storage import create_session_storage
 
 if TYPE_CHECKING:
     from collections.abc import Callable

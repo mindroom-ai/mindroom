@@ -12,21 +12,27 @@ from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.requester_identity import agent_execution_instances
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.store import (
     AmbiguousConversationDatabaseError,
     logged_runs,
     require_unambiguous_conversation_database,
 )
 from mindroom.session_storage.summary_rows import read_redaction_basis
+from mindroom.tool_system.worker_routing import private_instances_root_path
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from pydantic import FiniteFloat, NonNegativeInt
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore, LoggedRun
     from mindroom.session_storage.summary_rows import RedactionBasis
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "DELEGATION_SESSION_PREFIX",
@@ -37,6 +43,7 @@ __all__ = [
     "caught_up",
     "due_conversations",
     "matrix_turns",
+    "require_unambiguous_agent_progress_owner",
     "start_seq",
     "unredacted",
     "updated_sessions",
@@ -158,6 +165,34 @@ def start_seq(turns: Sequence[LoggedRun], older: Callable[[AnyRunRecord], bool])
     if newer:
         return min(newer) - 1
     return turns[-1].seq if turns else 0
+
+
+def require_unambiguous_agent_progress_owner(
+    agent_name: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> None:
+    """Refuse legacy progress translation when another configured agent shares its canonical state root."""
+    state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
+    # Like startup's progress scopes, use the primary state root, not the (possibly relocated) session DB path.
+    # A shared agent's state path can resolve through a link to a private root. Only the exact leaf can be its
+    # private peer: private state roots themselves reject links.
+    private_root = state_root.parent.parent == private_instances_root_path(runtime_paths.storage_root)
+    candidates = (
+        name
+        for name, agent in config.agents.items()
+        if name != agent_name and (agent.private is None or (private_root and name == state_root.name))
+    )
+    for name, identity in agent_execution_instances(config, runtime_paths, candidates):
+        try:
+            other = resolve_agent_storage(name, config, runtime_paths, identity)
+        except ValueError:
+            # An invalid scope cannot establish ownership, just as in configured startup discovery.
+            continue
+        if other.state_root == state_root:
+            msg = f"Ambiguous conversation database: {agent_name!r} and {name!r} share state root {state_root}"
+            raise AmbiguousConversationDatabaseError(msg)
 
 
 def _legacy_scan_blockers(

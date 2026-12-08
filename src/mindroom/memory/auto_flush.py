@@ -35,6 +35,7 @@ from mindroom.history.session_runs import (
     back_off,
     caught_up,
     due_conversations,
+    require_unambiguous_agent_progress_owner,
     start_seq,
     unredacted,
 )
@@ -57,7 +58,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
-from mindroom.session_storage.agent_storage import create_session_storage, require_unambiguous_agent_progress_owner
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
