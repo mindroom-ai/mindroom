@@ -711,6 +711,7 @@ def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm_helpe
     "initializer",
     [
         pytest.param("from pkg.settings import get_timeout\nDEFAULT = get_timeout()\n", id="direct"),
+        pytest.param("from pkg import get_timeout\nDEFAULT = get_timeout()\n", id="package-reexport"),
         pytest.param("from pkg import settings\nDEFAULT = settings.get_timeout()\n", id="qualified"),
         pytest.param("import pkg.settings\nDEFAULT = pkg.settings.get_timeout()\n", id="dotted-module"),
         pytest.param(
@@ -721,14 +722,15 @@ def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm_helpe
 )
 def test_imported_initializer_calls_reach_warm_consumers(tmp_path: Path, initializer: str) -> None:
     """Only the first test sees the initializer execute, but both depend on its result."""
-    defaults, settings, policy = "src/defaults.py", "src/pkg/settings.py", "src/policy.py"
+    defaults, settings, policy = "src/pkg/defaults.py", "src/pkg/settings.py", "src/policy.py"
     first, second, unrelated = "tests/test_first.py", "tests/test_second.py", "tests/test_unrelated.py"
     _write_sources(
         tmp_path,
         {
             "pytest.ini": "[pytest]\npythonpath = src\n",
             defaults: "TIMEOUT = 5\n",
-            settings: "from defaults import TIMEOUT\ndef get_timeout(): return TIMEOUT\n",
+            "src/pkg/__init__.py": "from pkg.settings import get_timeout\n",
+            settings: "from pkg.defaults import TIMEOUT\ndef get_timeout(): return TIMEOUT\n",
             policy: initializer,
             first: "from policy import DEFAULT\ndef test_positive(): assert DEFAULT > 0\n",
             second: "from policy import DEFAULT\ndef test_exact(): assert DEFAULT == 5\n",
@@ -742,6 +744,30 @@ def test_imported_initializer_calls_reach_warm_consumers(tmp_path: Path, initial
 
     _write(tmp_path, defaults, "TIMEOUT = 6\n")
     selected, _ = pytest_plan._select(tmp_path, {defaults}, {first, second, unrelated}, report)
+    assert selected == {first, second}
+
+
+def test_cached_initializer_calls_select_both_calling_test_files(tmp_path: Path) -> None:
+    """The second test's collection reads a cached result without executing its dependencies."""
+    defaults, settings = "src/defaults.py", "src/settings.py"
+    first, second = "tests/test_first.py", "tests/test_second.py"
+    initializer = "from settings import get_timeout\nLIMIT = get_timeout()\n"
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            defaults: "TIMEOUT = 5\n",
+            settings: "from functools import cache\nfrom defaults import TIMEOUT\n@cache\ndef get_timeout(): return TIMEOUT\n",
+            first: initializer + "def test_positive(): assert LIMIT > 0\n",
+            second: initializer + "def test_exact(): assert LIMIT == 5\n",
+        },
+    )
+    report = _probe_serial(tmp_path, first, second)
+    assert {defaults, settings} <= set(report[first]["executed"])
+    assert {defaults, settings}.isdisjoint(report[second]["executed"])
+
+    _write(tmp_path, defaults, "TIMEOUT = 6\n")
+    selected, _ = pytest_plan._select(tmp_path, {defaults}, {first, second}, report)
     assert selected == {first, second}
 
 

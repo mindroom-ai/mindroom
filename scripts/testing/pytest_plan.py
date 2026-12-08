@@ -454,12 +454,21 @@ def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[st
                 continue
             seen.add(edge)
             module, via_call = edge
+            if module in tests:
+                consumers.add(module)
             consumers.update(reverse.get(module, ()))
             importers = runtime.get(module, set())
             consumers.update(importers & tests, *(reverse.get(p, ()) for p in importers))
             pending.extend((p, via_call) for p in module_level.get(module, ()))
-            # Cross a runtime edge only to seed an initializer call, not another runtime import.
-            for callee in (module,) if via_call else importers - tests:
+            # Cross a runtime edge only to seed initializer calls, including through re-exports.
+            callees = {module} if via_call else importers - tests
+            if not via_call:
+                reexports = list(callees)
+                while reexports:
+                    new = module_level.get(reexports.pop(), set()).difference(callees, tests)
+                    callees.update(new)
+                    reexports.extend(new)
+            for callee in callees:
                 pending.extend((caller, True) for caller in top_callers.get(callee, ()))
         matched[path] = consumers
     return matched
