@@ -6,15 +6,20 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.constants import (  # resolved by tool contract introspection
+    WORKFLOW_RECEIPT_PREFIX,
+    RuntimePaths,
+)
 from mindroom.custom_tools._model_catalog import format_model_catalog
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -334,7 +339,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
             op = partial(reserve_workflow, self.limits, engine, context, origin, arguments, outer=outer, source=text)
-        return await engine.delivery(await engine.attend(origin, op, context, self.limits))
+        inside = _inside_caller_workflow(engine.store, None, outer)
+        return await _attend_with_cost(engine, origin, op, context, self.limits, inside=inside)
 
     async def _help(self) -> str:
         config, agent_name, room_id, paths = self._authoring_context
@@ -483,12 +489,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         engine, context = _waiting_runtime()
         origin = _inline_origin(context)
         run, request = await _resumption(engine, context, arguments, self.limits, owner=origin)
+        inside = _inside_caller_workflow(engine.store, run.run_id, _outer_call())
         if run.owner != origin and (report := run.claims.get(origin)) is not None:
             # This call took the run before and another has it now: it gets the report of its own attempt.
+            if not inside:
+                await _receive_workflow_cost(engine.store, run.run_id, origin)
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
-        return await engine.delivery(await engine.attend(origin, reopen, context, self.limits))
+        return await _attend_with_cost(engine, origin, reopen, context, self.limits, inside=inside, run_id=run.run_id)
 
     async def _reopen_headless(
         self,
@@ -854,7 +863,11 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
     text = await engine.delivery(run)
-    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
+    inv = (
+        await asyncio.to_thread(engine.store.invocation_cost, run.run_id, run.owner) if run.owner is not None else None
+    )
+    cost = {"usd": inv.usd, "unknown": inv.unknown} if inv is not None else None
+    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text, cost=cost)))
 
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
@@ -999,6 +1012,52 @@ def _outer_call() -> tuple[str, str, int] | None:
     if child is None or child.child.workflow_run_id is None:
         return calling_node()
     return child.child.workflow_run_id, str(child.child.workflow_node_key), child.child.workflow_generation or 1
+
+
+def _inside_caller_workflow(store: WorkflowRunStore, run_id: str | None, outer: tuple[str, str, int] | None) -> bool:
+    """Check whether the caller's workflow already accounts for this run through its usage tree."""
+    if outer is None:
+        return False
+    if run_id is None:  # A new run started from a workflow is its child.
+        return True
+    while run_id is not None:
+        if run_id == outer[0]:
+            return True
+        run_id = store.get_run(run_id).parent_run_id
+    return False
+
+
+async def _receive_workflow_cost(store: WorkflowRunStore, run_id: str, origin: str) -> None:
+    if (inv := await asyncio.to_thread(store.invocation_cost, run_id, origin)) is not None:
+        receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}{origin}", inv.usd, unknown=inv.unknown)
+
+
+async def _attend_with_cost(
+    engine: WorkflowEngine,
+    origin: str,
+    reserve: Callable[[], Awaitable[WorkflowRun]],
+    context: ToolRuntimeContext,
+    limits: WorkflowLimits,
+    *,
+    inside: bool,
+    run_id: str | None = None,
+) -> str:
+    try:
+        ended = await engine.attend(origin, reserve, context, limits)
+    except asyncio.CancelledError:
+        if not inside and not current_task_is_process_shutdown():
+            with suppress(WorkflowRunNotFoundError):
+                found = (
+                    await asyncio.to_thread(engine.store.get_run, run_id)
+                    if run_id is not None
+                    else await asyncio.to_thread(engine.store.run_at_origin, origin)
+                )
+                if found is not None and found.state in TERMINAL_RUN_STATES:
+                    await _receive_workflow_cost(engine.store, found.run_id, origin)
+        raise
+    if not inside:
+        await _receive_workflow_cost(engine.store, ended.run_id, origin)
+    return await engine.delivery(ended)
 
 
 def _inline_origin(context: ToolRuntimeContext) -> str:

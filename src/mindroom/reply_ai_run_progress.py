@@ -43,10 +43,12 @@ def build_provisional_ai_run_content(
     prepared_context_tokens: int | None = None,
     tool_count: int | None = None,
     subagents_usd: float | None = None,
+    workflows_usd: float | None = None,
+    cost_unknown: bool = False,
 ) -> dict[str, Any]:
     """Build provisional, status-less ``io.mindroom.ai_run`` metadata carrying live usage, cost, context, and tools.
 
-    ``subagents_usd`` is passed explicitly rather than read from ContextVars because streaming delivery and terminal
+    Receipt spend is passed explicitly rather than read from ContextVars because streaming delivery and terminal
     note writers run outside ``receiving_subagent_cost``.
     """
     payload: dict[str, Any] = {
@@ -64,6 +66,8 @@ def build_provisional_ai_run_content(
             prepared_history=prepared_history,
             prepared_context_tokens=prepared_context_tokens,
             subagents_usd=subagents_usd,
+            workflows_usd=workflows_usd,
+            cost_unknown=cost_unknown,
             include_duration=False,
         ),
     }
@@ -106,7 +110,7 @@ class ReplyAiRunProgress:
         self._store_payload(payload)
 
     def bind_subagent_cost(self, cost: SubagentCost | None) -> None:
-        """Bind the live subagent cost collector whose settled receipts merge into ``cost.subagents_usd``."""
+        """Bind the live collector of settled subagent and workflow receipts."""
         self._subagent_cost = cost
 
     def set_prepared_context(
@@ -182,20 +186,32 @@ class ReplyAiRunProgress:
 
     def has_metrics(self) -> bool:
         """Return whether live usage, cost, context, or tool counts are known beyond bare model identity."""
-        if self._subagent_cost is not None and self._subagent_cost.usd is not None:
+        subagents, workflows, unknown = self._receipt_cost()
+        if subagents is not None or workflows is not None or unknown:
             return True
         if self._base_payload is None:
             return False
-        return any(key in self._base_payload for key in PROVISIONAL_METRIC_KEYS)
+        return self._base_payload.get("cost_unknown") is True or any(
+            key in self._base_payload for key in PROVISIONAL_METRIC_KEYS
+        )
 
-    def snapshot_version(self) -> tuple[int, str | None]:
-        """Return a version key that advances on both request updates and subagent cost changes."""
-        subagents_usd = self._subagent_cost.usd if self._subagent_cost is not None else None
-        return (self._version, None if subagents_usd is None else format_cost_usd(subagents_usd))
+    def snapshot_version(self) -> tuple[int, str | None, str | None, bool]:
+        """Return a version key that changes on request updates or changes in the published receipt spend."""
+        subagents, workflows, unknown = self._receipt_cost()
+        return (
+            self._version,
+            None if subagents is None else format_cost_usd(subagents),
+            None if workflows is None else format_cost_usd(workflows),
+            unknown,
+        )
+
+    def _receipt_cost(self) -> tuple[float | None, float | None, bool]:
+        cost = self._subagent_cost
+        return (None, None, False) if cost is None else (cost.subagents_usd, cost.workflows_usd, cost.unknown)
 
     def payload(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any] | None:
         """Return a fresh copy of the status-less ``io.mindroom.ai_run`` dict, or ``None`` if nothing is known."""
-        subagents_usd = self._subagent_cost.usd if self._subagent_cost is not None else None
+        subagents, workflows, unknown = self._receipt_cost()
         if self._base_payload is not None:
             result = _copy_provisional_payload(self._base_payload)
             if "model" not in result:
@@ -204,16 +220,21 @@ class ReplyAiRunProgress:
                     result["model"] = dict(model)
         else:
             model = self._model if self._model is not None else fallback_model
-            if model is None and subagents_usd is None:
+            if model is None and subagents is None and workflows is None and not unknown:
                 return None
             result = {"version": AI_RUN_METADATA_VERSION}
             if model is not None:
                 result["model"] = dict(model)
-        if subagents_usd is not None:
-            existing_cost = result.get("cost")
-            cost = dict(existing_cost) if isinstance(existing_cost, Mapping) else {}
-            cost["subagents_usd"] = format_cost_usd(subagents_usd)
+        if subagents is not None or workflows is not None:
+            existing = result.get("cost")
+            cost = dict(existing) if isinstance(existing, Mapping) else {}
+            if subagents is not None:
+                cost["subagents_usd"] = format_cost_usd(subagents)
+            if workflows is not None:
+                cost["workflows_usd"] = format_cost_usd(workflows)
             result["cost"] = cost
+        if unknown:
+            result["cost_unknown"] = True
         return result
 
     def content(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any]:

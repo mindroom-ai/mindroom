@@ -41,6 +41,7 @@ from mindroom.workflow_runs.models import (
 )
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
 from mindroom.workflow_runs.store import (
+    InvocationCost,
     SupersededAttemptError,
     WorkflowRunConflictError,
     WorkflowRunNotFoundError,
@@ -1050,6 +1051,55 @@ def test_log_returns_the_last_lines_in_order(open_store: OpenStore, tmp_path: Pa
 def _schema_version(path: Path) -> int:
     with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]
+
+
+def test_invocation_cost_does_not_guess_a_preupgrade_resume_baseline(open_store: OpenStore, tmp_path: Path) -> None:
+    """Only new invocations get new baselines; an unpriced new attempt still has a distinct receipt."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    set_run(store, _RUN_A, state=WorkflowRunState.FAILED)
+    prior_resume = set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="preupgrade-resume")
+    with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_invocations")
+    store.close()
+
+    upgraded = open_store(path)
+    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, False)
+    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") is None
+    ended = upgraded.update_run(_RUN_A, prior_resume.epoch, state=WorkflowRunState.FAILED)
+    latest = upgraded.update_run(
+        _RUN_A,
+        ended.epoch,
+        when=TERMINAL_RUN_STATES,
+        state=WorkflowRunState.STARTING,
+        owner="new",
+    )
+    assert upgraded.invocation_cost(_RUN_A, "new") is None
+    upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": None})
+    assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(None, True)
+    upgraded.add_usage(_RUN_A, "@0", 3, 1, 2, {"cost_usd": 0.0})
+    upgraded.update_run(_RUN_A, latest.epoch, state=WorkflowRunState.COMPLETED)
+    assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(0.0, True)
+    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") is None
+
+
+def test_invocation_cost_of_a_preupgrade_start_stays_frozen_after_resume(open_store: OpenStore, tmp_path: Path) -> None:
+    """A legacy original owner is frozen at handoff, including the incomplete-price marker."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first", state=WorkflowRunState.FAILED))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25, "cost_unknown": True})
+    with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_invocations")
+    store.close()
+
+    upgraded = open_store(path)
+    set_run(upgraded, _RUN_A, owner="resume", state=WorkflowRunState.STARTING)
+    upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
+    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, True)
+    assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
 
 
 def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:

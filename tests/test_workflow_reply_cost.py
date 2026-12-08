@@ -1,0 +1,356 @@
+"""Publish workflow spend on the replies that received it, rather than on the replies that started it."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import pytest_asyncio
+
+from mindroom.ai import ai_response
+from mindroom.cancellation import request_task_cancel
+from mindroom.config.models import ModelPricing
+from mindroom.constants import AI_RUN_METADATA_KEY, WORKFLOW_RECEIPT_PREFIX, subagent_sessions_dir
+from mindroom.delegation.background import ACKNOWLEDGED_BY, carried_job_cost
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
+from mindroom.delegation.state import DelegationChild
+from mindroom.script_runs import manager
+from mindroom.tool_jobs.follow_ups import follow_up_event
+from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
+from mindroom.tool_jobs.runtime import BackgroundOutcome, saved_jobs
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_runs.models import WorkflowRunState
+from tests.access_schema_support import with_responder_access
+from tests.conftest import make_turn_context
+from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.test_restart_turn_cost import (
+    _FOLLOW_UP_ID,
+    _collect,
+    _job_conversation,
+    _priced_bot,
+    _register_cost_probe,  # noqa: F401 - pytest fixture
+    _run_job_turn,
+    _serve_jobs,
+)
+from tests.test_workflow_nested import _nested, _report
+from tests.test_workflow_tool import _inline, _started
+from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
+from tests.workflow_helpers import workflow_stack
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Sequence
+    from pathlib import Path
+
+    from mindroom.tool_jobs.runtime import BackgroundJob
+    from tests.fakes.scripted_model import ScriptStep
+    from tests.workflow_helpers import WorkflowStack
+
+pytestmark = pytest.mark.asyncio
+_SCRIPT = "def main(args):\n    return 'Report'\n"
+# $0.002 per request on the test model.
+_USAGE = usage(1000, 0)
+
+
+@pytest_asyncio.fixture
+async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+    """Real workflow, delegation, and job runtimes with scripted models and a fake script process."""
+    monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        pricing=ModelPricing(input=2, output=8),
+        require_approval=(),
+    ) as stack:
+        config = stack.context.config
+        config.agents["helper"].tools = ["workflow"]
+        with_responder_access(config, "helper", users=[stack.context.requester_id])
+        await stack.open_jobs()
+        try:
+            yield stack
+        finally:
+            await stack.close()
+
+
+async def _reply(stack: WorkflowStack, run_id: str) -> dict[str, Any]:
+    context = stack.context
+    identity = context.execution_identity
+    turn = replace(
+        make_turn_context(
+            context.agent_name,
+            session_id=identity.session_id,
+            run_id=run_id,
+            room_id=identity.room_id,
+            thread_id=identity.thread_id,
+            requester_id=identity.requester_id,
+        ),
+        prompt="Report the result.",
+        execution_identity=identity,
+    )
+    with tool_runtime_context(context):
+        return (await ai_response(turn, context.runtime_paths, context.config)).run_metadata[AI_RUN_METADATA_KEY]
+
+
+def _script_turn(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch, *turns: Sequence[ScriptStep]) -> None:
+    stack.child_script(*turns)
+    stack.script_agents(monkeypatch)
+
+
+def _charge(stack: WorkflowStack, usd: float, *, unknown: bool = False) -> None:
+    run = stack.store.get_run(stack.run_id)
+    assert stack.store.add_usage(
+        run.run_id,
+        "@0",
+        run.attempt,
+        1,
+        run.attempt,
+        {"cost_usd": usd, "cost_unknown": unknown},
+        epoch=run.epoch,
+    )
+
+
+@pytest.mark.parametrize("action", ["wait", "collect"])
+async def test_background_reply_receives_nested_workflow_spend_once(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A workflow agent's own nested workflow is not added again through the agent's receipt."""
+    handle = await _started(stack)
+    parent, job_id = handle["run_id"], handle["job_id"]
+    _script_turn(
+        stack,
+        monkeypatch,
+        calls(tool_call("workflow_write", "nested", action="start", source=_SCRIPT), metrics=_USAGE),
+        answer("Nested report read", _USAGE),
+    )
+    node = await stack.submit("@0", "agent", {"prompt": "Run a nested workflow."})
+    inner = await _nested(stack, parent)
+    stack.run_id = inner.run_id
+    _charge(stack, 0.25, unknown=True)
+    stack.run_id = parent
+    await _report(stack, inner.run_id, "Nested report")
+    assert (await stack.settled(node)).result == "Nested report read"
+    await stack.finish_attempt("Outer report")
+    await wait_for_status(stack.jobs, job_id, "completed")
+
+    params = {"job_id": job_id} if action == "wait" else {}
+    _script_turn(
+        stack,
+        monkeypatch,
+        calls(tool_call("job", "read", action=action, **params), metrics=_USAGE),
+        answer("Read", _USAGE),
+    )
+    read = await _reply(stack, "reads-report")
+    assert read["cost"] == {"usd": "0.004", "workflows_usd": "0.254"}
+    assert read["cost_unknown"] is True
+
+    _script_turn(
+        stack,
+        monkeypatch,
+        calls(tool_call("job", "again", action="wait", job_id=job_id), metrics=_USAGE),
+        answer("Read again", _USAGE),
+    )
+    reread = await _reply(stack, "rereads-report")
+    assert reread["cost"] == {"usd": "0.004"}
+    assert "cost_unknown" not in reread
+
+
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+async def test_collecting_a_stopped_workflow_and_its_resume_charges_each_invocation(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """The first report retains partial spend even after a later invocation has added spend to the same run."""
+    first = await _started(stack)
+    _charge(stack, 0.25)
+    if status == "cancelled":
+        await stack.jobs.cancel(first["job_id"], owner=stack.context.execution_identity, depth=0)
+    else:
+        await stack.finish_attempt(error="The report could not be finished.")
+    await wait_for_status(stack.jobs, first["job_id"], status)
+    original = stack.jobs.retained_job(first["job_id"])
+    assert original is not None
+
+    _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("First report"))
+    assert (await _reply(stack, "first-reply"))["cost"] == {"workflows_usd": "0.25"}
+
+    await stack.call("workflow_write", action="resume", run_id=first["run_id"])
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+    resumed = stack.store.get_run(stack.run_id).job_id
+    assert resumed is not None
+    assert resumed != original.job_id
+    _charge(stack, 0.125)
+    await stack.finish_attempt("Finished")
+    await wait_for_status(stack.jobs, resumed, "completed")
+    _script_turn(
+        stack,
+        monkeypatch,
+        calls(tool_call("job", "wait", action="wait", job_id=resumed)),
+        answer("Second report"),
+    )
+    assert (await _reply(stack, "second-reply"))["cost"] == {"workflows_usd": "0.125"}
+    assert (await read_result_payload(stack.jobs, original)).cost == {"usd": 0.25, "unknown": False}
+    assert sum(entry["cost_usd"] for entry in stack.store.tree_usage_entries(stack.run_id)) == 0.375
+
+
+async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-workflow child bills its inline workflow through the child's single delegation receipt."""
+    stack.child_script(
+        calls(tool_call("workflow_write", "inline", action="start", source=_SCRIPT), metrics=_USAGE),
+        answer("Read workflow", _USAGE),
+        agent="helper",
+    )
+    _script_turn(
+        stack,
+        monkeypatch,
+        calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Get a report")),
+        answer("Read child"),
+    )
+    async with asyncio.TaskGroup() as tasks:
+        reply = tasks.create_task(_reply(stack, "delegate-reply"))
+        await stack.until(lambda: any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()))
+        (workflow,) = stack.store.list_runs()
+        assert workflow.parent_run_id is None
+        stack.run_id = workflow.run_id
+        _charge(stack, 0.25)
+        await stack.finish_attempt("Inline report")
+    assert reply.result()["cost"] == {"subagents_usd": "0.254"}
+    (child_file,) = subagent_sessions_dir(stack.context.runtime_paths).glob("*.json")
+    child = DelegationChild.from_dict(json.loads(child_file.read_text())["child"])
+    assert child.cost_usd == pytest.approx(0.254)
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["stop", "shutdown"])
+async def test_cancelled_inline_call_hands_off_spend_only_if_not_shutting_down(
+    stack: WorkflowStack,
+    shutdown: bool,
+) -> None:
+    """A user stop freezes the charge; shutdown leaves the invocation and its spend to the successor."""
+    cost = SubagentCost()
+    with receiving_subagent_cost(cost):
+        call = await _inline(stack)
+    (run,) = stack.store.list_runs()
+    stack.run_id = run.run_id
+    _charge(stack, 0.25)
+    request_task_cancel(call, process_shutdown=shutdown)
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    if shutdown:
+        assert stack.store.get_run(run.run_id).state is WorkflowRunState.RUNNING
+        assert not cost.receipts
+    else:
+        assert stack.store.get_run(run.run_id).state is WorkflowRunState.CANCELLED
+        assert cost.receipts == {f"{WORKFLOW_RECEIPT_PREFIX}{run.owner}": 0.25}
+
+
+async def test_redelivered_inline_resume_reads_its_own_report_and_cost(stack: WorkflowStack) -> None:
+    """An old replay sees neither the next invocation's report nor its spend."""
+    first = await _inline(stack)
+    (run,) = stack.store.list_runs()
+    stack.run_id = run.run_id
+    _charge(stack, 0.25)
+    await stack.finish_attempt("First report")
+    assert await first == "First report"
+
+    async def resume(call_id: str) -> str:
+        return await stack.call("workflow_write", action="resume", run_id=run.run_id, depth=1, call_id=call_id)
+
+    async def finish_resume(call_id: str, attempt: int, usd: float) -> None:
+        cost = SubagentCost()
+        with receiving_subagent_cost(cost):
+            async with asyncio.TaskGroup() as tasks:
+                call = tasks.create_task(resume(call_id))
+                await stack.until(lambda: stack.store.get_run(run.run_id).attempt == attempt)
+                _charge(stack, usd)
+                await stack.finish_attempt(call_id)
+            assert call.result() == call_id
+        assert cost.workflows_usd == usd
+
+    await finish_resume("first-resume", 2, 0.125)
+    await finish_resume("second-resume", 3, 0.5)
+
+    replayed = SubagentCost()
+    with receiving_subagent_cost(replayed):
+        assert await resume("first-resume") == "first-resume"
+        assert await resume("first-resume") == "first-resume"
+    assert replayed.workflows_usd == 0.125
+
+
+async def test_recovery_carries_only_acknowledged_workflow_cost_and_can_reattach(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saved acknowledgement controls restart attribution but does not change operation identity."""
+    handle = await _started(stack, call_id="same-start")
+    _charge(stack, 0.25, unknown=True)
+    await stack.finish_attempt("Saved report")
+    job_id = handle["job_id"]
+    await wait_for_status(stack.jobs, job_id, "completed")
+    receipt = f"{WORKFLOW_RECEIPT_PREFIX}{job_id}"
+    cost = SubagentCost({receipt: 0.25}, unknown=True, received={receipt})
+    ran = {"reads-report": cost.to_metadata()}
+    assert await carried_job_cost(ran, stack.jobs.delegation_jobs) == SubagentCost()
+
+    _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
+    assert (await _reply(stack, "reads-report"))["cost"] == {"workflows_usd": "0.25"}
+    (acknowledged,) = await stack.jobs.delegation_jobs([receipt])
+    assert acknowledged.consumed
+    assert acknowledged.adapter[ACKNOWLEDGED_BY] == "reads-report"
+    assert await carried_job_cost(ran, stack.jobs.delegation_jobs) == cost
+
+    await stack.restart()
+
+    async def saved(ids: Sequence[str]) -> list[BackgroundJob]:
+        return await saved_jobs(stack.jobs.journal, delegation_ids=ids)
+
+    assert await carried_job_cost(ran, saved) == cost
+    assert await carried_job_cost(ran, stack.jobs.delegation_jobs) == cost
+    assert await carried_job_cost({"another-reply": cost.to_metadata()}, stack.jobs.delegation_jobs) == SubagentCost()
+    assert "Saved report" in await stack.call(
+        "workflow_write",
+        action="start",
+        source=stack.store.get_run(handle["run_id"]).source,
+        call_id="same-start",
+    )
+
+
+async def test_workflow_job_follow_up_publishes_the_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A queued job follow-up that collects a workflow publishes the collected receipt beside its own spend."""
+    bot = _priced_bot(tmp_path, background_jobs=True)
+    await bot._take_over_replies()
+    runtime = await tool_job_runtime(bot.runtime_paths.storage_root)
+    try:
+        _serve_jobs(bot, runtime)
+        key, owner = _job_conversation()
+
+        async def finish() -> BackgroundOutcome:
+            payload = ToolResultPayload(value="Workflow report", cost={"usd": 0.25, "unknown": False})
+            return BackgroundOutcome("completed", "Workflow report", encode_result_payload(payload))
+
+        job = await start_job(
+            runtime,
+            "report",
+            tool_name="workflow",
+            kind="workflow",
+            owner=owner,
+            depth=0,
+            adapter={},
+            operation=finish,
+        )
+        await wait_for_status(runtime, job.job_id, "completed")
+        await bot.journal_principal().admit(
+            follow_up_event(key, _FOLLOW_UP_ID, sender_id="@mindroom_general:localhost", now_ms=2),
+        )
+        follow_up = await _run_job_turn(monkeypatch, bot, "job follow-up", _collect("collect"), answer("Delivered"))
+        assert follow_up["cost"] == {"usd": "1.2", "workflows_usd": "0.25"}
+    finally:
+        await runtime.shutdown()

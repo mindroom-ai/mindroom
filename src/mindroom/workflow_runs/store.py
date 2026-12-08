@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SCHEMA_VERSION",
+    "InvocationCost",
     "SupersededAttemptError",
     "UsageSummary",
     "UsageTotals",
@@ -96,8 +97,17 @@ _NODE_STAMP_FIELDS = frozenset(
 )
 _TERMINAL_STATE_VALUES = tuple(sorted(TERMINAL_RUN_STATES))
 _TERMINAL_STATE_PLACEHOLDERS = ", ".join("?" * len(_TERMINAL_STATE_VALUES))
+_ZERO_USAGE = {"cost_usd": 0.0, "priced": 0, "unpriced": 0}
 
 type UsageTotals = dict[str, float | bool]
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationCost:
+    """Known spend and whether some spend was unpriced for one start or resume."""
+
+    usd: float | None
+    unknown: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +228,8 @@ class WorkflowRunStore:
                 except sqlite3.IntegrityError as exc:
                     msg = f"Workflow run {run.run_id} already exists."
                     raise WorkflowRunConflictError(msg) from exc
+                if run.owner is not None:
+                    _begin_invocation(connection, run.run_id, run.owner, _dumps(_ZERO_USAGE))
         return run, row is None
 
     def delete_intent(self, run_id: str, owner: str | None, epoch: int) -> bool:
@@ -303,7 +315,9 @@ class WorkflowRunStore:
                 [(run_id, key) for key in rerun],
             )
             moves = "state" in changes and not {run.state, changes["state"]} <= SERVED_RUN_STATES
-            return _write_run(connection, run, changes | ({"epoch": epoch + 1} if moves else {}))
+            updated = _write_run(connection, run, changes | ({"epoch": epoch + 1} if moves else {}))
+            _record_invocation_boundary(connection, run, updated, changes)
+            return updated
 
     def list_runs(
         self,
@@ -580,12 +594,40 @@ class WorkflowRunStore:
     def tree_usage_entries(self, run_id: str) -> list[dict[str, Any]]:
         """Read the usage ledger of a run and all nested workflows from one snapshot."""
         with self.read_connection() as connection:
-            rows = connection.execute(
-                "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
-                "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
-                (run_id,),
-            )
-            return [json.loads(raw) for (raw,) in rows]
+            return list(_tree_usage_entries(connection, run_id))
+
+    def invocation_cost(self, run_id: str, owner: str) -> InvocationCost | None:
+        """Return the tree spend added while *owner* held this run, or None if there is no receipt."""
+        with self.read_connection() as connection, connection:
+            # Read the boundary and ledger in one SQLite snapshot, even during an owner handoff.
+            connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT baseline_json, ended_json FROM workflow_invocations WHERE run_id = ? AND owner = ?",
+                (run_id, owner),
+            ).fetchone()
+            if row is None:
+                # LEGACY_COMPAT: Stores through v2026.12.277 have no invocation snapshots.
+                # Only the original owner's zero baseline is known; guessing a resume's would double-charge spend.
+                # Coverage: tests/test_workflow_run_store.py::test_invocation_cost_does_not_guess_a_preupgrade_resume_baseline.
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM workflow_runs WHERE run_id = ? AND origin_job_id = ?",
+                        (run_id, owner),
+                    ).fetchone()
+                    is None
+                ):
+                    return None
+                base, end = _ZERO_USAGE, _usage_snapshot(connection, run_id)
+            else:
+                baseline, ended = row
+                base = json.loads(baseline)
+                end = json.loads(ended) if ended is not None else _usage_snapshot(connection, run_id)
+        priced = int(end["priced"]) - int(base["priced"])
+        unpriced = int(end["unpriced"]) - int(base["unpriced"])
+        if priced <= 0 and unpriced <= 0:
+            return None
+        usd = max(0.0, float(end["cost_usd"]) - float(base["cost_usd"])) if priced > 0 else None
+        return InvocationCost(usd=usd, unknown=unpriced > 0)
 
     def usage_summary(
         self,
@@ -919,6 +961,64 @@ def _dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
+def _tree_usage_entries(connection: sqlite3.Connection, run_id: str) -> Iterator[dict[str, Any]]:
+    rows = connection.execute(
+        "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+        "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
+        (run_id,),
+    )
+    return (json.loads(raw) for (raw,) in rows)
+
+
+def _usage_snapshot(connection: sqlite3.Connection, run_id: str) -> dict[str, float | int]:
+    costs: list[float] = []
+    unpriced = 0
+    for entry in _tree_usage_entries(connection, run_id):
+        cost = entry.get("cost_usd")
+        if cost is not None:
+            costs.append(cost)
+        unpriced += cost is None or entry.get("cost_unknown") is True
+    return {"cost_usd": math.fsum(costs), "priced": len(costs), "unpriced": unpriced}
+
+
+def _begin_invocation(connection: sqlite3.Connection, run_id: str, owner: str, baseline: str) -> None:
+    connection.execute(
+        "INSERT OR IGNORE INTO workflow_invocations (run_id, owner, baseline_json) VALUES (?, ?, ?)",
+        (run_id, owner, baseline),
+    )
+
+
+def _end_invocation(connection: sqlite3.Connection, run: WorkflowRun, owner: str, ended: str) -> None:
+    if owner == run.origin_job_id:
+        # LEGACY_COMPAT: Freeze a v2026.12.277 or earlier origin's zero baseline before another owner adds spend.
+        # Coverage: tests/test_workflow_run_store.py::test_invocation_cost_of_a_preupgrade_start_stays_frozen_after_resume.
+        _begin_invocation(connection, run.run_id, owner, _dumps(_ZERO_USAGE))
+    connection.execute(
+        "UPDATE workflow_invocations SET ended_json = ? WHERE run_id = ? AND owner = ? AND ended_json IS NULL",
+        (ended, run.run_id, owner),
+    )
+
+
+def _record_invocation_boundary(
+    connection: sqlite3.Connection,
+    run: WorkflowRun,
+    updated: WorkflowRun,
+    changes: Mapping[str, object],
+) -> None:
+    owner = updated.owner
+    taking = changes.get("owner") is not None
+    ending = changes.get("state") in TERMINAL_RUN_STATES
+    if owner is None or not (taking or ending):
+        return
+    snapshot = _dumps(_usage_snapshot(connection, run.run_id))
+    if taking:
+        if run.owner is not None:
+            _end_invocation(connection, run, run.owner, snapshot)
+        _begin_invocation(connection, run.run_id, owner, snapshot)
+    if ending:
+        _end_invocation(connection, run, owner, snapshot)
+
+
 def _copy_decoded_json[T](value: T) -> T:
     """Copy a JSON tree's containers, reusing its immutable keys and scalars."""
     if not isinstance(value, (dict, list)):
@@ -1183,6 +1283,15 @@ _SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx "
     "ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
+    """
+    CREATE TABLE IF NOT EXISTS workflow_invocations (
+        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        owner TEXT NOT NULL,
+        baseline_json TEXT NOT NULL,
+        ended_json TEXT,
+        PRIMARY KEY (run_id, owner)
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,

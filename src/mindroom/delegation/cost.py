@@ -1,4 +1,4 @@
-"""What the subagent turns whose results one agent turn received cost, collected while that turn runs.
+"""What the subagents and workflows whose results one agent turn received cost.
 
 A reply publishes it beside its own cost, and a child's settlement adds it to the child's own, so nested children
 roll up into the reply that received the outermost one.
@@ -17,6 +17,7 @@ from mindroom.constants import (
     RECEIVED_DELEGATIONS_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
+    WORKFLOW_RECEIPT_PREFIX,
 )
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ __all__ = [
     "merge_by_key",
     "receipts_metadata",
     "receive_subagent_cost",
+    "received_cost_breakdown",
     "received_delegation_ids",
     "received_subagent_cost_unknown",
     "received_subagent_cost_usd",
@@ -81,7 +83,7 @@ class DirectChildRun(TypedDict):
 
 @dataclass
 class SubagentCost:
-    """The priced cost of the subagent turns one turn received, by delegation id, so a receipt it holds twice counts once.
+    """Cost one turn received, keyed by receipt ID so a repeated receipt counts once.
 
     `unknown` says that it received a turn whose cost nobody knows, so `usd` is a lower bound.
     """
@@ -95,6 +97,18 @@ class SubagentCost:
     def usd(self) -> float | None:
         """Return what they cost together, None while the turn received none of known cost."""
         return sum(self.receipts.values()) if self.receipts else None
+
+    @property
+    def subagents_usd(self) -> float | None:
+        """Return the priced receipts from subagents, if any."""
+        costs = [usd for key, usd in self.receipts.items() if not key.startswith(WORKFLOW_RECEIPT_PREFIX)]
+        return sum(costs) if costs else None
+
+    @property
+    def workflows_usd(self) -> float | None:
+        """Return the priced receipts from workflows, if any."""
+        costs = [usd for key, usd in self.receipts.items() if key.startswith(WORKFLOW_RECEIPT_PREFIX)]
+        return sum(costs) if costs else None
 
     @classmethod
     def from_metadata(cls, *stored: Mapping[str, Any] | None) -> SubagentCost:
@@ -159,6 +173,12 @@ def received_subagent_cost_usd() -> float | None:
     """Return what the subagent turns the turn running in this context received cost, None for none of known cost."""
     cost = _RECEIVING.get()
     return None if cost is None else cost.usd
+
+
+def received_cost_breakdown() -> tuple[float | None, float | None, bool]:
+    """Separate received subagent and workflow spend, and indicate whether either was incompletely priced."""
+    cost = _RECEIVING.get()
+    return (None, None, False) if cost is None else (cost.subagents_usd, cost.workflows_usd, cost.unknown)
 
 
 def received_subagent_cost_unknown() -> bool:

@@ -13,7 +13,7 @@ from mindroom.constants import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.delegation.cost import merge_by_key, received_subagent_cost_usd, stored_by_id
+from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
 from mindroom.model_usage import (
@@ -430,6 +430,8 @@ def ai_run_metrics_fields(
     prepared_context_tokens: int | None = None,
     subagents_usd: float | None,
     include_duration: bool,
+    workflows_usd: float | None = None,
+    cost_unknown: bool = False,
 ) -> dict[str, Any]:
     """Build the shared ``model``, ``usage``, ``cost``, and ``context`` fields for provisional and terminal payloads."""
     total_metrics = turn_usage(prior_usage, metrics)
@@ -459,8 +461,12 @@ def ai_run_metrics_fields(
         cost_payload["usd"] = format_cost_usd(cost)
     if subagents_usd is not None:
         cost_payload["subagents_usd"] = format_cost_usd(subagents_usd)
+    if workflows_usd is not None:
+        cost_payload["workflows_usd"] = format_cost_usd(workflows_usd)
     if cost_payload:
         fields["cost"] = cost_payload
+    if cost_unknown:
+        fields["cost_unknown"] = True
     context = _reply_context_tokens_from_messages(
         messages,
         prepared_history,
@@ -494,9 +500,11 @@ def build_terminal_note_ai_run_metadata_content(
         payload["model"] = dict(resolved_model)
     if provisional is not None:
         if "workflow_run_id" in provisional:
-            for key in ("run_id", "session_id", "workflow_run_id", "cost_unknown"):
+            for key in ("run_id", "session_id", "workflow_run_id"):
                 if key in provisional:
                     payload[key] = provisional[key]
+        if "cost_unknown" in provisional:
+            payload["cost_unknown"] = provisional["cost_unknown"]
         for key in PROVISIONAL_METRIC_KEYS:
             value = provisional.get(key)
             if isinstance(value, Mapping):
@@ -537,9 +545,10 @@ def build_ai_run_metadata_content(
     `context_run` is the run whose last own model request's context the reply reports: the reply's run, or a team's
     leader run, whose members' requests each held a context of their own.
     `prices` maps recorded (provider, model ID) identities to prices for the reply's cost, which covers the reply's own
-    model requests. What the subagent turns whose results the turn received cost is published beside it, read from the
-    turn running in this context when this builds: an approval resume makes its builder before its calls run.
+    model requests. Subagent and workflow spend is published beside it, read from the turn running in this context
+    when this builds: an approval resume makes its builder before its calls run.
     """
+    subagents_usd, workflows_usd, cost_unknown = received_cost_breakdown()
     payload: dict[str, Any] = {
         "version": AI_RUN_METADATA_VERSION,
         "run_id": run_id,
@@ -556,7 +565,9 @@ def build_ai_run_metadata_content(
             prior_usage=prior_usage,
             messages=context_run.messages if context_run is not None else None,
             prepared_history=prepared_history,
-            subagents_usd=received_subagent_cost_usd(),
+            subagents_usd=subagents_usd,
+            workflows_usd=workflows_usd,
+            cost_unknown=cost_unknown,
             include_duration=True,
         ),
     }

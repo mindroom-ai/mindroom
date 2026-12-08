@@ -24,6 +24,7 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     can_wake_for_blocker,
@@ -336,7 +337,7 @@ def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not its provenance or approval phase."""
-    ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
+    ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY, JOB_ACKNOWLEDGED_BY_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
@@ -711,6 +712,16 @@ def _report_failed_drain(job_id: str, drain: asyncio.Task[BackgroundJob]) -> Non
         logger.error("Tool job cancellation drain failed", job_id=job_id, exc_info=error)
 
 
+def _partition_receipt_ids(ids: Sequence[str]) -> tuple[list[str], list[str]]:
+    delegations, workflows = [], []
+    for receipt in dict.fromkeys(ids):
+        if receipt.startswith(WORKFLOW_RECEIPT_PREFIX):
+            workflows.append(receipt.removeprefix(WORKFLOW_RECEIPT_PREFIX))
+        else:
+            delegations.append(receipt)
+    return delegations, workflows
+
+
 async def saved_jobs(
     journal: EventJournalStore,
     *,
@@ -718,7 +729,13 @@ async def saved_jobs(
 ) -> list[BackgroundJob]:
     """Read the saved jobs that parse, owning none: an instance that runs no jobs keeps them for one that does."""
     store = journal.tool_jobs("reader")
-    rows = await store.load_all() if delegation_ids is None else await store.load_by_delegation_ids(delegation_ids)
+    if delegation_ids is None:
+        return list(_parse_saved_jobs(await store.load_all(), skip_invalid=True))
+    delegations, workflows = _partition_receipt_ids(delegation_ids)
+    rows = list(await store.load_by_delegation_ids(delegations)) if delegations else []
+    for job_id in workflows:
+        if (row := await store.load_by_id(job_id)) is not None:
+            rows.append(row)
     return list(_parse_saved_jobs(rows, skip_invalid=True))
 
 
@@ -899,24 +916,30 @@ class ToolJobRuntime:
         return job_id in self._entries or await self._store.load_by_id(job_id) is not None
 
     async def delegation_jobs(self, delegation_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
-        """Return hot and cold delegation jobs matching *delegation_ids*, without hydrating cold rows."""
-        wanted = frozenset(delegation_ids)
-        if not wanted:
-            return ()
+        """Return hot and cold jobs matching delegation or workflow receipt IDs, without hydrating cold rows."""
+        delegations, workflows = _partition_receipt_ids(delegation_ids)
+        wanted = frozenset(delegations)
         results: dict[str, BackgroundJob] = {}
         found: set[str] = set()
-        for entry in tuple(self._entries.values()):
-            if (did := job_delegation_id_from_payload(entry.job.kind, entry.job.adapter)) is not None and did in wanted:
-                results[entry.job.job_id] = entry.job
-                found.add(did)
-        if missing := tuple(did for did in dict.fromkeys(delegation_ids) if did not in found):
-            rows = await self._store.load_by_delegation_ids(missing)
-            for job in await self._parse_cold_rows(rows):
-                results[job.job_id] = job
-            # Include or prefer any job promoted into memory while the DB read or parse awaited.
-            for saved in rows:
-                if (entry := self._entries.get(saved.job_id)) is not None:
-                    results[saved.job_id] = entry.job
+        if wanted:
+            for held in self._entries.values():
+                job = held.job
+                if (did := job_delegation_id_from_payload(job.kind, job.adapter)) is not None and did in wanted:
+                    results[job.job_id] = job
+                    found.add(did)
+        missing = [did for did in delegations if did not in found]
+        rows = list(await self._store.load_by_delegation_ids(missing)) if missing else []
+        for job_id in workflows:
+            if (entry := self._entries.get(job_id)) is not None:
+                results[job_id] = entry.job
+            elif (row := await self._store.load_by_id(job_id)) is not None:
+                rows.append(row)
+        for job in await self._parse_cold_rows(rows):
+            results[job.job_id] = job
+        # Include or prefer any job promoted into memory while the DB read or parse awaited.
+        for saved in rows:
+            if (entry := self._entries.get(saved.job_id)) is not None:
+                results[saved.job_id] = entry.job
         return tuple(results.values())
 
     def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:

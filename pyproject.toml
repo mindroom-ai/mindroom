@@ -752,6 +752,8 @@ exclude_lines = [
 exclude_also = [ '^\s*\.\.\.$' ]
 
 [tool.privata.allow-reexports]
+# Existing explicit imports keep working; new code uses the key from mindroom.constants.
+"mindroom.delegation.background" = ["ACKNOWLEDGED_BY"]
 "mindroom.headless" = [
   "ApprovalHandler",
   "HeadlessApprovalDecision",
