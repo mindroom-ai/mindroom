@@ -6688,6 +6688,7 @@ depends_on = [
 path = "mindroom.config.runtime"
 depends_on = [
     "mindroom.agent_cli.shell_contract",
+    "mindroom.config.agent",
     "mindroom.config.contacts",
     "mindroom.config.generated_agents",
     "mindroom.config.legacy_access",
@@ -6696,7 +6697,6 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.personal_agents",
     "mindroom.config.resolution",
-    "mindroom.config.tool_aliases",
     "mindroom.config.yaml_includes",
     "mindroom.delegation.personas",
     "mindroom.file_locks",

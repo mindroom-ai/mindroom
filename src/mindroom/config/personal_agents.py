@@ -7,7 +7,6 @@ import re
 import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
@@ -38,7 +37,6 @@ __all__ = [
     "personal_agent_roster_lock_path",
     "personal_agent_roster_path",
     "personal_agent_username",
-    "personal_agent_usernames",
     "read_personal_agent_roster",
     "read_personal_agent_roster_file",
 ]
@@ -118,14 +116,6 @@ class PersonalAgentTemplateConfig(BaseModel):
     def agent_name(self, key: str, username: str) -> str:
         """Render the agent key for one `{username}`, by default '<template key>_<username>'."""
         return _name_pattern(self.name, key).replace(_USERNAME_PLACEHOLDER, username)
-
-    def can_generate_name(self, key: str, agent_name: str) -> bool:
-        """Return whether the name fits this template with a username slug or its hashed fallback."""
-        pattern = re.escape(_name_pattern(self.name, key)).replace(
-            re.escape(_USERNAME_PLACEHOLDER),
-            rf"[a-z0-9_]{{1,{_MAX_USERNAME_LENGTH}}}(?:_[0-9a-f]{{6}})?",
-        )
-        return re.fullmatch(pattern, agent_name) is not None
 
     def rendered_matrix_username(self, username: str) -> str | None:
         """Render the custom Matrix localpart for one `{username}`, or None for the usual account."""
@@ -273,7 +263,6 @@ class _PersonalAgentExpansion:
     data: object
     instances: dict[str, PersonalAgentInstance]
     probe_data: object | None
-    probe_instances: dict[str, PersonalAgentInstance]
     # Authored template assignments (and possible instance assignments in offline audits).
     call_templates: dict[str, str]
     # The calls.agents entries expansion added for generated agents, which saving drops again.
@@ -297,12 +286,6 @@ def personal_agent_username(user_id: str) -> str:
     """Return the `{username}` slug of one Matrix user ID."""
     slug = re.sub(r"[^a-z0-9_]", "_", _localpart(user_id).lower())[:_MAX_USERNAME_LENGTH]
     return slug or "user"
-
-
-def personal_agent_usernames(user_id: str) -> tuple[str, str]:
-    """Return the plain username and its collision-safe candidate for the owner."""
-    slug = personal_agent_username(user_id)
-    return slug, f"{slug}_{sha256(user_id.encode()).hexdigest()[:6]}"
 
 
 def personal_agent_display_name(user_id: str, display_name: str | None) -> str:
@@ -383,7 +366,7 @@ def _expandable_templates(templates: dict[Any, Any]) -> dict[str, dict[str, Any]
 def _probe_agents(
     templates: dict[str, dict[str, Any]],
     owners: Mapping[str, set[str]],
-) -> tuple[dict[str, dict[str, Any]], dict[str, PersonalAgentInstance]]:
+) -> dict[str, dict[str, Any]]:
     """Probe each template that has no owner without an override, and each override user without an agent."""
     probes: list[tuple[str, str]] = []
     for key, template in templates.items():
@@ -396,7 +379,6 @@ def _probe_agents(
         probes.extend((key, user_id) for user_id in override_users if user_id not in owned)
 
     agents: dict[str, dict[str, Any]] = {}
-    probe_instances: dict[str, PersonalAgentInstance] = {}
     for index, (key, user_id) in enumerate(probes):
         template = templates[key]
         username = f"personal_agent_probe_{index}"
@@ -412,8 +394,7 @@ def _probe_agents(
             source_room_id="",
         )
         agents[entry.agent_name] = personal_agent_data(template, entry)
-        probe_instances[entry.agent_name] = PersonalAgentInstance(key, user_id, None)
-    return agents, probe_instances
+    return agents
 
 
 def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], *, offline: bool) -> dict[str, str]:
@@ -454,7 +435,7 @@ def _with_call_agents(
 
 def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEntry] | None) -> _PersonalAgentExpansion:
     """Expand roster entries, or retain possible call assignments when an offline audit has no roster."""
-    unexpanded = _PersonalAgentExpansion(data, {}, None, {}, {}, {})
+    unexpanded = _PersonalAgentExpansion(data, {}, None, {}, {})
     if not isinstance(data, dict):
         return unexpanded
     config = cast("dict[str, Any]", data)
@@ -490,7 +471,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
         instances[entry.agent_name] = PersonalAgentInstance(entry.template, entry.user_id, entry.matrix_username)
         owners.setdefault(entry.template, set()).add(entry.user_id)
 
-    probes, probe_instances = _probe_agents(templates, owners)
+    probes = _probe_agents(templates, owners)
     expanded: dict[str, Any] = {**config, "agents": agents} if instances else config
     probe_data: dict[str, Any] | None = {**config, "agents": {**agents, **probes}} if probes else None
     call_templates = _call_templates(config, templates, offline=roster is None and bool(templates))
@@ -499,7 +480,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
         expanded, call_agents = _with_call_agents(expanded, call_templates, instances)
         if probe_data is not None:
             probe_data, _ = _with_call_agents(probe_data, call_templates, instances)
-    return _PersonalAgentExpansion(expanded, instances, probe_data, probe_instances, call_templates, call_agents)
+    return _PersonalAgentExpansion(expanded, instances, probe_data, call_templates, call_agents)
 
 
 def personal_agent_roster_path(runtime_paths: RuntimePaths) -> Path:

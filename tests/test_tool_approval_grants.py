@@ -20,7 +20,7 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.runtime import validate_config_with_runtime, validate_tool_registry
 from mindroom.event_journal import approval_calls, approval_grants
 from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
@@ -1398,58 +1398,102 @@ def test_consolidation_checks_only_agents_with_the_replacement_function(
 
 
 @pytest.mark.parametrize(
-    ("agent_scope", "match", "arguments", "reject"),
+    ("agent_scope", "template_tools", "reject"),
     [
-        pytest.param("mind_*", "*snooze*", {"action": "unsnooze"}, True, id="template-probe"),
-        pytest.param("mind_alice", "unsnooze_thread", None, True, id="future-personal-agent"),
-        pytest.param("mind_a*", "unsnooze_thread", None, True, id="future-personal-agent-glob"),
-        pytest.param("notes", "unsnooze_thread", None, False, id="unrelated-agent"),
-        pytest.param("mind_notes", "unsnooze_thread", None, False, id="configured-agent-with-matching-name"),
-        pytest.param("assist_alice_dm", "unsnooze_thread", None, True, id="future-user-override"),
-        pytest.param("assist_bob_dm", "unsnooze_thread", None, False, id="other-user-override"),
+        pytest.param("mind_alice", "base", True, id="future-name"),
+        pytest.param("mind_a*", "base", True, id="future-glob"),
+        pytest.param("mind_a*", "override", True, id="user-override"),
+        pytest.param("mind_a*", "defaults", True, id="inherited-default"),
+        pytest.param("notes", "base", False, id="concrete-unrelated-agent"),
+        pytest.param("mind_notes", "base", False, id="concrete-agent-with-template-like-name"),
     ],
 )
 def test_consolidation_checks_personal_agent_probe_tools(
     tmp_path: Path,
     agent_scope: str,
-    match: str,
-    arguments: dict[str, str] | None,
+    template_tools: str,
     reject: bool,
 ) -> None:
-    """Check a future personal agent's tools without attributing them to an existing agent."""
+    """Startup and plugin reload consider template tool availability only for unknown agent probes."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     data = {
         "models": {"default": {"provider": "openai", "id": "x"}},
+        "defaults": {"tools": ["thread_snooze"] if template_tools == "defaults" else []},
         "agents": {
             name: {"display_name": "Notes", "tools": ["memory"], "include_default_tools": False}
             for name in ("notes", "mind_notes")
         },
         "personal_agents": {
-            "mind": {"agent": {"display_name": "Mind", "tools": ["thread_snooze"], "include_default_tools": False}},
-            "staff": {
-                "name": "assist_{username}_dm",
-                "agent": {"display_name": "Staff", "include_default_tools": False},
-                "users": {"@alice:example.org": {"tools": ["thread_snooze"]}},
+            "mind": {
+                "agent": {
+                    "display_name": "Mind",
+                    "tools": ["thread_snooze"] if template_tools == "base" else [],
+                    "include_default_tools": template_tools == "defaults",
+                },
+                "users": {"@alice:example.org": {"tools": ["thread_snooze"]}} if template_tools == "override" else {},
             },
         },
         "tool_approval": {
-            "rules": [
-                {
-                    "agents": agent_scope,
-                    "match": match,
-                    "arguments": arguments,
-                    "action": "require_approval",
-                },
-            ],
+            "rules": [{"agents": agent_scope, "match": "unsnooze_thread", "action": "require_approval"}],
         },
     }
     runtime_paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(data)
     if reject:
-        with pytest.raises(ConfigRuntimeValidationError, match=r"personal_agents.*(unsnooze_thread|thread_snooze)"):
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
             validate_config_with_runtime(data, runtime_paths)
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_tool_registry(config, builtin_tool_registry())
     else:
         validate_config_with_runtime(data, runtime_paths)
+        validate_tool_registry(config, builtin_tool_registry())
+
+
+@pytest.mark.parametrize("created_tool", ["memory", "thread_snooze"])
+def test_consolidation_does_not_treat_roster_created_agents_as_future_agents(tmp_path: Path, created_tool: str) -> None:
+    """A created agent's approval migration depends on its own selected tools, not the personal template's."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+    from mindroom.config.personal_agents import PersonalAgentRoster  # noqa: PLC0415
+
+    name = "mind_alice_helper"
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "creator": {
+                "display_name": "Creator",
+                "tools": ["memory", "thread_snooze"],
+                "include_default_tools": False,
+                "created_agents_per_owner": 1,
+            },
+        },
+        "personal_agents": {
+            "mind": {"agent": {"display_name": "Mind", "tools": ["thread_snooze"], "include_default_tools": False}},
+        },
+        "tool_approval": {
+            "rules": [{"agents": name, "match": "unsnooze_thread", "action": "require_approval"}],
+        },
+    }
+    roster = PersonalAgentRoster.model_validate(
+        {
+            "created": [
+                {
+                    "agent_name": name,
+                    "creator": "creator",
+                    "owner": "@alice:example.org",
+                    "edits": {"tools": [created_tool]},
+                },
+            ],
+        },
+    )
+    runtime_paths = test_runtime_paths(tmp_path)
+    if created_tool == "thread_snooze":
+        with pytest.raises(ConfigRuntimeValidationError, match=r"unsnooze_thread.*thread_snooze"):
+            validate_config_with_runtime(data, runtime_paths, roster=roster)
+    else:
+        config = validate_config_with_runtime(data, runtime_paths, roster=roster)
+        assert [entry.name for entry in config.agents[name].tools] == ["memory"]
+        validate_tool_registry(config, builtin_tool_registry())
 
 
 @pytest.mark.parametrize(

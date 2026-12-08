@@ -321,7 +321,7 @@ def test_validate_with_runtime_does_not_mask_unexpected_tool_validation_errors(
     """Unexpected internal type and value errors escape instead of becoming 422-style config errors."""
     runtime_paths = _minimal_runtime_paths(tmp_path)
 
-    def _raise(_config: Config, _tools: ToolRegistry) -> None:
+    def _raise(_config: Config, _tools: ToolRegistry, **_kwargs: object) -> None:
         raise error_type(message)
 
     monkeypatch.setattr(config_runtime, "_validate_tool_registry", _raise)

@@ -50,7 +50,6 @@ __all__ = [
     "RETIRED_MEMORY_FIELDS",
     "RETIRED_PROMPT_NAMES",
     "approval_rule_a_file_rename_escapes",
-    "approval_rule_agent_probes",
     "drop_retired_fields",
     "reject_legacy_agent_fields",
     "reject_legacy_defaults_fields",
@@ -395,19 +394,17 @@ _RETIRED_FILE_SETTINGS = {
 _UNMATCHED_AGENT_PROBE = "\x00"
 
 
-def approval_rule_agent_probes(rules: Sequence[_ApprovalRule]) -> Iterator[str]:
-    """Yield representative agent names for the authored approval scopes."""
+def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] = ()) -> tuple[str, ...]:
+    if not any(rule.agents is not None for rule in rules):
+        return (_UNMATCHED_AGENT_PROBE,)
+    probes = list(agent_names)
     for rule in rules:
         for pattern in rule.agent_patterns() or ():
             candidate = pattern.replace("*", "x").replace("?", "x")
             if fnmatchcase(candidate, pattern):
-                yield candidate
-
-
-def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] = ()) -> tuple[str, ...]:
-    if not any(rule.agents is not None for rule in rules):
-        return (_UNMATCHED_AGENT_PROBE,)
-    return tuple(dict.fromkeys((*agent_names, *approval_rule_agent_probes(rules), _UNMATCHED_AGENT_PROBE)))
+                probes.append(candidate)
+    probes.append(_UNMATCHED_AGENT_PROBE)
+    return tuple(dict.fromkeys(probes))
 
 
 def _approval_scalar_covers(earlier: object, later: object) -> bool:
@@ -1079,6 +1076,8 @@ def retired_consolidated_approval_error(
     *,
     reject_wildcard_scripts: bool | None = None,
     projected_agents_by_function: Mapping[str, Collection[str]] | None = None,
+    projected_template_functions: Collection[str] = (),
+    known_agent_names: Collection[str] = (),
 ) -> str | None:
     """Return a migration error when a tool consolidation or split changes approval decisions.
 
@@ -1086,12 +1085,14 @@ def retired_consolidated_approval_error(
     plugins) or a sequence of ``(toolkit_name, renames, reject_wildcard_scripts)`` checks grouped across enabled
     toolkits so shared bare names (such as ``run_query`` across ``postgres`` and ``redshift``) name every failing
     replacement at once, and also validates 1-to-N split toolkits from ``RETIRED_SPLIT_FUNCTIONS`` and
-    ``SPLIT_APPROVAL_ONLY_FUNCTIONS``. When given, action projections only check agents offering each replacement.
+    ``SPLIT_APPROVAL_ONLY_FUNCTIONS``. Action projections check concrete agents only for functions they offer, and
+    unknown agent probes for functions any personal-agent template offers.
     """
     toolkit_checks = _normalize_consolidated_toolkit_checks(toolkit_name, renames, reject_wildcard_scripts)
     targets_by_old, split_checks, split_only_checks = _collect_consolidated_approval_targets(toolkit_checks)
 
     probes = _probe_agents(rules, agent_names)
+    unknown_probes = tuple(agent for agent in probes if agent not in known_agent_names)
     for old, targets in targets_by_old.items():
         first_failure: tuple[_RetiredApprovalFailureKind, int] | None = None
         failing_news: list[str] = []
@@ -1099,10 +1100,11 @@ def retired_consolidated_approval_error(
             target_agents = probes
             if introduced_action is not None and projected_agents_by_function is not None:
                 available_agents = projected_agents_by_function.get(new, ())
+                template_probes = unknown_probes if new in projected_template_functions else ()
                 target_agents = (
                     probes
                     if available_agents and probes == (_UNMATCHED_AGENT_PROBE,)
-                    else tuple(sorted(available_agents))
+                    else (*sorted(available_agents), *template_probes)
                 )
             for agent in target_agents:
                 failure = _retired_approval_pair_failure_for_agent(
