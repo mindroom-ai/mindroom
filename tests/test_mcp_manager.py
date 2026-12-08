@@ -5377,6 +5377,70 @@ async def test_mcp_call_recovers_when_session_owner_exits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["tool", "catalog"])
+@pytest.mark.parametrize("auto_reconnect", [False, True], ids=["disabled", "enabled"])
+async def test_mcp_request_after_owner_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entrypoint: str,
+    *,
+    auto_reconnect: bool,
+) -> None:
+    """Both request paths honor the reconnect opt-out and notify dependents of recovered catalog changes."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [pong, pong]
+    catalog_changes: list[str] = []
+
+    async def on_catalog_change(server_id: str) -> None:
+        catalog_changes.append(server_id)
+
+    manager = MCPServerManager(_runtime_paths(tmp_path), on_catalog_change=on_catalog_change)
+    server = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test", auto_reconnect=auto_reconnect)
+    config = _ConfigStub({"demo": server})
+
+    async def request() -> None:
+        if entrypoint == "catalog":
+            await manager.get_request_catalog("demo", credentials_manager=None, worker_target=None)
+        else:
+            assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+
+    try:
+        await manager.sync_servers(config, discover=False)
+        await request()
+        assert len(_FakeClientSession.sessions) == 1
+        assert catalog_changes == []
+
+        state = manager._states["demo"]
+        owner, close_request = state.session_owner_task, state.session_close_request
+        assert owner is not None
+        assert close_request is not None
+        _FakeClientSession.close_exception = BrokenPipeError("transport closed")
+        close_request.set_result(asyncio.get_running_loop().time() + server.close_timeout_seconds)
+        with pytest.raises(BrokenPipeError, match="transport closed"):
+            await owner
+        _FakeClientSession.close_exception = None
+        _FakeClientSession.tool_list = [_tool("echo"), _tool("ping")]
+
+        if auto_reconnect:
+            await request()
+            assert catalog_changes == ["demo"]
+        else:
+            with pytest.raises(MCPConnectionError, match="not connected"):
+                await request()
+            assert len(_FakeClientSession.sessions) == 1
+            assert _FakeClientSession.call_tool_invocation_count == int(entrypoint == "tool")
+            assert await manager.sync_servers(config) == {"demo"}
+            assert catalog_changes == []
+        assert len(_FakeClientSession.sessions) == 2
+        assert [tool.remote_name for tool in manager.get_catalog("demo").tools] == ["echo", "ping"]
+    finally:
+        _FakeClientSession.close_exception = None
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_mcp_disconnect_bounds_stuck_close_and_fences_old_notifications(
     tmp_path: Path,
     stuck_mcp_close: tuple[asyncio.Event, asyncio.Event],

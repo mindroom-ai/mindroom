@@ -496,18 +496,7 @@ class MCPServerManager:
                 )
                 self._require_expected_config(server_id, expected_config)
                 try:
-                    if (
-                        request_state.catalog is None
-                        or request_state.stale
-                        or request_state.last_error is not None
-                        or not _session_is_alive(request_state)
-                    ):
-                        await self._refresh_server_catalog(
-                            request_state,
-                            notify=False,
-                            auth_headers=authorization_lease.headers,
-                            authorization_lease=authorization_lease,
-                        )
+                    await self._prepare_request_session(request_state, authorization_lease=authorization_lease)
                     self._require_expected_config(server_id, expected_config)
                     return await self._call_tool_once_or_reconnect(
                         request_state,
@@ -525,8 +514,7 @@ class MCPServerManager:
             msg = f"MCP server '{server_id}' authorization changed repeatedly during tool dispatch"
             raise MCPConnectionError(server_id, msg)
 
-        if state.catalog is None or state.last_error is not None or not _session_is_alive(state):
-            await self._refresh_server_catalog(state, notify=False)
+        await self._prepare_request_session(state, refresh_stale=False)
         self._require_expected_config(server_id, expected_config)
         return await self._call_tool_once_or_reconnect(
             state,
@@ -550,10 +538,10 @@ class MCPServerManager:
         self._require_expected_config(server_id, expected_config)
         base_state = self._require_state(server_id)
         if base_state.config.auth is None:
-            if base_state.catalog is None or base_state.stale or not _session_is_alive(base_state):
-                await self._refresh_server_catalog(base_state, notify=False)
+            await self._prepare_request_session(base_state)
+            catalog = await self._request_catalog_with_lock(base_state)
             self._require_expected_config(server_id, expected_config)
-            return self.get_catalog(server_id)
+            return catalog
         for _attempt in range(_MAX_REQUEST_STATE_RETRIES):
             self._require_expected_config(server_id, expected_config)
             state, authorization_lease = await self._request_state_and_headers(
@@ -562,13 +550,7 @@ class MCPServerManager:
                 worker_target=worker_target,
             )
             try:
-                if state.catalog is None or state.stale or state.last_error is not None or not _session_is_alive(state):
-                    await self._refresh_server_catalog(
-                        state,
-                        notify=False,
-                        auth_headers=authorization_lease.headers,
-                        authorization_lease=authorization_lease,
-                    )
+                await self._prepare_request_session(state, authorization_lease=authorization_lease)
                 catalog = await self._request_catalog_with_lock(state, authorization_lease)
                 self._require_expected_config(server_id, expected_config)
             except _MCPAuthorizationChangedError:
@@ -1148,12 +1130,36 @@ class MCPServerManager:
                 else None,
             )
 
+    async def _prepare_request_session(
+        self,
+        state: MCPServerState,
+        *,
+        authorization_lease: _MCPAuthorizationLease | None = None,
+        refresh_stale: bool = True,
+    ) -> None:
+        """Discover or recover a session before request-time catalog use or dispatch."""
+        alive = _session_is_alive(state)
+        if state.catalog is not None:
+            if not alive and not state.config.auto_reconnect:
+                # The request's locked liveness check will report the unavailable session.
+                return
+            if alive and state.last_error is None and not (refresh_stale and state.stale):
+                return
+        # A tools-changed notification already has a deferred refresh that will report the change.
+        recovering = not alive and state.notified_catalog_hash is not None
+        await self._refresh_server_catalog(
+            state,
+            notify=authorization_lease is None and recovering and not state.stale,
+            auth_headers=authorization_lease.headers if authorization_lease is not None else None,
+            authorization_lease=authorization_lease,
+        )
+
     async def _request_catalog_with_lock(
         self,
         state: MCPServerState,
-        authorization_lease: _MCPAuthorizationLease,
+        authorization_lease: _MCPAuthorizationLease | None = None,
     ) -> MCPServerCatalog:
-        """Return catalog only while its connected authorization lease is current."""
+        """Return the live catalog while any connected authorization lease is current."""
         async with state.call_lock.read():
             self._require_desired_oauth_lease(state, authorization_lease)
             self._require_active_state(state)
