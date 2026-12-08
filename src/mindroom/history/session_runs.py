@@ -164,27 +164,32 @@ def due_conversations(
     now: float,
     idle_seconds: float,
     limit: int,
+    track_deadline: bool = False,
     skip: Callable[[str], bool] = lambda _session_id: False,
 ) -> _DueScan:
     """Return up to ``limit`` conversations updated after ``since`` and quiet for ``idle_seconds`` that have news.
 
     A conversation has news when it was updated after its cursor caught up and its cursor waits for no retry.
     Conversations ``skip`` names are left out, and ones without Matrix turns, such as conversations through the
-    OpenAI-compatible API, take no place among the ``limit``.
+    OpenAI-compatible API, take no place among the ``limit``. With ``track_deadline``, look past the limit to tell
+    when the remaining work is ready.
     """
     scan = _DueScan()
     # At least a second, so a conversation updated after a pass always carries a later update time than it had then.
     idle_seconds = max(idle_seconds, 1)
     for session_id, updated_at in updated_sessions(storage, since=since):
+        at_limit = len(scan.due) >= limit
+        if at_limit and not track_deadline:
+            break
         cursor = cursors.get(session_id)
         if skip(session_id) or (cursor is not None and updated_at <= cursor["updated_at"]):
             continue
         ready_at = max(updated_at + idle_seconds, cursor["retry_at"] if cursor is not None else 0)
         if ready_at > now:
-            if scan.next_due_at is None or ready_at < scan.next_due_at:
+            if track_deadline and (scan.next_due_at is None or ready_at < scan.next_due_at):
                 scan.next_due_at = ready_at
             continue
-        if len(scan.due) >= limit:
+        if at_limit:
             scan.next_due_at = 0.0
             break
         try:

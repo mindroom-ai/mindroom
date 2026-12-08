@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -190,7 +191,9 @@ def test_the_due_scan_returns_quiet_conversations_with_news_and_keeps_others_out
     )
     cursors = {sessions["3caught"]: _cursor(updated_at=1000), sessions["4retry"]: _cursor(retry_at=2001)}
 
-    def scan(limit: int) -> session_runs._DueScan:
+    skip = Mock(side_effect=lambda session_id: session_id == sessions["5skipped"])
+
+    def scan(limit: int, *, track_deadline: bool = True) -> session_runs._DueScan:
         return due_conversations(
             storage,
             cursors,
@@ -199,7 +202,8 @@ def test_the_due_scan_returns_quiet_conversations_with_news_and_keeps_others_out
             now=2000,
             idle_seconds=0,
             limit=limit,
-            skip=lambda session_id: session_id == sessions["5skipped"],
+            track_deadline=track_deadline,
+            skip=skip,
         )
 
     first = scan(1)
@@ -213,6 +217,11 @@ def test_the_due_scan_returns_quiet_conversations_with_news_and_keeps_others_out
     second = scan(2)
     assert [conversation.session_id for conversation in second.due] == [sessions["6first"], sessions["7second"]]
     assert second.next_due_at == 2001  # Exactly at the limit, but only deferred work remains.
+    skip.reset_mock()
+    without_deadline = scan(2, track_deadline=False)
+    assert without_deadline.due == second.due
+    assert without_deadline.next_due_at is None
+    skip.assert_called_with(sessions["7second"])
 
 
 @pytest.mark.parametrize(("retry_at", "expected"), [(0, 1010), (1009, 1010), (1020, 1020)])
@@ -236,6 +245,7 @@ def test_due_scan_reports_when_a_conversation_is_both_quiet_and_out_of_backoff(
         now=1005,
         idle_seconds=10,
         limit=5,
+        track_deadline=True,
     )
 
     assert scan.due == []

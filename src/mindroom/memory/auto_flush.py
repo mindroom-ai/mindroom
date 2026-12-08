@@ -12,7 +12,7 @@ import json
 import re
 import sys
 import time
-from bisect import bisect_right, insort_right
+from bisect import insort_right
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
@@ -78,11 +78,9 @@ __all__ = ["FlushConversationState", "FlushScope", "MemoryAutoFlushService", "mi
 logger = get_logger(__name__)
 
 _STATE_FILENAME = "memory_auto_flush.json"
-_DISABLED_POLL_SECONDS = 30
 _MAX_LINE_CHARS = 500
 _TAG_PREFIX = "[auto_flush:"
 type _Target = tuple[str, str | None]
-type _ConfigFingerprint = tuple[tuple[str, ...], tuple[str, ...], dict[str, object]]
 
 
 @dataclass(frozen=True)
@@ -129,34 +127,6 @@ class _ScopeMemoryCache:
             )
             self._load = asyncio.create_task(read)
         return await self._load
-
-
-def _auto_flush_enabled(config: Config) -> bool:
-    """Return whether file-memory auto-flush is enabled."""
-    return config.memory.auto_flush.enabled and config.uses_file_memory()
-
-
-def _file_memory_agents(config: Config) -> list[str]:
-    return [name for name in config.agents if memory_backend(config, name) == "file"]
-
-
-def _config_fingerprint(config: Config) -> _ConfigFingerprint:
-    """Snapshot the settings that affect scheduling, eligibility and extraction, even on in-place edits."""
-    agent_fields = {"memory_backend", "private", "worker_scope", "allow_ai_tags", "contacts", "model"}
-    settings = config.model_dump(
-        include={
-            "memory": {"backend", "auto_flush"},
-            "agents": {"__all__": agent_fields},
-            "defaults": {"worker_scope"},
-            "ai_policy": True,
-            "authorization": {"aliases"},
-            "bot_accounts": True,
-            "mindroom_user": {"username"},
-            "models": {"__all__": {"provider", "id", "api", "host", "tags", "fallbacks"}},
-            "prompts": True,
-        },
-    )
-    return tuple(config.agents), tuple(config.teams), settings
 
 
 def _flush_scope(
@@ -469,6 +439,26 @@ async def _extract_memory_summary(
     return _sanitize_extractor_output(response.content, extractor.no_reply_token)
 
 
+@dataclass(frozen=True, eq=False)
+class _FlushPlan:
+    """One publication of the auto-flush config, with the eligible agents and whether they are private."""
+
+    config: Config
+    agents: dict[str, bool]
+
+    @classmethod
+    def build(cls, config: Config) -> _FlushPlan:
+        """Collect the file-memory roster once per config sync."""
+        return cls(
+            config,
+            {
+                name: agent.private is not None
+                for name, agent in config.agents.items()
+                if memory_backend(config, name) == "file"
+            },
+        )
+
+
 @dataclass
 class _MemoryAutoFlushWorker:
     """At each tick, flush quiet conversations in the file-memory scopes that still have work."""
@@ -476,17 +466,18 @@ class _MemoryAutoFlushWorker:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
+    plan_provider: Callable[[], _FlushPlan | None]
     clock: Callable[[], float] = time.time
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
     _storage_root: Path = field(init=False)
     _unsubscribe: Callable[[], None] = field(init=False, repr=False)
-    _fingerprint: _ConfigFingerprint | None = field(default=None, init=False, repr=False)
+    _applied_plan: _FlushPlan | None = field(default=None, init=False, repr=False)
     # Agents still to reconcile, with requesters already enqueued by a partial listing.
     _undiscovered_agents: dict[str, set[str | None]] = field(default_factory=dict, init=False)
+    # In insertion order: work that is processed and still dirty goes to the tail, behind skipped scopes.
     _pending: dict[_Target, float] = field(default_factory=dict, init=False)
     _pending_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _private_owners_changed: bool = field(default=False, init=False)
-    _last_start: _Target | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         """Listen before listing any scopes so that writes racing discovery are not lost."""
@@ -512,69 +503,83 @@ class _MemoryAutoFlushWorker:
         while True:
             # A config sync during a pass should cause another pass. Conversation writes never wake this timer.
             self._wake_event.clear()
-            config = self.config_provider()
-            interval = _DISABLED_POLL_SECONDS
-            if config is not None and _auto_flush_enabled(config):
-                try:
-                    await self._run_cycle(config)
-                except Exception:
-                    # A failed pass, such as an unwritable progress file, must not end flushing until a restart.
-                    logger.exception("Memory auto-flush pass failed")
-                interval = config.memory.auto_flush.flush_interval_seconds
+            try:
+                await self._run_cycle()
+            except Exception:
+                # A failed pass, such as an unwritable progress file, must not end flushing until a restart.
+                logger.exception("Memory auto-flush pass failed")
+            plan = self.plan_provider()
+            interval = plan.config.memory.auto_flush.flush_interval_seconds if plan is not None else None
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._wake_event.wait(), timeout=interval)
 
-    async def _run_cycle(self, config: Config) -> None:
+    async def _run_cycle(self) -> None:
         """Flush up to ``max_sessions_per_cycle`` quiet conversations with new turns."""
+        plan = self.plan_provider()
+        if plan is None or self._superseded(plan):
+            return
+        config = plan.config
         settings = config.memory.auto_flush
         now = self.clock()
-        fingerprint = _config_fingerprint(config)
         state = None
-        if fingerprint != self._fingerprint:
-            agent_names = _file_memory_agents(config)
-            state = await self._load_pass_state(config, now, agent_names)
-            await self._prune_pending(config)
-            self._undiscovered_agents = {name: set() for name in agent_names}
-            self._fingerprint = fingerprint
-        with self._pending_lock:
-            private_owners_changed = self._private_owners_changed
-            self._private_owners_changed = False
-        if private_owners_changed:
-            # One backfilled owner record can make several agents' old sessions discoverable without a run save.
-            for name in _file_memory_agents(config):
-                if config.agents[name].private is not None:
-                    self._undiscovered_agents[name] = set()
-        if self._undiscovered_agents:
-            await self._reconcile(config)
+        if plan is not self._applied_plan:
+            state = await self._load_pass_state(plan, now)
+            if self._superseded(plan):
+                return
+            self._undiscovered_agents = {name: set() for name in plan.agents}
+            with self._pending_lock:
+                self._pending = dict.fromkeys(self._pending, 0.0)
+            self._applied_plan = plan
+        await self._reconcile(plan)
+        if self._superseded(plan):
+            return
 
-        targets = self._ready_targets(config, now)
+        targets = self._ready_targets(plan, now)
         if not targets:
             return
         if state is None:
-            state = await self._load_pass_state(config, now, _file_memory_agents(config))
+            state = await self._load_pass_state(plan, now, targets=targets)
         budget = settings.batch.max_sessions_per_cycle
         for target in targets:
-            if budget <= 0 or self._superseded(config):
+            if budget <= 0 or self._superseded(plan):
                 break
             limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
-            budget -= await self._process_target(config, target, state, now, limit)
+            budget -= await self._process_target(plan, target, state, now, limit)
 
-    async def _load_pass_state(self, config: Config, now: float, agent_names: list[str]) -> _FlushState:
-        state = await asyncio.to_thread(self._load_state, now)
+    async def _load_pass_state(
+        self,
+        plan: _FlushPlan,
+        now: float,
+        *,
+        targets: list[_Target] | None = None,
+    ) -> _FlushState:
+        # The load can reset and write progress, so shutdown must drain it just like a checkpoint.
+        state = await run_blocking_until_complete(self._load_state, now)
+        if targets is not None and all(name in state["agents"] for name, _ in targets):
+            return state
         # An agent first seen after the start, such as one switched to file memory, starts one pass interval before it
         # was seen, so its older history is never flushed. Its private instances share that start, so an instance keeps
         # all its turns however late it is first listed.
-        new_agents = [name for name in agent_names if name not in state["agents"]]
+        new_agents = [name for name in plan.agents if name not in state["agents"]]
+        start = max(state["started_at"], int(now) - plan.config.memory.auto_flush.flush_interval_seconds)
         for name in new_agents:
-            state["agents"][name] = max(state["started_at"], int(now) - config.memory.auto_flush.flush_interval_seconds)
+            state["agents"][name] = start
         if new_agents:
             await self._persist(state)
         return state
 
-    async def _reconcile(self, config: Config) -> None:
+    async def _reconcile(self, plan: _FlushPlan) -> None:
         """Enqueue verified keys once, retrying incomplete listings without reopening healthy scopes."""
+        with self._pending_lock:
+            private_owners_changed = self._private_owners_changed
+            self._private_owners_changed = False
+        if private_owners_changed:
+            # One backfill can make several agents' old sessions discoverable without a run save.
+            self._undiscovered_agents.update({name: set() for name, private in plan.agents.items() if private})
         remaining = self._undiscovered_agents
-        listing = await asyncio.to_thread(discover_agent_instances, config, self.runtime_paths, remaining)
+        if not remaining:
+            return
+        listing = await asyncio.to_thread(discover_agent_instances, plan.config, self.runtime_paths, remaining)
         for agent_name, requester_id in listing.instances:
             seen = remaining[agent_name]
             if requester_id not in seen:
@@ -584,54 +589,33 @@ class _MemoryAutoFlushWorker:
             name: seen for name, seen in remaining.items() if name in listing.incomplete_agents
         }
 
-    async def _prune_pending(self, config: Config) -> None:
+    def _ready_targets(self, plan: _FlushPlan, now: float) -> list[_Target]:
+        targets: list[_Target] = []
         with self._pending_lock:
-            targets = tuple(self._pending)
-        invalid = await asyncio.to_thread(lambda: [key for key in targets if not self._eligible(config, key)])
-        with self._pending_lock:
-            for target in invalid:
-                self._pending.pop(target, None)
-
-    def _eligible(self, config: Config, target: _Target) -> bool:
-        agent_name, requester_id = target
-        agent = config.agents.get(agent_name)
-        return (
-            agent is not None
-            and memory_backend(config, agent_name) == "file"
-            and (agent.private is None) == (requester_id is None)
-            and (requester_id is None or is_private_instance_requester_id(requester_id, config, self.runtime_paths))
-        )
-
-    def _ready_targets(self, config: Config, now: float) -> list[_Target]:
-        with self._pending_lock:
-            targets = [target for target, ready_at in self._pending.items() if ready_at <= now]
-            # Any ready scope skipped by the pass budget stays immediately eligible.
-            self._pending.update(dict.fromkeys(targets, 0.0))
-        if not targets:
-            return targets
-
-        agent_order = {agent_name: index for index, agent_name in enumerate(config.agents)}
-
-        def order(target: _Target) -> tuple[int, str, str]:
-            agent_name, requester_id = target
-            return agent_order.get(agent_name, -1), agent_name, requester_id or ""
-
-        targets.sort(key=order)
-        # Start after last pass's first scope even when the ready set has changed.
-        start = bisect_right(targets, order(self._last_start), key=order) if self._last_start is not None else 0
-        targets = targets[start:] + targets[:start]
-        self._last_start = targets[0]
+            for target, ready_at in tuple(self._pending.items()):
+                name, requester = target
+                if plan.agents.get(name) is not (requester is not None):
+                    self._pending.pop(target)
+                elif ready_at <= now:
+                    targets.append(target)
         return targets
 
-    async def _process_target(self, config: Config, target: _Target, state: _FlushState, now: float, limit: int) -> int:
+    async def _process_target(
+        self,
+        plan: _FlushPlan,
+        target: _Target,
+        state: _FlushState,
+        now: float,
+        limit: int,
+    ) -> int:
         # A write during the scan or extraction re-enqueues this target and wins over any later deadline.
         with self._pending_lock:
             self._pending.pop(target, None)
         retain_at: float | None = 0.0  # A scan interrupted by reload or failure is still dirty.
         spent = 0
         try:
-            result = await asyncio.to_thread(self._due, config, target, state, now, limit)
-            if self._superseded(config):
+            result = await asyncio.to_thread(self._due, plan.config, target, state, now, limit)
+            if self._superseded(plan):
                 return spent
             if result is None:
                 retain_at = None
@@ -641,12 +625,12 @@ class _MemoryAutoFlushWorker:
                 await self._persist(state)
             memory_cache = _ScopeMemoryCache()
             for conversation in due:
-                if self._superseded(config):
+                if self._superseded(plan):
                     return spent
-                spent += await self._flush(config, scope, state, conversation, memory_cache=memory_cache)
+                spent += await self._flush(plan, scope, state, conversation, memory_cache=memory_cache)
                 entry = state["scopes"][scope.key].get(conversation.session_id)
                 next_due_at = _next_recheck(next_due_at, entry, conversation.updated_at, now)
-            if not self._superseded(config):
+            if not self._superseded(plan):
                 retain_at = next_due_at
         except Exception:
             # One agent or private instance whose conversations cannot be listed must not stop the others.
@@ -656,8 +640,9 @@ class _MemoryAutoFlushWorker:
                 self._enqueue(target, retain_at)
         return spent
 
-    def _superseded(self, config: Config) -> bool:
-        return self.config_provider() is not config
+    def _superseded(self, plan: _FlushPlan) -> bool:
+        # The orchestrator can publish a new config before it gets to syncing services.
+        return self.plan_provider() is not plan or self.config_provider() is not plan.config
 
     def _due(
         self,
@@ -668,7 +653,8 @@ class _MemoryAutoFlushWorker:
         limit: int,
     ) -> tuple[FlushScope, list[DueConversation], bool, float | None] | None:
         """Resolve the scope and list its quiet conversations, any progress change, and its next deadline."""
-        if not self._eligible(config, target):
+        _, requester = target
+        if requester is not None and not is_private_instance_requester_id(requester, config, self.runtime_paths):
             return None
         scope = _flush_scope(config, self.runtime_paths, self._storage_root, target, strict=True)
         if scope is None:
@@ -691,6 +677,7 @@ class _MemoryAutoFlushWorker:
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
+            track_deadline=True,
             # A delegated task's prompt comes from another agent, so it is not the delegate's conversation.
             skip=lambda session_id: session_id.startswith(DELEGATION_SESSION_PREFIX) or in_contact_room(session_id),
         )
@@ -711,7 +698,7 @@ class _MemoryAutoFlushWorker:
 
     async def _flush(  # noqa: C901
         self,
-        config: Config,
+        plan: _FlushPlan,
         scope: FlushScope,
         state: _FlushState,
         conversation: DueConversation,
@@ -719,6 +706,7 @@ class _MemoryAutoFlushWorker:
         memory_cache: _ScopeMemoryCache | None = None,
     ) -> int:
         """Flush the oldest new turns of one conversation and return how much of the pass budget that spent."""
+        config = plan.config
         settings = config.memory.auto_flush
         session_id = conversation.session_id
         conversations = state["scopes"][scope.key]
@@ -739,7 +727,7 @@ class _MemoryAutoFlushWorker:
             )
             await self._persist(state)
             return 0
-        if kept is None or self._superseded(config):
+        if kept is None or self._superseded(plan):
             # Wait for a later pass if the agent cannot check redactions yet or the settings changed.
             return 0
         entry, start = _progress(conversations, session_id, conversation.turns, state["agents"][scope.agent_name])
@@ -748,7 +736,7 @@ class _MemoryAutoFlushWorker:
         try:
             if pending:
                 memories = await (memory_cache or _ScopeMemoryCache()).get(scope, config, self.runtime_paths)
-                if self._superseded(config):
+                if self._superseded(plan):
                     return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
                 fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)
@@ -844,7 +832,7 @@ class _MemoryAutoFlushWorker:
         return state
 
     async def _persist(self, state: _FlushState) -> None:
-        await asyncio.to_thread(write_json_file_durable, self._state_path(), state)
+        await run_blocking_until_complete(write_json_file_durable, self._state_path(), state)
 
 
 @dataclass
@@ -857,6 +845,7 @@ class MemoryAutoFlushService:
     redacted_event_ids: RedactedEventIds
     _loop: SupervisedLoop = field(init=False)
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _plan: _FlushPlan | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Create the supervised worker loop."""
@@ -864,16 +853,17 @@ class MemoryAutoFlushService:
 
     async def sync(self, config: Config) -> None:
         """Start the worker when ``config`` enables auto-flush, and stop it otherwise."""
-        if _auto_flush_enabled(config):
+        if config.memory.auto_flush.enabled and config.uses_file_memory():
+            # Publish even when sync receives the same Config object after editing it in place.
+            self._plan = _FlushPlan.build(config)
             self._loop.start()
             self._wake_event.set()
         else:
             await self.stop()
 
     async def stop(self) -> None:
-        """Stop the worker without waiting for its pass."""
-        # A pass saves each conversation's progress and a retried note is never written twice, so cancelling loses
-        # nothing.
+        """Cancel the pass and drain any note or progress write it already started."""
+        self._plan = None
         await self._loop.stop()
 
     async def _run_worker(self) -> None:
@@ -881,6 +871,7 @@ class MemoryAutoFlushService:
             runtime_paths=self.runtime_paths,
             config_provider=self.config_provider,
             redacted_event_ids=self.redacted_event_ids,
+            plan_provider=lambda: self._plan,
             _wake_event=self._wake_event,
         )
         try:

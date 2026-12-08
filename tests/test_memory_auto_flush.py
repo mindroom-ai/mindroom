@@ -17,6 +17,7 @@ from mindroom import requester_identity
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.resolution import memory_backend
 from mindroom.constants import (
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
@@ -220,12 +221,21 @@ def _worker(
     clock: _Clock,
     redacted_event_ids: RedactedEventIds = _no_redactions,
 ) -> _MemoryAutoFlushWorker:
+    plan = auto_flush._FlushPlan.build(config)
     return _MemoryAutoFlushWorker(
         runtime_paths=runtime_paths_for(config),
         config_provider=lambda: config,
         redacted_event_ids=redacted_event_ids,
+        plan_provider=lambda: plan,
         clock=clock,
     )
+
+
+def _publish_worker_config(worker: _MemoryAutoFlushWorker, config: Config) -> None:
+    """Publish a new plan like the service does on config sync."""
+    plan = auto_flush._FlushPlan.build(config)
+    worker.config_provider = lambda: config
+    worker.plan_provider = lambda: plan
 
 
 def _notes(root: Path) -> list[str]:
@@ -263,7 +273,7 @@ async def _started(
     """Return a worker whose first pass ran at T0, which starts auto-flush, with its clock moved past every seeded turn."""
     clock = _Clock() if clock is None else clock
     worker = _worker(config, clock, redacted_event_ids)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     clock.now = T0 + 1000
     return worker
 
@@ -288,7 +298,7 @@ async def test_the_first_pass_removes_the_old_queue_and_flushes_only_later_turns
     assert extractor.calls == []
 
     _seed(config, session, [old, _run("new", session, T0 + 10)])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("new")]
     [note] = _general_notes(tmp_path)
@@ -306,7 +316,7 @@ async def test_each_private_instance_flushes_into_its_own_memory(tmp_path: Path,
     _seed(config, _thread("a"), [_run("a1", _thread("a"), T0 + 10)], agent="mind", identity=alice)
     _seed(config, _thread("b"), [_run("b1", _thread("b"), T0 + 10)], agent="mind", identity=bob)
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert sorted(
         cast("ToolExecutionIdentity", call["execution_identity"]).requester_id for call in extractor.calls
@@ -343,6 +353,8 @@ async def test_idle_cycles_open_nothing_and_a_write_opens_only_its_private_scope
         patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
         patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
         patch.object(worker, "_load_state", wraps=worker._load_state) as load_state,
+        patch.object(auto_flush, "memory_backend", wraps=memory_backend) as backend,
+        patch.object(Config, "model_dump", autospec=True, side_effect=Config.model_dump) as serialize,
     ):
         _seed(
             other_config,
@@ -351,15 +363,17 @@ async def test_idle_cycles_open_nothing_and_a_write_opens_only_its_private_scope
             agent="mind",
             identity=_requester(other_config, ALICE),
         )
-        await worker._run_cycle(config)
+        await worker._run_cycle()
         open_store.assert_not_called()
         load_state.assert_not_called()
 
         _seed(config, session, [_run("b1", session, T0 + 10)], agent="mind", identity=bob)
-        await worker._run_cycle(config)
-        await worker._run_cycle(config)
+        await worker._run_cycle()
+        await worker._run_cycle()
 
     scan.assert_not_called()
+    backend.assert_not_called()
+    serialize.assert_not_called()
     open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
     load_state.assert_called_once()
     assert extractor.lines() == [_lines("b1")]
@@ -378,7 +392,7 @@ async def test_a_write_does_not_schedule_an_unverified_private_instance(tmp_path
     _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=alice)
 
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        await worker._run_cycle(config)
+        await worker._run_cycle()
     open_store.assert_not_called()
     assert not extractor.calls
 
@@ -403,12 +417,12 @@ async def test_workspace_owner_backfill_flushes_existing_turns_for_all_agents_in
     (tmp_path / "tracking" / scope_root.relative_to(tmp_path) / ".mindroom-private-instance.json").unlink()
 
     worker = _worker(config, clock)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert not extractor.calls
 
     resolve_agent_runtime("mind", config, paths, alice, create=True)
-    await worker._run_cycle(config)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("mind"), _lines("peer")]
 
@@ -446,14 +460,14 @@ async def test_private_scope_retries_owner_read_error(tmp_path: Path, extractor:
         patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
     ):
         with patch.object(type(owner_record), "lstat", unreadable_owner):
-            await worker._run_cycle(config)
-            await worker._run_cycle(config)
+            await worker._run_cycle()
+            await worker._run_cycle()
         open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
         assert extractor.lines() == [_lines("r2")]
         open_store.reset_mock()
 
-        await worker._run_cycle(config)
-        await worker._run_cycle(config)
+        await worker._run_cycle()
+        await worker._run_cycle()
 
     assert scan.call_count == (3 if restart else 0)
     open_store.assert_called_once_with("mind", config, paths, execution_identity=alice)
@@ -479,12 +493,12 @@ async def test_a_write_during_extraction_wins_over_a_later_deadline(
         return await extractor(**kwargs)
 
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_write)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1")]
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
     clock.now += 1
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2"), _lines("r3")]
 
 
@@ -500,11 +514,11 @@ async def test_reload_reconciles_a_new_agent_without_a_new_write(tmp_path: Path,
     recent = T0 + 1000 - config.memory.auto_flush.flush_interval_seconds // 2
     _seed(reloaded, session, [_run("r1", session, recent)], agent="other")
     worker = await _started(config)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert not extractor.calls
 
-    worker.config_provider = lambda: reloaded
-    await worker._run_cycle(reloaded)
+    _publish_worker_config(worker, reloaded)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1")]
 
@@ -530,8 +544,9 @@ async def test_an_agent_switched_to_file_memory_flushes_only_turns_since_the_pre
     stale = _thread("stale")
     _seed(config, stale, [_run("s1", stale, T0 + 200)], agent="other")
     config.agents["other"].memory_backend = "file"
+    _publish_worker_config(worker, config)
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("recent")]
     # A conversation last updated before the scope's start is not even read.
@@ -545,12 +560,12 @@ async def test_a_conversation_updated_in_the_start_second_is_flushed(tmp_path: P
     config, clock = _config(tmp_path), _Clock()
     clock.now = T0 + 0.5
     worker = _worker(config, clock)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0)], updated_at=T0)
     clock.now = T0 + 1000
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1")]
 
@@ -573,8 +588,8 @@ async def test_conversations_without_matrix_turns_leave_the_pass_to_others(
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 30)])
 
-    await worker._run_cycle(config)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1")]
     assert _entry(tmp_path, "api-0")["updated_at"] == T0 + 11
@@ -590,12 +605,13 @@ async def test_an_agent_keeps_the_start_it_was_first_seen_with(tmp_path: Path, e
     config, clock = _config(tmp_path, agents=agents), _Clock()
     worker = await _started(config, clock)
     config.agents["other"].memory_backend = "file"
-    await worker._run_cycle(config)
+    _publish_worker_config(worker, config)
+    await worker._run_cycle()
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, int(clock.now) + 10)], agent="other")
 
     clock.now += 3 * config.memory.auto_flush.flush_interval_seconds
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1")]
 
@@ -625,13 +641,13 @@ async def test_a_retry_after_a_failed_progress_write_never_writes_a_note_twice(
 
     monkeypatch.setattr(auto_flush, "write_json_file_durable", first_progress_write_fails)
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1")]
     with pytest.raises(StopIteration):
         _entry(tmp_path, session)
 
     _seed(config, session, [first, _run("r2", session, T0 + 20)])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
     notes = _general_notes(tmp_path)
@@ -639,7 +655,7 @@ async def test_a_retry_after_a_failed_progress_write_never_writes_a_note_twice(
         f"[auto_flush:{session}@1] important decision",
         f"[auto_flush:{session}@2] important decision",
     ]
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert len(extractor.calls) == 2
 
 
@@ -663,13 +679,13 @@ async def test_automation_turns_are_skipped_while_other_turns_in_the_thread_are_
         ],
     )
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("person", "digest")]
 
     # A pass whose new turns are all automation turns moves past them without extracting.
     only_automation = _thread("t2")
     _seed(config, only_automation, [_run("weekly", only_automation, T0 + 50, hook_source="automation/weekly")])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert len(extractor.calls) == 1
     assert _entry(tmp_path, only_automation)["seq"] == 5
     assert _entry(tmp_path, session)["seq"] == 4
@@ -698,7 +714,7 @@ async def test_a_stopped_turn_flushes_the_earlier_reply_its_thread_context_held_
     stopped.metadata["mindroom_replay_state"] = "interrupted"
     _seed(config, session, [stopped])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [["assistant: Atlas moved to Monday.", f"{ALICE}: question stopped"]]
 
@@ -731,7 +747,7 @@ async def test_a_redacted_turn_stays_out_and_an_agent_that_cannot_tell_waits_unb
         [_run("kept", session, T0 + 10), _run("gone", session, T0 + 20), _run("later", session, T0 + 30)],
     )
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("kept")]
     assert _entry(tmp_path, session)["seq"] == 1
@@ -739,7 +755,7 @@ async def test_a_redacted_turn_stays_out_and_an_agent_that_cannot_tell_waits_unb
         _entry(tmp_path, waiting)
 
     knows_redactions = True
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("kept"), _lines("w1")]
 
 
@@ -764,19 +780,19 @@ async def test_a_conversation_whose_redactions_cannot_be_checked_backs_off_witho
     _seed(config, broken, [_run("b1", broken, T0 + 5)])
     cooldown = config.memory.auto_flush.retry_cooldown_seconds
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     entry = _entry(tmp_path, broken)
     assert (entry["failures"], entry["retry_at"]) == (1, clock.now + cooldown)
 
     fine = _thread("fine")
     _seed(config, fine, [_run("f1", fine, T0 + 10)])
     clock.now += cooldown
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("f1")]
     assert _entry(tmp_path, broken)["failures"] == 2
 
     clock.now += 3600
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     entry = _entry(tmp_path, broken)
     assert (entry["failures"], entry["updated_at"]) == (0, T0 + 6)
 
@@ -789,7 +805,7 @@ async def test_a_stopped_turn_saved_completed_later_is_flushed(tmp_path: Path, e
     session = _thread("t1")
     stopped = _run("stopped", session, T0 + 10, status=RunStatus.cancelled)
     _seed(config, session, [stopped])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.calls == []
     assert _entry(tmp_path, session)["updated_at"] == T0 + 11
 
@@ -798,7 +814,7 @@ async def test_a_stopped_turn_saved_completed_later_is_flushed(tmp_path: Path, e
     conversation = ConversationSession(session_id=session, kind="agent", owner_id="general")
     assert storage.save_interrupted_record(conversation, stopped) == "written"
     clock.now = time.time() + 10
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("stopped")]
 
@@ -820,16 +836,16 @@ async def test_a_turn_approved_after_the_turns_after_it_were_flushed_is_flushed_
     after = _run("after", session, T0 + 20)
     _seed(config, session, [paused, after])
     clock.now = T0 + 10 + config.tool_approval.timeout_days * 86_400 + 3600
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("after")]
 
     paused.status = RunStatus.completed
     _seed(config, session, [paused, after], updated_at=int(clock.now) + 10)
     clock.now += 1000
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     _seed(config, session, [paused, after], updated_at=int(clock.now) + 10)
     clock.now += 1000
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("after"), _lines("asks")]
 
@@ -930,7 +946,7 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
     assert progress.read_bytes() == before
 
     _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("new_b")]
     actual = json.loads(progress.read_bytes())["scopes"]
@@ -951,7 +967,7 @@ async def test_released_progress_reads_only_the_turns_after_its_marker(tmp_path:
     _approved_after_a_later_turn(config, session)
     _save_released_entry(tmp_path, config, session, [T0 + 200, "R"])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.calls == []
     assert _entry(tmp_path, session) == {
         "updated_at": T0 + 201,
@@ -962,7 +978,7 @@ async def test_released_progress_reads_only_the_turns_after_its_marker(tmp_path:
     }
 
     _seed(config, session, [_run("N", session, T0 + 300)])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("N")]
 
@@ -982,11 +998,11 @@ async def test_a_released_note_keeps_its_turn_from_being_flushed_again(tmp_path:
     )
     _save_released_entry(tmp_path, config, session, [T0 + 100, "P"])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     # Progress moves past ``P`` too, which the released note covers.
     assert _entry(tmp_path, session)["seq"] == 3
     _seed(config, session, [_run("N", session, T0 + 300)])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("R"), _lines("N")]
     assert [note.split("] ", 1)[1] for note in _general_notes(tmp_path)] == [
@@ -1015,13 +1031,13 @@ async def test_a_turn_completed_after_a_released_note_is_flushed_once(tmp_path: 
         runtime_paths_for(config),
     )
     _save_released_entry(tmp_path, config, session, [T0 + 100, "Z"])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == []
 
     paused.status = RunStatus.completed
     _seed(config, session, [paused], updated_at=T0 + 201)
-    await worker._run_cycle(config)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("A")]
 
@@ -1038,7 +1054,7 @@ async def test_released_progress_that_never_flushed_starts_like_a_conversation_f
     _seed(config, session, [_run("old", session, T0 - 50), _run("new", session, T0 + 10)])
     _save_released_entry(tmp_path, config, session, [])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("new")]
     assert _entry(tmp_path, session)["seq"] == 2
@@ -1052,7 +1068,7 @@ async def test_delegated_task_sessions_are_not_flushed(tmp_path: Path, extractor
     delegated = "delegate:other:general:abc"
     _seed(config, delegated, [_run("task", f"{ROOM}:$x", T0 + 10)])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.calls == []
 
@@ -1092,7 +1108,7 @@ async def test_conversations_in_a_contact_room_are_not_flushed(
     _seed(config, contact_room, [_run("room", contact_room, T0 + 20)], agent="mind_bob")
     _seed(config, ordinary, [_run("ordinary", ordinary, T0 + 30)], agent="mind_bob")
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("ordinary")]
 
@@ -1124,14 +1140,14 @@ async def test_a_conversation_still_active_is_not_read_and_reads_happen_off_the_
 
     monkeypatch.setattr(session_runs, "_read_conversation", read_conversation)
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert (reads, extractor.calls) == ([], [])
 
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        await worker._run_cycle(config)
+        await worker._run_cycle()
     open_store.assert_not_called()
     clock.now = T0 + 990 + 120
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert reads == [True]
     assert extractor.lines() == [_lines("r1")]
 
@@ -1144,11 +1160,11 @@ async def test_a_zero_idle_time_still_waits_a_second(tmp_path: Path, extractor: 
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)], updated_at=int(clock.now))
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.calls == []
 
     clock.now += 1
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1")]
 
 
@@ -1161,7 +1177,7 @@ async def test_a_long_backlog_is_flushed_oldest_first_over_passes(tmp_path: Path
     _seed(config, session, [_run(f"r{index}", session, T0 + index) for index in range(1, 6)])
 
     for _ in range(4):
-        await worker._run_cycle(config)
+        await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1", "r2"), _lines("r3", "r4"), _lines("r5")]
     assert len(_general_notes(tmp_path)) == 3
@@ -1219,29 +1235,29 @@ async def test_failures_back_off_from_when_they_happen_and_are_given_up_after_th
     extractor.error, extractor.clock, extractor.takes = OSError("model unavailable"), clock, 5
     cooldown = config.memory.auto_flush.retry_cooldown_seconds
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     entry = _entry(tmp_path, session)
     assert (entry["failures"], entry["failing_since"], entry["retry_at"]) == (1, T0 + 1005, T0 + 1005 + cooldown)
 
     clock.now = T0 + 1005 + cooldown - 1
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        await worker._run_cycle(config)
+        await worker._run_cycle()
     open_store.assert_not_called()
     assert len(extractor.calls) == 1
 
     clock.now = T0 + 1005 + cooldown
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     entry = _entry(tmp_path, session)
     assert (entry["failures"], entry["retry_at"]) == (2, clock.now + 2 * cooldown)
 
     clock.now = T0 + 1005 + 3600 - 5
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     entry = _entry(tmp_path, session)
     assert (entry["failures"], entry["seq"]) == (0, 1)
     assert _general_notes(tmp_path) == []
 
     clock.now += 10_000
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert len(extractor.calls) == 3
 
 
@@ -1264,14 +1280,14 @@ async def test_giving_up_moves_past_the_failing_turns_not_ones_already_written(
     )
     extractor.error = OSError("model unavailable")
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     clock.now += 3600
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r2"), _lines("r2")]
     assert _entry(tmp_path, session)["seq"] == 2
     extractor.error = None
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines()[-1] == _lines("r3")
 
 
@@ -1289,7 +1305,7 @@ async def test_a_timed_out_extraction_backs_off(tmp_path: Path, monkeypatch: pyt
 
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", slow)
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert _entry(tmp_path, session)["failures"] == 1
     assert _general_notes(tmp_path) == []
@@ -1313,7 +1329,7 @@ async def test_an_unreadable_conversation_backs_off_without_blocking_the_others(
         unreadable_conversations(lambda session_id: session_id == broken),
     )
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("f1")]
     entry = _entry(tmp_path, broken)
@@ -1321,10 +1337,10 @@ async def test_an_unreadable_conversation_backs_off_without_blocking_the_others(
     assert (entry["failures"], entry["retry_at"], entry["updated_at"]) == (1, clock.now + cooldown, 0)
 
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        await worker._run_cycle(config)
+        await worker._run_cycle()
     open_store.assert_not_called()
     clock.now += 3600
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     entry = _entry(tmp_path, broken)
     assert (entry["failures"], entry["updated_at"]) == (0, T0 + 11)
 
@@ -1351,13 +1367,14 @@ async def test_budgets_cap_each_pass_and_each_agent_and_passes_take_turns(
     for name in ("o1", "o2"):
         _seed(config, _thread(name), [_run(name, _thread(name), T0 + 10)], agent="other")
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     first = {call["agent_name"] for call in extractor.calls}
     assert first == {"general", "other"}
     assert len(extractor.calls) == 2
 
     config.memory.auto_flush.batch.max_sessions_per_cycle = 1
     config.memory.auto_flush.batch.max_sessions_per_agent_per_cycle = 3
+    _publish_worker_config(worker, config)
     listed: list[str] = []
     real_updated_sessions = session_runs.updated_sessions
 
@@ -1366,18 +1383,20 @@ async def test_budgets_cap_each_pass_and_each_agent_and_passes_take_turns(
         return real_updated_sessions(storage, since=since)
 
     monkeypatch.setattr(session_runs, "updated_sessions", updated_sessions)
-    await worker._run_cycle(config)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
+    await worker._run_cycle()
     assert [call["agent_name"] for call in extractor.calls[2:]] == ["general", "other"]
     # Once a pass has spent its budget, the agents after it are not even listed.
     assert listed == ["general", "other"]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("in_place", [False, True], ids=["new-config", "in-place-sync"])
 async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
     tmp_path: Path,
     extractor: _Extractor,
     monkeypatch: pytest.MonkeyPatch,
+    in_place: bool,
 ) -> None:
     """A new memory denial leaves the next conversation untouched until a later permitted pass."""
     config = _config(tmp_path, batch={"max_sessions_per_agent_per_cycle": 2, "max_sessions_per_cycle": 2})
@@ -1391,11 +1410,16 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
     async def extract_and_reload(**kwargs: object) -> str | None:
         nonlocal current
         if not extractor.calls:
-            current = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+            denial = AIPolicyConfig(default="any", purposes={"memory": []})
+            if in_place:
+                config.ai_policy = denial
+                _publish_worker_config(worker, config)
+            else:
+                current = config.model_copy(update={"ai_policy": denial})
         return await extractor(**kwargs)
 
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_reload)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1")]
     assert _entry(tmp_path, first)["seq"] == 1
@@ -1403,7 +1427,10 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
         _entry(tmp_path, second)
 
     current = config
-    await worker._run_cycle(current)
+    if in_place:
+        config.ai_policy = None
+        _publish_worker_config(worker, config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
 
 
@@ -1423,22 +1450,24 @@ async def test_a_standing_memory_policy_denial_leaves_turns_pending(
         config.agents["general"].allow_ai_tags = []
     else:
         config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    _publish_worker_config(worker, config)
     failure = Mock(wraps=auto_flush._record_failure)
     monkeypatch.setattr(auto_flush, "_record_failure", failure)
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     clock.now += 3601
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        await worker._run_cycle(config)
+        await worker._run_cycle()
     open_store.assert_called_once()
 
     failure.assert_not_called()
     assert _general_notes(tmp_path) == []
     config.ai_policy = None
     config.agents["general"].allow_ai_tags = None
+    _publish_worker_config(worker, config)
     extract = _Extractor()
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extract.lines() == [_lines("r1")]
     assert _entry(tmp_path, session)["seq"] == 1
 
@@ -1453,13 +1482,13 @@ async def test_no_reply_moves_on_without_extracting_the_same_turns_again(tmp_pat
     _seed(config, session, [first])
     extractor.summary = None
 
-    await worker._run_cycle(config)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1")]
     assert _general_notes(tmp_path) == []
 
     _seed(config, session, [first, _run("r2", session, T0 + 20)])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
 
 
@@ -1490,7 +1519,7 @@ async def test_cancelling_the_worker_mid_extraction_loses_nothing(
     assert _general_notes(tmp_path) == []
 
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", first_extractor)
-    await _worker(config, clock)._run_cycle(config)
+    await _worker(config, clock)._run_cycle()
     assert first_extractor.lines() == [_lines("r1")]
     assert len(_general_notes(tmp_path)) == 1
 
@@ -1507,7 +1536,7 @@ async def test_private_discovery_retries_if_scanner_raises(tmp_path: Path, extra
         patch.object(requester_identity, "scan_private_instances_for_agent", side_effect=PermissionError("denied")),
         capture_logs() as logs,
     ):
-        await worker._run_cycle(config)
+        await worker._run_cycle()
     assert extractor.calls == []
     assert any(
         log["event"] == "Private instance listing is incomplete"
@@ -1516,7 +1545,7 @@ async def test_private_discovery_retries_if_scanner_raises(tmp_path: Path, extra
         for log in logs
     )
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1")]
 
 
@@ -1559,15 +1588,15 @@ async def test_private_discovery_retries_directory_errors(
         with patch.object(type(unreadable), operation, denied):
             # Best-effort callers such as automations must also keep the healthy requester.
             assert requester_identity.agent_instances(config, runtime_paths_for(config), ["mind"]) == healthy_instances
-            await worker._run_cycle(config)
-            await worker._run_cycle(config)
+            await worker._run_cycle()
+            await worker._run_cycle()
         before = [_lines("r1")] if level == "namespace" else [_lines("r3"), _lines("r1")]
         assert extractor.lines() == before
         assert open_store.call_count == len(before)
         open_store.reset_mock()
 
-        await worker._run_cycle(config)
-        await worker._run_cycle(config)
+        await worker._run_cycle()
+        await worker._run_cycle()
 
     after = [_lines("r2"), _lines("r3")] if level == "namespace" else [_lines("r2")]
     assert extractor.lines() == before + after
@@ -1586,7 +1615,7 @@ async def test_an_unreadable_progress_file_starts_over_without_flushing_history(
     _seed(config, session, [_run("r1", session, T0 + 10)])
     (tmp_path / "tracking" / "memory_auto_flush.json").write_text("{", encoding="utf-8")
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert extractor.calls == []
     state = json.loads((tmp_path / "tracking" / "memory_auto_flush.json").read_text(encoding="utf-8"))
@@ -1606,7 +1635,7 @@ async def test_only_agents_whose_effective_backend_is_file_are_flushed(tmp_path:
     _seed(config, _thread("g"), [_run("g1", _thread("g"), T0 + 10)])
     _seed(config, _thread("o"), [_run("o1", _thread("o"), T0 + 10)], agent="other")
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert [call["agent_name"] for call in extractor.calls] == ["general"]
     with pytest.raises(StopIteration):
@@ -1622,7 +1651,7 @@ async def test_a_shared_agent_note_lands_in_its_canonical_workspace(tmp_path: Pa
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert [call["execution_identity"] for call in extractor.calls] == [None]
     assert len(_general_notes(tmp_path)) == 1
@@ -1645,7 +1674,7 @@ async def test_a_note_warms_the_semantic_index(
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     refresh.assert_awaited_once()
     assert refresh.await_args is not None
@@ -1677,7 +1706,7 @@ async def test_existing_memories_reach_the_extractor(tmp_path: Path, extractor: 
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     [call] = extractor.calls
     context = cast("str", call["existing_context"])
@@ -1712,13 +1741,13 @@ async def test_each_cycle_lazily_reuses_memories_per_scope_and_appends_off_loop(
     worker = await _started(config)
     old = _thread("old")
     _seed(config, old, [_run("old", old, T0 - 10)], agent="mind", identity=alice, updated_at=T0 + 5)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     load.assert_not_awaited()
 
     for index, (name, identity) in enumerate((("a1", alice), ("a2", alice), ("b1", bob)), start=1):
         session = _thread(name)
         _seed(config, session, [_run(name, session, T0 + 10 + index)], agent="mind", identity=identity)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert sorted(call.kwargs["execution_identity"].requester_id for call in load.await_args_list) == [ALICE, BOB]
     contexts = {call["session_id"]: cast("str", call["existing_context"]) for call in extractor.calls}
@@ -1731,7 +1760,7 @@ async def test_each_cycle_lazily_reuses_memories_per_scope_and_appends_off_loop(
     append_agent_daily_memory("Externally added note", "mind", config, runtime_paths_for(config), alice)
     session = _thread("a3")
     _seed(config, session, [_run("a3", session, T0 + 20)], agent="mind", identity=alice)
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     assert load.await_count == 3
     assert "Externally added note" in cast("str", extractor.calls[-1]["existing_context"])
@@ -1760,7 +1789,7 @@ async def test_new_note_reaches_same_cycle_context_in_file_order(
     _seed(config, first, [_run("r1", first, T0 + 10)])
     _seed(config, second, [_run("r2", second, T0 + 11)])
 
-    await worker._run_cycle(config)
+    await worker._run_cycle()
 
     first_call, second_call = extractor.calls
     assert (first_call["session_id"], second_call["session_id"]) == (first, second)
@@ -1811,11 +1840,11 @@ async def test_draft_runs_never_reach_a_search_enabled_memory_extractor(
     draft = _run("draft", session, T0 + 10, hook_source=hook_source)
     draft.metadata = {**(draft.metadata or {}), TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}}
     _seed(config, session, [draft])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert not requests
 
     _seed(config, session, [draft, _run("human", session, T0 + 20)])
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     [request] = requests
     assert "googleSearch" in json.dumps(request["tools"])
     prompt = json.dumps(request["contents"])
@@ -1899,13 +1928,13 @@ async def test_a_refused_extraction_is_given_up_at_once_and_the_next_turns_flush
     extractor.error = ModelSafeguardRefusal(provider="Synthetic", usage=MessageMetrics())
 
     with capture_logs() as logs:
-        await worker._run_cycle(config)
+        await worker._run_cycle()
 
     assert [entry["log_level"] for entry in logs] == ["warning"]
     entry = _entry(tmp_path, session)
     assert (entry["failures"], entry["retry_at"], entry["seq"]) == (0, 0, 1)
     extractor.error = None
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
     assert len(_general_notes(tmp_path)) == 1
 
@@ -1972,15 +2001,62 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
         _seed(config, first, [_run("r1", first, T0 + 5)])
         assert worker._pending == {("general", None): 0.0}
         assert not worker._wake_event.is_set()
+        first_plan = worker.plan_provider()
+        assert first_plan is not None
+        assert list(first_plan.agents) == ["general"]
+        config.agents["other"] = AgentConfig(display_name="Other")
         await service.sync(config)
+        updated_plan = worker.plan_provider()
+        assert updated_plan is not None
+        assert list(updated_plan.agents) == ["general", "other"]
+        assert updated_plan.config is first_plan.config
         assert worker._wake_event.is_set()
         await asyncio.wait_for(service.sync(_config(tmp_path, enabled=False)), timeout=5)
 
+    assert workers == [worker]
     worker._pending.clear()
     _seed(config, second, [_run("r2", second, T0 + 10)])
     assert not worker._pending  # The stopped service unsubscribed while the test still owns the worker.
     assert worker.redacted_event_ids is _no_redactions
     assert not service._loop.running
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["initial-state", "checkpoint"])
+async def test_service_drains_progress_writes_on_stop(tmp_path: Path, checkpoint: bool) -> None:
+    """After stop returns, a replacement worker cannot race a write from the old worker."""
+    config = _config(tmp_path)
+    service = MemoryAutoFlushService(runtime_paths_for(config), lambda: config, _no_redactions)
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    release = threading.Event()
+    writes = 0
+
+    def gated_write(path: Path, payload: object) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == (2 if checkpoint else 1):
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(timeout=5)
+        write_json_file_durable(path, payload)
+
+    with patch.object(auto_flush, "write_json_file_durable", gated_write):
+        await service.sync(config)
+        stopped = None
+        try:
+            await asyncio.wait_for(writing.wait(), timeout=5)
+            stopped = asyncio.create_task(service.stop())
+            done, _ = await asyncio.wait({stopped}, timeout=0.1)
+            assert not done
+        finally:
+            release.set()
+            if stopped is not None:
+                await stopped
+            else:
+                await service.stop()
+
+    state = json.loads((tmp_path / "tracking" / "memory_auto_flush.json").read_text(encoding="utf-8"))
+    assert ("general" in state["agents"]) is checkpoint
 
 
 @pytest.mark.asyncio
