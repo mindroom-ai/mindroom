@@ -267,20 +267,26 @@ class _Gateway:
         body: dict[str, object] | None = None,
         *,
         state: str | None = None,
+        wait: int | None = None,
     ) -> object:
         headers = None if state is None else {"X-Workflow-State": state}
         faults = 0
-        diagnosis = "reconnect deadline elapsed"
+        diagnosis: str | None = None
         retry = GatewayRetryBudget()
         while True:
             with self._retry_lock:
                 self._raise_if_stopped()
                 if (remaining := retry.remaining) <= 0:
-                    self._stop(route, diagnosis)
+                    self._stop(route, diagnosis or "reconnect deadline elapsed")
+            path = f"{self._prefix}/{route}"
+            if wait is not None:
+                # Probe for a receipt without spending the reconnect deadline on a healthy long poll.
+                poll_wait = wait if diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS else 0
+                path += f"?wait={poll_wait}"
             try:
                 result = self._transport.request_json(
                     method,
-                    f"{self._prefix}/{route}",
+                    path,
                     body,
                     headers=headers,
                     timeout_seconds=min(_HTTP_TIMEOUT_SECONDS, remaining),
@@ -343,8 +349,8 @@ class _Gateway:
 
     def poll(self, node_id: str, *, state: str | None = None) -> dict[str, object]:
         """Return the node's receipt, held by the gateway until the node changes or the wait is over."""
-        route = f"nodes/{urllib.parse.quote(node_id, safe='')}?wait={_NODE_WAIT_SECONDS}"
-        return cast("dict[str, object]", self._request("GET", route, state=state))
+        route = f"nodes/{urllib.parse.quote(node_id, safe='')}"
+        return cast("dict[str, object]", self._request("GET", route, state=state, wait=_NODE_WAIT_SECONDS))
 
     def result(self, node_id: str) -> object:
         return self._request("GET", f"results/{urllib.parse.quote(node_id, safe='')}")
@@ -854,7 +860,10 @@ class _Lanes:
             if not isinstance(error, (AgentError, ToolError, PartialFailure)):
                 # No call of the lane shows this failure, so a node of its own does.
                 report: dict[str, object] = {"type": type(error).__name__, "message": str(error)[:_ERROR_BYTES]}
-                _gateway().submit(_next_key(), "error", report, {"phase": lane.phase} if lane.phase else {})
+                try:
+                    _gateway().submit(_next_key(), "error", report, {"phase": lane.phase} if lane.phase else {})
+                except SystemExit as stop:
+                    self.stopped.append(stop)
         finally:
             was_parked, _local.parked = _local.parked, False
             self.park(finished=True, was_parked=was_parked)
