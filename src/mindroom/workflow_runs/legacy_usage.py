@@ -14,7 +14,8 @@ __all__ = ["count_unowned_usage", "legacy_invocation_usage"]
 # the unowned rows at admission rather than relying on rowid or the reported attempt:
 # SQLite can renumber rowids, and collecting a cut-short turn can write to an older attempt.
 _SUBTREE = (
-    "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+    "WITH RECURSIVE runs(id) AS (SELECT run_id FROM workflow_runs WHERE run_id = ? "
+    "UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
 )
 _USAGE = "FROM runs JOIN workflow_usage u ON u.run_id = id JOIN workflow_runs r ON r.run_id = id"
 _UNOWNED = (

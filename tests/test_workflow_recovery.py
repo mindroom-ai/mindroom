@@ -1625,7 +1625,7 @@ async def test_attempt_asked_for_in_the_runs_own_conversation_needs_the_owners_l
 
 
 @pytest.mark.asyncio
-async def test_pass_keeps_an_old_report_until_its_job_has_delivered_it(stack: WorkflowStack) -> None:
+async def test_pass_keeps_an_old_report_until_its_job_is_consumed(stack: WorkflowStack) -> None:
     """A report that was stored before a long stop is older than the retention, and still the job's to deliver."""
     handle = await _started(stack)
     await nodes_module.finish(stack.engine, stack.attempt, result="the report", error=None)
@@ -1644,10 +1644,16 @@ async def test_pass_keeps_an_old_report_until_its_job_has_delivered_it(stack: Wo
         "2026-01-01T00:00:00Z",
     )
     await stack.continue_jobs()
-    job = await _ended_job(stack, handle["job_id"])
-    assert (job.status, await stack.collect(job)) == ("completed", "the report")
+    owner = stack.context.execution_identity
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        waited = await stack.jobs.wait(handle["job_id"], owner=owner, depth=0)
+    assert (waited.job.status, await stack.collect(waited.job)) == ("completed", "the report")
 
-    # The report is saved as the job's end now, so the run is as old as it is.
+    # A saved report is not consumption: the caller still needs the ledger to collect its receipt.
+    await script_runtime.after_reconcile()
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED
+
+    await stack.jobs.acknowledge_wait(handle["job_id"], waited.claim)
     await script_runtime.after_reconcile()
     with pytest.raises(WorkflowRunNotFoundError):
         stack.store.get_run(stack.run_id)

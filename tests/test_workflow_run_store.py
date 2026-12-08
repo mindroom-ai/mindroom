@@ -1068,6 +1068,18 @@ def test_prune_compares_instants_at_an_exact_second_cutoff(open_store: OpenStore
     assert store.prune("2026-11-05T00:00:00.500001Z") == 2
 
 
+def test_pruned_parent_does_not_borrow_usage_from_a_retained_descendant(open_store: OpenStore, tmp_path: Path) -> None:
+    """A surviving descendant does not make a pruned run's invocation readable again."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(_RUN_A, owner="outer"))
+    store.reserve_run(_run(_RUN_B, parent_run_id=_RUN_A))
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.5})
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.prune("2026-11-05T00:00:00Z") == 1
+    assert store.usage_summary(_RUN_B).totals["cost_usd"] == 0.5
+    assert store.invocation_cost(_RUN_A, "outer") is None
+
+
 def test_log_returns_the_last_lines_in_order(open_store: OpenStore, tmp_path: Path) -> None:
     """The log is per run and reads back oldest first, capped to the newest lines."""
     store = open_store(tmp_path / "w.sqlite3")
