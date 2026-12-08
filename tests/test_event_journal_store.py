@@ -118,6 +118,7 @@ from tests.reply_span_helpers import (
 )
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.postgres import postgres_journal_schema_url
+from tests.test_postgres_utils import trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -9569,9 +9570,11 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         assert not closed_early, "close() returned while a recovery read still owned a connection"
         assert await reading == "recovery read"
 
-    async def test_recovery_read_keeps_one_snapshot_across_a_concurrent_commit(
+    @pytest.mark.parametrize("method", ["read", "recovery_read"])
+    async def test_reads_keep_one_snapshot_across_a_concurrent_commit(
         self,
         journal_store: EventJournalStore,
+        method: str,
     ) -> None:
         """One handoff proof cannot combine source and outbox facts from different commits."""
         await journal_store.backend.write(
@@ -9597,7 +9600,9 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
             assert writer_committed.wait(SETTLE_TIMEOUT_SECONDS), "concurrent journal write did not commit"
             return before, read_epoch(transaction)
 
-        recovery = asyncio.create_task(journal_store.backend.recovery_read(interleaved_snapshot))
+        backend = journal_store.backend
+        read = backend.read if method == "read" else backend.recovery_read
+        reading = asyncio.create_task(read(interleaved_snapshot))
         try:
             assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), "recovery read did not start"
             await journal_store.backend.write(
@@ -9609,7 +9614,7 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         finally:
             writer_committed.set()
 
-        assert await recovery == (1, 1)
+        assert await reading == (1, 1)
 
     async def test_sqlite_close_does_not_borrow_the_saturated_default_executor(
         self,
@@ -9932,6 +9937,7 @@ class TestQueuedWritesCommitTogether:
     async def test_a_failing_write_rolls_back_alone_in_a_shared_commit(
         self,
         journal_database: Callable[[], EventJournalStore],
+        tmp_path: Path,
     ) -> None:
         """One commit covers the writes queued behind another; one that fails leaves the rest committed."""
         backend = cast("SqliteBackend | PostgresBackend", journal_database().backend)
@@ -9939,9 +9945,13 @@ class TestQueuedWritesCommitTogether:
         writes = backend._writes
         apply = writes.apply
         batches: list[int] = []
+        path = tmp_path / "batch-wire"
 
         def counted(operations: list[Operation[Any]]) -> list[WriteOutcome]:
             batches.append(len(operations))
+            if len(operations) > 1 and not isinstance(backend, SqliteBackend):
+                with trace_protocol(backend._writer, path):
+                    return apply(operations)
             return apply(operations)
 
         writes.apply = counted
@@ -9979,6 +9989,86 @@ class TestQueuedWritesCommitTogether:
         assert outcomes[2] == 3
         assert [row["n"] for row in rows] == [1, 3]
         assert batches == [1, 3], "the writes queued behind the held one did not share one commit"
+        if path.exists():
+            wire = path.read_bytes()
+            assert wire.count(b'"SAVEPOINT journal_write"') == 3
+            assert wire.count(b'"ROLLBACK TO SAVEPOINT journal_write"') == 1
+            assert wire.count(b'"RELEASE SAVEPOINT journal_write"') == 3
+
+
+async def test_postgres_single_write_uses_no_savepoint(tmp_path: Path, postgres_journal_url: str) -> None:
+    """An SQL error rolls back the whole single-operation transaction and leaves the writer reusable."""
+    from psycopg.errors import UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+    from mindroom.event_journal.postgres_backend import PostgresBackend  # noqa: PLC0415
+
+    store = EventJournalStore.open_postgres(postgres_journal_schema_url(postgres_journal_url))
+    try:
+        backend = store.backend
+        assert isinstance(backend, PostgresBackend)
+        await backend.write(lambda tx: tx.execute("CREATE TABLE probe (n INTEGER PRIMARY KEY)"))
+
+        def insert(tx: Transaction) -> None:
+            tx.execute("INSERT INTO probe VALUES (1)")
+
+        def failing(tx: Transaction) -> None:
+            insert(tx)
+            insert(tx)
+
+        failure = tmp_path / "failure-wire"
+        with trace_protocol(backend._writer, failure), pytest.raises(UniqueViolation):
+            await backend.write(failing)
+        wire = failure.read_bytes()
+        assert b'"ROLLBACK"' in wire
+        assert b'"COMMIT"' not in wire
+        assert b"SAVEPOINT" not in wire
+
+        success = tmp_path / "success-wire"
+        with trace_protocol(backend._writer, success):
+            await backend.write(insert)
+        wire = success.read_bytes()
+        assert wire.count(b"ReadyForQuery") == 3  # BEGIN, INSERT, COMMIT.
+        assert b"SAVEPOINT" not in wire
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("recovery", [False, True], ids=["pooled", "recovery"])
+async def test_postgres_read_modes_are_in_every_begin(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    recovery: bool,
+) -> None:
+    """Both readers send the isolation and access modes in each BEGIN, not in a separate statement."""
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: PLC0415 - optional postgres extra
+    from psycopg.errors import ReadOnlySqlTransaction  # noqa: PLC0415
+
+    from mindroom.event_journal.postgres_backend import PostgresBackend  # noqa: PLC0415
+
+    scoped = postgres_journal_schema_url(postgres_journal_url)
+    options = conninfo_to_dict(scoped)["options"]
+    dsn = make_conninfo(
+        scoped,
+        options=options + r" -c default_transaction_isolation=read\ committed -c default_transaction_read_only=off",
+    )
+    store = EventJournalStore.open_postgres(dsn)
+    try:
+        backend = store.backend
+        assert isinstance(backend, PostgresBackend)
+        read = backend.recovery_read if recovery else backend.read
+        raw = backend._recovery_reader if recovery else backend._pool[0]
+        path = tmp_path / "reader-wire"
+        with trace_protocol(raw, path):
+            # The pooled reader rotates; trace two transactions on the same connection.
+            for _ in range(2 if recovery else len(backend._pool) + 1):
+                with pytest.raises(ReadOnlySqlTransaction):
+                    await read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
+        wire = path.read_bytes()
+        assert wire.count(b'"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"') == 2
+        assert b"SET TRANSACTION" not in wire
+        assert wire.count(b"ReadyForQuery") == 6  # Two times (BEGIN, failed statement, ROLLBACK).
+    finally:
+        await store.close()
 
 
 class TestTheJournalIsAtLeastAsDurableAsWhatCertifiesIt:

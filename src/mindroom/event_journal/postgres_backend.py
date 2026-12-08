@@ -143,8 +143,8 @@ class PostgresBackend:
         except BaseException:
             backend._writer.close()
             raise
-        backend._pool = [backend._connect() for _ in range(_POOL_SIZE)]
-        backend._recovery_reader = backend._connect()
+        backend._pool = [backend._connect(read_only=True) for _ in range(_POOL_SIZE)]
+        backend._recovery_reader = backend._connect(read_only=True)
         backend._writes = WriteQueue(
             apply=backend._apply_write,
             offload=backend._offload,
@@ -161,11 +161,16 @@ class PostgresBackend:
                 self._readers.put_nowait(connection)
         return self._readers
 
-    def _connect(self) -> psycopg.Connection[tuple[Any, ...]]:
+    def _connect(self, *, read_only: bool = False) -> psycopg.Connection[tuple[Any, ...]]:
         # The row factory is chosen per cursor rather than per connection: it
         # is the only place both psycopg and the type checker agree on the
         # resulting row type.
-        return psycopg.connect(self.database_url, autocommit=False, **default_keepalive_kwargs(self.database_url))
+        connection = psycopg.connect(self.database_url, autocommit=False, **default_keepalive_kwargs(self.database_url))
+        if read_only:
+            # Put both modes in every BEGIN, independent of the server or role defaults.
+            connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            connection.read_only = True
+        return connection
 
     def _create_schema(self) -> None:
         with self._writer.cursor(row_factory=dict_row) as cursor:
@@ -184,7 +189,11 @@ class PostgresBackend:
         return await self._writes.write(operation)
 
     def _apply_write(self, operations: list[Operation[Any]]) -> list[WriteOutcome]:
-        """Commit queued writes in one transaction, each in a savepoint so one that fails rolls back alone."""
+        """Commit queued writes together, using savepoints only when failures must be isolated."""
+        if not operations:
+            return []
+        if len(operations) == 1:
+            return [self._apply_single(operations[0])]
         try:
             with self._writer.cursor(row_factory=dict_row) as cursor:
                 outcomes = [self._apply_one(cursor, operation) for operation in operations]
@@ -193,6 +202,22 @@ class PostgresBackend:
             raise
         self._writer.commit()
         return outcomes
+
+    def _apply_single(self, operation: Operation[Any]) -> WriteOutcome:
+        try:
+            with self._writer.cursor(row_factory=dict_row) as cursor:
+                transaction = _PostgresTransaction(cursor)
+                result = operation(transaction)
+        except Exception as error:
+            if self._writer.broken:
+                raise
+            self._writer.rollback()
+            return WriteOutcome(error=error)
+        except BaseException:
+            self._writer.rollback()
+            raise
+        self._writer.commit()
+        return WriteOutcome(result=result, signals=tuple(transaction.signals))
 
     def _apply_one(self, cursor: psycopg.Cursor[dict[str, Any]], operation: Operation[Any]) -> WriteOutcome:
         cursor.execute("SAVEPOINT journal_write")
@@ -250,7 +275,6 @@ class PostgresBackend:
         """Run one read so all its statements see the snapshot its first one took, as READ COMMITTED does not."""
         try:
             with connection.cursor(row_factory=dict_row) as cursor:
-                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 return operation(_PostgresTransaction(cursor))
         finally:
             connection.rollback()
