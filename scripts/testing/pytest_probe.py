@@ -70,7 +70,10 @@ class _Probe:
     def _on_audit(self, event: str, args: tuple) -> None:
         if (row := self.active) is None:
             return
-        if event in _SPAWN_EVENTS:
+        # A warm worker daemon can dispatch child work without another spawn.
+        if event in _SPAWN_EVENTS or (
+            event == "socket.connect" and len(args) > 1 and isinstance(args[1], (str, bytes))
+        ):
             row["spawns_subprocess"] = True  # Never inspect the spawn details.
         elif event == "open" or event in _DIRECTORY_EVENTS:
             raw = "." if event == "os.scandir" and args[0] is None else args[0]

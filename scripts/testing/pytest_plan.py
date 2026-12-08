@@ -221,8 +221,8 @@ def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tupl
             if not consumers and path in non_test_python:
                 return tests, f"No tracked test consumers for Python file {path!r}"
             selected.update(consumers)
-        if non_test_python:
-            selected.update(test for test in mapped if files[test]["spawns_subprocess"])
+        # A child process can load runnable test modules as well as source and helpers.
+        selected.update(test for test in mapped if files[test]["spawns_subprocess"])
     return selected, "TIA dependency edges and audited path rules" if selected else "No affected test files"
 
 

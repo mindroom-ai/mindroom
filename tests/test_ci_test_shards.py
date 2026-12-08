@@ -123,7 +123,7 @@ def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) ->
 def test_changed_runnable_tests_also_select_their_consumers(tmp_path: Path) -> None:
     """Runnable modules can also be helpers; changing an ordinary leaf still only selects itself."""
     a, b, c, leaf = (f"tests/test_{name}.py" for name in ("a", "b", "c", "leaf"))
-    files = {a: _row(), b: _row(), c: _row(a, spawns_subprocess=True), leaf: _row()}
+    files = {a: _row(), b: _row(), c: _row(a), leaf: _row()}
     for path in files:
         _write(tmp_path, path, "def test_ok(): pass\n")
     _write(tmp_path, a, "def helper(): pass\ndef test_ok(): helper()\n")
@@ -353,6 +353,19 @@ def test_tia_map_rejects_old_or_malformed_audit_schema(tmp_path: Path, schema: i
     assert not pytest_plan._read_map(path)
 
 
+def test_runnable_test_changes_select_cached_spawners(tmp_path: Path) -> None:
+    """A test may run another test by filename, without importing or executing it in-process."""
+    tokenizer = "tests/test_token_counting.py"
+    spawner = "tests/test_conftest_imports.py"
+    files = {tokenizer: _row(), spawner: _row(spawns_subprocess=True), "tests/test_other.py": _row()}
+    _write(tmp_path, tokenizer, "def test_token_count(): pass\n")
+    selected, _ = pytest_plan._select(tmp_path, {tokenizer}, set(files), files)
+    assert selected == {tokenizer, spawner}
+    (tmp_path / tokenizer).unlink()
+    selected, _ = pytest_plan._select(tmp_path, {tokenizer}, set(files) - {tokenizer}, files)
+    assert selected == {spawner}
+
+
 def test_open_and_directory_edges_also_apply_to_non_python() -> None:
     """An audited path's explicit rule is additive, not a substitute for observed reads."""
     path = "docs/guide.md"
@@ -439,6 +452,101 @@ def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path:
     selected, _ = pytest_plan._select(tmp_path, {new, new_test}, set(files) | {new_test}, files)
     assert {arch, defaults, new_test} <= selected
     assert neighbor not in selected
+
+
+def test_probe_recognizes_warm_unix_daemon_clients(tmp_path: Path) -> None:
+    """Both socket APIs can dispatch work to a running daemon without spawning again."""
+    _write(tmp_path, "pytest.ini", "[pytest]\n")
+    _write(
+        tmp_path,
+        "tests/conftest.py",
+        """
+        import socket
+        import pytest
+
+        @pytest.fixture(scope="session")
+        def daemon():
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind("daemon.sock")
+                server.listen()
+                yield server
+    """,
+    )
+    _write(
+        tmp_path,
+        "tests/test_first.py",
+        """
+        import socket
+
+        def test_connect(daemon):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(daemon.getsockname())
+                daemon.accept()[0].close()
+    """,
+    )
+    _write(
+        tmp_path,
+        "tests/test_warm.py",
+        """
+        import asyncio
+
+        def test_reuse(daemon):
+            async def connect():
+                _, writer = await asyncio.open_unix_connection(daemon.getsockname())
+                writer.close()
+                await writer.wait_closed()
+
+            asyncio.run(connect())
+            daemon.accept()[0].close()
+    """,
+    )
+    _write(
+        tmp_path,
+        "tests/test_tcp.py",
+        """
+        import socket
+
+        def test_connect():
+            with socket.socket() as server, socket.socket() as client:
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                client.connect(server.getsockname())
+                server.accept()[0].close()
+    """,
+    )
+    out = tmp_path / "report"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "xdist.plugin",
+            "-n",
+            "0",
+            "-p",
+            "scripts.testing.pytest_probe",
+            "tests/test_first.py",
+            "tests/test_warm.py",
+            "tests/test_tcp.py",
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "PYTHONPATH": str(ROOT),
+            "MINDROOM_TIA_OUT": str(out),
+        },
+        check=True,
+        timeout=20,
+    )
+    report = json.loads((out / "master.json").read_text())
+    assert {name: row["spawns_subprocess"] for name, row in report.items()} == {
+        "tests/test_first.py": True,
+        "tests/test_warm.py": True,
+        "tests/test_tcp.py": False,
+    }
 
 
 def _write_probe_suite(tmp_path: Path) -> None:
