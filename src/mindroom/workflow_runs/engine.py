@@ -740,19 +740,11 @@ class WorkflowEngine:
 
     async def stamp(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
         """Apply a fenced `update_node` off the event loop."""
-        return await self._fenced(self.store.update_node, node, epoch, ignore, wake=True, **changes)
+        return await self._fenced(self.store.update_node, node, epoch, ignore, **changes)
 
-    async def settle_node(
-        self,
-        node: WorkflowNode,
-        epoch: int,
-        *,
-        ignore: bool = False,
-        wake: bool = True,
-        **changes: object,
-    ) -> bool:
-        """Settle a fenced node off the event loop. With `wake=False`, the caller wakes its waiters."""
-        return await self._fenced(self.store.settle_node, node, epoch, ignore, wake=wake, **changes)
+    async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
+        """Apply a fenced `settle_node` off the event loop."""
+        return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
 
     async def refuse_dispatch(
         self,
@@ -772,23 +764,14 @@ class WorkflowEngine:
         saved = await run_blocking_until_complete(self.store.get_node, node.run_id, node.key)
         return receipt(cast("WorkflowNode", saved))
 
-    async def _fenced(
-        self,
-        op: Callable[..., bool],
-        n: WorkflowNode,
-        epoch: int,
-        ignore: bool,
-        *,
-        wake: bool = True,
-        **kw: object,
-    ) -> bool:
+    async def _fenced(self, op: Callable[..., bool], n: WorkflowNode, epoch: int, ignore: bool, **kw: object) -> bool:
         try:
             changed = await asyncio.to_thread(op, n.run_id, n.key, n.generation, epoch, **kw)
         except SupersededAttemptError:
             if not ignore:
                 raise
             return False
-        if changed and wake:
+        if changed:
             self.wake_node(n.run_id, f"n{n.seq}")
         return changed
 

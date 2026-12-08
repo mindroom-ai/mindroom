@@ -22,7 +22,14 @@ from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED, RUNTIME_RESTARTED
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import (
+    LIVE_RUN_STATES,
+    DispatchHandle,
+    NodeRequest,
+    WorkflowNode,
+    WorkflowNodeState,
+    WorkflowRunState,
+)
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_result_transform import _broken, _registry
@@ -53,7 +60,7 @@ async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
 
 async def _resume(stack: WorkflowStack, state: ScriptRunState = ScriptRunState.FAILED, **options: object) -> None:
     """End the attempt, if it still runs, and start the next one as a person's resume does."""
-    if stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING:
+    if stack.store.get_run(stack.run_id).state in LIVE_RUN_STATES:
         await stack.end_attempt(state)
     await stack.resume(stack.run_id, **options)  # type: ignore[arg-type]
 
@@ -70,9 +77,11 @@ async def _group(stack: WorkflowStack, key: str, members: list[str]) -> NodeRece
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_submit", [False, True], ids=["receipt", "duplicate-submit"])
 async def test_resume_reuses_saved_results_and_runs_only_what_failed(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    duplicate_submit: bool,
 ) -> None:
     """A finished write is not made again; the call that was refused before its tool runs as its next generation."""
     assert await stack.result("@0", "tool", _A) == "appended"
@@ -94,7 +103,11 @@ async def test_resume_reuses_saved_results_and_runs_only_what_failed(
         await asyncio.wait_for(releasing.wait(), SETTLE_TIMEOUT_SECONDS)
         # The denial is durable but the node task has yet to update the run. A waiter can read without a wake.
         assert stack.store.get_run(stack.run_id).state is WorkflowRunState.WAITING
-        denied = await nodes_module.node_receipt(stack.engine, stack.attempt, submitted.id, wait=0)
+        if duplicate_submit:
+            denied = await stack.submit("@1", "tool", _B)
+        else:
+            denied = await nodes_module.node_receipt(stack.engine, stack.attempt, submitted.id, wait=0)
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
         assert (denied.state, (denied.error or {}).get("kind")) == ("failed", "denied")
         stack.resolver.decision = approved
         await _resume(stack)

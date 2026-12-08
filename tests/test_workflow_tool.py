@@ -1287,7 +1287,7 @@ _EDITED = "def main(args):\n    return 'edited {}'\n"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loser_stage", ["reopen", "resumable"])
+@pytest.mark.parametrize("loser_stage", ["reopen", "resumable", "take"])
 async def test_two_resume_calls_at_once_give_the_run_to_one_job(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1309,11 +1309,16 @@ async def test_two_resume_calls_at_once_give_the_run_to_one_job(
         return await reopen(*args, **options)
 
     async def held_resumable(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
-        # Before admission we leave both preflight reads alone. In the job this holds the loser's second read.
-        if admitted.is_set() and args[2] and loser_stage == "resumable":
+        # Leave preflight alone. In the losing job, pause before its epoch check or before the atomic takeover.
+        losing_job = admitted.is_set() and bool(args[2])
+        if losing_job and loser_stage == "resumable":
             loser_ready.set()
             await launched.wait()
-        return await resumable(*args, **options)
+        checked = await resumable(*args, **options)
+        if losing_job and loser_stage == "take":
+            loser_ready.set()
+            await launched.wait()
+        return checked
 
     async def observe_launch(*args: Any, **options: Any) -> WorkflowRun:  # noqa: ANN401
         run = await launch(*args, **options)
@@ -1375,6 +1380,31 @@ async def test_resume_preflight_names_a_takeover_since_its_first_read(
         taken.set()
 
     assert refused.result() == f"Run {stack.run_id} was resumed by another call."
+
+
+@pytest.mark.asyncio
+async def test_resume_preflight_reports_a_run_that_finishes_starting_as_still_running(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The original launch advancing the epoch is not a resume taking ownership."""
+    launching = stack.scripts.hold_launch = asyncio.Event()
+    handle = json.loads(await stack.call("workflow_write", action="start", source=SCRIPT))
+    run_id = handle["run_id"]
+    starting = stack.store.get_run(run_id)
+    assert starting.state is WorkflowRunState.STARTING
+    resumable = stack.engine.resumable
+
+    async def finish_launch(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+        launching.set()
+        await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
+        assert stack.store.get_run(run_id).epoch > starting.epoch
+        return await resumable(*args, **options)
+
+    monkeypatch.setattr(stack.engine, "resumable", finish_launch)
+    assert await _refused(stack, "workflow_write", action="resume", run_id=run_id) == (
+        f"Run {run_id} is still running. Cancel it first."
+    )
 
 
 @pytest.mark.asyncio

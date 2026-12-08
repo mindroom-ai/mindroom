@@ -355,7 +355,7 @@ async def _admit_gated(
     return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
 
 
-async def _resolve_saved(
+async def _resolve_saved(  # noqa: C901 - keep the ordered replay checks together
     engine: WorkflowEngine,
     run: WorkflowRun,
     epoch: int,
@@ -369,6 +369,8 @@ async def _resolve_saved(
     if saved is None:
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
+        if saved.state not in LIVE_NODE_STATES and run.state is WorkflowRunState.WAITING:
+            await engine.restate(run.run_id)
         return saved, None, receipt(await asked(engine, run, saved, epoch))
     if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
         # This wait never started. Replay must pass admission again, not attach to a question or timer.
@@ -1099,20 +1101,17 @@ async def _run_tool_node(
     """Run one tool call and settle its node."""
     # A `workflow_write(action="start", ...)` this call makes starts a run inside this one, under this node.
     CALLING_NODE.set((node.run_id, node.key, node.generation))
-    settled = False
     try:
         resolution = await call()
         await hold("before_settle")
         # A run that moved on meanwhile reads the call's receipt itself.
         with suppress(SupersededAttemptError):
-            _, settled = await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
+            await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
+            engine.wake_node(node.run_id, f"n{node.seq}")
         await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
         engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
-    finally:
-        if settled:
-            engine.wake_node(node.run_id, f"n{node.seq}")
 
 
 def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -> WorkflowNodeState:
@@ -1134,8 +1133,7 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
         except ScriptRunNotFoundError:
             started = None
         resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None
-    state, _ = _settle_broker(engine, node, epoch, resolution)
-    return state
+    return _settle_broker(engine, node, epoch, resolution)
 
 
 def _settle_broker(
@@ -1143,12 +1141,12 @@ def _settle_broker(
     node: WorkflowNode,
     epoch: int,
     resolution: _BrokerOutcome,
-) -> tuple[WorkflowNodeState, bool]:
+) -> WorkflowNodeState:
     outcome, links = resolution
     if outcome[0] is WorkflowNodeState.COMPLETED and (interrupted := _nested_interrupted(engine, node)) is not None:
         outcome = interrupted
     state, result, error = outcome
-    settled = engine.store.settle_node(
+    engine.store.settle_node(
         node.run_id,
         node.key,
         node.generation,
@@ -1159,7 +1157,7 @@ def _settle_broker(
         links=links,
         dirty_after=changed(node, outcome),
     )
-    return state, settled
+    return state
 
 
 def _is_nested_workflow_start(request: dict[str, object]) -> bool:
