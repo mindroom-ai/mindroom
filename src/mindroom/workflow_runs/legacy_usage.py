@@ -49,6 +49,7 @@ def legacy_invocation_usage(
     # resume or later writer whose rows cannot be separated by invocation reports only a known lower bound.
     # Coverage: tests/test_workflow_run_store.py::test_preupgrade_live_resume_keeps_new_spend_as_a_lower_bound,
     # tests/test_workflow_run_store.py::test_preupgrade_start_combines_legacy_and_new_owned_usage,
+    # tests/test_workflow_run_store.py::test_two_preupgrade_invocations_cannot_claim_the_combined_spend,
     # tests/test_workflow_run_store.py::test_rollback_writer_adds_usage_to_an_unchanged_invocation,
     # tests/test_workflow_run_store.py::test_rollback_writer_with_multiple_invocations_reports_a_lower_bound.
     rows = connection.execute(
@@ -81,15 +82,25 @@ def legacy_invocation_usage(
         ):
             return entries, True
     else:
+        claims = json.loads(run["claims_json"])
         if not origin:
-            return entries, bool(entries or owner == run["owner"] or owner in json.loads(run["claims_json"]))
-        if has_invocations:
-            first_modern_admission = connection.execute(
-                "SELECT MIN(unowned_at_admission) FROM workflow_invocations WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()[0]
-            if first_modern_admission is not None and len(rows) > first_modern_admission:
-                # New unowned rows appeared after a different owner took this run. Don't assign them all to its origin.
-                return entries, True
+            return entries, bool(entries or owner == run["owner"] or owner in claims)
+        modern_admissions = (
+            dict(
+                connection.execute(
+                    "SELECT owner, unowned_at_admission FROM workflow_invocations "
+                    "WHERE run_id = ? AND unowned_at_admission IS NOT NULL",
+                    (run_id,),
+                ),
+            )
+            if has_invocations
+            else {}
+        )
+        other_owners = {run["owner"], *claims} - {None, "null", owner}
+        if other_owners - modern_admissions.keys() or (
+            modern_admissions and len(rows) > min(modern_admissions.values())
+        ):
+            # Another legacy invocation, or unowned spend after a modern admission, makes the subtotal ambiguous.
+            return entries, True
     entries.extend(json.loads(raw) for raw, *_ in rows)
     return entries, False

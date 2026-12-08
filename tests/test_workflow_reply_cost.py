@@ -17,6 +17,8 @@ from mindroom.constants import AI_RUN_METADATA_KEY, WORKFLOW_RECEIPT_PREFIX, sub
 from mindroom.delegation.background import carried_job_cost
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationChild
+from mindroom.reply_ai_run_progress import ReplyAiRunProgress
+from mindroom.response_turn import TurnSinks
 from mindroom.script_runs import manager
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
@@ -78,7 +80,7 @@ async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
             await stack.close()
 
 
-async def _reply(stack: WorkflowStack, run_id: str) -> dict[str, Any]:
+async def _reply(stack: WorkflowStack, run_id: str, *, live: ReplyAiRunProgress | None = None) -> dict[str, Any]:
     context = stack.context
     identity = context.execution_identity
     turn = replace(
@@ -94,7 +96,8 @@ async def _reply(stack: WorkflowStack, run_id: str) -> dict[str, Any]:
         execution_identity=identity,
     )
     with tool_runtime_context(context):
-        return (await ai_response(turn, context.runtime_paths, context.config)).run_metadata[AI_RUN_METADATA_KEY]
+        reply = await ai_response(turn, context.runtime_paths, context.config, sinks=TurnSinks(live_ai_run=live))
+    return reply.run_metadata[AI_RUN_METADATA_KEY]
 
 
 def _script_turn(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch, *turns: Sequence[ScriptStep]) -> None:
@@ -102,7 +105,7 @@ def _script_turn(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch, *turns: 
     stack.script_agents(monkeypatch)
 
 
-def _charge(stack: WorkflowStack, usd: float, *, unknown: bool = False) -> None:
+def _charge(stack: WorkflowStack, usd: float | None, *, unknown: bool = False) -> None:
     run = stack.store.get_run(stack.run_id)
     assert stack.store.add_usage(
         run.run_id,
@@ -279,11 +282,20 @@ async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
     assert stack.store.prune(cutoff, held) == 0
 
 
+@pytest.mark.parametrize(
+    "workflow_cost",
+    [InvocationCost(0.25, False), InvocationCost(0.25, True), InvocationCost(None, True)],
+    ids=["exact", "lower-bound", "unpriced"],
+)
 async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    workflow_cost: InvocationCost,
 ) -> None:
     """A non-workflow child bills its inline workflow through the child's single delegation receipt."""
+    if workflow_cost.usd is None:
+        for model in stack.context.config.models.values():
+            model.pricing = None
     stack.child_script(
         calls(tool_call("workflow_write", "inline", action="start", source=_SCRIPT), metrics=_USAGE),
         answer("Read workflow", _USAGE),
@@ -295,18 +307,26 @@ async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
         calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Get a report")),
         answer("Read child"),
     )
+    live = ReplyAiRunProgress()
     async with asyncio.TaskGroup() as tasks:
-        reply = tasks.create_task(_reply(stack, "delegate-reply"))
+        reply = tasks.create_task(_reply(stack, "delegate-reply", live=live))
         await stack.until(lambda: any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()))
         (workflow,) = stack.store.list_runs()
         assert workflow.parent_run_id is None
         stack.run_id = workflow.run_id
-        _charge(stack, 0.25)
+        _charge(stack, workflow_cost.usd, unknown=workflow_cost.unknown)
         await stack.finish_attempt("Inline report")
-    assert reply.result()["cost"] == {"subagents_usd": "0.254"}
+    known = workflow_cost.usd is not None
+    provisional = live.payload()
+    assert provisional is not None
+    assert "status" not in provisional
+    for payload in (provisional, reply.result()):
+        assert payload.get("cost") == ({"subagents_usd": "0.254"} if known else None)
+        assert payload.get("cost_unknown", False) is (known and workflow_cost.unknown)
     (child_file,) = subagent_sessions_dir(stack.context.runtime_paths).glob("*.json")
     child = DelegationChild.from_dict(json.loads(child_file.read_text())["child"])
-    assert child.cost_usd == pytest.approx(0.254)
+    assert child.cost_usd == (pytest.approx(0.254) if known else None)
+    assert child.subagents_cost_unknown is workflow_cost.unknown
 
 
 @pytest.mark.parametrize("mode", ["stop", "shutdown", "reload"])

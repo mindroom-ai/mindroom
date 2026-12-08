@@ -110,10 +110,11 @@ class SubagentCost:
         costs = [usd for key, usd in self.receipts.items() if key.startswith(WORKFLOW_RECEIPT_PREFIX)]
         return sum(costs) if costs else None
 
-    @property
-    def workflows_cost_unknown(self) -> bool:
-        """Return whether any workflow receipt is incomplete or unpriced."""
-        return any(key.startswith(WORKFLOW_RECEIPT_PREFIX) for key in self.received)
+    def reply_cost_breakdown(self) -> tuple[float | None, float | None, bool]:
+        """Split reply spend and mark workflow receipts or published subtotals that are incomplete."""
+        # Keep completely unpriced delegations out of reply cost metadata, as before.
+        incomplete = any(key.startswith(WORKFLOW_RECEIPT_PREFIX) or key in self.receipts for key in self.received)
+        return self.subagents_usd, self.workflows_usd, incomplete
 
     @classmethod
     def from_metadata(cls, *stored: Mapping[str, Any] | None) -> SubagentCost:
@@ -185,11 +186,9 @@ def received_subagent_cost_usd() -> float | None:
 
 
 def received_cost_breakdown() -> tuple[float | None, float | None, bool]:
-    """Separate received subagent and workflow spend, and indicate whether workflow spend was incompletely priced."""
+    """Return the active turn's receipt costs for final reply metadata."""
     cost = _RECEIVING.get()
-    return (
-        (None, None, False) if cost is None else (cost.subagents_usd, cost.workflows_usd, cost.workflows_cost_unknown)
-    )
+    return (None, None, False) if cost is None else cost.reply_cost_breakdown()
 
 
 def received_subagent_cost_unknown() -> bool:

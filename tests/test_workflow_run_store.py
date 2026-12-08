@@ -1128,7 +1128,8 @@ def test_preupgrade_live_resume_keeps_new_spend_as_a_lower_bound(open_store: Ope
     store.close()
 
     upgraded = open_store(path)
-    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, False)
+    # Without a modern admission marker for the resume, we cannot assign the older rows to either owner.
+    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(None, True)
     assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(None, True)
     assert upgraded.invocation_cost(_RUN_A, "unrelated") is None
     upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
@@ -1175,6 +1176,32 @@ def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenSt
     assert upgraded.invocation_acknowledger(_RUN_A, "first") == "first-caller"
     assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.75, True)
     assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
+
+
+def test_two_preupgrade_invocations_cannot_claim_the_combined_spend(open_store: OpenStore, tmp_path: Path) -> None:
+    """Spend from two legacy owners cannot be separated, even after upgrading and acknowledging a receipt."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    set_run(store, _RUN_A, state=WorkflowRunState.FAILED, attempt=1)
+    set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="resume")
+    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
+    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, attempt=2)
+    with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_usage_owners")
+        connection.execute("DROP TABLE workflow_invocations")
+    store.close()
+
+    with closing(WorkflowRunStore(path, read_only=True)) as reader:
+        assert reader.invocation_cost(_RUN_A, "first") == InvocationCost(None, True)
+        assert reader.invocation_cost(_RUN_A, "resume") == InvocationCost(None, True)
+
+    upgraded = open_store(path)
+    upgraded.acknowledge_invocation(_RUN_A, "resume", "resume-caller")
+    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(None, True)
+    assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(None, True)
+    assert upgraded.usage_summary(_RUN_A).totals["cost_usd"] == 0.375
 
 
 def _write_rollback_usage(path: Path, run_id: str, *, attempt: int = 1) -> None:

@@ -1326,12 +1326,12 @@ async def test_run_that_waits_for_an_attempt_when_its_job_is_stopped_is_ended_to
     assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
     early = await read_cost(replace(stack.context, orchestrator=None))
     assert early.workflows_usd == 0.375
-    assert early.workflows_cost_unknown
+    assert early.unknown
 
     assert await stack.recover() == []
     settled = await read_cost(stack.context)
     assert settled.workflows_usd == 0.375
-    assert not settled.workflows_cost_unknown
+    assert not settled.unknown
 
     run = stack.store.get_run(stack.run_id)
     assert (run.state, run.error) == (
