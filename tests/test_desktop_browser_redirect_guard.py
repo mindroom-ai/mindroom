@@ -754,7 +754,7 @@ async def _prepare_extension_cached_entry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["extension", "cdp"])
-async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_navigation(
+async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_navigation(  # noqa: PLR0915
     tmp_path: Path,
     mode: str,
 ) -> None:
@@ -812,13 +812,17 @@ async def test_cached_restore_on_rebound_owned_tab_refuses_target_without_naviga
         assert all(entry["targetId"] != target_id for entry in tabs)
         assert (await provider.execute("console", {})).payload["entries"] == []
         assert await tab.page.evaluate("history.length") == history_length
+        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == navigation_hits
 
         await tab.page.go_back(wait_until="commit")
         assert tab.page.url == guarded
+        post_back_hits = [path for path in hits if path in {"/guarded", "/unguarded"}]
+        # On BFCache eviction, go_back may refetch /guarded because Playwright routing disables the HTTP cache.
+        assert post_back_hits in (navigation_hits, [*navigation_hits, "/guarded"])
         with pytest.raises(PlaywrightBrowserError, match="admission policy"):
             await provider.execute("snapshot", params)
         assert await tab.page.evaluate("history.length") == history_length
-        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == navigation_hits
+        assert [path for path in hits if path in {"/guarded", "/unguarded"}] == post_back_hits
 
 
 @pytest.mark.asyncio
