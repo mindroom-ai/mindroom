@@ -483,8 +483,16 @@ def _owning_job(run: WorkflowRun, *, store: WorkflowRunStore, jobs: ToolJobRunti
     return None
 
 
-def _admit_node_budget(run: WorkflowRun, node: WorkflowNode, *, is_correction: bool) -> RunCostBudget | None:
+async def _admit_node_budget(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    node: WorkflowNode,
+    *,
+    is_correction: bool,
+) -> RunCostBudget | None:
     """Return the workflow's live ledger, or refuse a turn with no budget left to spend."""
+    if run.max_cost_usd is not None or run.parent_run_id is not None:
+        await engine.ensure_run_budget(run)
     if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
         budget, parent, scope_key = binding.budget, binding.parent_child_id, binding.scope_key
     else:
@@ -533,8 +541,7 @@ async def launch_child(
     *correction*: it is authorized as the first was, and is a job and a ledger entry of its own. *made* says
     whether an earlier turn started a tool call, which the node keeps.
     """
-    await engine.ensure_run_budget(run)
-    budget = _admit_node_budget(run, node, is_correction=correction is not None)
+    budget = await _admit_node_budget(engine, run, node, is_correction=correction is not None)
     context, runtime = engine.authorize(run), engine.agents()
     if context is None:
         raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
