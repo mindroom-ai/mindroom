@@ -133,11 +133,18 @@ def _file_memory_agents(config: Config) -> list[str]:
     return [name for name in config.agents if memory_backend(config, name) == "file"]
 
 
-def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list[str]) -> list[FlushScope]:
+def _flush_scopes(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_names: list[str],
+    *,
+    raise_io_errors: bool = False,
+) -> list[FlushScope]:
     """Return each shared agent and each private instance of a private one."""
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     scopes: list[FlushScope] = []
-    for agent_name, requester_id in agent_instances(config, runtime_paths, agent_names):
+    instances = agent_instances(config, runtime_paths, agent_names, raise_io_errors=raise_io_errors)
+    for agent_name, requester_id in instances:
         identity = (
             None
             if requester_id is None
@@ -169,7 +176,7 @@ async def migrate_legacy_auto_flush_state(
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,
-        _flush_scopes,
+        partial(_flush_scopes, raise_io_errors=True),
         _new_conversation,
     )
 

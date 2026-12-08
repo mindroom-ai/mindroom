@@ -5498,7 +5498,7 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
-expose = ["open_prepared_conversation_store"]
+expose = ["AmbiguousConversationDatabaseError", "open_prepared_conversation_store"]
 visibility = [
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",

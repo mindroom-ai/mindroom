@@ -23,7 +23,7 @@ from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
@@ -45,6 +45,7 @@ from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
+from mindroom.requester_identity import agent_instances
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_agent_state_storage,
@@ -466,6 +467,63 @@ async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise
     assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
 
 
+@pytest.mark.parametrize("failure", ["listing", "owner_io", "missing", "invalid"])
+async def test_private_cursor_discovery_blocks_only_on_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Both migrators require verified owners and must distinguish an absent owner from I/O failure."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
+    identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@li:example.org")
+    store = create_session_storage("pal", config, paths, identity)
+    _seed_turns(store, "history", "covered", "later")
+    state_root = store.path.parent.parent
+    owner = primary_records_dir(state_root.parent, paths) / ".mindroom-private-instance.json"
+    assert owner.is_file()
+    scope_key = state_root.relative_to(root).as_posix()
+    graph_name = graph_scope("pal", config, paths, identity).graph_name
+    flush = _write(
+        root / "tracking" / "memory_auto_flush.json",
+        {"scopes": {scope_key: {"history": {"marker": [10, "covered"]}}}},
+    )
+    graph = _write(
+        root / "knowledge_graph" / "ingestion" / f"{graph_name}.json",
+        {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
+    )
+    before = (flush.read_bytes(), graph.read_bytes())
+    iterdir, lstat = Path.iterdir, Path.lstat
+
+    def list_scope(path: Path) -> Iterator[Path]:
+        if path == root / "private_instances":
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return iterdir(path)
+
+    def stat_owner(path: Path) -> os.stat_result:
+        if path == owner:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return lstat(path)
+
+    if failure == "listing":
+        monkeypatch.setattr(Path, "iterdir", list_scope)
+    elif failure == "owner_io":
+        monkeypatch.setattr(Path, "lstat", stat_owner)
+    elif failure == "missing":
+        owner.unlink()
+    else:
+        owner.write_text("{", encoding="utf-8")
+
+    assert agent_instances(config, paths, ["pal"]) == []
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert (flush.read_bytes(), graph.read_bytes()) == before
+    retryable = failure in {"listing", "owner_io"}
+    assert [b.partition(":")[0] for b in blockers] == (["auto_flush", "knowledge_graph"] if retryable else [])
+    assert volume.stamp_path.exists() is not retryable
+
+
 def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:
     scope = graph_scope(agent, config, paths, None)
     root = paths.storage_root
@@ -766,6 +824,37 @@ async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_
     del config.agents["demo"]
     assert await migrate_legacy_auto_flush_state(paths, config) == 0  # The removed-agent fallback is also ambiguous.
     assert flush.read_bytes() == before[flush]
+
+
+@pytest.mark.parametrize("scope", ["live", "retired", "empty"])
+async def test_only_live_auto_flush_cursor_needing_history_blocks_on_ambiguous_db(tmp_path: Path, scope: str) -> None:
+    """An on-disk sibling DB is ambiguous even after its configured agent has been removed."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("demo", "demo_")})
+    active = create_session_storage("demo", config, paths, None)
+    removed = create_session_storage("demo_", config, paths, None)
+    assert active.path.parent == removed.path.parent
+    assert active.path != removed.path
+    del config.agents["demo_"]
+    if scope == "retired":
+        del config.agents["demo"]
+    marker = [] if scope == "empty" else [10, "covered"]
+    flush = _write(
+        paths.storage_root / "tracking" / "memory_auto_flush.json",
+        {"scopes": {"agents/demo": {"history": {"marker": marker}}}},
+    )
+    before = flush.read_bytes()
+
+    assert not await prepare_runtime_storage(paths)
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert volume.stamp_path.exists() is (scope != "live")
+    blocker = "auto_flush: could not open the session database for agents/demo"
+    assert blockers == ((blocker,) if scope == "live" else ())
+    if scope == "empty":
+        assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["history"]["seq"] is None
+    else:
+        assert flush.read_bytes() == before
 
 
 @pytest.mark.parametrize("bad_timestamp", [math.nan, 10**400], ids=["nan", "overflowing-int"])

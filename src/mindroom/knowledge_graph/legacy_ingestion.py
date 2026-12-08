@@ -151,7 +151,7 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths, pending: list
     scopes: dict[str, GraphScope | None] = {}
     for agent in config.agents:
         try:
-            instances = agent_instances(config, runtime_paths, [agent])
+            instances = agent_instances(config, runtime_paths, [agent], raise_io_errors=True)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             if isinstance(exc, OSError | sqlite3.Error):
                 pending.append(f"knowledge_graph: could not list instances of {agent}")

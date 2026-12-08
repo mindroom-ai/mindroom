@@ -13,7 +13,7 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.session_storage.agent_storage import agent_session_database_path
 from mindroom.session_storage.schema import TableNames
-from mindroom.session_storage.store import open_prepared_conversation_store
+from mindroom.session_storage.store import AmbiguousConversationDatabaseError, open_prepared_conversation_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -122,7 +122,11 @@ def _flush_migration_storage(
             return storage
         logger.warning("Memory auto-flush migration could not find the session database", scope=key)
     except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
-        if blockers is not None and scope is not None and isinstance(exc, OSError | sqlite3.Error):
+        if (
+            blockers is not None
+            and scope is not None
+            and isinstance(exc, OSError | sqlite3.Error | AmbiguousConversationDatabaseError)
+        ):
             blockers.append(f"auto_flush: could not open the session database for {key}")
         logger.warning("Memory auto-flush migration could not read the session database", scope=key, error=str(exc))
     return None

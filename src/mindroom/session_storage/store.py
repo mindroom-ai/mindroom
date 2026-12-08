@@ -161,6 +161,10 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
     return connection
 
 
+class AmbiguousConversationDatabaseError(ValueError):
+    """A legacy cursor names a directory with more than one possible database owner."""
+
+
 def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
@@ -168,7 +172,7 @@ def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
         sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
     ):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
-        raise ValueError(msg)
+        raise AmbiguousConversationDatabaseError(msg)
     connection = _connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
         return None
@@ -1546,6 +1550,7 @@ def delete_runs_in_transaction(
 
 __all__ = [
     "BUSY_TIMEOUT_SECONDS",
+    "AmbiguousConversationDatabaseError",
     "ConversationStore",
     "LoggedRun",
     "SaveOutcome",

@@ -280,12 +280,15 @@ def agent_instances(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
+    *,
+    raise_io_errors: bool = False,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
+    Startup migrations can request I/O failures instead of treating an incomplete scan as authoritative.
     """
     instances: list[tuple[str, str | None]] = []
     for agent_name in agent_names:
@@ -294,8 +297,15 @@ def agent_instances(
             instances.append((agent_name, None))
             continue
         try:
-            records = private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+            records = private_instances_for_agent(
+                runtime_paths.storage_root,
+                agent_name,
+                private.per,
+                raise_io_errors=raise_io_errors,
+            )
         except OSError as exc:
+            if raise_io_errors:
+                raise
             # Instances can be created or removed while they are listed; the next pass lists them again.
             logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))
             continue

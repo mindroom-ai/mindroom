@@ -73,28 +73,57 @@ def private_instances_for_agent(
     base_storage_path: Path,
     agent_name: str,
     worker_scope: WorkerScope,
+    *,
+    raise_io_errors: bool = False,
 ) -> tuple[PrivateInstance, ...]:
-    """Return every private-instance root that exists on disk for one agent, sorted by path."""
+    """Return private-instance roots sorted by path, optionally failing on owner-read and directory probe I/O errors."""
     trusted_base_path = shared_storage_root(base_storage_path)
     instances_root = private_instances_root_path(trusted_base_path)
-    if not instances_root.is_dir() or instances_root.is_symlink():
+    if not _is_instance_directory(instances_root, raise_io_errors=raise_io_errors):
         return ()
     instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
     instances = [
-        PrivateInstance(state_root, _instance_requester(trusted_base_path, scope_root, worker_scope))
+        PrivateInstance(
+            state_root,
+            _instance_requester(trusted_base_path, scope_root, worker_scope, raise_io_errors=raise_io_errors),
+        )
         for scope_root in instances_root.iterdir()
-        if scope_root.name not in OS_NOISE_ENTRY_NAMES and scope_root.is_dir() and not scope_root.is_symlink()
+        if scope_root.name not in OS_NOISE_ENTRY_NAMES
+        and _is_instance_directory(scope_root, raise_io_errors=raise_io_errors)
         for state_root in scope_root.iterdir()
-        if state_root.is_dir() and not state_root.is_symlink() and state_root.name in instance_dir_names
+        if state_root.name in instance_dir_names and _is_instance_directory(state_root, raise_io_errors=raise_io_errors)
     ]
     return tuple(sorted(instances, key=lambda instance: instance.state_root))
 
 
-def _instance_requester(trusted_base_path: Path, scope_root: Path, worker_scope: WorkerScope) -> str | None:
+def _is_instance_directory(path: Path, *, raise_io_errors: bool) -> bool:
+    if not raise_io_errors:
+        return path.is_dir(follow_symlinks=False)
+    # Path.is_dir can suppress permission and I/O errors, making an unreadable instance look absent.
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _instance_requester(
+    trusted_base_path: Path,
+    scope_root: Path,
+    worker_scope: WorkerScope,
+    *,
+    raise_io_errors: bool,
+) -> str | None:
     """Return the requester the primary's copy of one scope record names, when it is valid for ``worker_scope``."""
     try:
         identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
-    except (PrivateInstanceIdentityError, OSError):
+    except (PrivateInstanceIdentityError, OSError) as exc:
+        error = exc.__cause__ if isinstance(exc, PrivateInstanceIdentityError) else exc
+        if (
+            raise_io_errors
+            and isinstance(error, OSError)
+            and not isinstance(error, FileNotFoundError | NotADirectoryError)
+        ):
+            raise error from None
         return None
     if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
         return None
