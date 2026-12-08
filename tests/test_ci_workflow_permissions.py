@@ -316,6 +316,17 @@ def test_workflow_steps_name_only_test_files_that_exist() -> None:
     assert [(name, str(test.relative_to(ROOT))) for name, test in named if not test.is_file()] == []
 
 
+def test_pytest_plans_with_the_suite_python_version() -> None:
+    """Static analysis must parse the same Python syntax used by the 3.13 suite."""
+    steps = _load_workflow("pytest.yml")["jobs"]["plan"]["steps"]
+    run_plan = next(
+        index for index, step in enumerate(steps) if "scripts/testing/pytest_plan.py" in step.get("run", "")
+    )
+    [setup] = [step for step in steps[:run_plan] if step.get("uses", "").startswith("actions/setup-python@")]
+    assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
+    assert setup["with"]["python-version"] == "3.13"
+
+
 def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:
     """The stable required check must reject failed plans, cancelled shards and accidental skips."""
     gate = _load_workflow("pytest.yml")["jobs"]["pytest"]

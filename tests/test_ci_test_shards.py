@@ -97,6 +97,46 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
         assert all(matching_files(inventory, pattern) for pattern in targets.split())
 
 
+def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) -> None:
+    """A change to a headless dependency reaches its consumer by parsing the PEP 696 importer."""
+    consumer = "tests/test_headless.py"
+    files = {consumer: _row("src/mindroom/headless.py"), "tests/test_ci_test_shards.py": _row()}
+    tia_map = tmp_path / "tia.json.gz"
+    _map(tia_map, _git(ROOT, "rev-parse", "HEAD"), files)
+    cached = pytest_plan._read_map(tia_map)
+    selected, _ = pytest_plan._select(ROOT, {"src/mindroom/_headless_team.py"}, set(files), cached["files"])
+    assert selected == {consumer}
+
+
+def test_changed_runnable_tests_also_select_their_consumers(tmp_path: Path) -> None:
+    """Runnable modules can also be helpers; changing an ordinary leaf still only selects itself."""
+    a, b, c, leaf = (f"tests/test_{name}.py" for name in ("a", "b", "c", "leaf"))
+    files = {a: _row(), b: _row(), c: _row(a), leaf: _row()}
+    for path in files:
+        _write(tmp_path, path, "def test_ok(): pass\n")
+    _write(tmp_path, a, "def helper(): pass\ndef test_ok(): helper()\n")
+    _write(tmp_path, b, "from tests.test_a import helper\ndef test_importer(): helper()\n")
+    inventory = pytest_plan.discover_tests(tmp_path)
+    assert pytest_plan._select(tmp_path, {a}, inventory, files)[0] == {a, b, c}
+    assert pytest_plan._select(tmp_path, {leaf}, inventory, files)[0] == {leaf}
+    (tmp_path / a).unlink()
+    assert pytest_plan._select(tmp_path, {a}, inventory - {a}, files)[0] == {b, c}
+    (tmp_path / leaf).unlink()
+    assert pytest_plan._select(tmp_path, {leaf}, inventory - {a, leaf}, files)[0] == set()
+
+
+@pytest.mark.parametrize("path", ["tests/providers/claude_code/fake_claude.py", "src/pkg/parent_death_exec.py"])
+def test_untracked_subprocess_python_fails_closed(tmp_path: Path, path: str) -> None:
+    """An entrypoint invoked by filename is invisible to both monitoring and static imports."""
+    files = {"tests/test_integration.py": _row(), "tests/test_conftest_imports.py": _row()}
+    _write(tmp_path, path, "def main(): pass\n")
+    _write(tmp_path, "tests/test_integration.py", f"import subprocess\ndef test_run(): subprocess.run([{path!r}])\n")
+    _write(tmp_path, "tests/test_conftest_imports.py", "def test_ok(): pass\n")
+    selected, reason = pytest_plan._select(tmp_path, {path}, set(files), files)
+    assert selected == files.keys()
+    assert reason == f"No tracked test consumers for Python file {path!r}"
+
+
 def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
     """Mix mapped hits, relative imports, data and zero-hit modules, and paths absent at either end."""
     repo = tmp_path / "repo"
@@ -134,7 +174,8 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
             "src/pkg/data.py": "VALUE = 2\n",
             "src/pkg/zero.py": "def never_called(): return 2\n",
             "tests/test_helpers.py": "def helper(): return 2\n",
-            "tests/test_fresh.py": runnable,
+            "src/pkg/new.py": "def fresh(): pass\n",
+            "tests/test_fresh.py": "from pkg.new import fresh\n" + runnable,
         },
     )
     _git(repo, "switch", "-q", "main")
@@ -181,7 +222,7 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
         assert "tests/test_via_importer.py" in selected
     selected, reason = pytest_plan._select(repo, {"tests/unknown_helper.py"}, pytest_plan.discover_tests(repo), files)
     assert selected == pytest_plan.discover_tests(repo)
-    assert "Unknown consumers" in reason
+    assert "No tracked test consumers" in reason
 
 
 def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: Path) -> None:
@@ -237,6 +278,7 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
         ("zensical.toml", "tests/test_docs_links.py"),
         ("tach.toml", "tests/test_tach_visibility.py"),
         ("frontend/src/test/fixtures/config-schema.json", "tests/test_config_schema.py"),
+        ("frontend/src/components/Usage/__fixtures__/providerUsageContract.json", "tests/test_provider_limits.py"),
         ("macos/appcast.xml", "tests/test_desktop_native_packaging.py"),
         ("saas-platform/Dockerfile.platform-backend", "tests/test_mindroom_dockerfiles.py"),
         (".github/workflows/dashboard-tests.yml", "tests/test_ci_workflow_permissions.py"),
@@ -309,7 +351,7 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
             from pathlib import Path
             from time import monotonic, sleep
 
-            # Keep the first A/B pair on each worker even when startup speeds differ.
+            # Both workers must reach B, with their next A already reserved, before either can go idle.
             Path(f"ready-{worker_group}").touch()
             other = Path(f"ready-{1 - worker_group}")
             deadline = monotonic() + 10
@@ -324,9 +366,8 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
     for name, calls in (("a", {"first": "first", "last": "later"}), ("b", {"intermediate": "later"})):
         test_file = "import pytest\nfrom src.edges import first\nfrom src.late import later\n"
         for phase, call in calls.items():
-            test_file += (
-                f'\n@pytest.mark.parametrize("worker_group", [0, 1])\ndef test_{phase}(worker_group): {call}()\n'
-            )
+            fixtures = "worker_group, rendezvous" if phase == "intermediate" else "worker_group"
+            test_file += f'\n@pytest.mark.parametrize("worker_group", [0, 1])\ndef test_{phase}({fixtures}): {call}()\n'
         _write(tmp_path, f"tests/test_{name}.py", test_file)
     _write(
         tmp_path,

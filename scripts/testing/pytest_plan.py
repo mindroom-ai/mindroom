@@ -60,7 +60,7 @@ _PATH_RULES = {
     """,
     "frontend/*": """
         tests/test_hatch_build.py tests/test_mindroom_dockerfiles.py tests/test_tools_metadata.py
-        tests/test_take_screenshot.py tests/test_config_schema.py tests/providers/test_registry.py
+        tests/test_take_screenshot.py tests/test_config_schema.py tests/test_provider_limits.py tests/providers/test_registry.py
         tests/api/test_egress_credentials_api.py
     """,
     "macos/*": "tests/test_desktop_native_packaging.py tests/test_release_metadata_push.py tests/test_release_workflow.py",
@@ -172,7 +172,7 @@ def _imports(node: ast.AST, package: str) -> list[str]:
     return []
 
 
-def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[str, set[str]]) -> set[str]:
+def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[str, set[str]]) -> dict[str, set[str]]:
     modules = {_module(path): path for path in paths}
     one_hop = {
         path
@@ -180,7 +180,7 @@ def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[st
         if not reverse.get(path)
         or ((root / path).is_file() and not any(isinstance(node, _FUNC) for node in ast.walk(_tree(root / path))))
     }
-    selected = {test for path in paths for test in reverse.get(path, ())}
+    matched = {path: set(reverse.get(path, ())) for path in paths}
     for folder in ("src", "tests"):
         for file in (root / folder).rglob("*.py"):
             path = file.relative_to(root).as_posix()
@@ -194,11 +194,11 @@ def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[st
                     while name:  # Importing a submodule also imports the parent packages.
                         if (target := modules.get(name)) is not None:
                             if path in tests:
-                                selected.add(path)
+                                matched[target].add(path)
                             if target in one_hop:
-                                selected.update(reverse.get(path, ()))
+                                matched[target].update(reverse.get(path, ()))
                         name = name.rpartition(".")[0]
-    return selected
+    return matched
 
 
 def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tuple[set[str], str]:
@@ -207,13 +207,10 @@ def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tupl
     for test in tests & files.keys():
         for path in files[test]["executed"]:
             reverse[path].add(test)
-    python = set()
-    for path in sorted(changed - tests):
+    python_paths = set()
+    for path in sorted(changed):
         if path.startswith(("src/", "tests/")) and path.endswith(".py"):
-            # Only deleted source/helpers with unknown consumers require the full suite.
-            if not (root / path).is_file() and path not in files and path not in reverse:
-                return tests, f"Unknown consumers of deleted Python file {path!r}"
-            python.add(path)
+            python_paths.add(path)
         elif rule := next(
             (rule for pattern, rule in _PATH_RULES.items() if fnmatchcase(path, pattern)),
             None,
@@ -221,10 +218,14 @@ def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tupl
             selected.update(test for test in tests if any(fnmatchcase(test, pattern) for pattern in rule.split()))
         else:
             return tests, f"No audited rule for {path!r}"
-    if any(path.startswith("src/") for path in python):
-        selected.update(tests & _SOURCE_CHECKS)
-    if python:
-        selected.update(_python_tests(root, python, tests, reverse))
+    if python_paths:
+        for path, consumers in sorted(_python_tests(root, python_paths, tests, reverse).items()):
+            # A deleted cached test file can only affect its consumers, just like a runnable test.
+            if not consumers and path not in tests and (path not in files or (root / path).is_file()):
+                return tests, f"No tracked test consumers for Python file {path!r}"
+            selected.update(consumers)
+        if any(path.startswith("src/") for path in python_paths):
+            selected.update(tests & _SOURCE_CHECKS)
     return selected, "TIA execution edges and audited path rules" if selected else "No affected test files"
 
 
