@@ -30,7 +30,8 @@ dependencies = [
   "cryptography>=47",
   # Tool descriptions and parameter descriptions come from docstrings (tool_system/tool_schema.py).
   "docstring-parser>=0.18",
-  "fastapi>=0.136.3",
+  # Matrix HTTP filters resolved routes; FastAPI 0.137 stopped flattening included routers.
+  "fastapi>=0.136.3,<0.137",
   "google-auth>=2.40.3",
   # 3.x sends through httpx2 and defaults the Gemini Developer API to v1; our clients keep v1beta (providers/gemini).
   "google-genai>=3.6",

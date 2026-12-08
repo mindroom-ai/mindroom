@@ -3365,14 +3365,17 @@ depends_on = [
     "mindroom.api.agent_profiles",
     "mindroom.api.agent_terminals",
     "mindroom.api.app_state",
+    "mindroom.api.auth",
     "mindroom.api.composer",
     "mindroom.api.dictation",
+    "mindroom.api.github_requests",
     "mindroom.api.plugin_routes",
     "mindroom.api.request_body_limit",
     "mindroom.api.room_triggers",
     "mindroom.api.workspace_files",
     "mindroom.call_transcripts",
     "mindroom.http_validation",
+    "mindroom.plugin_http",
     "mindroom.voice_calls",
 ]
 
