@@ -6,11 +6,13 @@ worker client and supervisor).
 
 from __future__ import annotations
 
+import hashlib
 import os
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -21,7 +23,8 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
-from mindroom.script_runs import launch_contract
+from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
+from mindroom.script_runs import launch_contract, shim
 from mindroom.script_runs import policy as policy_module
 from mindroom.script_runs.broker import ScriptToolBroker, ScriptToolCallRequest
 from mindroom.script_runs.manager import (
@@ -139,20 +142,24 @@ async def test_configured_worker_that_is_down_fails_and_never_runs_locally(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_attempt", [True, False])
 async def test_workflow_attempt_has_no_recovery_signature_and_crosses_the_worker_wire_as_a_workflow(
     tmp_path: Path,
+    fresh_attempt: bool,
 ) -> None:
     """No new primary adopts a workflow attempt's process, and the worker is told to run the SDK entry."""
     manager, _backend, client = _manager(tmp_path, backend="kubernetes", isolated_script_gateway=True)
     manager.grant_resolver = _workflow_grants
     context = _context(tmp_path, backend="kubernetes", isolated_script_gateway=True)
 
-    attempt = await manager.run(context, source="print('ok')\n", workflow_run_id=RUN)
+    attempt = await manager.run(context, source="print('ok')\n", workflow_run_id=RUN, fresh_attempt=fresh_attempt)
 
     stored = manager.store.get_run(attempt.run_id)
     assert (stored.workflow_run_id, stored.entry, stored.recovery_signature) == (RUN, "workflow", None)
     assert stored.grants == ()
     assert client.launch_entries == ["workflow"]
+    source_path, _ = client.launch_paths[attempt.run_id]
+    assert source_path.with_name(launch_contract.FRESH_ATTEMPT_FILE_NAME).is_file() == fresh_attempt
 
 
 @pytest.mark.asyncio
@@ -390,6 +397,47 @@ def test_tool_removed_after_launch_is_refused_at_the_call(tmp_path: Path) -> Non
     assert not offered(reloaded, "calculator", "calculate")
     assert offered(reloaded, "memory", "memory")
     assert not offered(reloaded, "compact_context", "compact_context")
+
+
+@pytest.mark.parametrize("marker_kind", ["regular", "absent", "symlink", "directory"])
+def test_shim_only_passes_the_fresh_attempt_hint_for_a_regular_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker_kind: str,
+) -> None:
+    """A new shim accepts old snapshots and does not follow a marker symlink outside the snapshot root."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = b"def main(args): return 1\n"
+    snapshot = manager_module._write_snapshot(
+        tmp_path / "snapshot-workspace",
+        SCRIPT_RUN_ID,
+        source=source,
+        token=TOKEN,
+        fresh_attempt=marker_kind == "regular",
+    )
+    marker = snapshot.source.with_name(launch_contract.FRESH_ATTEMPT_FILE_NAME)
+    if marker_kind == "symlink":
+        outside = workspace / marker.name
+        outside.touch()
+        marker.symlink_to(outside)
+    elif marker_kind == "directory":
+        marker.mkdir()
+
+    monkeypatch.setenv(launch_contract.ENTRY_ENV, "workflow")
+    monkeypatch.setenv(launch_contract.WORKSPACE_ROOT_ENV, str(workspace))
+    monkeypatch.setenv(launch_contract.SNAPSHOT_ROOT_ENV, str(snapshot.root))
+    monkeypatch.setenv(launch_contract.TOKEN_PATH_ENV, str(snapshot.capability))
+    monkeypatch.setenv(launch_contract.SOURCE_DIGEST_ENV, hashlib.sha256(source).hexdigest())
+    monkeypatch.delenv(CONTROL_STATE_PATH_ENV, raising=False)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", sys.argv.copy())
+    monkeypatch.setattr(shim.signal, "signal", Mock())
+    run_workflow = Mock()
+    monkeypatch.setattr(shim, "run_workflow", run_workflow)
+
+    assert shim._main(["shim", str(snapshot.source), str(snapshot.capability)]) == 0
+    run_workflow.assert_called_once_with(str(snapshot.source), fresh_attempt=marker_kind == "regular")
 
 
 @pytest.mark.asyncio

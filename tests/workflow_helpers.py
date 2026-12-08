@@ -460,10 +460,12 @@ class FakeScripts:
         *,
         source: str,
         workflow_run_id: str,
+        fresh_attempt: bool = False,
         resource_profile: str | None = None,
         limits: ScriptRunLimits | None = None,
     ) -> ScriptRunRecord:
         """Record one running attempt of *workflow_run_id* and keep its capability token."""
+        del fresh_attempt  # This fake does not write launch snapshots.
         if self.refuse_launch is not None:
             self.refused += 1
             raise self.refuse_launch

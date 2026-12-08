@@ -84,6 +84,8 @@ __all__ = [
 _CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 _NODE_WAIT_SECONDS = 25
 _HTTP_TIMEOUT_SECONDS = 40.0
+_INITIAL_HANDSHAKE_GRACE_SECONDS = 40.0
+_INITIAL_HANDSHAKE_PROBE_TIMEOUT_SECONDS = 10.0
 _MAX_SERVER_FAULTS = 5
 _ERROR_BYTES = 4096
 _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"})
@@ -268,16 +270,22 @@ class _Gateway:
         *,
         state: str | None = None,
         wait: int | None = None,
+        initial_handshake: bool = False,
     ) -> object:
         headers = None if state is None else {"X-Workflow-State": state}
         faults = 0
         diagnosis: str | None = None
-        retry = GatewayRetryBudget()
+        retry = (
+            GatewayRetryBudget(grace_seconds=_INITIAL_HANDSHAKE_GRACE_SECONDS)
+            if initial_handshake
+            else GatewayRetryBudget()
+        )
+        probe_timeout = _INITIAL_HANDSHAKE_PROBE_TIMEOUT_SECONDS if initial_handshake else _HTTP_TIMEOUT_SECONDS
         while True:
             with self._retry_lock:
                 self._raise_if_stopped()
                 if (remaining := retry.remaining) <= 0:
-                    self._stop(route, diagnosis or "reconnect deadline elapsed")
+                    self._stop(route, diagnosis or "reconnect deadline elapsed", initial_handshake=initial_handshake)
             path = f"{self._prefix}/{route}"
             if wait is not None:
                 # Probe for a receipt without spending the reconnect deadline on a healthy long poll.
@@ -289,7 +297,7 @@ class _Gateway:
                     path,
                     body,
                     headers=headers,
-                    timeout_seconds=min(_HTTP_TIMEOUT_SECONDS, remaining),
+                    timeout_seconds=min(probe_timeout, remaining),
                 )
             except GatewayHTTPError as exc:
                 # A plain 500 that repeats is a fault of MindRoom, not a restart: any other 5xx says to try again.
@@ -311,7 +319,7 @@ class _Gateway:
             with self._retry_lock:
                 self._raise_if_stopped()
                 if retry.remaining <= 0:
-                    self._stop(route, diagnosis)
+                    self._stop(route, diagnosis, initial_handshake=initial_handshake)
                 self._next_warning_at = warn_gateway_retry(diagnosis, self._next_warning_at)
             retry.pause(self._stopped.wait)
 
@@ -319,20 +327,25 @@ class _Gateway:
         if (code := self._exit_code) is not None:
             raise SystemExit(code)
 
-    def _stop(self, route: str, diagnosis: str) -> Never:
+    def _stop(self, route: str, diagnosis: str, *, initial_handshake: bool) -> Never:
         """Fence all lanes and report the terminal failure once, under the retry lock."""
         self._exit_code = (
             WORKFLOW_FINISH_ACK_LOST_EXIT_CODE if route == "finish" else WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE
         )
         self._stopped.set()
-        terminal = f"Script gateway reconnect deadline exhausted: {diagnosis}"
+        message = (
+            "Initial workflow gateway handshake timed out"
+            if initial_handshake
+            else "Script gateway reconnect deadline exhausted"
+        )
+        terminal = f"{message}: {diagnosis}"
         print(terminal, file=sys.stderr, flush=True)
         # Also end stdout with this diagnostic, even if user code left an unfinished line there.
         print(f"\n{terminal}", flush=True)
         raise SystemExit(self._exit_code)
 
-    def run_info(self) -> dict[str, object]:
-        return cast("dict[str, object]", self._request("GET", "run"))
+    def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
+        return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
 
     def source(self, name: str) -> tuple[bytes, str]:
         payload = cast("dict[str, object]", self._request("GET", f"sources/{urllib.parse.quote(name, safe='')}"))
@@ -1236,7 +1249,7 @@ def run(name: str, args: object = None) -> object:
         sys.modules.pop(module_name, None)
 
 
-def run_workflow(source_path: str) -> None:
+def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
     """Load the script as the module `__workflow__`, call its `main(args)` and report what it returned or raised.
 
     MindRoom's launcher calls this once per attempt; a script never does.
@@ -1244,7 +1257,7 @@ def run_workflow(source_path: str) -> None:
     gateway = _gateway()
     try:
         main = _load_main(Path(source_path).read_bytes(), source_path, "__workflow__")
-        args = gateway.run_info()["args"]
+        args = gateway.run_info(fresh_attempt=fresh_attempt)["args"]
         _local.lane = _Lane("")
         try:
             result = main(args)

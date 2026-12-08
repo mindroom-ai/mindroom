@@ -634,6 +634,85 @@ def test_server_fault_that_repeats_ends_the_call_and_a_try_again_never_does(
         assert len(gateway.requests) == len(retry_clock.waits)
 
 
+@pytest.mark.parametrize(
+    ("fresh_attempt", "grace", "probe_timeout", "diagnostic"),
+    [
+        (True, 40, 10, "Initial workflow gateway handshake timed out"),
+        (False, 300, 40, "Script gateway reconnect deadline exhausted"),
+    ],
+    ids=["fresh", "unmarked"],
+)
+def test_run_info_exhausts_its_own_retry_budget(
+    sdk: ModuleType,
+    retry_clock: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fresh_attempt: bool,
+    grace: float,
+    probe_timeout: float,
+    diagnostic: str,
+) -> None:
+    """A startup blackhole counts socket time, retries within its budget, and reports no private details."""
+    retry_clock.now = 1000.0  # Time before run_info, even after creating the gateway, doesn't count.
+    probes: list[float] = []
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        assert request.full_url.endswith("/run")
+        probes.append(timeout_seconds)
+        retry_clock.now += timeout_seconds
+        raise URLError(TimeoutError("private error text"))
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    with pytest.raises(SystemExit) as stopped:
+        sdk._gateway().run_info(fresh_attempt=fresh_attempt)
+
+    assert stopped.value.code == WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE
+    assert retry_clock.now == 1000 + grace
+    assert len(probes) > 2
+    assert probes[0] == probe_timeout
+    assert all(0 < timeout <= probe_timeout for timeout in probes)
+    assert probes[-1] < probe_timeout
+    output = capsys.readouterr()
+    terminal = f"{diagnostic}: Script gateway transport failed: URLError / TimeoutError (timed out)"
+    assert output.err.splitlines()[-1] == output.out.strip() == terminal
+    assert "private error text" not in output.err
+
+
+def test_fresh_handshake_recovers_without_shortening_later_calls(
+    sdk: ModuleType,
+    retry_clock: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the handshake uses short probes; a lost first POST receipt and later outages can take longer than 40s."""
+    probes: dict[str, list[float]] = {}
+    first_node: bytes | None = None
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        nonlocal first_node
+        route = request.full_url.split("/workflow/", 1)[1].split("/", 1)[1].partition("?")[0]
+        track = probes.setdefault(route, [])
+        track.append(timeout_seconds)
+        if route == "nodes":
+            assert request.data is not None
+            # The gateway accepted the first POST, but the client didn't receive its receipt.
+            if first_node is None:
+                first_node = request.data
+            assert request.data == first_node
+        if len(track) <= 2:
+            retry_clock.now += timeout_seconds
+            raise URLError(TimeoutError())
+        return io.BytesIO(b'{"args": {}}' if route == "run" else b'{"id": "n0"}')
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    client = sdk._gateway()
+    assert client.run_info(fresh_attempt=True) == {"args": {}}
+    assert retry_clock.now == 23
+    assert client.submit("@0", "tool", {}, {}) == {"id": "n0"}
+    assert client.poll("n0") == {"id": "n0"}
+    client.finish(result="done")
+    assert probes == {"run": [10] * 3, "nodes": [40] * 3, "nodes/n0": [40] * 3, "finish": [40] * 3}
+
+
 @pytest.mark.usefixtures("in_main")
 def test_transient_outages_do_not_break_healthy_long_polling(
     sdk: ModuleType,
@@ -670,7 +749,8 @@ def test_transient_outages_do_not_break_healthy_long_polling(
     ],
 )
 def test_workflow_gateway_exhaustion_exits_once_and_keeps_the_diagnostic(
-    run_source: Callable[[str], None],
+    sdk: ModuleType,
+    tmp_path: Path,
     retry_clock: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -693,11 +773,13 @@ def test_workflow_gateway_exhaustion_exits_once_and_keeps_the_diagnostic(
 
     monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
     action = 'tool("files", "read")' if route == "nodes" else "None"
-    source = (
-        f'from mindroom.workflow import tool\ndef main(args):\n    print("x" * 5000, end="")\n    return {action}\n'
+    source = tmp_path / "wf.py"
+    source.write_text(
+        f'from mindroom.workflow import tool\ndef main(args):\n    print("x" * 5000, end="")\n    return {action}\n',
+        encoding="utf-8",
     )
     with pytest.raises(SystemExit) as caught:
-        run_source(source)
+        sdk.run_workflow(str(source), fresh_attempt=True)
     assert caught.value.code == exit_code
     assert retry_clock.now == 300
     assert timeouts[0] == 40

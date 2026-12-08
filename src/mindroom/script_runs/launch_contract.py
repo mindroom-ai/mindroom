@@ -12,6 +12,7 @@ from pathlib import Path
 __all__ = [
     "CAPABILITY_FILE_NAME",
     "ENTRY_ENV",
+    "FRESH_ATTEMPT_FILE_NAME",
     "GATEWAY_URL_ENV",
     "MAX_SCRIPT_TOOL_REQUEST_BYTES",
     "MAX_SOURCE_BYTES",
@@ -42,13 +43,15 @@ MAX_SCRIPT_TOOL_REQUEST_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 4096
 SOURCE_FILE_NAME = "source.py"
 CAPABILITY_FILE_NAME = "capability"
+# An optional snapshot marker, not a wire field: older workers reject unknown fields in launch requests.
+FRESH_ATTEMPT_FILE_NAME = "fresh-attempt"
 WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE = 2
 WORKFLOW_SUPERSEDED_EXIT_CODE = 3
 WORKFLOW_FINISH_ACK_LOST_EXIT_CODE = 4
 
 
 def snapshot_dir(run_id: str) -> Path:
-    """Return the workspace-relative directory holding one run's source and capability."""
+    """Return the workspace-relative directory holding one run's launch snapshot."""
     return Path(".mindroom") / "script-runs" / run_id
 
 
