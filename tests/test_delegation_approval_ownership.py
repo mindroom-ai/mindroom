@@ -14,6 +14,7 @@ from mindroom.delegation.execution import answered_delegation_calls
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -28,7 +29,7 @@ from tests.delegation_helpers import (
     respond,
     resume,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.test_delegation_direct_audit import _identity
 
@@ -476,3 +477,80 @@ async def test_an_approved_childs_call_and_its_delegation_keep_their_own_results
     ]
     assert (trace[0].result_preview or "").startswith("Child finished.")
     assert trace[1].result_preview == '{"operation": "addition", "result": 5.0}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cap", "request_count"), [(1.0, 2), (1.2, 3)])
+async def test_approved_child_counts_prior_descendant_spend_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: float,
+    request_count: int,
+) -> None:
+    """Approval settles the pending tool, but only a child with headroom can make another request."""
+    paths = _runtime_paths(tmp_path)
+    config = native_delegation_config(
+        agents={
+            "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
+            "child": AgentConfig(
+                display_name="Child",
+                tools=[{"calculator": {"defer": True}}],
+                delegate_to=["grandchild"],
+            ),
+            "grandchild": AgentConfig(display_name="Grandchild"),
+        },
+        models={"default": {"provider": "openai", "id": "priced", "pricing": {"input": 1, "output": 1}}},
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+    )
+    entity_ids(config, paths)
+    identity = _identity()
+    model_identity = ModelIdentity(id="priced", provider="OpenAI")
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "nested", agent_name="grandchild", task="Investigate")),
+            calls(_deferred_call("child-add", "calculate", action="add", a=2, b=3), metrics=usage(600_000, 0)),
+            answer("Child finished."),
+        ],
+        identity=model_identity,
+    )
+    grandchild = ScriptedModel([answer("Nested result", usage(500_000, 0))], identity=model_identity)
+    parent = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate", agent_name="child", task="Work", max_cost_usd=cap)),
+            answer("Done."),
+        ],
+        identity=model_identity,
+    )
+    ScriptedAgents({"leader": parent, "child": child, "grandchild": grandchild}).install(monkeypatch)
+    paused = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity, run_id="p")
+    assert isinstance(paused, PausedAttempt)
+    (retained,) = DelegationState.from_metadata(_stored_parent(config, paths, "p").metadata).children
+    assert retained.cost_usd == pytest.approx(1.1)
+    assert retained.subagents_cost_usd == pytest.approx(0.5)
+    (pending,) = paused.tools
+    call = ApprovalCall(
+        tool_call_id=pending.tool_call_id,
+        tool_name="calculate",
+        invoking_agent="child",
+        toolkit_name="calculator",
+        expires_at_ns=2**62,
+        arguments_digest=approval_arguments_digest(pending.tool_args),
+    )
+
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        (call,),
+        agent_name="leader",
+        identity=identity,
+        config=config,
+        runtime_paths=paths,
+        decisions={call.tool_call_id: True},
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    stored = await read_child_run(retained, config, paths)
+    assert stored is not None
+    (calculation,) = [tool for tool in stored.tools or () if tool.tool_name == "calculate"]
+    assert calculation.result == '{"operation": "addition", "result": 5.0}'
+    assert len(child.requests) == request_count

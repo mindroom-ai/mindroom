@@ -180,6 +180,7 @@ class ChildRunObservation:
     previews: bool = False
     # What the subagent turns whose results the child's run received cost, which its settlement adds to its own.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
+    restore_budget_receipts: bool = False
     budget_hard_stop: bool = False
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
@@ -476,9 +477,6 @@ async def price_child(
 
     earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
-    observation, budget = running_child_run(), current_run_cost_budget()
-    if budget is not None and observation is not None and observation.child is child:
-        budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
     costs = (child.subagents_cost_usd, received.usd)
@@ -487,6 +485,16 @@ async def price_child(
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
+    observation, budget = running_child_run(), current_run_cost_budget()
+    if budget is not None and observation is not None and observation.child is child:
+        budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
+        if observation.restore_budget_receipts:
+            # Seed the fresh ledger once, separately from live own spend. An existing ledger already tracks
+            # descendants individually; adding their inclusive receipts there would double-count them.
+            key = f"{child.delegation_id}:retained-descendants"
+            budget.register_child(key, child.delegation_id, None)
+            budget.record_spend(key, child.subagents_cost_usd, is_child=True, unknown=child.subagents_cost_unknown)
+            observation.restore_budget_receipts = False
     return tokens, own_usd
 
 
@@ -788,6 +796,7 @@ async def child_run_context(
     parent_key = None if parent is None or budget is None else parent.child.delegation_id
     if budget is None and child.max_cost_usd is not None:
         budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
+        observation.restore_budget_receipts = resume
     if budget is not None:
         budget.register_child(child.delegation_id, parent_key, child.max_cost_usd)
     token = _CHILD_RUN.set(observation)
