@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from uuid import UUID
 
+    from psycopg import Connection
     from xdist.workermanage import WorkerController
 
     from mindroom.config.database import ResolvedStoreDatabase
@@ -159,6 +161,17 @@ server=$!
 }}) &
 wait "$server"
 """
+
+
+@contextmanager
+def trace_protocol(conn: Connection, path: Path) -> Iterator[None]:
+    """Capture libpq traffic across checkouts of one connection."""
+    with path.open("wb") as trace:
+        conn.pgconn.trace(trace.fileno())
+        try:
+            yield
+        finally:
+            conn.pgconn.untrace()
 
 
 def _wait_for_postgres_container(database_url: str) -> None:
