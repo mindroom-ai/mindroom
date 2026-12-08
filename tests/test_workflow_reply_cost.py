@@ -13,7 +13,7 @@ from mindroom.ai import ai_response
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY, JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
-from mindroom.delegation.background import carried_job_cost
+from mindroom.delegation.background import carried_job_cost, delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -21,6 +21,7 @@ from mindroom.response_turn import TurnSinks
 from mindroom.script_runs import manager
 from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import InvocationCost
 from tests.access_schema_support import with_responder_access
@@ -301,6 +302,49 @@ async def test_collecting_a_workflow_cancelled_after_restart_before_its_next_att
 
     _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
     assert (await _reply(stack, "reads-cancelled"))["cost"] == {"workflows_usd": "0.25"}
+
+
+async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflow_recovery(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saved Stop can become collectable before the workflow pass sees its finished child."""
+    stack.continues = _continues
+    handle = await _started(stack)
+    job_id, run_id = handle["job_id"], handle["run_id"]
+    _script_turn(stack, monkeypatch, answer("Priced child result", _USAGE))
+    writing, finish_write = asyncio.Event(), asyncio.Event()
+    write_usage = agent_nodes.write_turn_usage
+
+    async def hold_usage(*args: Any) -> None:  # noqa: ANN401 - forwards the real usage writer
+        writing.set()
+        await finish_write.wait()
+        await write_usage(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_nodes, "write_turn_usage", hold_usage)
+        try:
+            await stack.submit("@0", "agent", {"prompt": "Get a priced report."})
+            await writing.wait()
+            assert delegation_child(stack.node_job("@0")).cost_usd == pytest.approx(0.002)
+            stopped = await stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0)
+            assert stopped.status == "cancel_requested"
+            assert not stack.store.tree_usage_entries(run_id)
+        finally:
+            finish_write.set()
+        # kill snapshots the saved request and child outcome before any live cleanup resumes.
+        await stack.kill()
+    await wait_for_status(stack.jobs, job_id, "cancelled")
+    assert stack.store.get_run(run_id).state is WorkflowRunState.RUNNING
+    assert not stack.store.tree_usage_entries(run_id)
+
+    _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
+    payload = await _reply(stack, "collected-before-recovery")
+    assert payload["cost"] == {"workflows_usd": "0.002"}
+    assert "cost_unknown" not in payload
+    assert stack.store.get_run(run_id).state is WorkflowRunState.CANCELLED
+    assert await stack.recover() == []
+    assert stack.store.invocation_cost(run_id, job_id) == InvocationCost(0.002, False)
 
 
 @pytest.mark.parametrize("ledger", ["legacy", "multi-owner", "pruned"])

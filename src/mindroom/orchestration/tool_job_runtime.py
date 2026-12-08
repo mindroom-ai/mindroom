@@ -70,7 +70,9 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES
 from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
+from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -353,7 +355,17 @@ class ToolJobRuntimeCoordinator:
             return None
         if not isinstance(run_id := job.adapter.get("workflow"), str) or not run_id:
             return None
-        cost = await asyncio.to_thread(self.workflow_engine().store.invocation_cost, run_id, job.job_id)
+        engine = self.workflow_engine()
+        # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
+        with suppress(WorkflowRunNotFoundError):
+            run = await asyncio.to_thread(engine.store.get_run, run_id)
+            if run.owner == job.job_id and run.state not in TERMINAL_RUN_STATES:
+                await engine.cancel(
+                    run_id,
+                    owner=job.job_id,
+                    **engine.job_stop(run, "The run's job was stopped before its next attempt started."),
+                )
+        cost = await asyncio.to_thread(engine.store.invocation_cost, run_id, job.job_id)
         return None if cost is None else (cost.usd, cost.unknown)
 
     async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:

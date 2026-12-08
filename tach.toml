@@ -15118,7 +15118,9 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.context_scope",
+    "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.peer_delivery",
+    "mindroom.workflow_runs.store",
 ]
 visibility = [
     "mindroom.orchestrator",
