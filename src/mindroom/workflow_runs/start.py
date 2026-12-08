@@ -171,7 +171,7 @@ async def reserve_workflow(
     raw_desc = arguments.get("description")
     description = (str(raw_desc).strip() if raw_desc is not None else "") or source_description(text)
     hours = limits.max_runtime_hours
-    parent = engine.store.get_run(outer[0]) if outer else None
+    parent = await asyncio.to_thread(engine.store.get_run, outer[0]) if outer else None
     restrictions = TurnRestrictions.combine((context.turn_restrictions, parent.turn_restrictions if parent else None))
     intent = WorkflowRun(
         run_id=new_workflow_run_id(),

@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -363,7 +364,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         else:
             text = await resolve_source(engine, context, arguments)
             origin = nested_key(outer, text, arguments.get("args"))
-            stopped = _resumable_child(engine, outer, text, arguments) if running_child_run() is None else None
+            stopped = (
+                await asyncio.to_thread(_resumable_child, engine, outer, text, arguments)
+                if running_child_run() is None
+                else None
+            )
         if stopped is not None and outer is not None:
             op = partial(self._continue_child, engine, context, origin, outer, stopped, arguments)
         else:
@@ -507,13 +512,13 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                     raise WorkflowRunStoreError(msg)
                 return json.dumps({"run_id": run.run_id, "status": run.state.value})
         engine, context = _runtime()
-        run = _owned(engine.store, context, run_id)
+        run = await asyncio.to_thread(_owned, engine.store, context, run_id)
         # The end of a run waits until its calls have stopped, so a call inside it would wait for itself.
         inside = (_outer_call() or (None,))[0]
         while inside is not None:
             if inside == run.run_id:
                 raise WorkflowRunStoreError(_OWN_RUN)
-            inside = engine.store.get_run(inside).parent_run_id
+            inside = (await asyncio.to_thread(engine.store.get_run, inside)).parent_run_id
         ended = await engine.cancel(run.run_id, reason="Cancelled by the agent.")
         return json.dumps({"run_id": ended.run_id, "status": ended.state.value})
 
@@ -528,7 +533,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
         outer = _outer_call()
         resumed = await engine.attend(origin, reopen, context, self.limits)
-        nested = _inside_workflow_tree(engine.store, resumed, None if outer is None else outer[0])
+        nested = outer is not None and await asyncio.to_thread(_inside_workflow_tree, engine.store, resumed, outer[0])
         return await _inline_delivery(engine, resumed, nested=nested)
 
     async def _reopen_headless(
@@ -652,16 +657,14 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             limits=self.limits,
             owner=origin,
             epoch=child.epoch,
-            persona=ceiling(context, engine.store.get_run(outer[0]).persona),
+            persona=ceiling(context, (await asyncio.to_thread(engine.store.get_run, outer[0])).persona),
         )
         await engine.nest(reopened)
         return reopened
 
 
-def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str | None) -> bool:
+def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str) -> bool:
     """Tell whether the caller's workflow already includes the resumed run's usage in its tree."""
-    if outer_run_id is None:
-        return False
     seen = {run.run_id}
     parent_id = run.parent_run_id
     while parent_id is not None and parent_id not in seen:
@@ -708,7 +711,7 @@ async def _resume_cost_limit(
         raise WorkflowRunStoreError(budget.child_refusal())
     if nested:
         return requested
-    already = (await asyncio.to_thread(run_usage, engine.store, run.run_id))["cost_usd"]
+    already = (await run_blocking_until_complete(run_usage, engine.store, run.run_id))["cost_usd"]
     remaining = min(remaining, budget.remaining_child_usd)
     if remaining <= 0:
         raise WorkflowRunStoreError(budget.child_refusal())
@@ -774,11 +777,11 @@ async def _resumption(
     max_cost = workflow_cost_limit(arguments.get("max_cost_usd"))
     if source is not None and path is not None:
         raise WorkflowRunStoreError(_AT_MOST_ONE_SOURCE)
-    run = _owned(engine.store, context, str(arguments.get("run_id")))
+    run = await run_blocking_until_complete(_owned, engine.store, context, str(arguments.get("run_id")))
     if accepted is not None or owner in (run.owner, *run.claims):
         return run, accepted or {}
     max_cost = await _resume_cost_limit(engine, run, max_cost, context.config)
-    engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost)
+    await engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost)
     delivered = ("absent", "stopped", "ended")
     if run.job_id is not None and workflow_job_standing(context.runtime_paths, run.job_id) not in delivered:
         msg = f"Run {run.run_id} is still delivering its report. Try again in a moment."
@@ -788,7 +791,8 @@ async def _resumption(
         text = preflight_source(await engine.scripts.resolve_source(context, source=source, path=path))
     # What the resume may hand on: the turn's persona, and no more than the run its call is made in keeps.
     outer = _outer_call() if isinstance(context, ToolRuntimeContext) else None
-    persona = ceiling(context, engine.store.get_run(outer[0]).persona if outer else None)
+    parent = await asyncio.to_thread(engine.store.get_run, outer[0]) if outer else None
+    persona = ceiling(context, parent.persona if parent else None)
     request: dict[str, Any] = {"source": text, "rerun": list(rerun), "epoch": run.epoch, "persona": persona}
     if max_cost is not None:
         request["max_cost_usd"] = max_cost
@@ -828,7 +832,7 @@ async def _handle_workflow_control(
     where = (agent_name, sender, room.room_id, relation.get("event_id") if threaded else None)
     workflows = engine()
     try:
-        run = workflows.store.get_run(str(content.get("run")))
+        run = await asyncio.to_thread(workflows.store.get_run, str(content.get("run")))
         if (workflows.served_by(run), run.owner_user_id, run.room_id, run.thread_root_event_id) != where:
             return False
         context = workflows.authorize(run)
@@ -931,7 +935,7 @@ async def stopped_workflow_job(
         return None
     run_id = str(job.adapter.get("workflow"))
     try:
-        run = engine.store.get_run(run_id)
+        run = await asyncio.to_thread(engine.store.get_run, run_id)
         if live and not job_stopped_by_shutdown():
             run = await engine.cancel(run_id, owner=job.job_id, **engine.job_stop(run, "The run's job was cancelled."))
     except WorkflowRunNotFoundError:
@@ -950,7 +954,7 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
     the run. A run that has already ended settles the job at once, and one that is gone raises, which ends the job.
     """
     engine, context = _runtime()
-    run = engine.store.get_run(str(job.adapter.get("workflow")))
+    run = await asyncio.to_thread(engine.store.get_run, str(job.adapter.get("workflow")))
     if run.owner == job.job_id and run.state in TERMINAL_RUN_STATES:
         return await _workflow_job_outcome(engine, run)
     await engine.ensure_run_budget(run)
@@ -1090,7 +1094,7 @@ def _owned(store: WorkflowRunStore, context: ToolExecutionContext, run_id: str) 
 
 
 async def _current_owned_run(store: WorkflowRunStore, context: ToolExecutionContext, run_id: str) -> WorkflowRun:
-    run = _owned(store, context, run_id)
+    run = await run_blocking_until_complete(_owned, store, context, run_id)
     if isinstance(context, DetachedToolRuntime) and run.state not in TERMINAL_RUN_STATES:
         host = context.authority.workflow_host
         assert host is not None

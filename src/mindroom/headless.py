@@ -56,7 +56,11 @@ from mindroom.agent_loop.model_loop import (
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata
-from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.background_tasks import (
+    run_blocking_until_complete,
+    run_coroutine_until_complete,
+    wait_for_future_until_complete,
+)
 from mindroom.budgets.monitor import is_priced_model
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
@@ -1609,6 +1613,6 @@ async def run_workflow(
                         wall_deadline=wall_deadline,
                         recover_storage=True,
                     ) as (run, store):
-                        return _workflow_result(run, store)
+                        return await run_blocking_until_complete(_workflow_result, run, store)
     except (ScriptRunManagerError, WorkflowRunStoreError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc

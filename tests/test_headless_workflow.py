@@ -10,7 +10,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from functools import partial
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -26,7 +26,7 @@ from mindroom.agent_loop.spec import RunContext
 from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
-from mindroom.custom_tools.workflow import _detached_store
+from mindroom.custom_tools.workflow import _detached_store, _resumption
 from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessConfigError,
@@ -59,7 +59,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNodeState, WorkflowRunState, new_workflow_run_id
 from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.start import reserve_workflow
@@ -80,6 +80,8 @@ from tests.test_headless_mcp_minimal import (  # noqa: F401
     _stdio,
     mcp_script,
 )
+from tests.test_workflow_run_store import _node
+from tests.workflow_helpers import workflow_stack
 
 if TYPE_CHECKING:
     import socket
@@ -1601,6 +1603,64 @@ def test_postgres_owner_marker_must_be_durable_before_admission(
         assert not marker.exists()
     finally:
         os.close(directory)
+
+
+@pytest.mark.asyncio
+async def test_postgres_workflow_reads_keep_the_event_loop_responsive(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timer scheduled during a slow store read runs promptly, even as workflows change state."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_slow_reads")
+    loop = asyncio.get_running_loop()
+    latencies: dict[str, float] = {}
+    phase = "launch"
+
+    def measure(label: str, started: float) -> None:
+        latencies[label] = max(latencies.get(label, 0), loop.time() - started)
+
+    def slow[**P, T](read: Callable[P, T]) -> Callable[P, T]:
+        def delayed(*args: P.args, **kwargs: P.kwargs) -> T:
+            started = loop.time()
+            loop.call_soon_threadsafe(loop.call_at, started + 0.01, measure, f"{phase}/{read.__name__}", started)
+            sleep(0.15)
+            return read(*args, **kwargs)
+
+        return delayed
+
+    with workflow_stack(tmp_path / "engine", database=target.store_database()) as stack:
+        reserved = stack.reserve(max_cost_usd=1.0, runtime_seconds_left=3600)
+        saved = stack.store.put_node(_node(run_id=reserved.run_id, state=WorkflowNodeState.COMPLETED), reserved.epoch)
+        for method in (stack.store.get_run, stack.store.nodes, stack.store.node_by_id):
+            monkeypatch.setattr(stack.store, method.__name__, slow(method))
+
+        def owner_access(_run: WorkflowRun) -> ResumeAccess:
+            assert asyncio.get_running_loop() is loop
+            return stack.context
+
+        stack.engine.owner_access = owner_access
+        try:
+            assert (await stack.engine.launch(reserved.run_id)).state is WorkflowRunState.RUNNING
+            phase = "cancel"
+            assert (await stack.engine.cancel(reserved.run_id, reason="Stopped")).state is WorkflowRunState.CANCELLED
+            phase = "resume"
+            arguments = {"run_id": reserved.run_id, "rerun": [f"n{saved.seq}"]}
+            _, request = await _resumption(stack.engine, stack.context, arguments, WorkflowLimits(), owner="resume")
+            reopened = await stack.engine.reopen(reserved.run_id, stack.context, owner="resume", **request)
+            assert reopened.state is WorkflowRunState.STARTING
+        finally:
+            await stack.engine.close()
+
+    phase = "run_workflow"
+    monkeypatch.setattr(WorkflowRunStore, "nodes", slow(WorkflowRunStore.nodes))
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+    result = await run_workflow(config, agent="coder", storage=tmp_path, source="def main(args): return 42")
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, 42)
+    assert {label.split("/")[0] for label in latencies} == {"launch", "cancel", "resume", "run_workflow"}
+    late = {label: elapsed for label, elapsed in latencies.items() if elapsed >= 0.1}
+    assert not late
 
 
 @pytest.mark.asyncio

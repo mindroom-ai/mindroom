@@ -4507,6 +4507,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.custom_tools.workflow"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.budgets.limits",
     "mindroom.delegation.state",
     "mindroom.tool_system.worker_routing",

@@ -256,7 +256,10 @@ def _admission_lock(directory: int, owner_id: str, store: WorkflowRunStore) -> I
             msg = "Could not acquire the new headless workflow owner's lock."
             raise WorkflowRunStoreError(msg)
         store.before_admission_commit = reaching_commit
-        yield
+        try:
+            yield
+        finally:
+            store.before_admission_commit = None
 
 
 async def _recover_abandoned(engine: WorkflowEngine, locks: int, runs: Iterable[WorkflowRun]) -> None:
