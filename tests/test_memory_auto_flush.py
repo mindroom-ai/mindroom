@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import requester_identity
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
@@ -35,6 +36,7 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.memory import auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -319,6 +321,117 @@ async def test_each_private_instance_flushes_into_its_own_memory(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unseen", [False, True])
+async def test_idle_cycles_open_nothing_and_a_write_opens_only_its_private_scope(
+    tmp_path: Path,
+    extractor: _Extractor,
+    unseen: bool,
+) -> None:
+    """Idle scopes drop out; a requester need not have existed when startup reconciled."""
+    config = _private_config(tmp_path)
+    paths = runtime_paths_for(config)
+    alice, bob = _requester(config, ALICE), _requester(config, BOB)
+    create_session_storage("mind", config, paths, alice)
+    if not unseen:
+        create_session_storage("mind", config, paths, bob)
+    worker = await _started(config)
+    other_config = _private_config(tmp_path / "other-runtime")
+    session = _thread("active")
+
+    with (
+        patch.object(auto_flush, "agent_instances", wraps=requester_identity.agent_instances) as scan,
+        patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
+        patch.object(worker, "_load_state", wraps=worker._load_state) as load_state,
+    ):
+        _seed(
+            other_config,
+            session,
+            [_run("elsewhere", session, T0 + 5)],
+            agent="mind",
+            identity=_requester(other_config, ALICE),
+        )
+        await worker._run_cycle(config)
+        open_store.assert_not_called()
+        load_state.assert_not_called()
+
+        _seed(config, session, [_run("b1", session, T0 + 10)], agent="mind", identity=bob)
+        await worker._run_cycle(config)
+        await worker._run_cycle(config)
+
+    scan.assert_not_called()
+    open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
+    load_state.assert_called_once()
+    assert extractor.lines() == [_lines("b1")]
+
+
+@pytest.mark.asyncio
+async def test_a_write_does_not_schedule_an_unverified_private_instance(tmp_path: Path, extractor: _Extractor) -> None:
+    """A private scope with pre-existing data but no primary owner record stays undiscoverable."""
+    config = _private_config(tmp_path)
+    worker = await _started(config)
+    alice = _requester(config, ALICE)
+    worker_key = resolve_worker_key("user", alice, agent_name="mind")
+    assert worker_key is not None
+    (private_instance_scope_root_path(tmp_path, worker_key) / "mind").mkdir(parents=True)
+    session = _thread("unverified")
+    _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=alice)
+
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        await worker._run_cycle(config)
+    open_store.assert_not_called()
+    assert not extractor.calls
+
+
+@pytest.mark.asyncio
+async def test_a_write_during_extraction_wins_over_a_later_deadline(
+    tmp_path: Path,
+    extractor: _Extractor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thread committing while a scope is being processed can make it immediately eligible again."""
+    config, clock = _config(tmp_path), _Clock()
+    worker = await _started(config, clock)
+    first, later, busy = _thread("first"), _thread("later"), _thread("busy")
+    _seed(config, first, [_run("r1", first, T0 + 10)])
+    _seed(config, busy, [_run("r3", busy, T0 + 20)], updated_at=int(clock.now))
+
+    async def extract_and_write(**kwargs: object) -> str | None:
+        if not extractor.calls:
+            await asyncio.to_thread(_seed, config, later, [_run("r2", later, T0 + 15)])
+        return await extractor(**kwargs)
+
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_write)
+    await worker._run_cycle(config)
+    assert extractor.lines() == [_lines("r1")]
+    await worker._run_cycle(config)
+    assert extractor.lines() == [_lines("r1"), _lines("r2")]
+    clock.now += 1
+    await worker._run_cycle(config)
+    assert extractor.lines() == [_lines("r1"), _lines("r2"), _lines("r3")]
+
+
+@pytest.mark.asyncio
+async def test_reload_reconciles_a_new_agent_without_a_new_write(tmp_path: Path, extractor: _Extractor) -> None:
+    """A newly enabled scope can already have conversations when config changes."""
+    config = _config(tmp_path)
+    reloaded = bind_runtime_paths(
+        config.model_copy(update={"agents": {**config.agents, "other": AgentConfig(display_name="Other", rooms=[])}}),
+        runtime_paths_for(config),
+    )
+    session = _thread("preexisting")
+    recent = T0 + 1000 - config.memory.auto_flush.flush_interval_seconds // 2
+    _seed(reloaded, session, [_run("r1", session, recent)], agent="other")
+    worker = await _started(config)
+    await worker._run_cycle(config)
+    assert not extractor.calls
+
+    worker.config_provider = lambda: reloaded
+    await worker._run_cycle(reloaded)
+
+    assert extractor.lines() == [_lines("r1")]
+
+
+@pytest.mark.asyncio
 async def test_an_agent_switched_to_file_memory_flushes_only_turns_since_the_previous_pass(
     tmp_path: Path,
     extractor: _Extractor,
@@ -523,10 +636,11 @@ async def test_a_redacted_turn_stays_out_and_an_agent_that_cannot_tell_waits_unb
         "other": AgentConfig(display_name="Other", rooms=[]),
     }
     config = _config(tmp_path, agents=agents, batch={"max_sessions_per_cycle": 1})
+    knows_redactions = False
 
     async def redacted(agent_name: str, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str] | None:
         del room_id, event_ids
-        return None if agent_name == "other" else frozenset({"$event-gone"})
+        return None if agent_name == "other" and not knows_redactions else frozenset({"$event-gone"})
 
     worker = await _started(config, redacted_event_ids=redacted)
     # The second pass starts with the second agent, whose bot cannot tell, so its waiting must leave budget.
@@ -545,6 +659,10 @@ async def test_a_redacted_turn_stays_out_and_an_agent_that_cannot_tell_waits_unb
     assert _entry(tmp_path, session)["seq"] == 1
     with pytest.raises(StopIteration):
         _entry(tmp_path, waiting)
+
+    knows_redactions = True
+    await worker._run_cycle(config)
+    assert extractor.lines() == [_lines("kept"), _lines("w1")]
 
 
 @pytest.mark.asyncio
@@ -894,6 +1012,9 @@ async def test_a_conversation_still_active_is_not_read_and_reads_happen_off_the_
     await worker._run_cycle(config)
     assert (reads, extractor.calls) == ([], [])
 
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        await worker._run_cycle(config)
+    open_store.assert_not_called()
     clock.now = T0 + 990 + 120
     await worker._run_cycle(config)
     assert reads == [True]
@@ -988,7 +1109,9 @@ async def test_failures_back_off_from_when_they_happen_and_are_given_up_after_th
     assert (entry["failures"], entry["failing_since"], entry["retry_at"]) == (1, T0 + 1005, T0 + 1005 + cooldown)
 
     clock.now = T0 + 1005 + cooldown - 1
-    await worker._run_cycle(config)
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        await worker._run_cycle(config)
+    open_store.assert_not_called()
     assert len(extractor.calls) == 1
 
     clock.now = T0 + 1005 + cooldown
@@ -1082,6 +1205,9 @@ async def test_an_unreadable_conversation_backs_off_without_blocking_the_others(
     cooldown = config.memory.auto_flush.retry_cooldown_seconds
     assert (entry["failures"], entry["retry_at"], entry["updated_at"]) == (1, clock.now + cooldown, 0)
 
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        await worker._run_cycle(config)
+    open_store.assert_not_called()
     clock.now += 3600
     await worker._run_cycle(config)
     entry = _entry(tmp_path, broken)
@@ -1187,7 +1313,9 @@ async def test_a_standing_memory_policy_denial_leaves_turns_pending(
 
     await worker._run_cycle(config)
     clock.now += 3601
-    await worker._run_cycle(config)
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        await worker._run_cycle(config)
+    open_store.assert_called_once()
 
     failure.assert_not_called()
     assert _general_notes(tmp_path) == []
@@ -1259,10 +1387,9 @@ async def test_a_failed_pass_does_not_end_the_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pass that fails, for example on an unreadable private-instance listing, is logged and the next one runs."""
-    config, clock = _config(tmp_path), _Clock()
+    config, clock = _private_config(tmp_path), _Clock()
     config.memory.auto_flush.flush_interval_seconds = 0
     worker = _worker(config, clock)
-    real_scopes = auto_flush._flush_scopes
     passes = 0
     second_pass = asyncio.Event()
 
@@ -1273,9 +1400,9 @@ async def test_a_failed_pass_does_not_end_the_worker(
             msg = "private instances could not be listed"
             raise OSError(msg)
         second_pass.set()
-        return real_scopes(*args)
+        return private_instances_for_agent(*args)
 
-    monkeypatch.setattr(auto_flush, "_flush_scopes", scopes)
+    monkeypatch.setattr(requester_identity, "private_instances_for_agent", scopes)
     task = asyncio.create_task(worker.run())
     await asyncio.wait_for(second_pass.wait(), timeout=10)
     task.cancel()
@@ -1677,10 +1804,19 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
     with patch.object(_MemoryAutoFlushWorker, "run", pass_that_never_ends):
         await service.sync(config)
         await asyncio.wait_for(started.wait(), timeout=5)
+        [worker] = workers
+        worker._wake_event.clear()
+        first, second = _thread("first"), _thread("second")
+        _seed(config, first, [_run("r1", first, T0 + 5)])
+        assert worker._pending == {("general", None): 0.0}
+        assert not worker._wake_event.is_set()
         await service.sync(config)
+        assert worker._wake_event.is_set()
         await asyncio.wait_for(service.sync(_config(tmp_path, enabled=False)), timeout=5)
 
-    [worker] = workers
+    worker._pending.clear()
+    _seed(config, second, [_run("r2", second, T0 + 10)])
+    assert not worker._pending  # The stopped service unsubscribed while the test still owns the worker.
     assert worker.redacted_event_ids is _no_redactions
     assert not service._loop.running
 

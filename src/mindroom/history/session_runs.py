@@ -93,6 +93,8 @@ class _DueScan:
     # ``(session_id, updated_at)`` of due conversations without Matrix turns, which the reader records as caught up.
     empty: list[tuple[str, int]] = field(default_factory=list)
     unreadable: list[_UnreadableConversation] = field(default_factory=list)
+    # Earliest deferred conversation, or 0.0 when this listing hit the limit and has more ready work.
+    next_due_at: float | None = None
 
 
 def updated_sessions(storage: ConversationStore, *, since: int) -> list[tuple[str, int]]:
@@ -174,15 +176,17 @@ def due_conversations(
     # At least a second, so a conversation updated after a pass always carries a later update time than it had then.
     idle_seconds = max(idle_seconds, 1)
     for session_id, updated_at in updated_sessions(storage, since=since):
-        if len(scan.due) >= limit:
-            break
         cursor = cursors.get(session_id)
-        if (
-            skip(session_id)
-            or now - updated_at < idle_seconds
-            or (cursor is not None and (cursor["retry_at"] > now or updated_at <= cursor["updated_at"]))
-        ):
+        if skip(session_id) or (cursor is not None and updated_at <= cursor["updated_at"]):
             continue
+        ready_at = max(updated_at + idle_seconds, cursor["retry_at"] if cursor is not None else 0)
+        if ready_at > now:
+            if scan.next_due_at is None or ready_at < scan.next_due_at:
+                scan.next_due_at = ready_at
+            continue
+        if len(scan.due) >= limit:
+            scan.next_due_at = 0.0
+            break
         try:
             conversation = _read_conversation(storage, session_id, agent_name=agent_name, updated_at=updated_at)
         except Exception as exc:

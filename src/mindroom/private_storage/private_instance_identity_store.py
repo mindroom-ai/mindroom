@@ -30,6 +30,7 @@ __all__ = [
     "PrivateInstanceIdentity",
     "PrivateInstanceIdentityError",
     "ensure_private_instance_identity",
+    "is_recorded_private_instance",
     "load_private_instance_identity",
     "load_private_instance_record_payload",
     "parse_private_instance_identity_payload",
@@ -99,6 +100,17 @@ def _instance_requester(trusted_base_path: Path, scope_root: Path, worker_scope:
     if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
         return None
     return identity.requester_id
+
+
+def is_recorded_private_instance(base_storage_path: Path, worker_key: str, requester_id: str) -> bool:
+    """Check one resolved instance against the primary's owner record, without listing other instances."""
+    trusted_base_path = shared_storage_root(base_storage_path)
+    scope_root = private_instance_scope_root_path(trusted_base_path, worker_key)
+    try:
+        identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
+    except (PrivateInstanceIdentityError, OSError):
+        return False
+    return identity == PrivateInstanceIdentity(worker_key, requester_id)
 
 
 def _worker_key_scope(worker_key: str) -> str:

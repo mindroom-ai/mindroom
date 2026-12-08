@@ -12,9 +12,11 @@ import json
 import re
 import sys
 import time
-from bisect import insort_right
+from bisect import bisect_right, insort_right
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
+from threading import Lock
 from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
@@ -49,9 +51,11 @@ from mindroom.memory.legacy_auto_flush import (
 )
 from mindroom.memory.prompting import redact_memory_text
 from mindroom.memory.shared import daily_memory_refresh_loop
+from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.providers import registry as provider_registry
-from mindroom.requester_identity import agent_instances
+from mindroom.requester_identity import agent_instances, is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.session_storage.activity import subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
@@ -65,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.history.session_runs import DueConversation, RedactedEventIds
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.memory.shared import MemoryResult
+    from mindroom.session_storage.activity import SessionActivity
     from mindroom.session_storage.store import LoggedRun
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -76,6 +81,8 @@ _STATE_FILENAME = "memory_auto_flush.json"
 _DISABLED_POLL_SECONDS = 30
 _MAX_LINE_CHARS = 500
 _TAG_PREFIX = "[auto_flush:"
+type _Target = tuple[str, str | None]
+type _ConfigFingerprint = tuple[tuple[str, ...], tuple[str, ...], dict[str, object]]
 
 
 @dataclass(frozen=True)
@@ -133,24 +140,54 @@ def _file_memory_agents(config: Config) -> list[str]:
     return [name for name in config.agents if memory_backend(config, name) == "file"]
 
 
+def _config_fingerprint(config: Config) -> _ConfigFingerprint:
+    """Snapshot the settings that affect scheduling, eligibility and extraction, even on in-place edits."""
+    agent_fields = {"memory_backend", "private", "worker_scope", "allow_ai_tags", "contacts", "model"}
+    settings = config.model_dump(
+        include={
+            "memory": {"backend", "auto_flush"},
+            "agents": {"__all__": agent_fields},
+            "defaults": {"worker_scope"},
+            "ai_policy": True,
+            "authorization": {"aliases"},
+            "bot_accounts": True,
+            "mindroom_user": {"username"},
+            "models": {"__all__": {"provider", "id", "api", "host", "tags", "fallbacks"}},
+            "prompts": True,
+        },
+    )
+    return tuple(config.agents), tuple(config.teams), settings
+
+
+def _flush_scope(config: Config, runtime_paths: RuntimePaths, storage_root: Path, target: _Target) -> FlushScope | None:
+    agent_name, requester_id = target
+    identity = (
+        None
+        if requester_id is None
+        else build_requester_execution_identity(
+            agent_name=agent_name,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
+    )
+    resolved = resolve_agent_storage(agent_name, config, runtime_paths, identity)
+    if requester_id is not None and (
+        (worker_key := resolved.execution.worker_key) is None
+        or not is_recorded_private_instance(storage_root, worker_key, requester_id)
+    ):
+        return None
+    # The state root is unique per agent and per private instance, and stable across restarts.
+    return FlushScope(agent_name, identity, resolved.state_root.relative_to(storage_root).as_posix())
+
+
 def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list[str]) -> list[FlushScope]:
     """Return each shared agent and each private instance of a private one."""
     storage_root = runtime_paths.storage_root.expanduser().resolve()
-    scopes: list[FlushScope] = []
-    for agent_name, requester_id in agent_instances(config, runtime_paths, agent_names):
-        identity = (
-            None
-            if requester_id is None
-            else build_requester_execution_identity(
-                agent_name=agent_name,
-                runtime_paths=runtime_paths,
-                requester_id=requester_id,
-            )
-        )
-        # The state root is unique per agent and per private instance, and stable across restarts.
-        state_root = resolve_agent_storage(agent_name, config, runtime_paths, identity).state_root
-        scopes.append(FlushScope(agent_name, identity, state_root.relative_to(storage_root).as_posix()))
-    return scopes
+    return [
+        scope
+        for target in agent_instances(config, runtime_paths, agent_names, strict=True)
+        if (scope := _flush_scope(config, runtime_paths, storage_root, target)) is not None
+    ]
 
 
 def _new_conversation() -> FlushConversationState:
@@ -293,6 +330,19 @@ def _record_unreadable(
         caught_up(entry, updated_at)
 
 
+def _next_recheck(
+    next_due_at: float | None,
+    entry: FlushConversationState | None,
+    updated_at: int,
+    now: float,
+) -> float | None:
+    """Fold an uncaught-up conversation into a scope's next deadline, honoring any retry delay."""
+    if entry is not None and entry["updated_at"] >= updated_at:
+        return next_due_at
+    ready_at = entry["retry_at"] if entry is not None and entry["retry_at"] > now else 0.0
+    return ready_at if next_due_at is None else min(next_due_at, ready_at)
+
+
 def _record_progress(
     entry: FlushConversationState,
     pending: list[LoggedRun],
@@ -414,17 +464,40 @@ async def _extract_memory_summary(
 
 @dataclass
 class _MemoryAutoFlushWorker:
-    """Periodically flush the new finished turns of every file-memory agent and private instance into daily notes."""
+    """At each tick, flush quiet conversations in the file-memory scopes that still have work."""
 
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
     clock: Callable[[], float] = time.time
-    _passes: int = field(default=0, init=False)
+    _wake_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
+    _storage_root: Path = field(init=False)
+    _unsubscribe: Callable[[], None] = field(init=False, repr=False)
+    _needs_reconciliation: bool = field(default=True, init=False)
+    _fingerprint: _ConfigFingerprint | None = field(default=None, init=False, repr=False)
+    _pending: dict[_Target, float] = field(default_factory=dict, init=False)
+    _pending_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _last_start: _Target | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        """Listen before listing any scopes so that writes racing discovery are not lost."""
+        self._storage_root = self.runtime_paths.storage_root.expanduser().resolve()
+        self._unsubscribe = subscribe_session_activity(self._on_activity)
+
+    def _on_activity(self, event: SessionActivity) -> None:
+        scope = event.scope
+        if scope.storage_root == self._storage_root and scope.owner.kind == "agent":
+            self._enqueue((scope.owner.scope_id, scope.requester_id), 0.0)
+
+    def _enqueue(self, target: _Target, ready_at: float) -> None:
+        with self._pending_lock:
+            self._pending[target] = min(self._pending.get(target, ready_at), ready_at)
 
     async def run(self) -> None:
         """Run flush passes until cancelled."""
         while True:
+            # A config sync during a pass should cause another pass. Conversation writes never wake this timer.
+            self._wake_event.clear()
             config = self.config_provider()
             interval = _DISABLED_POLL_SECONDS
             if config is not None and _auto_flush_enabled(config):
@@ -434,46 +507,130 @@ class _MemoryAutoFlushWorker:
                     # A failed pass, such as an unwritable progress file, must not end flushing until a restart.
                     logger.exception("Memory auto-flush pass failed")
                 interval = config.memory.auto_flush.flush_interval_seconds
-            await asyncio.sleep(interval)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._wake_event.wait(), timeout=interval)
 
     async def _run_cycle(self, config: Config) -> None:
         """Flush up to ``max_sessions_per_cycle`` quiet conversations with new turns."""
         settings = config.memory.auto_flush
         now = self.clock()
+        fingerprint = _config_fingerprint(config)
+        state = None
+        if self._needs_reconciliation or fingerprint != self._fingerprint:
+            self._needs_reconciliation = True
+            agent_names = _file_memory_agents(config)
+            state = await self._load_pass_state(config, now, agent_names)
+            await self._reconcile(config, agent_names)
+            self._needs_reconciliation = False
+            self._fingerprint = fingerprint
+
+        targets = self._ready_targets(config, now)
+        if not targets:
+            return
+        if state is None:
+            state = await self._load_pass_state(config, now, _file_memory_agents(config))
+        budget = settings.batch.max_sessions_per_cycle
+        for target in targets:
+            if budget <= 0 or self._superseded(config):
+                break
+            limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
+            budget -= await self._process_target(config, target, state, now, limit)
+
+    async def _load_pass_state(self, config: Config, now: float, agent_names: list[str]) -> _FlushState:
         state = await asyncio.to_thread(self._load_state, now)
-        agent_names = _file_memory_agents(config)
         # An agent first seen after the start, such as one switched to file memory, starts one pass interval before it
         # was seen, so its older history is never flushed. Its private instances share that start, so an instance keeps
         # all its turns however late it is first listed.
         new_agents = [name for name in agent_names if name not in state["agents"]]
         for name in new_agents:
-            state["agents"][name] = max(state["started_at"], int(now) - settings.flush_interval_seconds)
+            state["agents"][name] = max(state["started_at"], int(now) - config.memory.auto_flush.flush_interval_seconds)
         if new_agents:
             await self._persist(state)
+        return state
+
+    async def _reconcile(self, config: Config, agent_names: list[str]) -> None:
         scopes = await asyncio.to_thread(_flush_scopes, config, self.runtime_paths, agent_names)
-        budget = settings.batch.max_sessions_per_cycle
-        # Each pass starts with the next scope, so one with a long backlog cannot take every pass's budget.
-        start = self._passes % len(scopes) if scopes else 0
-        self._passes += 1
-        for scope in [*scopes[start:], *scopes[:start]]:
-            if budget <= 0 or self._superseded(config):
-                break
-            # One agent or private instance whose conversations cannot be listed must not stop the others.
-            try:
-                limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
-                due, changed = await asyncio.to_thread(self._due, config, scope, state, now, limit)
+        discovered = {
+            (scope.agent_name, scope.execution_identity.requester_id if scope.execution_identity else None)
+            for scope in scopes
+        }
+        with self._pending_lock:
+            other_targets = self._pending.keys() - discovered
+        invalid = await asyncio.to_thread(lambda: [key for key in other_targets if not self._eligible(config, key)])
+        with self._pending_lock:
+            for target in invalid:
+                self._pending.pop(target, None)
+            self._pending.update(dict.fromkeys(discovered, 0.0))
+
+    def _eligible(self, config: Config, target: _Target) -> bool:
+        agent_name, requester_id = target
+        agent = config.agents.get(agent_name)
+        return (
+            agent is not None
+            and memory_backend(config, agent_name) == "file"
+            and (agent.private is None) == (requester_id is None)
+            and (
+                requester_id is None
+                or (
+                    is_access_checked_requester_id(requester_id, config, self.runtime_paths)
+                    and resolve_human_requester_alias(requester_id, config, self.runtime_paths) == requester_id
+                )
+            )
+        )
+
+    def _ready_targets(self, config: Config, now: float) -> list[_Target]:
+        with self._pending_lock:
+            targets = [target for target, ready_at in self._pending.items() if ready_at <= now]
+            # Any ready scope skipped by the pass budget stays immediately eligible.
+            self._pending.update(dict.fromkeys(targets, 0.0))
+        if not targets:
+            return targets
+
+        agent_order = {agent_name: index for index, agent_name in enumerate(config.agents)}
+
+        def order(target: _Target) -> tuple[int, str, str]:
+            agent_name, requester_id = target
+            return agent_order.get(agent_name, -1), agent_name, requester_id or ""
+
+        targets.sort(key=order)
+        # Start after last pass's first scope even when the ready set has changed.
+        start = bisect_right(targets, order(self._last_start), key=order) if self._last_start is not None else 0
+        targets = targets[start:] + targets[:start]
+        self._last_start = targets[0]
+        return targets
+
+    async def _process_target(self, config: Config, target: _Target, state: _FlushState, now: float, limit: int) -> int:
+        # A write during the scan or extraction re-enqueues this target and wins over any later deadline.
+        with self._pending_lock:
+            self._pending.pop(target, None)
+        retain_at: float | None = 0.0  # A scan interrupted by reload or failure is still dirty.
+        spent = 0
+        try:
+            result = await asyncio.to_thread(self._due, config, target, state, now, limit)
+            if self._superseded(config):
+                return spent
+            if result is None:
+                retain_at = None
+                return spent
+            scope, due, state_changed, next_due_at = result
+            if state_changed:
+                await self._persist(state)
+            memory_cache = _ScopeMemoryCache()
+            for conversation in due:
                 if self._superseded(config):
-                    return
-                if changed:
-                    await self._persist(state)
-                memory_cache = _ScopeMemoryCache()
-                for conversation in due:
-                    # Reload publishes a new Config. Leave the rest of the pass for that generation.
-                    if self._superseded(config):
-                        return
-                    budget -= await self._flush(config, scope, state, conversation, memory_cache=memory_cache)
-            except Exception:
-                logger.exception("Memory auto-flush failed for an agent", agent=scope.agent_name)
+                    return spent
+                spent += await self._flush(config, scope, state, conversation, memory_cache=memory_cache)
+                entry = state["scopes"][scope.key].get(conversation.session_id)
+                next_due_at = _next_recheck(next_due_at, entry, conversation.updated_at, now)
+            if not self._superseded(config):
+                retain_at = next_due_at
+        except Exception:
+            # One agent or private instance whose conversations cannot be listed must not stop the others.
+            logger.exception("Memory auto-flush failed for an agent", agent=target[0])
+        finally:
+            if retain_at is not None:
+                self._enqueue(target, retain_at)
+        return spent
 
     def _superseded(self, config: Config) -> bool:
         return self.config_provider() is not config
@@ -481,12 +638,17 @@ class _MemoryAutoFlushWorker:
     def _due(
         self,
         config: Config,
-        scope: FlushScope,
+        target: _Target,
         state: _FlushState,
         now: float,
         limit: int,
-    ) -> tuple[list[DueConversation], bool]:
-        """Return up to ``limit`` quiet conversations with news, and whether listing them changed the progress."""
+    ) -> tuple[FlushScope, list[DueConversation], bool, float | None] | None:
+        """Resolve the scope and list its quiet conversations, any progress change, and its next deadline."""
+        if not self._eligible(config, target):
+            return None
+        scope = _flush_scope(config, self.runtime_paths, self._storage_root, target)
+        if scope is None:
+            return None
         settings = config.memory.auto_flush
         storage = create_session_storage(
             scope.agent_name,
@@ -520,7 +682,8 @@ class _MemoryAutoFlushWorker:
             )
             entry = conversations.setdefault(unreadable.session_id, _new_conversation())
             _record_unreadable(entry, settings, unreadable.updated_at, self.clock())
-        return scan.due, bool(scan.empty or scan.unreadable)
+            scan.next_due_at = _next_recheck(scan.next_due_at, entry, unreadable.updated_at, now)
+        return scope, scan.due, bool(scan.empty or scan.unreadable), scan.next_due_at
 
     async def _flush(  # noqa: C901
         self,
@@ -669,6 +832,7 @@ class MemoryAutoFlushService:
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
     _loop: SupervisedLoop = field(init=False)
+    _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
     def __post_init__(self) -> None:
         """Create the supervised worker loop."""
@@ -678,6 +842,7 @@ class MemoryAutoFlushService:
         """Start the worker when ``config`` enables auto-flush, and stop it otherwise."""
         if _auto_flush_enabled(config):
             self._loop.start()
+            self._wake_event.set()
         else:
             await self.stop()
 
@@ -692,5 +857,9 @@ class MemoryAutoFlushService:
             runtime_paths=self.runtime_paths,
             config_provider=self.config_provider,
             redacted_event_ids=self.redacted_event_ids,
+            _wake_event=self._wake_event,
         )
-        await worker.run()
+        try:
+            await worker.run()
+        finally:
+            worker._unsubscribe()

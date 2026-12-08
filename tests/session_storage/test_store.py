@@ -13,7 +13,9 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from weakref import ref
 
 import pytest
 
@@ -22,6 +24,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.session_storage import store as store_module
+from mindroom.session_storage.activity import SessionActivity, SessionActivityScope, subscribe_session_activity
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.store import (
     ConversationStore,
@@ -1753,6 +1756,47 @@ def test_news_in_the_log_moves_the_sessions_update_time_and_rewrites_do_not(stor
     # A paused run takes no place in the log yet; its recorded usage still moves the update time.
     _persist(store, _session(), _run("r5", RunStatus.paused, metrics=_usage(1)))
     assert updated_at() > 5
+
+
+def test_activity_reports_committed_writes_and_isolates_listeners(store: ConversationStore) -> None:
+    """A listener can see the committed run; refusal and usage alone don't publish activity."""
+    scope = SessionActivityScope(store.path.parent, HistoryScope(kind="agent", scope_id="code"), None)
+    store = replace(store, activity_scope=scope)
+    seen: list[tuple[SessionActivity, list[str]]] = []
+
+    def broken(_event: SessionActivity) -> None:
+        msg = "listener unavailable"
+        raise RuntimeError(msg)
+
+    class Listener:
+        def on_activity(self, event: SessionActivity) -> None:
+            seen.append((event, [run.run.run_id for run in store.logged_runs(event.session_id)]))
+
+    listener = Listener()
+    unsubscribe_broken = subscribe_session_activity(broken)
+    unsubscribe_listener = subscribe_session_activity(listener.on_activity)
+    try:
+        session = _session()
+        assert store.save_run(session, _run("first"), record_usage=False) == "written"
+        assert store.save_run(session, _run("first"), record_usage=False) == "final"
+        store.save_independent_usage(
+            session_id=session.session_id,
+            usage_id="helper",
+            kind="compaction_summary",
+            requester_id=None,
+            usage=_run("helper"),
+        )
+        assert seen == [(SessionActivity(scope, session.session_id), ["first"])]
+
+        weak_listener = ref(listener)
+        del listener
+        assert weak_listener() is None
+        unsubscribe_broken()
+        assert store.save_run(session, _run("second"), record_usage=False) == "written"
+        assert len(seen) == 1
+    finally:
+        unsubscribe_broken()  # Unsubscribing twice is safe, as is unsubscribing a dead listener.
+        unsubscribe_listener()
 
 
 def test_independent_usage_is_recorded_beside_the_runs(store: ConversationStore) -> None:

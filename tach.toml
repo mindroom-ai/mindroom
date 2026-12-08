@@ -164,6 +164,7 @@ visibility = [
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.private_storage.alias_paths",
     "mindroom.private_storage.legacy_private_storage",
+    "mindroom.memory.auto_flush",
     "mindroom.runtime_resolution",
     "mindroom.workers.backends.kubernetes_config",
     "mindroom.requester_identity",
@@ -1247,6 +1248,7 @@ path = "mindroom.session_storage.agent_storage"
 depends_on = [
     "mindroom.history.types",
     "mindroom.runtime_resolution",
+    "mindroom.session_storage.activity",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_session_columns",
     "mindroom.session_storage.preflight",
@@ -1272,6 +1274,11 @@ visibility = [
     "mindroom.memory._mem0_backend",
     "mindroom.orchestration.storage_preparation",
 ]
+
+[[modules]]
+path = "mindroom.session_storage.activity"
+depends_on = ["mindroom.logging_config"]
+visibility = ["mindroom.memory.auto_flush", "mindroom.session_storage.agent_storage", "mindroom.session_storage.store"]
 
 [[modules]]
 path = "mindroom.helper_usage"
@@ -1448,6 +1455,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.session_storage.activity",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.schema",
@@ -6812,11 +6820,13 @@ depends_on = [
     "mindroom.history.conversation_text",
     "mindroom.history.session_runs",
     "mindroom.llm",
+    "mindroom.session_storage.activity",
     "mindroom.session_storage.agent_storage",
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_auto_flush",
     "mindroom.memory.shared",
+    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.runtime_resolution",
