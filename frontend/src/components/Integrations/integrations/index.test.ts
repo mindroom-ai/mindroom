@@ -460,6 +460,27 @@ describe("Generic OAuth integration provider", () => {
     },
   );
 
+  it.each(["", "  \t"])(
+    "uses the fallback for a blank temporary issue detail %j",
+    async (detail) => {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          connected: false,
+          issue: "temporarily_unavailable",
+          issue_detail: detail,
+        }),
+      );
+
+      const fallback = "Failed to load Google Drive OAuth status.";
+      expect(await drive.loadStatus()).toMatchObject({
+        status: "not_connected",
+        oauth_issue: "temporarily_unavailable",
+        status_error: fallback,
+        helper_text: fallback,
+      });
+    },
+  );
+
   it("maps an unreadable OAuth status to a reset-required integration", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,

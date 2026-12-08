@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Annotated
 
 import nio
@@ -345,16 +345,7 @@ async def _connection_status(
             execution_identity=agent.execution_identity,
             config=agent.config,
         )
-    return await oauth.connection_status(
-        request,
-        credential_context,
-        refresh=not listing,
-        tool_settings=(
-            None
-            if listing
-            else await oauth.atlassian_verification_tool_settings(request, credential_context, agent_name)
-        ),
-    )
+    return await oauth.connection_status(request, credential_context, refresh=not listing, agent_name=agent_name)
 
 
 async def _service_connected(
@@ -536,14 +527,8 @@ async def status(agent_name: str, provider_id: str, request: Request, context: _
     view = oauth.personal_connection_view(result, can_manage=service.can_manage)
     return ConnectionStatus(
         provider=provider_id,
-        connected=view.connected,
-        can_connect=view.can_connect,
-        reset_required=view.reset_required,
-        issue=view.issue,
-        issue_detail=view.issue_detail,
-        has_saved_grant=view.has_saved_grant,
-        account_label=view.account_label,
         service_account=result.has_service_account_config,
+        **asdict(view),
     )
 
 
@@ -598,6 +583,7 @@ async def _consent_group_members(
             request,
             oauth.dashboard_oauth_context(request, provider.id, agent_name=agent.agent_name),
             refresh=False,
+            bootstrap_client=True,
         )
         view = oauth.personal_connection_view(status, can_manage=True)
         if not view.can_connect or view.connected or view.reset_required:

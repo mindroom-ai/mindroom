@@ -16,10 +16,43 @@ import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import { StatusLabel, ToolName, ToolExposure } from "./ToolRow";
 import type {
   AgentConnections,
+  ConnectionIssue,
   ConnectionService,
   ConnectionStatus,
 } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
+
+const ISSUE_LABEL: Record<ConnectionIssue, string> = {
+  temporarily_unavailable: "Check unavailable",
+  reauth_required: "Reconnect required",
+  destination_mismatch: "Destination unavailable",
+};
+
+export function hasExistingConnection(status: ConnectionStatus): boolean {
+  return (
+    status.connected ||
+    status.issue === "temporarily_unavailable" ||
+    status.issue === "destination_mismatch" ||
+    (status.issue === "reauth_required" && status.has_saved_grant === true)
+  );
+}
+
+function connectionStatusLabel(
+  status: ConnectionStatus,
+  canManage: boolean,
+  sharedConnected: boolean,
+  agentName: string,
+): string {
+  if (sharedConnected)
+    return sharedAccountStatus(status.account_label, agentName);
+  if (!canManage)
+    return status.connected
+      ? "Shared connection configured"
+      : "Shared connection unavailable";
+  if (status.reset_required) return "Reset required";
+  if (status.issue) return ISSUE_LABEL[status.issue];
+  return status.connected ? "Connected" : "Not connected";
+}
 
 /** One account status and operation lifecycle, even when several tools share it. */
 export function ConnectionServiceRows({
@@ -118,14 +151,16 @@ export function ConnectionServiceRows({
             "POST",
           ),
         signal,
-        // A popup that closed after connecting is a connection, not a cancel.
-        async () =>
-          (
-            await requestConnection<ConnectionStatus>(
-              `${basePath}/status`,
-              signal,
-            )
-          ).connected,
+        // The saved grant cannot confirm a replacement; wait for the popup to report its own result.
+        status !== null && hasExistingConnection(status)
+          ? undefined
+          : async () =>
+              (
+                await requestConnection<ConnectionStatus>(
+                  `${basePath}/status`,
+                  signal,
+                )
+              ).connected,
       ),
     );
   };
@@ -149,6 +184,21 @@ export function ConnectionServiceRows({
   // Everyone who uses a shared agent acts as its connected account, so everyone is told.
   const sharedConnected =
     service.is_shared && status?.connected === true && !status.reset_required;
+  const connectLabel = status?.issue ? "Reconnect" : "Connect";
+  const removeLabel = status?.reset_required
+    ? "Reset connection"
+    : "Disconnect";
+  const removeButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy !== null}
+      aria-label={`${removeLabel} for ${service.display_name}`}
+      onClick={() => setConfirmOpen(true)}
+    >
+      {removeLabel}
+    </Button>
+  );
   const dependents = users.filter(
     (name, index) =>
       users.findIndex((other) => other.toLowerCase() === name.toLowerCase()) ===
@@ -201,28 +251,12 @@ export function ConnectionServiceRows({
                               : "unset"
                         }
                       >
-                        {sharedConnected
-                          ? sharedAccountStatus(
-                              status.account_label,
-                              agent.agent_display_name,
-                            )
-                          : !service.can_manage
-                            ? status.connected
-                              ? "Shared connection configured"
-                              : "Shared connection unavailable"
-                            : status.reset_required
-                              ? "Reset required"
-                              : status.issue
-                                ? {
-                                    temporarily_unavailable:
-                                      "Check unavailable",
-                                    reauth_required: "Reconnect required",
-                                    destination_mismatch:
-                                      "Destination unavailable",
-                                  }[status.issue]
-                                : status.connected
-                                  ? "Connected"
-                                  : "Not connected"}
+                        {connectionStatusLabel(
+                          status,
+                          service.can_manage,
+                          sharedConnected,
+                          agent.agent_display_name,
+                        )}
                       </StatusLabel>
                       {service.can_manage &&
                         !status.reset_required &&
@@ -284,15 +318,7 @@ export function ConnectionServiceRows({
                 {!loading && status && service.can_manage && (
                   <div className="flex flex-wrap items-center gap-2 max-sm:justify-start sm:justify-end">
                     {status.reset_required ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null}
-                        aria-label={`Reset connection for ${service.display_name}`}
-                        onClick={() => setConfirmOpen(true)}
-                      >
-                        Reset connection
-                      </Button>
+                      removeButton
                     ) : (
                       <>
                         {status.issue === "temporarily_unavailable" && (
@@ -311,7 +337,7 @@ export function ConnectionServiceRows({
                               size="sm"
                               variant="outline"
                               disabled={busy !== null || !status.can_connect}
-                              aria-label={`${status.issue ? "Reconnect" : "Connect"} ${service.display_name}`}
+                              aria-label={`${connectLabel} ${service.display_name}`}
                               onClick={() =>
                                 service.is_shared
                                   ? setSharedOpen(true)
@@ -320,26 +346,10 @@ export function ConnectionServiceRows({
                             >
                               {busy === "connect"
                                 ? "Connecting…"
-                                : status.issue
-                                  ? "Reconnect"
-                                  : "Connect"}
+                                : connectLabel}
                             </Button>
                           )}
-                        {(status.connected ||
-                          status.issue === "temporarily_unavailable" ||
-                          status.issue === "destination_mismatch" ||
-                          (status.issue === "reauth_required" &&
-                            status.has_saved_grant)) && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={busy !== null}
-                            aria-label={`Disconnect for ${service.display_name}`}
-                            onClick={() => setConfirmOpen(true)}
-                          >
-                            Disconnect
-                          </Button>
-                        )}
+                        {hasExistingConnection(status) && removeButton}
                       </>
                     )}
                     {busy === "connect" && (
@@ -383,9 +393,7 @@ export function ConnectionServiceRows({
                     agent.agent_display_name,
                     dependents,
                   )}
-                  confirmLabel={
-                    status?.reset_required ? "Reset connection" : "Disconnect"
-                  }
+                  confirmLabel={removeLabel}
                   onCancel={() => setConfirmOpen(false)}
                   onConfirm={disconnect}
                 />

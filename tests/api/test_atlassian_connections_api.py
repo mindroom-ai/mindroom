@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import Context
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -15,9 +16,10 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import main
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.oauth.credential_lifecycle import oauth_credentials_worker_target
+from mindroom.egress_broker.secrets import SecretMissing
+from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.registry import oauth_provider_registry
-from mindroom.oauth.service import oauth_connect_url
+from mindroom.oauth.service import oauth_connection_required
 from mindroom.tool_system.worker_routing import resolve_worker_target
 from tests.api.conftest import (
     publish_api_payload,
@@ -27,6 +29,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
 )
 from tests.api.test_connections_api import _enable_egress_broker
+from tests.api.test_egress_credentials_api import _account_action, _allow_reuse, _broker_reads
 from tests.api.test_oauth_api import (
     _publish_stored_oauth_credentials,
     _runtime_paths,
@@ -42,6 +45,7 @@ from tests.atlassian_test_support import (
     FakeGateway,
     execution_identity,
     grant,
+    save_client_config,
     site,
 )
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -103,10 +107,7 @@ def atlassian_portal(
         "MINDROOM_PUBLIC_URL": "https://chat.example.com",
     }
     paths = _runtime_paths(tmp_path, env)
-    get_runtime_credentials_manager(paths).save_credentials(
-        "atlassian_oauth_client",
-        {"client_id": "atlassian-client", "client_secret": "atlassian-secret"},
-    )
+    save_client_config(paths)
     payload = {
         "administrators": ["@admin:example.org"],
         "models": {"default": {"provider": "ollama", "id": "test-model"}},
@@ -247,14 +248,9 @@ def test_callback_stores_only_that_connection_for_that_requester(
         == default_before
     )
 
-    def connected(provider_id: str, requester: str) -> bool:
-        response = client.get(f"/api/connections/agents/personal/{provider_id}/status", headers=headers[requester])
-        assert response.status_code == 200, response.text
-        return response.json()["connected"]
-
-    assert connected("partner_atlassian", "alice") is True
-    assert connected("atlassian", "alice") is True
-    assert connected("partner_atlassian", "bob") is False
+    assert _status(atlassian_portal, "partner_atlassian")["connected"] is True
+    assert _status(atlassian_portal, "atlassian")["connected"] is True
+    assert _status(atlassian_portal, "partner_atlassian", user="bob")["connected"] is False
 
     disconnect = client.post(
         "/api/connections/agents/personal/partner_atlassian/disconnect",
@@ -263,7 +259,7 @@ def test_callback_stores_only_that_connection_for_that_requester(
     )
 
     assert disconnect.status_code == 200, disconnect.text
-    assert connected("partner_atlassian", "alice") is False
+    assert _status(atlassian_portal, "partner_atlassian")["connected"] is False
     assert (
         _stored_oauth_credentials(default_provider, paths, requester_id="@alice:example.org", agent_name="personal")
         == default_before
@@ -305,8 +301,10 @@ def _connect(portal: dict[str, Any], provider_id: str, *, conversation: bool = F
     if conversation:
         provider, paths = portal["providers"][provider_id], portal["paths"]
         worker_target = resolve_worker_target("user_agent", "personal", execution_identity=execution_identity())
-        oauth_target = oauth_credentials_worker_target(provider, paths, worker_target)
-        url = oauth_connect_url(provider, paths, worker_target=oauth_target)
+        manager = get_runtime_credentials_manager(paths)
+        context = resolve_oauth_credential_context(provider, paths, manager, worker_target)
+        url = oauth_connection_required(context).connect_url
+        assert url is not None
         connect = client.get(url, headers=headers, follow_redirects=False)
         assert connect.status_code == 307, connect.text
         auth_url = connect.headers["location"]
@@ -326,10 +324,10 @@ def _callback(portal: dict[str, Any], provider_id: str, auth_url: str) -> httpx.
     )
 
 
-def _status(portal: dict[str, Any], provider_id: str) -> dict[str, Any]:
+def _status(portal: dict[str, Any], provider_id: str, user: str = "alice") -> dict[str, Any]:
     response = portal["client"].get(
         f"/api/connections/agents/personal/{provider_id}/status",
-        headers=portal["headers"]["alice"],
+        headers=portal["headers"][user],
     )
     assert response.status_code == 200, response.text
     return response.json()
@@ -506,6 +504,49 @@ def test_agent_keys_ignores_unused_atlassian_tool_pin(
     assert stored is not None
 
 
+def test_broker_link_ignores_the_atlassian_pin_that_toolkit_links_enforce(
+    pinned_dashboard_agent: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker's conversation link connects an account even if it cannot reach the toolkit's pinned site."""
+    portal = pinned_dashboard_agent
+    portal["payload"]["agents"]["personal"]["tools"].extend(["atlassian", "egress_credentials"])
+    portal["payload"]["egress_broker"] = {
+        "services": {
+            "jira": {
+                "oauth_provider": "atlassian",
+                "oauth_on_shared_workers": True,
+                "rules": [{"host": "api.atlassian.com", "auth": {"type": "bearer"}}],
+            },
+        },
+    }
+    _enable_egress_broker(portal)
+    provider, paths = portal["providers"]["atlassian"], portal["paths"]
+    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    allowed = _allow_reuse(portal, "alice", "personal", "jira")
+    assert allowed.status_code == 204, allowed.text
+    assert _account_action(portal, "alice", "personal", "jira", "disconnect").status_code == 200
+    portal["gateway"].sites_by_token["new-access"] = [site(scopes=JIRA_SCOPES)]
+    _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+
+    toolkit_callback = _connect(portal, provider.id, conversation=True)
+    assert toolkit_callback.status_code == 400, toolkit_callback.text
+    assert "cannot access the configured destination" in toolkit_callback.text
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") is None
+
+    missing = _broker_reads(portal, ALICE, "personal", "jira", provider.id)
+    assert isinstance(missing, SecretMissing)
+    assert missing.connect_url is not None
+    start = portal["client"].get(missing.connect_url, headers=portal["headers"]["alice"], follow_redirects=False)
+    assert start.status_code == 307, start.text
+    broker_callback = _callback(portal, provider.id, start.headers["location"])
+    assert broker_callback.status_code == 200, broker_callback.text
+    assert '"status": "connected", "provider": "atlassian"' in broker_callback.text
+    stored = _stored_oauth_credentials(provider, paths, agent_name="personal")
+    assert stored is not None
+    assert stored["token"] == "new-access"  # noqa: S105
+
+
 @pytest.mark.parametrize(
     ("resources", "callback_code", "issue"),
     [
@@ -591,8 +632,8 @@ def test_atlassian_live_check_does_not_undo_token_rotation(
     gateway = portal["gateway"]
 
     def provider_response(_request: httpx.Request) -> httpx.Response:
-        # The rotated token must already be committed while the site check is still running.
-        stored = _stored_oauth_credentials(provider, paths, agent_name="personal")
+        # Observe the committed token as an independent caller, not from inside the verifier's lifecycle guard.
+        stored = Context().run(_stored_oauth_credentials, provider, paths, agent_name="personal")
         assert stored is not None
         assert stored["token"] == "new-access"  # noqa: S105
         if response_code is None:

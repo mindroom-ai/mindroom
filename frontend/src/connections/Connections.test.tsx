@@ -242,6 +242,56 @@ it("requires the shared-account confirmation before reconnecting", async () => {
   expect(open).toHaveBeenCalledOnce();
 });
 
+it("waits for a reconnect popup to answer even if the saved grant recovers on focus return", async () => {
+  const broadcast = mockOAuthBroadcast();
+  const popup = {
+    closed: false,
+    close: vi.fn(),
+    location: { href: "about:blank" },
+    document: document.implementation.createHTMLDocument(),
+  };
+  vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+  let connected = false;
+  installApi({
+    [`${mailPath}/status`]: async () =>
+      json({
+        ...status,
+        connected,
+        issue: connected ? null : "reauth_required",
+        has_saved_grant: true,
+      }),
+    [`${mailPath}/connect`]: async () =>
+      json({
+        provider: "mail",
+        auth_url: "https://auth.example.com/start",
+        completion_origin: window.location.origin,
+        flow_id: "mail-reconnect",
+      }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  const reconnect = await screen.findByRole("button", {
+    name: "Reconnect Mail",
+  });
+  fireEvent.click(reconnect);
+  await waitFor(() =>
+    expect(popup.location.href).toBe("https://auth.example.com/start"),
+  );
+
+  const statusReads = requests(`${mailPath}/status`);
+  connected = true;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(requests(`${mailPath}/status`)).toBe(statusReads);
+  expect(popup.close).not.toHaveBeenCalled();
+  expect(reconnect).toBeDisabled();
+
+  act(() => broadcast.send("mail", "connected", "mail-reconnect"));
+  expect(
+    await screen.findByText("Connected", { selector: "td span span" }),
+  ).toBeVisible();
+  expect(requests(`${mailPath}/status`)).toBe(statusReads + 1);
+});
+
 it("does not show a shared connection's issue or disconnected account to a viewer", async () => {
   installApi({
     "/api/connections": async () =>

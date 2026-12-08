@@ -35,9 +35,6 @@ from mindroom.oauth.atlassian import (
     AtlassianProduct,
     atlassian_function_names,
     atlassian_oauth_provider,
-    atlassian_product_scopes,
-    normalize_cloud_id,
-    normalize_site_url,
 )
 from mindroom.oauth.atlassian_sites import (
     AtlassianAccessRejectedError,
@@ -486,10 +483,7 @@ class AtlassianToolkit(Toolkit):
             msg = "Atlassian tools require an explicit credentials_manager"
             raise RuntimeError(msg)
         self._provider = provider
-        self._pin = AtlassianSitePin(
-            site_url=normalize_site_url(site_url) if site_url and site_url.strip() else None,
-            cloud_id=normalize_cloud_id(cloud_id) if cloud_id and cloud_id.strip() else None,
-        )
+        self._pin = AtlassianSitePin.from_settings(site_url, cloud_id)
         self._spaces = AtlassianSpaces.from_config(jira_spaces=jira_spaces, confluence_spaces=confluence_spaces)
         self._runtime_paths = runtime_paths
         self._credentials_manager = credentials_manager
@@ -611,12 +605,7 @@ class AtlassianToolkit(Toolkit):
         """Authenticate, resolve the pinned site, and run one operation, reducing every failure to a safe payload."""
         try:
             token = await self._access_token(required_scopes=required_scopes)
-            site = select_site(
-                await accessible_sites(token),
-                product=product,
-                product_scopes=atlassian_product_scopes(product),
-                pin=self._pin,
-            )
+            site = select_site(await accessible_sites(token), product=product, pin=self._pin)
             fields = await operation(token, site)
         except OAuthConnectionRequired as exc:
             return self._payload("error", **oauth_connection_required_payload(exc))

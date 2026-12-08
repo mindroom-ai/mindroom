@@ -21,7 +21,7 @@ from mindroom.oauth.atlassian import (
 from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthAccessVerificationResult
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from mindroom.oauth.atlassian import AtlassianProduct
 
@@ -46,6 +46,7 @@ __all__ = [
 ]
 
 _ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
+_ACCESS_CHECK_DEADLINE_SECONDS = 8.0
 _REQUEST_TIMEOUT_SECONDS = 20.0
 # Generous bounds for one API call as a whole: memory for its body, and time including a trickling body.
 MAX_JSON_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -101,6 +102,19 @@ class AtlassianSitePin:
 
     site_url: str | None = None
     cloud_id: str | None = None
+
+    @classmethod
+    def from_settings(cls, site_url: object, cloud_id: object) -> AtlassianSitePin:
+        """Normalize configured strings, treating blank fields as unset."""
+        if (site_url is not None and not isinstance(site_url, str)) or (
+            cloud_id is not None and not isinstance(cloud_id, str)
+        ):
+            msg = "Atlassian site settings must be strings"
+            raise TypeError(msg)
+        return cls(
+            site_url=normalize_site_url(site_url) if site_url and site_url.strip() else None,
+            cloud_id=normalize_cloud_id(cloud_id) if cloud_id and cloud_id.strip() else None,
+        )
 
 
 def new_http_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
@@ -299,10 +313,10 @@ def select_site(
     sites: list[AtlassianSite],
     *,
     product: AtlassianProduct,
-    product_scopes: Collection[str],
     pin: AtlassianSitePin,
 ) -> AtlassianSite:
     """Pick the pinned site for one product, never falling back to a different site."""
+    product_scopes = atlassian_product_scopes(product)
     candidates = [site for site in sites if site.scopes.intersection(product_scopes)]
     matches = [
         site
@@ -351,23 +365,18 @@ async def _verify_atlassian_site_access(
     context: OAuthAccessVerificationContext,
     *,
     products: Sequence[AtlassianProduct],
-    pin: AtlassianSitePin,
-    read_tool_settings: bool,
-    timeout_seconds: float,
+    pin: AtlassianSitePin | None,
 ) -> OAuthAccessVerificationResult:
     """Check the grant against the same destination and product scopes as the toolkit, without exposing sites."""
-    if read_tool_settings:
+    if pin is None:
         settings = context.tool_settings or {}
         products = tuple(product for product in products if settings.get(f"{product}_spaces") != [])
         try:
-            pin = AtlassianSitePin(
-                site_url=_normalize_pin(settings.get("site_url"), normalize_site_url),
-                cloud_id=_normalize_pin(settings.get("cloud_id"), normalize_cloud_id),
-            )
+            pin = AtlassianSitePin.from_settings(settings.get("site_url"), settings.get("cloud_id"))
         except (TypeError, ValueError):
             return OAuthAccessVerificationResult("destination_mismatch", "The Atlassian site settings are invalid.")
     try:
-        sites = await accessible_sites(context.access_token, timeout_seconds=timeout_seconds)
+        sites = await accessible_sites(context.access_token, timeout_seconds=_ACCESS_CHECK_DEADLINE_SECONDS)
     except AtlassianAccessRejectedError:
         return OAuthAccessVerificationResult(
             "reauth_required",
@@ -384,10 +393,10 @@ async def _verify_atlassian_site_access(
         )
     for product in products:
         try:
-            select_site(sites, product=product, product_scopes=atlassian_product_scopes(product), pin=pin)
+            select_site(sites, product=product, pin=pin)
         except AtlassianError as exc:
             # An unpinned callback may succeed; a live status check asks the manager to pick a site.
-            if not (unpinned and context.is_callback and exc.code == "site_selection_required"):
+            if exc.code != "site_selection_required":
                 continue
         return OAuthAccessVerificationResult("ok")
     return OAuthAccessVerificationResult(
@@ -410,28 +419,10 @@ def _site_lookup_issue(error: AtlassianError) -> OAuthAccessVerificationResult:
     )
 
 
-def _normalize_pin(value: object, normalize: Callable[[str], str]) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        msg = "Atlassian site settings must be strings"
-        raise TypeError(msg)
-    return normalize(value) if value.strip() else None
-
-
 def make_atlassian_access_verifier(
     *,
     products: Sequence[AtlassianProduct] = ATLASSIAN_PRODUCTS,
-    site_url: str | None = None,
-    cloud_id: str | None = None,
-    read_tool_settings: bool = False,
-    timeout_seconds: float = 8.0,
+    pin: AtlassianSitePin | None = None,
 ) -> Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]]:
     """Bind Atlassian access checks to a configured plugin destination or the built-in tool's settings."""
-    return partial(
-        _verify_atlassian_site_access,
-        products=tuple(products),
-        pin=AtlassianSitePin(site_url=site_url, cloud_id=cloud_id),
-        read_tool_settings=read_tool_settings,
-        timeout_seconds=timeout_seconds,
-    )
+    return partial(_verify_atlassian_site_access, products=tuple(products), pin=pin)

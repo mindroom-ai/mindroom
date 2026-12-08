@@ -688,6 +688,20 @@ class OAuthAccessVerificationResult:
     status: Literal["ok", OAuthConnectionIssue]
     detail: str | None = None
 
+    def __post_init__(self) -> None:
+        """Reject malformed results before they reach a callback or status response."""
+        if not isinstance(self.status, str) or self.status not in {
+            "ok",
+            "temporarily_unavailable",
+            "reauth_required",
+            "destination_mismatch",
+        }:
+            msg = "Invalid OAuth access verification status"
+            raise ValueError(msg)
+        if self.detail is not None and not isinstance(self.detail, str):
+            msg = "OAuth access verification detail must be a string"
+            raise ValueError(msg)
+
 
 @dataclass(frozen=True, slots=True)
 class OAuthProvider:

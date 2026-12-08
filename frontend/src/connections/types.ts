@@ -81,8 +81,12 @@ export interface ConnectionsIdentity {
   dashboard_url: string;
 }
 
-export type ConnectionIssue =
-  "temporarily_unavailable" | "reauth_required" | "destination_mismatch";
+export const CONNECTION_ISSUES = [
+  "temporarily_unavailable",
+  "reauth_required",
+  "destination_mismatch",
+] as const;
+export type ConnectionIssue = (typeof CONNECTION_ISSUES)[number];
 
 export interface ConnectionStatus {
   provider: string;

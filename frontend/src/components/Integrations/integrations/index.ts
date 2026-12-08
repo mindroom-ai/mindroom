@@ -14,6 +14,7 @@ import {
   SiGoogletasks,
   SiHomeassistant,
 } from "react-icons/si";
+import { CONNECTION_ISSUES } from "@/connections/types";
 import {
   apiErrorMessageFromResponse,
   withAgentExecutionScope,
@@ -126,13 +127,9 @@ export function oauthIntegrationProvider(
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
         const resetRequired = data.reset_required === true;
-        const issue =
-          !resetRequired &&
-          (data.issue === "temporarily_unavailable" ||
-            data.issue === "reauth_required" ||
-            data.issue === "destination_mismatch")
-            ? data.issue
-            : undefined;
+        const issue = !resetRequired
+          ? CONNECTION_ISSUES.find((candidate) => candidate === data.issue)
+          : undefined;
         const status: IntegrationStatus = {
           status:
             data.connected === true && !issue
@@ -164,18 +161,17 @@ export function oauthIntegrationProvider(
         if (resetRequired) {
           status.helper_text =
             "Stored OAuth credentials cannot be read. Reset the OAuth connection to remove them.";
-        } else if (issue === "temporarily_unavailable") {
-          status.status_error =
-            typeof data.issue_detail === "string"
-              ? data.issue_detail
-              : fallback;
-          status.helper_text = status.status_error;
         } else if (issue) {
-          // These issues need the normal connect action, not the status-error retry action.
-          status.helper_text =
-            typeof data.issue_detail === "string"
+          const temporary = issue === "temporarily_unavailable";
+          const detail: string =
+            typeof data.issue_detail === "string" &&
+            data.issue_detail.trim().length > 0
               ? data.issue_detail
-              : `Reconnect ${displayName} to restore access.`;
+              : temporary
+                ? fallback
+                : `Reconnect ${displayName} to restore access.`;
+          status.helper_text = detail;
+          if (temporary) status.status_error = detail;
         }
         return status;
       } catch (error) {

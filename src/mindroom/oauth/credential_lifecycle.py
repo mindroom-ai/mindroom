@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from concurrent.futures import Future as ConcurrentFuture
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
@@ -28,6 +29,7 @@ from mindroom.oauth.credential_store import (
 )
 from mindroom.oauth.providers import (
     OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
     OAuthClaimValidationError,
     OAuthProviderError,
     OAuthRefreshRejectedError,
@@ -41,7 +43,7 @@ from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.worker_routing import resolve_worker_target
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -81,11 +83,13 @@ __all__ = [
     "reset_oauth_credentials",
     "reset_oauth_credentials_blocking",
     "resolve_oauth_credential_context",
+    "verify_oauth_access",
 ]
 
 _OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _OAUTH_REFRESH_FAILED_MESSAGE = "OAuth credential refresh failed"
 _OAUTH_TRANSACTION_REENTRY_MESSAGE = "OAuth provider adapters cannot re-enter the credential lifecycle"
+_MISSING_ACCESS_TOKEN = OAuthAccessVerificationResult("reauth_required", "Reconnect to obtain an access token.")
 _UNRECOGNIZED_OAUTH_ERROR_CODE = "unrecognized"
 # Authlib's token client raises httpx2 errors, endpoint discovery httpx errors, and Google's refresh requests errors.
 _OAUTH_REFRESH_TRANSPORT_ERRORS = (
@@ -253,6 +257,15 @@ class _OAuthTransactionLoop:
 _oauth_transaction_loop: _OAuthTransactionLoop | None = None
 _oauth_transaction_loop_guard = threading.Lock()
 _oauth_provider_adapter_active: ContextVar[bool] = ContextVar("oauth_provider_adapter_active", default=False)
+
+
+@contextmanager
+def _oauth_provider_adapter_guard() -> Iterator[None]:
+    adapter_scope = _oauth_provider_adapter_active.set(True)
+    try:
+        yield
+    finally:
+        _oauth_provider_adapter_active.reset(adapter_scope)
 
 
 def _reset_oauth_transaction_loop_after_fork() -> None:
@@ -549,13 +562,11 @@ async def _refresh_oauth_credentials_locked(
     ):
         skipped_reason = "unusable_credentials"
     else:
-        adapter_scope = _oauth_provider_adapter_active.set(True)
-        try:
-            refreshed_credentials = await refresh(credentials)
-        except OAuthProviderError as exc:
-            await _raise_normalized_refresh_error(context, credentials, exc, transaction=transaction)
-        finally:
-            _oauth_provider_adapter_active.reset(adapter_scope)
+        with _oauth_provider_adapter_guard():
+            try:
+                refreshed_credentials = await refresh(credentials)
+            except OAuthProviderError as exc:
+                await _raise_normalized_refresh_error(context, credentials, exc, transaction=transaction)
         result = await _publish_refresh_result(
             context,
             credentials,
@@ -643,47 +654,55 @@ async def _exchange_and_store_oauth_credentials_transaction(
         if (await transaction.generations()).connection_generation != expected_connection_generation:
             msg = "OAuth connection state is stale because this credential changed"
             raise OAuthCredentialConflictError(msg)
-        return await _exchange_and_store_oauth_credentials_locked(
-            context,
+        result = await _exchange_oauth_code(
+            context.provider,
+            context.runtime_paths,
             code,
             code_verifier,
             token_url=token_url,
-            transaction=transaction,
             include_optional_scopes=include_optional_scopes,
-            tool_settings=tool_settings,
         )
+        safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
+        await _verify_callback_access(context.provider, safe_result.token_data, tool_settings)
+        published = await _publish_connection_locked(
+            transaction,
+            context.provider,
+            safe_result.token_data,
+            require_same_identity=include_optional_scopes,
+        )
+        if published is None:
+            msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
+            raise OAuthUserFacingError(msg)
+        return published
 
 
-async def _exchange_and_store_oauth_credentials_locked(
-    context: OAuthCredentialContext,
-    code: str,
-    code_verifier: str | None,
+async def verify_oauth_access(
+    provider: OAuthProvider,
+    token_data: Mapping[str, object],
+    tool_settings: Mapping[str, object] | None = None,
     *,
-    token_url: str,
-    transaction: OAuthCredentialTransaction,
-    include_optional_scopes: bool,
-    tool_settings: Mapping[str, object] | None,
-) -> dict[str, Any]:
-    result = await _exchange_oauth_code(
-        context.provider,
-        context.runtime_paths,
-        code,
-        code_verifier,
-        token_url=token_url,
-        include_optional_scopes=include_optional_scopes,
-    )
-    safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
-    await _verify_callback_access(context.provider, safe_result.token_data, tool_settings)
-    published = await _publish_connection_locked(
-        transaction,
-        context.provider,
-        safe_result.token_data,
-        require_same_identity=include_optional_scopes,
-    )
-    if published is None:
-        msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
-        raise OAuthUserFacingError(msg)
-    return published
+    is_callback: bool = False,
+) -> OAuthAccessVerificationResult:
+    """Check destination access without letting a faulty verifier break the credential flow."""
+    access_token = token_data.get("token") or token_data.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        return _MISSING_ACCESS_TOKEN
+    if provider.access_verifier is None:
+        return OAuthAccessVerificationResult("ok")
+    context = OAuthAccessVerificationContext(access_token, tool_settings, is_callback=is_callback)
+    try:
+        with _oauth_provider_adapter_guard():
+            result = await provider.access_verifier(context)
+        if not isinstance(result, OAuthAccessVerificationResult):
+            msg = "Expected an OAuthAccessVerificationResult"
+            raise TypeError(msg)  # noqa: TRY301 - Malformed returns and exceptions share the same fallback.
+    except Exception as exc:
+        logger.warning("oauth_access_verification_failed", provider_id=provider.id, error_type=type(exc).__name__)
+        return OAuthAccessVerificationResult(
+            "temporarily_unavailable",
+            "MindRoom could not verify this connection. Try again shortly.",
+        )
+    return result
 
 
 async def _verify_callback_access(
@@ -693,16 +712,10 @@ async def _verify_callback_access(
 ) -> None:
     if provider.access_verifier is None:
         return
-    access_token = token_data.get("token") or token_data.get("access_token")
-    if not isinstance(access_token, str) or not access_token:
+    result = await verify_oauth_access(provider, token_data, tool_settings, is_callback=True)
+    if result is _MISSING_ACCESS_TOKEN:
         msg = "The provider did not return an access token. Reconnect to try again."
         raise OAuthUserFacingError(msg)
-    adapter_scope = _oauth_provider_adapter_active.set(True)
-    try:
-        verification_context = OAuthAccessVerificationContext(access_token, tool_settings, is_callback=True)
-        result = await provider.access_verifier(verification_context)
-    finally:
-        _oauth_provider_adapter_active.reset(adapter_scope)
     if result.status == "destination_mismatch":
         msg = "The connected account cannot access the configured destination. Check the destination or use another account."
         raise OAuthUserFacingError(msg)
@@ -724,8 +737,7 @@ async def _exchange_oauth_code(
     include_optional_scopes: bool = False,
 ) -> OAuthTokenResult:
     """Exchange one code at its authorization-bound token endpoint under the adapter re-entry guard."""
-    adapter_scope = _oauth_provider_adapter_active.set(True)
-    try:
+    with _oauth_provider_adapter_guard():
         return await provider.exchange_code(
             code,
             runtime_paths,
@@ -733,8 +745,6 @@ async def _exchange_oauth_code(
             code_verifier=code_verifier,
             include_optional_scopes=include_optional_scopes,
         )
-    finally:
-        _oauth_provider_adapter_active.reset(adapter_scope)
 
 
 async def _safe_token_result(
@@ -743,12 +753,9 @@ async def _safe_token_result(
     runtime_paths: RuntimePaths,
 ) -> OAuthTokenResult:
     """Apply the provider's account rules and keep only what may be stored, under the adapter re-entry guard."""
-    adapter_scope = _oauth_provider_adapter_active.set(True)
-    try:
+    with _oauth_provider_adapter_guard():
         await asyncio.to_thread(provider.validate_claims, result, runtime_paths)
         return provider.token_result_with_safe_claims(result)
-    finally:
-        _oauth_provider_adapter_active.reset(adapter_scope)
 
 
 async def _publish_connection_locked(

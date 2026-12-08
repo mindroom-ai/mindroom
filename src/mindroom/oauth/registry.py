@@ -28,7 +28,7 @@ logger = get_logger(__name__)
 
 def _builtin_oauth_providers() -> tuple[OAuthProvider, ...]:
     return (
-        atlassian_oauth_provider(access_verifier=make_atlassian_access_verifier(read_tool_settings=True)),
+        atlassian_oauth_provider(access_verifier=make_atlassian_access_verifier()),
         github_oauth_provider(),
         *google_oauth_providers(),
         *microsoft_oauth_providers(),

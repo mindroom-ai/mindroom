@@ -335,7 +335,7 @@ vi.mock("./integrations/homeassistant", () => ({
 async function connectDrivePopup(
   driveCard: HTMLElement,
   authorization: { flow_id?: string; completion_origin?: string } = {},
-  buttonName: "Connect" | "Edit" = "Connect",
+  buttonName: "Connect" | "Edit" | "Reconnect" = "Connect",
 ) {
   const { oauthIntegrationProvider } = await vi.importActual<
     typeof import("./integrations/index")
@@ -712,19 +712,17 @@ describe("Integrations", () => {
     const { oauthIntegrationProvider } = await vi.importActual<
       typeof import("./integrations/index")
     >("./integrations/index");
-    const fetchStatus = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async () =>
-        Response.json({
-          connected: false,
-          has_client_config: true,
-          has_custom_client_config: true,
-          client_config_service: "atlassian_oauth_client",
-          has_saved_grant: true,
-          issue: "destination_mismatch",
-          issue_detail: detail,
-        }),
-      );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        connected: false,
+        has_client_config: true,
+        has_custom_client_config: true,
+        client_config_service: "atlassian_oauth_client",
+        has_saved_grant: true,
+        issue: "destination_mismatch",
+        issue_detail: detail,
+      }),
+    );
     const provider = oauthIntegrationProvider("atlassian", "Atlassian");
     mockOAuthLoadStatus.mockImplementation((id) =>
       id === "atlassian" ? provider.loadStatus() : { status: "available" },
@@ -743,33 +741,47 @@ describe("Integrations", () => {
       }),
     ]);
 
-    try {
-      render(<Integrations />);
+    render(<Integrations />);
 
-      const card = within(await findCard("Atlassian"));
-      expect(card.getByText(detail)).toBeInTheDocument();
-      expect(card.getByText("Needs attention")).toBeInTheDocument();
-      expect(card.getByRole("button", { name: "Reconnect" })).toBeEnabled();
-      expect(card.getByRole("button", { name: "Edit client" })).toBeEnabled();
-      fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
-      expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
-        service: "atlassian",
-        configFields,
-      });
-      expect(mockOAuthConnect).not.toHaveBeenCalled();
-      fireEvent.click(
-        screen.getByRole("button", { name: "Save configuration" }),
+    const card = within(await findCard("Atlassian"));
+    expect(card.getByText(detail)).toBeInTheDocument();
+    expect(card.getByText("Needs attention")).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    expect(card.getByRole("button", { name: "Edit client" })).toBeEnabled();
+    fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
+    expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+      service: "atlassian",
+      configFields,
+    });
+    expect(mockOAuthConnect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    fireEvent.click(card.getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => {
+      expect(mockOAuthDisconnect).toHaveBeenCalledExactlyOnceWith(
+        "atlassian",
+        sharedScope,
       );
-      fireEvent.click(card.getByRole("button", { name: "Disconnect" }));
-      await waitFor(() => {
-        expect(mockOAuthDisconnect).toHaveBeenCalledExactlyOnceWith(
-          "atlassian",
-          sharedScope,
-        );
-      });
-    } finally {
-      fetchStatus.mockRestore();
-    }
+    });
+  });
+
+  it("offers status retry for a temporarily unavailable connection with no error copy", async () => {
+    oauthStatus("google_drive", {
+      status: "not_connected",
+      oauth_issue: "temporarily_unavailable",
+      oauth_has_saved_grant: true,
+      status_error: "",
+    });
+    render(<Integrations />);
+
+    const card = within(await findCard("Google Drive"));
+    expect(card.getByText("Status error")).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Retry status" })).toBeEnabled();
+    expect(
+      card.getByRole("button", { name: "Status unavailable" }),
+    ).toBeDisabled();
+    expect(
+      card.queryByRole("button", { name: "Reconnect" }),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps cards mounted, and keyboard focus inside them, while statuses reload", async () => {
@@ -1676,42 +1688,55 @@ describe("Integrations", () => {
     expect(mockToast).not.toHaveBeenCalled();
   });
 
-  it("keeps an Edit popup pending on focus return until the new OAuth flow answers", async () => {
-    const broadcast = mockOAuthBroadcast();
-    oauthStatus("google_drive", { status: "connected" });
-    render(<Integrations />);
-    const driveCard = await findCard("Google Drive");
-    const edit = within(driveCard).getByRole("button", { name: "Edit" });
-    mockOAuthLoadStatus.mockClear();
-    const { popup, fetchMock } = await connectDrivePopup(
-      driveCard,
-      { flow_id: "new-flow" },
-      "Edit",
-    );
+  it.each([
+    { action: "Edit", status: { status: "connected" } },
+    {
+      action: "Reconnect",
+      status: {
+        status: "available",
+        oauth_issue: "destination_mismatch",
+        oauth_has_saved_grant: true,
+      },
+    },
+  ] as const)(
+    "keeps a $action popup pending on focus return until the new OAuth flow answers",
+    async ({ action, status }) => {
+      const broadcast = mockOAuthBroadcast();
+      oauthStatus("google_drive", status);
+      render(<Integrations />);
+      const driveCard = await findCard("Google Drive");
+      const button = within(driveCard).getByRole("button", { name: action });
+      mockOAuthLoadStatus.mockClear();
+      const { popup, fetchMock } = await connectDrivePopup(
+        driveCard,
+        { flow_id: "new-flow" },
+        action,
+      );
 
-    // The status endpoint would report the old connection, not this flow's outcome.
-    fetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
-    await act(async () => {
-      window.dispatchEvent(new Event("focus"));
-    });
-    expect(popup.close).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledOnce();
-    expect(edit).toBeDisabled();
-    expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+      // The status endpoint would report the old connection, not this flow's outcome.
+      fetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(popup.close).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(button).toBeDisabled();
+      expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
 
-    act(() => broadcast.send("google_drive", "cancelled", "old-flow"));
-    expect(edit).toBeDisabled();
-    await act(async () =>
-      broadcast.send("google_drive", "connected", "new-flow"),
-    );
-    expect(edit).toBeEnabled();
-    expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
-      "google_drive",
-      sharedScope,
-    );
-    expect(popup.close).not.toHaveBeenCalled();
-    expect(mockToast).not.toHaveBeenCalled();
-  });
+      act(() => broadcast.send("google_drive", "cancelled", "old-flow"));
+      expect(button).toBeDisabled();
+      await act(async () =>
+        broadcast.send("google_drive", "connected", "new-flow"),
+      );
+      expect(button).toBeEnabled();
+      expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
+        "google_drive",
+        sharedScope,
+      );
+      expect(popup.close).not.toHaveBeenCalled();
+      expect(mockToast).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "reloads Tools after late sign-in (split origin: %s)",
@@ -1908,6 +1933,26 @@ describe("Integrations", () => {
       expect(screen.getByText("Enhanced Config Dialog")).toBeInTheDocument();
       expect(screen.getByText("Service: github")).toBeInTheDocument();
     });
+    expect(mockOAuthConnect).not.toHaveBeenCalled();
+  });
+
+  it("offers Reconnect and one settings action when GitHub needs attention", async () => {
+    oauthStatus("github", {
+      status: "available",
+      oauth_issue: "reauth_required",
+    });
+    listTools([githubTool()]);
+    render(<Integrations />);
+
+    const card = within(await findCard("GitHub"));
+    expect(
+      card.getByRole("button", { name: "Reconnect with GitHub" }),
+    ).toBeEnabled();
+    expect(
+      card.queryByRole("button", { name: "Edit tool settings" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(card.getByRole("button", { name: "Use access token" }));
+    expect(await screen.findByText("Service: github")).toBeInTheDocument();
     expect(mockOAuthConnect).not.toHaveBeenCalled();
   });
 

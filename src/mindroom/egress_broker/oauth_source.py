@@ -423,7 +423,7 @@ def _connect_url(context: OAuthCredentialContext, reason: str | None = None) -> 
             del _connect_urls[old]
         if (cached := _connect_urls.get(key)) is not None:
             return cached[1]
-    url = oauth_connection_required(context, reason=reason).connect_url
+    url = oauth_connection_required(context, reason=reason, egress_flow=True).connect_url
     with _connect_urls_lock:
         _connect_urls[key] = (now, url)
     return url

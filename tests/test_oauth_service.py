@@ -45,6 +45,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot,
     refresh_oauth_credentials_sync,
     refresh_oauth_credentials_with_result,
+    verify_oauth_access,
 )
 from mindroom.oauth.credential_store import OAuthCredentialTransaction, _oauth_credential_database_path
 from mindroom.oauth.google import google_oauth_provider
@@ -1206,6 +1207,21 @@ async def test_group_exchange_verifies_each_member_before_publishing(
         assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "access_not_verified"),))
         assert _load(context) == prior
         assert _connection_generation(context) == generation
+
+
+@pytest.mark.asyncio
+async def test_cancelled_access_verifier_propagates_and_releases_the_adapter_guard(tmp_path: Path) -> None:
+    """A live verifier cannot re-enter the lifecycle, and cancellation does not poison subsequent calls."""
+    context = _consent_group(tmp_path).member_a.context
+
+    async def verify(_: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:
+        with pytest.raises(RuntimeError, match="cannot re-enter the credential lifecycle"):
+            await load_oauth_credentials_snapshot(context)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await verify_oauth_access(replace(context.provider, access_verifier=verify), {"access_token": "test-access"})
+    assert (await load_oauth_credentials_snapshot(context)).credentials is None
 
 
 @pytest.mark.asyncio

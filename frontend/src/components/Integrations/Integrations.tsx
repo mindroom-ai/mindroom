@@ -216,6 +216,10 @@ const manualOAuthFallbackLabel = (integration: Integration) => {
   );
 };
 
+const hasTemporaryStatusError = (integration: Integration) =>
+  Boolean(integration.status_error) ||
+  integration.oauth_issue === "temporarily_unavailable";
+
 const IntegrationCard = ({
   integration,
   action,
@@ -225,7 +229,7 @@ const IntegrationCard = ({
 }) => {
   const isConnected = integration.status === "connected";
   const usesGoogleUserData = integration.id.startsWith("google_");
-  const statusLabel = integration.status_error
+  const statusLabel = hasTemporaryStatusError(integration)
     ? "Status error"
     : integration.oauth_issue
       ? "Needs attention"
@@ -612,7 +616,9 @@ export function Integrations() {
         setLoading(true);
         try {
           await provider.connect(scope, controller.signal, {
-            reauthorize: integration.status === "connected",
+            reauthorize:
+              integration.status === "connected" ||
+              integration.oauth_has_saved_grant === true,
           });
           if (!controller.signal.aborted) await loadIntegrations();
         } catch (error) {
@@ -826,7 +832,7 @@ export function Integrations() {
       >
         {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : icon}
         {manualFallbackAvailable
-          ? `Connect with ${integration.name}`
+          ? `${buttonText} with ${integration.name}`
           : buttonText}
       </Button>
     );
@@ -942,18 +948,20 @@ export function Integrations() {
     ) {
       return (
         <div className="flex flex-wrap gap-2 items-center">
-          {integration.oauth_issue && hasConfigFields(integration) && (
-            <Button
-              onClick={() => openToolConfigDialog(integration)}
-              disabled={loading}
-              variant="outline"
-              size="sm"
-            >
-              <Settings className="h-4 w-4 mr-1" />
-              Edit tool settings
-            </Button>
-          )}
-          {integration.status_error ? (
+          {integration.oauth_issue &&
+            hasConfigFields(integration) &&
+            !manualFallbackButton && (
+              <Button
+                onClick={() => openToolConfigDialog(integration)}
+                disabled={loading}
+                variant="outline"
+                size="sm"
+              >
+                <Settings className="h-4 w-4 mr-1" />
+                Edit tool settings
+              </Button>
+            )}
+          {hasTemporaryStatusError(integration) ? (
             <>
               <Button disabled variant="outline" size="sm">
                 Status unavailable

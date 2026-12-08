@@ -16,6 +16,7 @@ import yaml
 from aiohttp import ClientConnectionError
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, connections, main, oauth
 from mindroom.api.app_state import app_state
@@ -24,6 +25,7 @@ from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth import service as oauth_service
+from mindroom.oauth.google import google_oauth_provider
 from mindroom.oauth.providers import OAuthAccessVerificationResult, OAuthConsentGroup, OAuthProviderError
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
     from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth.providers import OAuthProvider, OAuthRuntimeEndpoints
+    from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthProvider, OAuthRuntimeEndpoints
 
 
 @pytest.fixture
@@ -1429,6 +1431,43 @@ def test_group_connect_asks_for_every_member_scope_in_one_sign_in(google_group_p
     assert "no-store" in response.headers["cache-control"]
 
 
+def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Listing stays offline, but a group Connect may fetch and save the client needed for consent."""
+    portal = google_group_portal
+    origin = "http://localhost:8765"
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    paths = replace(
+        portal["paths"],
+        process_env={
+            **portal["paths"].process_env,
+            "MINDROOM_PUBLIC_URL": origin,
+            "MINDROOM_PROVISIONING_URL": "https://provisioning.example",
+            "MINDROOM_LOCAL_CLIENT_ID": "test-local-client",
+            "MINDROOM_LOCAL_CLIENT_SECRET": "test-local-secret",
+        },
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    drive, sheets = (google_oauth_provider(name) for name in ("google_drive", "google_sheets"))
+    _use_providers(portal, monkeypatch, drive, sheets)
+    fetch_client = AsyncMock(return_value=("paired-google-client", "paired-google-secret"))
+    monkeypatch.setattr("mindroom.oauth.google._fetch_provisioned_google_client", fetch_client)
+
+    assert _agent_state(portal, "alice", "personal")["connected"] == {drive.id: False, sheets.id: False}
+    assert drive.client_config(paths) is None
+    fetch_client.assert_not_awaited()
+
+    query = _auth_query(_group_connect(portal, "alice"))
+    assert query["client_id"] == ["paired-google-client"]
+    assert set(query["scope"][0].split()) == set(drive.required_scopes) | set(sheets.required_scopes)
+    assert sheets.client_config(paths) is not None
+    fetch_client.assert_awaited_once()
+
+
 def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: dict[str, Any]) -> None:
     """Cross-site requests and hidden body selectors cannot start a group connect."""
     client, headers = google_group_portal["client"], google_group_portal["headers"]["alice"]
@@ -1455,6 +1494,66 @@ def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is True
         assert _connected(google_group_portal, "bob", "personal", provider) is False
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [
+        ("timeout", "TimeoutError"),
+        ("exception", "RuntimeError"),
+        ("wrong-type", "TypeError"),
+        ("bad-status", "ValueError"),
+    ],
+)
+def test_broken_access_verifier_keeps_the_grant_removable(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    error_type: str,
+    *,
+    group: bool,
+) -> None:
+    """A verifier failure after exchange keeps the grant and never blocks status or disconnect."""
+    sensitive_detail = "private provider diagnostic"
+
+    async def broken_verifier(_context: OAuthAccessVerificationContext) -> object:
+        if failure == "timeout":
+            raise TimeoutError(sensitive_detail)
+        if failure == "exception":
+            raise RuntimeError(sensitive_detail)
+        if failure == "bad-status":
+            return OAuthAccessVerificationResult(sensitive_detail)
+        return {"status": "ok"}
+
+    portal = google_group_portal
+    verifier = AsyncMock(side_effect=broken_verifier)
+    _use_providers(portal, monkeypatch, replace(_drive(), access_verifier=verifier), _sheets())
+    client, headers = portal["client"], portal["headers"]["alice"]
+    path = "/api/connections/agents/personal/google_drive"
+    with capture_logs() as logs:
+        if group:
+            page, _ = _finish_group_connect(portal, "alice")
+            assert page.status_code == 200, page.text
+            assert "Connected Test Drive, Test Sheets." in page.text
+            assert _connected(portal, "alice", "personal", "google_sheets")
+        else:
+            _connect_one(portal, "alice", "google_drive")
+        response = client.get(f"{path}/status", headers=headers)
+
+    assert [call.args[0].is_callback for call in verifier.await_args_list] == [True, False]
+    failures = [log for log in logs if log["event"] == "oauth_access_verification_failed"]
+    assert [log["error_type"] for log in failures] == [error_type, error_type]
+    assert sensitive_detail not in repr(logs)
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert status["connected"] is False
+    assert status["has_saved_grant"] is True
+    assert status["reset_required"] is False
+    assert status["issue"] == "temporarily_unavailable"
+    assert status["issue_detail"] == "MindRoom could not verify this connection. Try again shortly."
+    assert client.post(f"{path}/disconnect", headers=headers, json={}).status_code == 200
+    assert not _connected(portal, "alice", "personal", "google_drive")
 
 
 def test_group_connect_names_a_service_the_user_did_not_grant(
