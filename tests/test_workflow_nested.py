@@ -359,6 +359,38 @@ async def test_schema_retry_counts_nested_workflow_spend_in_explicit_node_cap(st
 
 
 @pytest.mark.asyncio
+async def test_resume_inside_outer_workflow_counts_nested_spend_once(stack: WorkflowStack) -> None:
+    """A node can resume its nested run without receiving a second copy of its spend."""
+    await stack.start()
+    parent = stack.run_id
+    model = stack.child_script(calls(_START, metrics=usage(50_000, 0)), answer("first", usage(300_000, 0)))
+    receipt = await stack.submit("@0", "agent", _PROMPT)
+    child = await _nested(stack, parent)
+    resume = tool_call("workflow_write", "c2", action="resume", run_id=child.run_id, rerun=["n1"])
+    model.turns.extend(
+        [
+            calls(resume, metrics=usage(50_000, 0)),
+            answer("second", usage(200_000, 0)),
+            answer("done", usage(100_000, 0)),
+        ],
+    )
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work"}) == "first"
+    await stack.finish_attempt(result="initial report")
+    await stack.until(lambda: stack.store.get_run(child.run_id).attempt == 2)
+    assert await stack.result("@0", "agent", {"prompt": "Work"}) == "second"
+    await stack.finish_attempt(result="resumed report")
+
+    stack.run_id = parent
+    assert (await stack.settled(receipt)).result == "done"
+    assert "resumed report" in str(model.requests[-1].messages[-1].content)
+    inner = run_usage(stack.store, child.run_id)
+    assert (inner["cost_usd"], inner["attempt_cost_usd"]) == (pytest.approx(0.50), pytest.approx(0.20))
+    assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.70)
+    assert stack.store.usage_summary(parent).totals["cost_usd"] == pytest.approx(0.20)
+
+
+@pytest.mark.asyncio
 async def test_independent_resume_receives_only_new_spend_from_formerly_nested_run(stack: WorkflowStack) -> None:
     """A standalone caller of resume gets the new attempt's receipt, despite its original nesting in storage."""
     await stack.start()

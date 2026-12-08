@@ -525,7 +525,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
-        return await _inline_delivery(engine, await engine.attend(origin, reopen, context, self.limits), nested=False)
+        outer = _outer_call()
+        resumed = await engine.attend(origin, reopen, context, self.limits)
+        nested = _inside_workflow_tree(engine.store, resumed, None if outer is None else outer[0])
+        return await _inline_delivery(engine, resumed, nested=nested)
 
     async def _reopen_headless(
         self,
@@ -652,6 +655,24 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         )
         await engine.nest(reopened)
         return reopened
+
+
+def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str | None) -> bool:
+    """Tell whether the caller's workflow already includes the resumed run's usage in its tree."""
+    if outer_run_id is None:
+        return False
+    seen = {run.run_id}
+    parent_id = run.parent_run_id
+    while parent_id is not None and parent_id not in seen:
+        try:
+            parent = store.get_run(parent_id)
+        except WorkflowRunNotFoundError:
+            return False
+        if parent_id == outer_run_id:
+            return True
+        seen.add(parent_id)
+        parent_id = parent.parent_run_id
+    return False
 
 
 async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: bool) -> str:
