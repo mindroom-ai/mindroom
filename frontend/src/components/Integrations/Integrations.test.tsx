@@ -657,6 +657,37 @@ describe("Integrations", () => {
     }
   });
 
+  it.each(["manual_auth_configured", "environment_auth_configured"] as const)(
+    "keeps a dependent tool with %s connected when the shared provider needs attention",
+    async (configuredFallback) => {
+      oauthStatus("acme", {
+        status: "not_connected",
+        oauth_issue: "destination_mismatch",
+        oauth_has_saved_grant: true,
+      });
+      listTools([
+        {
+          ...acmeTool("acme_files", "Acme Files"),
+          status: "available",
+          [configuredFallback]: true,
+        },
+        { ...acmeTool("acme_mail", "Acme Mail"), status: "available" },
+      ]);
+
+      render(<Integrations />);
+
+      const files = within(await findCard("Acme Files"));
+      expect(files.getAllByText("Connected")).toHaveLength(2);
+      expect(files.getByRole("button", { name: "Configure" })).toBeEnabled();
+      expect(files.queryByText("Requires Acme")).not.toBeInTheDocument();
+
+      const mail = within(await findCard("Acme Mail"));
+      expect(mail.queryAllByText("Connected")).toHaveLength(0);
+      expect(mail.getByText("Requires Acme")).toBeInTheDocument();
+      expect(mail.getByRole("button", { name: "Setup" })).toBeEnabled();
+    },
+  );
+
   it("takes a discovered card's settings from the tool named after its provider", async () => {
     oauthStatus("acme", { status: "connected" });
     listTools([

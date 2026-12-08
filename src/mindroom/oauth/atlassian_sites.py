@@ -385,21 +385,21 @@ async def _verify_atlassian_site_access(
     except AtlassianError as exc:
         return _site_lookup_issue(exc)
     unpinned = pin.site_url is None and pin.cloud_id is None
-    enabled_scopes = frozenset().union(*(atlassian_product_scopes(product) for product in products))
-    enabled_sites = [site for site in sites if site.scopes.intersection(enabled_scopes)]
-    # Live status verifies one destination for the connection; runtime calls select a site per product.
-    if unpinned and len(enabled_sites) > 1 and not context.is_callback:
-        return OAuthAccessVerificationResult(
-            "destination_mismatch",
-            "This account can access several Atlassian sites. Configure a site URL or cloud ID.",
-        )
+    saw_ok = False
+    saw_ambiguous = False
     for product in products:
         try:
             select_site(sites, product=product, pin=pin)
         except AtlassianError as exc:
-            # An unpinned callback may succeed; a live status check asks the manager to pick a site.
-            if exc.code != "site_selection_required":
-                continue
+            saw_ambiguous = saw_ambiguous or exc.code == "site_selection_required"
+        else:
+            saw_ok = True
+    if saw_ambiguous and not context.is_callback:
+        return OAuthAccessVerificationResult(
+            "destination_mismatch",
+            "This account can access several Atlassian sites. Configure a site URL or cloud ID.",
+        )
+    if saw_ok or saw_ambiguous:
         return OAuthAccessVerificationResult("ok")
     return OAuthAccessVerificationResult(
         "destination_mismatch",

@@ -558,6 +558,18 @@ def test_broker_link_ignores_the_atlassian_pin_that_toolkit_links_enforce(
         (True, [site(scopes=JIRA_SCOPES)], 307, None),
         (True, [site(), site(OTHER_CLOUD_ID, OTHER_SITE_URL)], 307, "destination_mismatch"),
         (
+            True,
+            [site(), site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=JIRA_SCOPES)],
+            307,
+            "destination_mismatch",
+        ),
+        (
+            True,
+            [site(scopes=JIRA_SCOPES), site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=CONFLUENCE_SCOPES)],
+            307,
+            None,
+        ),
+        (
             False,
             [site(scopes=JIRA_SCOPES), site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=CONFLUENCE_SCOPES)],
             307,
@@ -574,7 +586,7 @@ def test_unpinned_atlassian_callback_and_live_status(
     callback_code: int,
     issue: str | None,
 ) -> None:
-    """Allow multi-site sign-in, but require a pin if several sites serve enabled products."""
+    """Allow multi-site sign-in, but require a pin if an enabled product has several sites."""
     if not confluence_enabled:
         atlassian_portal["payload"]["agents"]["personal"]["tools"] = [{"atlassian": {"confluence_spaces": []}}]
         publish_api_payload(main.app, atlassian_portal["payload"])

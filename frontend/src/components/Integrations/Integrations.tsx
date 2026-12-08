@@ -462,14 +462,18 @@ export function Integrations() {
           return {
             ...mapped,
             icon: getIconForTool(tool.icon, tool.icon_color),
-            // A loaded provider's live status takes precedence over offline tool availability.
+            // Live provider status takes precedence unless the tool has its own fallback.
             status:
-              authProvider && authProvider.status !== "connected"
+              authProvider &&
+              authProvider.status !== "connected" &&
+              !hasConfiguredOAuthFallback(tool)
                 ? "not_connected"
                 : tool.auth_provider && tool.status === "available"
                   ? "connected"
                   : mapped.status,
             auth_provider: tool.auth_provider ?? undefined,
+            manual_auth_configured: tool.manual_auth_configured,
+            environment_auth_configured: tool.environment_auth_configured,
             config_service: tool.name,
           };
         });
@@ -851,9 +855,11 @@ export function Integrations() {
       const authProvider = integrations.find(
         (i) => i.id === integration.auth_provider,
       );
-      const providerConnected = authProvider
-        ? authProvider.status === "connected"
-        : integration.status === "connected";
+      const providerConnected =
+        hasConfiguredOAuthFallback(integration) ||
+        (authProvider
+          ? authProvider.status === "connected"
+          : integration.status === "connected");
       if (!providerConnected) {
         return (
           <div className="flex items-center gap-2">
