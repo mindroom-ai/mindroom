@@ -102,13 +102,21 @@ def _instance_requester(trusted_base_path: Path, scope_root: Path, worker_scope:
     return identity.requester_id
 
 
-def is_recorded_private_instance(base_storage_path: Path, worker_key: str, requester_id: str) -> bool:
-    """Check one resolved instance against the primary's owner record, without listing other instances."""
+def is_recorded_private_instance(
+    base_storage_path: Path,
+    worker_key: str,
+    requester_id: str,
+    *,
+    strict: bool = False,
+) -> bool:
+    """Check one instance's owner record, propagating I/O failures in strict mode so callers can retry."""
     trusted_base_path = shared_storage_root(base_storage_path)
     scope_root = private_instance_scope_root_path(trusted_base_path, worker_key)
     try:
         identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
-    except (PrivateInstanceIdentityError, OSError):
+    except (PrivateInstanceIdentityError, OSError) as exc:
+        if strict and (isinstance(exc, OSError) or isinstance(exc.__cause__, OSError)):
+            raise
         return False
     return identity == PrivateInstanceIdentity(worker_key, requester_id)
 

@@ -159,7 +159,14 @@ def _config_fingerprint(config: Config) -> _ConfigFingerprint:
     return tuple(config.agents), tuple(config.teams), settings
 
 
-def _flush_scope(config: Config, runtime_paths: RuntimePaths, storage_root: Path, target: _Target) -> FlushScope | None:
+def _flush_scope(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    storage_root: Path,
+    target: _Target,
+    *,
+    strict: bool = False,
+) -> FlushScope | None:
     agent_name, requester_id = target
     identity = (
         None
@@ -173,7 +180,7 @@ def _flush_scope(config: Config, runtime_paths: RuntimePaths, storage_root: Path
     resolved = resolve_agent_storage(agent_name, config, runtime_paths, identity)
     if requester_id is not None and (
         (worker_key := resolved.execution.worker_key) is None
-        or not is_recorded_private_instance(storage_root, worker_key, requester_id)
+        or not is_recorded_private_instance(storage_root, worker_key, requester_id, strict=strict)
     ):
         return None
     # The state root is unique per agent and per private instance, and stable across restarts.
@@ -181,7 +188,7 @@ def _flush_scope(config: Config, runtime_paths: RuntimePaths, storage_root: Path
 
 
 def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list[str]) -> list[FlushScope]:
-    """Return each shared agent and each private instance of a private one."""
+    """Resolve the current scope keys for legacy cursor migration."""
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     return [
         scope
@@ -473,8 +480,8 @@ class _MemoryAutoFlushWorker:
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
     _storage_root: Path = field(init=False)
     _unsubscribe: Callable[[], None] = field(init=False, repr=False)
-    _needs_reconciliation: bool = field(default=True, init=False)
     _fingerprint: _ConfigFingerprint | None = field(default=None, init=False, repr=False)
+    _undiscovered_agents: list[str] = field(default_factory=list, init=False)
     _pending: dict[_Target, float] = field(default_factory=dict, init=False)
     _pending_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _last_start: _Target | None = field(default=None, init=False)
@@ -516,13 +523,17 @@ class _MemoryAutoFlushWorker:
         now = self.clock()
         fingerprint = _config_fingerprint(config)
         state = None
-        if self._needs_reconciliation or fingerprint != self._fingerprint:
-            self._needs_reconciliation = True
+        if fingerprint != self._fingerprint:
             agent_names = _file_memory_agents(config)
             state = await self._load_pass_state(config, now, agent_names)
-            await self._reconcile(config, agent_names)
-            self._needs_reconciliation = False
+            await self._prune_pending(config)
+            self._undiscovered_agents = agent_names
             self._fingerprint = fingerprint
+        if self._undiscovered_agents:
+            discovered, remaining = await asyncio.to_thread(self._discover_targets, config)
+            with self._pending_lock:
+                self._pending.update(dict.fromkeys(discovered, 0.0))
+            self._undiscovered_agents = remaining
 
         targets = self._ready_targets(config, now)
         if not targets:
@@ -548,19 +559,25 @@ class _MemoryAutoFlushWorker:
             await self._persist(state)
         return state
 
-    async def _reconcile(self, config: Config, agent_names: list[str]) -> None:
-        scopes = await asyncio.to_thread(_flush_scopes, config, self.runtime_paths, agent_names)
-        discovered = {
-            (scope.agent_name, scope.execution_identity.requester_id if scope.execution_identity else None)
-            for scope in scopes
-        }
+    def _discover_targets(self, config: Config) -> tuple[list[_Target], list[str]]:
+        """Discover logical keys, retrying only the agent listings that fail."""
+        discovered: list[_Target] = []
+        remaining: list[str] = []
+        for name in self._undiscovered_agents:
+            try:
+                discovered.extend(agent_instances(config, self.runtime_paths, (name,), strict=True))
+            except OSError as exc:
+                logger.warning("Memory auto-flush could not list agent instances", agent=name, error=str(exc))
+                remaining.append(name)
+        return discovered, remaining
+
+    async def _prune_pending(self, config: Config) -> None:
         with self._pending_lock:
-            other_targets = self._pending.keys() - discovered
-        invalid = await asyncio.to_thread(lambda: [key for key in other_targets if not self._eligible(config, key)])
+            targets = tuple(self._pending)
+        invalid = await asyncio.to_thread(lambda: [key for key in targets if not self._eligible(config, key)])
         with self._pending_lock:
             for target in invalid:
                 self._pending.pop(target, None)
-            self._pending.update(dict.fromkeys(discovered, 0.0))
 
     def _eligible(self, config: Config, target: _Target) -> bool:
         agent_name, requester_id = target
@@ -646,7 +663,7 @@ class _MemoryAutoFlushWorker:
         """Resolve the scope and list its quiet conversations, any progress change, and its next deadline."""
         if not self._eligible(config, target):
             return None
-        scope = _flush_scope(config, self.runtime_paths, self._storage_root, target)
+        scope = _flush_scope(config, self.runtime_paths, self._storage_root, target, strict=True)
         if scope is None:
             return None
         settings = config.memory.auto_flush

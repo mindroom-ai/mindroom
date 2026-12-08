@@ -65,6 +65,7 @@ from tests.providers.gemini_ollama_support import gemini_sse
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
+    from os import stat_result
     from pathlib import Path
 
     import httpx
@@ -380,6 +381,35 @@ async def test_a_write_does_not_schedule_an_unverified_private_instance(tmp_path
         await worker._run_cycle(config)
     open_store.assert_not_called()
     assert not extractor.calls
+
+
+@pytest.mark.asyncio
+async def test_dirty_private_scope_retries_owner_read_error(tmp_path: Path, extractor: _Extractor) -> None:
+    """An owner read failure is not a denial or permission to open the private DB."""
+    config = _private_config(tmp_path)
+    worker = await _started(config)
+    alice = _requester(config, ALICE)
+    session = _thread("private")
+    _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=alice)
+    [owner_record] = (tmp_path / "tracking" / "private_instances").glob("*/.mindroom-private-instance.json")
+    original_lstat = type(owner_record).lstat
+
+    def unreadable_owner(path: Path) -> stat_result:
+        if path == owner_record:
+            msg = "owner record could not be read"
+            raise PermissionError(msg)
+        return original_lstat(path)
+
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        with patch.object(type(owner_record), "lstat", unreadable_owner):
+            await worker._run_cycle(config)
+        open_store.assert_not_called()
+        assert not extractor.calls
+
+        await worker._run_cycle(config)
+
+    open_store.assert_called_once_with("mind", config, runtime_paths_for(config), execution_identity=alice)
+    assert extractor.lines() == [_lines("r1")]
 
 
 @pytest.mark.asyncio
@@ -1410,6 +1440,35 @@ async def test_a_failed_pass_does_not_end_the_worker(
 
     assert passes >= 2
     assert extractor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_private_discovery_failure_does_not_block_shared_flush(tmp_path: Path, extractor: _Extractor) -> None:
+    """A restart catches up healthy scopes even when another agent's discovery keeps failing."""
+    config, clock = _private_config(tmp_path), _Clock()
+    config.agents["general"] = AgentConfig(display_name="General", rooms=[])
+    (await _started(config, clock))._unsubscribe()
+    shared, private = _thread("shared"), _thread("private")
+    alice = _requester(config, ALICE)
+    # These writes precede the new worker's subscription, so discovery must find them.
+    _seed(config, shared, [_run("r1", shared, T0 + 10)])
+    _seed(config, private, [_run("r2", private, T0 + 10)], agent="mind", identity=alice)
+    worker = _worker(config, clock)
+
+    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+        with patch.object(requester_identity, "private_instances_for_agent", side_effect=PermissionError) as scan:
+            await worker._run_cycle(config)
+            await worker._run_cycle(config)
+            assert scan.call_count == 2
+        open_store.assert_called_once_with("general", config, runtime_paths_for(config), execution_identity=None)
+        assert extractor.lines() == [_lines("r1")]
+        open_store.reset_mock()
+
+        await worker._run_cycle(config)
+        await worker._run_cycle(config)
+
+    open_store.assert_called_once_with("mind", config, runtime_paths_for(config), execution_identity=alice)
+    assert extractor.lines() == [_lines("r1"), _lines("r2")]
 
 
 @pytest.mark.asyncio
