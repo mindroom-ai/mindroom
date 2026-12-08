@@ -184,6 +184,9 @@ _CREDENTIAL_WORDING = re.compile(
 )
 # A URL quoted in an error can contain auth terms without saying anything about provider credentials.
 _ERROR_HTTP_URL = re.compile(r"""https?://[^\s<>"'`]+""")
+# A 400 can report the result of fetching an attachment, including an authorization error from the URL's host.
+_ATTACHMENT_DOWNLOAD_NAMES = frozenset({"invalid_image_url", "failed_to_download_image"})
+_ATTACHMENT_DOWNLOAD_WORDING = re.compile(r"\bfailed to download (?:an? |the )?(?:image|file|audio|video|attachment)\b")
 
 # How OpenAI words the 429 of a request larger than the account's tokens-per-minute limit, which it sends with the
 # ``rate_limit_exceeded`` code: "Request too large for gpt-4o in organization org-... on tokens per min (TPM): Limit
@@ -286,7 +289,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
        the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
        names every status but 400 and 404 ``api_error``.
     6. Credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``,
-       except that a 400 with ``invalid_image_url`` rejects the image, not the credentials.
+       except when a 400 names an attachment download rejection rather than a provider credential failure.
     7. An invalid-request status is ``InvalidRequest``.
     8. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
@@ -328,7 +331,10 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
         return typed(ProviderUnavailable)
     if (
         client_side
-        and not (status == _BAD_REQUEST_STATUS and "invalid_image_url" in names)
+        and not (
+            status == _BAD_REQUEST_STATUS
+            and (names & _ATTACHMENT_DOWNLOAD_NAMES or _ATTACHMENT_DOWNLOAD_WORDING.search(lowered))
+        )
         and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered))
     ):
         return typed(AuthenticationFailed)

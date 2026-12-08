@@ -645,12 +645,21 @@ async def test_openrouter_responses_upstream_webp_rejection_transcodes_on_respon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["map.webp", "auth/map.webp"])
-async def test_openrouter_webp_url_download_timeout_beside_local_webp_does_not_transcode(
+@pytest.mark.parametrize(
+    ("path", "upstream_message"),
+    [
+        ("map.webp", "Timeout while downloading {url}"),
+        ("auth/map.webp", "Timeout while downloading {url}"),
+        ("map.webp", "Failed to download image {url}: 401 Unauthorized"),
+    ],
+    ids=["timeout", "auth-in-path", "attachment-unauthorized"],
+)
+async def test_openrouter_webp_url_rejection_beside_local_webp_does_not_transcode(
     tmp_path: Path,
     path: str,
+    upstream_message: str,
 ) -> None:
-    """A ``.webp`` URL download timeout on OpenRouter does not transcode a local WebP or learn WebP unsupported."""
+    """A failed download retries without media, not with transcoding or a learned WebP capability limit."""
     spec = replace(
         FAMILIES["openai_chat"],
         config={"provider": "openrouter", "id": "x-ai/grok-4", "api_key": "test-key"},
@@ -662,7 +671,7 @@ async def test_openrouter_webp_url_download_timeout_beside_local_webp_does_not_t
         {
             "message": "Provider returned error",
             "code": 400,
-            "metadata": {"raw": f"Timeout while downloading {url}"},
+            "metadata": {"raw": upstream_message.format(url=url)},
         },
     )
     wire = Wire(rejection, spec.reply())
