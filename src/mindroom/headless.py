@@ -12,7 +12,6 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
 from sys import float_info
 from threading import Lock
 from time import monotonic
@@ -108,6 +107,7 @@ from mindroom.workflow_runs.structured import SchemaError, check_schema, extract
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from contextlib import AbstractContextManager
+    from pathlib import Path
     from types import TracebackType
 
     from pydantic import JsonValue
@@ -686,7 +686,7 @@ async def _open_session(
     minimal: bool = False,
 ) -> _OpenSession:
     async with AsyncExitStack() as stack:
-        root = Path(stack.enter_context(headless_storage(storage)))
+        root = stack.enter_context(headless_storage(storage))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
         name = identity.agent_name
         database = scope_session_database_path(
@@ -838,10 +838,10 @@ class HeadlessSession:
             validated_config,
             config,
             agent=agent,
-            config_dir=None if config_dir is None else Path(config_dir),
+            config_dir=config_dir,
             toolkits=toolkits,
             hooks=hooks,
-            workdir=None if workdir is None else Path(workdir),
+            workdir=workdir,
             requester_id=requester_id,
             minimal=minimal,
             session_id=self._session_id,
@@ -1440,10 +1440,10 @@ async def run_team(
             validated_config,
             config,
             agent=team,
-            config_dir=None if config_dir is None else Path(config_dir),
+            config_dir=config_dir,
             toolkits=toolkits,
             hooks=hooks,
-            workdir=None if workdir is None else Path(workdir),
+            workdir=workdir,
             requester_id=requester_id,
             minimal=False,
             session_id=session_id,
@@ -1536,14 +1536,14 @@ async def run_workflow(
     config: Mapping[str, Any],
     *,
     agent: str,
-    storage: Path,
-    config_dir: Path | None = None,
+    storage: str | Path,
+    config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
     source: str | None = None,
     name: str | None = None,
     args: Mapping[str, JsonValue] | None = None,
-    workdir: Path | None = None,
+    workdir: str | Path | None = None,
     requester_id: str | None = None,
     request_headers: RequestHeadersSpec | None = None,
     max_concurrent: int = 16,
