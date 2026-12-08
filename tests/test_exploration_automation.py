@@ -120,7 +120,15 @@ def _leads(
     since: int = 0,
     limit: int = 10,
 ) -> tuple[list[_Lead], bool, int]:
-    return _collect_leads(_context(config, paths, tmp_path), since=since, read_through={}, log_end=None, limit=limit)
+    storage = create_session_storage("mind", config, paths, execution_identity=None)
+    return _collect_leads(
+        _context(config, paths, tmp_path),
+        storage,
+        since=since,
+        read_through={},
+        log_end=None,
+        limit=limit,
+    )
 
 
 def _finish(ask: Ask | None, config: Config) -> None:
@@ -248,8 +256,9 @@ def test_tool_calls_in_a_contact_room_are_not_leads(tmp_path: Path) -> None:
     _seed(config, paths, "!contact:x:$talk", [contact_call], created_at=100, agent="mind_bob")
     _seed(config, paths, "!room:x:$t1", [_tool("get_repository", repo="acme/atlas")], created_at=200, agent="mind_bob")
     context = _context(config, paths, tmp_path, agent="mind_bob")
+    storage = create_session_storage("mind_bob", config, paths, execution_identity=None)
 
-    leads, _, _ = _collect_leads(context, since=0, read_through={}, log_end=None, limit=10)
+    leads, _, _ = _collect_leads(context, storage, since=0, read_through={}, log_end=None, limit=10)
 
     assert [lead.arguments for lead in leads] == ['{"repo": "acme/atlas"}']
 

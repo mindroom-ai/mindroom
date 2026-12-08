@@ -237,6 +237,12 @@ class ConversationStore:
         return f"postgres:{self.postgres.schema}:{self.postgres.generation}:{self.store_key.store_key}"
 
     @property
+    def sequence_namespace(self) -> str | None:
+        """A stable namespace for PostgreSQL log cursors; unqualified progress belongs to SQLite."""
+        identity = self.identity_key if self.is_postgres else None
+        return f"postgres-{hashlib.sha256(identity.encode()).hexdigest()}" if isinstance(identity, str) else None
+
+    @property
     def names(self) -> TableNames:
         """The names of the database ``path`` holds."""
         return TableNames.of_database(self.path)

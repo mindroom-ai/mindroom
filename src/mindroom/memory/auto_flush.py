@@ -100,8 +100,17 @@ class _FlushState(TypedDict):
     # Each file-memory agent's start; in any of the agent's scopes, turns created before it that had finished when their
     # conversation was first read are never flushed.
     agents: dict[str, int]
-    # Each scope's conversations by session ID.
+    # Each scope's conversations by session ID, with PostgreSQL scopes prefixed by their log namespace.
     scopes: dict[str, dict[str, FlushConversationState]]
+
+
+def _scope_progress(
+    state: _FlushState,
+    scope: FlushScope,
+    namespace: str | None,
+) -> dict[str, FlushConversationState]:
+    key = scope.key if namespace is None else f"{namespace}/{scope.key}"
+    return state["scopes"].setdefault(key, {})
 
 
 @dataclass
@@ -249,8 +258,10 @@ def _next_batch(turns: list[LoggedRun], settings: MemoryAutoFlushConfig) -> tupl
     return batch, _newest_lines(lines, **limits)
 
 
-def _flush_tag(session_id: str, seq: int) -> str:
-    return f"{_TAG_PREFIX}{session_id}@{seq}]"
+def _flush_tag_prefix(session_id: str, namespace: str | None) -> str:
+    if namespace is not None:
+        return f"[auto_flush_pg:{namespace}:{session_id}@"
+    return f"{_TAG_PREFIX}{session_id}@"
 
 
 def _unflushed_turns(
@@ -258,16 +269,17 @@ def _unflushed_turns(
     turns: list[LoggedRun],
     session_id: str,
     memories: list[MemoryResult],
+    namespace: str | None,
 ) -> list[LoggedRun]:
     """Return the pending turns no note written before its progress was saved already covers.
 
     A note covers the turns placed at or before the turn it names, its batch's last.
     """
     notes = [memory.get("memory", "") for memory in memories]
-    prefix = f"{_TAG_PREFIX}{session_id}@"
+    prefix = _flush_tag_prefix(session_id, namespace)
     places = [note[len(prefix) :].partition("]")[0] for note in notes if note.startswith(prefix)]
     through = max((int(place) for place in places if place.isdigit()), default=0)
-    named = released_note_turns(notes, session_id, turns)
+    named = released_note_turns(notes, session_id, turns) if namespace is None else []
     return [turn for turn in pending if turn.seq > through and not released_note_covers(named, turn)]
 
 
@@ -461,7 +473,7 @@ class _MemoryAutoFlushWorker:
             # One agent or private instance whose conversations cannot be listed must not stop the others.
             try:
                 limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
-                due, changed = await asyncio.to_thread(self._due, config, scope, state, now, limit)
+                due, changed, namespace = await asyncio.to_thread(self._due, config, scope, state, now, limit)
                 if self._superseded(config):
                     return
                 if changed:
@@ -471,7 +483,14 @@ class _MemoryAutoFlushWorker:
                     # Reload publishes a new Config. Leave the rest of the pass for that generation.
                     if self._superseded(config):
                         return
-                    budget -= await self._flush(config, scope, state, conversation, memory_cache=memory_cache)
+                    budget -= await self._flush(
+                        config,
+                        scope,
+                        state,
+                        conversation,
+                        namespace=namespace,
+                        memory_cache=memory_cache,
+                    )
             except Exception:
                 logger.exception("Memory auto-flush failed for an agent", agent=scope.agent_name)
 
@@ -485,8 +504,8 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         now: float,
         limit: int,
-    ) -> tuple[list[DueConversation], bool]:
-        """Return up to ``limit`` quiet conversations with news, and whether listing them changed the progress."""
+    ) -> tuple[list[DueConversation], bool, str | None]:
+        """Return quiet conversations with news, whether progress changed, and the log namespace they came from."""
         settings = config.memory.auto_flush
         storage = create_session_storage(
             scope.agent_name,
@@ -494,7 +513,8 @@ class _MemoryAutoFlushWorker:
             self.runtime_paths,
             execution_identity=scope.execution_identity,
         )
-        conversations = state["scopes"].setdefault(scope.key, {})
+        namespace = storage.sequence_namespace
+        conversations = _scope_progress(state, scope, namespace)
         in_contact_room = contact_session_check(config, self.runtime_paths, scope.agent_name)
         scan = due_conversations(
             storage,
@@ -520,7 +540,7 @@ class _MemoryAutoFlushWorker:
             )
             entry = conversations.setdefault(unreadable.session_id, _new_conversation())
             _record_unreadable(entry, settings, unreadable.updated_at, self.clock())
-        return scan.due, bool(scan.empty or scan.unreadable)
+        return scan.due, bool(scan.empty or scan.unreadable), namespace
 
     async def _flush(  # noqa: C901
         self,
@@ -529,12 +549,13 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         conversation: DueConversation,
         *,
+        namespace: str | None,
         memory_cache: _ScopeMemoryCache | None = None,
     ) -> int:
         """Flush the oldest new turns of one conversation and return how much of the pass budget that spent."""
         settings = config.memory.auto_flush
         session_id = conversation.session_id
-        conversations = state["scopes"][scope.key]
+        conversations = _scope_progress(state, scope, namespace)
         try:
             kept = await unredacted(conversation, scope.agent_name, self.redacted_event_ids)
         except Exception:
@@ -564,11 +585,11 @@ class _MemoryAutoFlushWorker:
                 if self._superseded(config):
                     return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
-                fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)
+                fresh = _unflushed_turns(pending, conversation.turns, session_id, memories, namespace)
                 batch, lines = _next_batch(fresh, settings)
                 if lines:
                     with agent_ai_policy_scope(config, scope.agent_name):
-                        await self._write_note(config, scope, session_id, batch[-1], lines, memories)
+                        await self._write_note(config, scope, session_id, batch[-1], lines, memories, namespace)
         except ModelSafeguardRefusal:
             # The model refuses the same turns every time, so they are given up at once instead of retried.
             logger.warning(
@@ -610,6 +631,7 @@ class _MemoryAutoFlushWorker:
         last_turn: LoggedRun,
         lines: list[str],
         memories: list[MemoryResult],
+        namespace: str | None,
     ) -> None:
         """Extract durable memories from the lines and append them to today's daily note, tagged with the last turn."""
         async with asyncio.timeout(config.memory.auto_flush.extractor.max_extraction_seconds):
@@ -623,7 +645,7 @@ class _MemoryAutoFlushWorker:
                 execution_identity=scope.execution_identity,
             )
         if summary is not None:
-            note_text = f"{_flush_tag(session_id, last_turn.seq)} {summary}"
+            note_text = f"{_flush_tag_prefix(session_id, namespace)}{last_turn.seq}] {summary}"
             token = daily_memory_refresh_loop.set(asyncio.get_running_loop())
             try:
                 # Finish the append before cancellation so a new pass cannot race the write and repeat the note.

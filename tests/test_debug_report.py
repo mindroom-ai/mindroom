@@ -39,7 +39,11 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage import summary_rows
-from mindroom.session_storage.agent_storage import create_agent_state_storage, prepare_conversation_database
+from mindroom.session_storage.agent_storage import (
+    create_agent_state_storage,
+    prepare_conversation_database,
+    state_store_key,
+)
 from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
@@ -63,6 +67,8 @@ else:
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from typing import TextIO
+
+    from mindroom.config.database import ResolvedStoreDatabase
 
 ROOM = "!room:example.com"
 
@@ -375,9 +381,22 @@ def test_read_runs_names_the_fold_that_took_a_message(tmp_path: Path) -> None:
     ]
 
 
-def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(tmp_path: Path) -> None:
+def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
     """A fold that takes messages the run already stored, beside ones it did not, lists them in the fold's order."""
-    storage = create_agent_state_storage("general", tmp_path / "agents" / "general")
+    state_root = tmp_path / "agents" / "general"
+    scope = HistoryScope(kind="agent", scope_id="general")
+    storage = (
+        ConversationStore.from_database(
+            state_root / "sessions" / "general.db",
+            conversation_database,
+            state_store_key("general", scope),
+        )
+        if conversation_database.backend == "postgres"
+        else create_agent_state_storage("general", state_root)
+    )
     session = ConversationSession(kind="agent", session_id=f"{ROOM}:$root", owner_id="general")
     stored = [Message(role="user", content=f"m{index}", id=f"m{index}") for index in range(1, 6)]
     run = RunRecord(
@@ -394,15 +413,16 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(tmp
     fold_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
-        scope_key=HistoryScope(kind="agent", scope_id="general").key,
+        scope_key=scope.key,
         proof=summary_rows.StoredPrefixProof(based_on=None, covered=()),
         summary="S",
         fold=summary_rows.Fold(run=run, messages=folded, member_run_ids=frozenset()),
     )
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    sources = dataclasses.replace(_sources(tmp_path), session_storage=conversation_database)
+    result = build_debug_report(sources, collect_ids(None, room_id=ROOM, thread_id="$root"), generated_at="now")
 
-    [item] = result.items
+    [item] = result["sources"]["runs"]["items"]
     assert [(message["folded_by"], message["data"]["content"]) for message in item["messages"]] == [
         (None, "m1"),
         (None, "m2"),
@@ -1129,34 +1149,51 @@ def test_cli_notes_default_locations_when_the_default_config_is_missing(
 @pytest.mark.parametrize(
     "content",
     [
-        pytest.param("agents: [unclosed\n", id="unparseable"),
+        pytest.param("agents: [unclosed-test-marker\n", id="unparseable"),
         pytest.param("- not\n- a mapping\n", id="not-a-mapping"),
     ],
 )
-def test_cli_reports_journal_errors_when_the_config_exists_but_cannot_be_read(tmp_path: Path, content: str) -> None:
-    """A config that exists but is unreadable may select PostgreSQL, so the SQLite file is never read in its place."""
+def test_cli_reports_database_errors_when_the_config_exists_but_cannot_be_read(tmp_path: Path, content: str) -> None:
+    """An unreadable config may select PostgreSQL; stale SQLite journal and conversation data are never substituted."""
     config = tmp_path / "config.yaml"
     config.write_text(content, encoding="utf-8")
     storage = tmp_path / "storage"
     _seed_journal(storage / "tracking" / "event_journal.db")
+    _seed_general_runs(storage)
     _seed_files(storage)
     output = tmp_path / "backend.json"
 
     result = runner.invoke(
         app,
-        ["debug-report", "-e", "$user", "-c", str(config), "-s", str(storage), "-o", str(output)],
+        [
+            "debug-report",
+            "-e",
+            "$user",
+            "-r",
+            ROOM,
+            "-t",
+            "$root",
+            "-c",
+            str(config),
+            "-s",
+            str(storage),
+            "-o",
+            str(output),
+        ],
     )
 
     assert result.exit_code == 0, result.output
-    sources = json.loads(output.read_text(encoding="utf-8"))["sources"]
-    for name in ("turns", "event_redactions", "journal_events", "delivery_outbox"):
+    document = output.read_text(encoding="utf-8")
+    sources = json.loads(document)["sources"]
+    for name in ("turns", "event_redactions", "journal_events", "delivery_outbox", "runs"):
         assert sources[name]["status"] == "error"
         assert sources[name]["items"] == []
         assert sources[name]["error"].startswith("config could not be read: ")
-        assert sources[name]["paths"] == ["event journal"]
+        assert sources[name]["paths"] == ["session storage" if name == "runs" else "event journal"]
+    assert "unclosed-test-marker" not in document
     # The request-log directory stays at its default, so the sources that do not depend on the config are still read.
     assert sources["llm_requests"]["status"] == "ok"
-    assert [item["request_log_id"] for item in sources["llm_requests"]["items"]] == ["r1"]
+    assert {item["request_log_id"] for item in sources["llm_requests"]["items"]} == {"r1"}
     assert sources["tool_calls"]["status"] == "ok"
     assert "turns: error, 0 items (config could not be read: " in result.output
 

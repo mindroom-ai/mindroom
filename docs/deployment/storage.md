@@ -54,6 +54,7 @@ Conversation history and its usage ledger use SQLite by default.
 With the `postgres` extra installed, `session_storage.backend: postgres` selects a separate PostgreSQL store for agent and team history and for agent, team, and system usage.
 Restart MindRoom to switch backends. This does not import existing SQLite history or usage, or merge PostgreSQL records back into SQLite if you switch back.
 Keep the old SQLite files if you need to return to that ledger.
+Memory auto-flush, knowledge graph ingestion, and exploration track their progress separately for each ledger, so switching back resumes the previous ledger's progress.
 
 Set `session_storage.postgres_schema` to a dedicated schema for this installation; if unset, MindRoom uses `database.postgres_schema` or the connection's current schema.
 Without `session_storage.expected_generation`, MindRoom can initialize an empty target and mint a new generation UUID.

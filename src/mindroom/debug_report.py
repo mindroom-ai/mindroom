@@ -583,7 +583,8 @@ def _read_postgres_sessions(settings: ResolvedStoreDatabase, ids: _DebugReportId
         )
         statement = (
             f"SELECT r.*, c.store_key, COUNT(*) OVER () AS matches, "  # noqa: S608
-            f"ARRAY(SELECT m.data FROM {messages} AS m WHERE m.store_id = r.store_id AND m.run_id = r.run_id "
+            f"ARRAY(SELECT jsonb_build_object('folded_by', m.folded_by, 'data', m.data) FROM {messages} AS m "
+            "WHERE m.store_id = r.store_id AND m.run_id = r.run_id "
             "ORDER BY m.folded_by IS NOT NULL, m.folded_by, m.ord) AS messages, "
             f"ARRAY(SELECT t.data FROM {tools} AS t WHERE t.store_id = r.store_id AND t.run_id = r.run_id ORDER BY t.ord) AS tools "
             f"FROM {runs} AS r JOIN {stores} AS c USING (store_id) "
@@ -603,7 +604,7 @@ def _read_postgres_sessions(settings: ResolvedStoreDatabase, ids: _DebugReportId
     for row in reversed(rows):
         row.pop("matches")
         row.pop("data_hash")
-        messages = [{"data": _decode_json_columns({"data": raw})["data"]} for raw in row.pop("messages")]
+        messages = [_decode_json_columns(message) for message in row.pop("messages")]
         tools = [_decode_json_columns({"data": raw})["data"] for raw in row.pop("tools")]
         saved = _decode_json_columns(row)
         has_tools = saved.pop("has_tools", False)
