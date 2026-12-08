@@ -165,7 +165,7 @@ type ToolMiddleware = Callable[[ToolCall, ToolNext], Awaitable[object]]
 
 @dataclass(frozen=True, slots=True)
 class JobAdmission:
-    """Outermost middleware that decides whether a call can run as a job, before policy hooks."""
+    """Middleware that admits jobs before policy hooks, possibly inside an identity scope."""
 
     admit: ToolMiddleware
 
@@ -331,8 +331,8 @@ async def run_tool_call(
         msg = f"{OUTPUT_PATH_ARGUMENT} is not available in this turn; the result stays in the call's answer."
         return CallResult("failed", error=ValueError(msg))
     try:
-        # Only job admission may accept service intent; policies must not see an unsupported service request.
-        has_job_admission = bool(middleware) and isinstance(middleware[0], JobAdmission)
+        # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
+        has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
         read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)

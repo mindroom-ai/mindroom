@@ -50,6 +50,7 @@ from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     serialize_tool_execution_identity,
 )
+from tests.agent_loop.helpers import run_loop
 from tests.delegation_helpers import _delegate_runtime_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import _runtime_paths as history_runtime_paths
@@ -151,6 +152,58 @@ async def test_team_member_tool_uses_actual_actor_and_current_requester_grants(
                 else:
                     config.agents["worker"].access = ResponderAccessConfig(current_room_members=False)
                 assert await coordinator.runtime.list_jobs(owner=member_owner, depth=0) == []
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_team_member_starts_a_service_under_its_own_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member can use its advertised service argument without switching the job owner to the team."""
+    config = managed_team_config(tmp_path)
+    config.agents["worker"].tools = ["shell"]
+    config.teams["team"].agents = ["lead", "worker"]
+    coordinator = team_coordinator(tmp_path, config)
+    paths = coordinator.runtime_paths
+    owner = replace(completed_delegation_job().owner, agent_name="team")
+    context = _delegate_runtime_context(config, paths, execution_identity=owner, agent_name=owner.agent_name)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "service", args=["sleep", "30"], kill_after=30, service=True)),
+            answer("Service accepted"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    try:
+        await coordinator.sync()
+        members = await resolve_exact_team_members(
+            ["lead", "worker"],
+            config=config,
+            runtime_paths=paths,
+            execution_identity=owner,
+            refresh_scheduler=None,
+            active_model_names={"lead": "default", "worker": "default"},
+        )
+        member = await _team_member("worker", members, "", config=config, runtime_paths=paths).ensure_built()
+        async with execution_resources():
+            with tool_runtime_context(context):
+                _, record = await run_loop(
+                    member.spec,
+                    [Message(role="user", content="Start a service")],
+                    hooks=member.hooks("run-1"),
+                    request_template=member.request_template,
+                )
+        shell = next(tool for tool in model.requests[0].tools if tool.name == "run_shell_command")
+        assert "service" in shell.parameters["properties"]
+        [call] = record.tools
+        assert not call.is_error, call.result
+        handle = json.loads(str(call.result))
+        assert (handle["service"], handle["status"]) == (True, "running")
+        job = (await saved_jobs(paths.storage_root))[handle["job_id"]]
+        assert job.adapter["service"] is True
+        assert (job.owner.agent_name, job.owner.recipient) == ("worker", "team")
     finally:
         await coordinator.stop()
 
