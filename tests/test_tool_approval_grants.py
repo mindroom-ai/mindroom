@@ -1357,6 +1357,8 @@ def test_consolidation_compares_approval_filters_for_the_mapped_action(
     [
         pytest.param(["memory"], False, False, id="other-agent-only"),
         pytest.param(["memory", {"slack": {"include_tools": ["slack_read"]}}], False, False, id="filtered"),
+        pytest.param(["memory", {"slack": {"write": False}}], False, False, id="read-only-slack"),
+        pytest.param(["memory", {"slack": {"write": True}}], False, True, id="writable-slack"),
         pytest.param(["memory"], True, True, id="inherited-default"),
     ],
 )

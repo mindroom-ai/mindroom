@@ -673,6 +673,8 @@ def offered_functions(
         )
     ):
         available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
+    if metadata.name == "slack" and available is not None and not values.get("write", True):
+        available = tuple(name for name in available if name not in {"slack_send", "slack_manage"})
     functions = None if available is None else offered(available, validate=validate_filters)
     if metadata.name == "shell" and not runs_in_worker and values.get("local_sandbox") == "read_only":
         return functions, False
