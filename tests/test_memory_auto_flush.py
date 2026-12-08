@@ -37,6 +37,7 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.memory import auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -224,7 +225,6 @@ def _worker(
     plan = auto_flush._FlushPlan.build(config)
     return _MemoryAutoFlushWorker(
         runtime_paths=runtime_paths_for(config),
-        config_provider=lambda: config,
         redacted_event_ids=redacted_event_ids,
         plan_provider=lambda: plan,
         clock=clock,
@@ -234,7 +234,6 @@ def _worker(
 def _publish_worker_config(worker: _MemoryAutoFlushWorker, config: Config) -> None:
     """Publish a new plan like the service does on config sync."""
     plan = auto_flush._FlushPlan.build(config)
-    worker.config_provider = lambda: config
     worker.plan_provider = lambda: plan
 
 
@@ -1404,18 +1403,15 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
     first, second = _thread("first"), _thread("second")
     _seed(config, first, [_run("r1", first, T0 + 10)])
     _seed(config, second, [_run("r2", second, T0 + 20)])
-    current = config
-    worker.config_provider = lambda: current
 
     async def extract_and_reload(**kwargs: object) -> str | None:
-        nonlocal current
         if not extractor.calls:
             denial = AIPolicyConfig(default="any", purposes={"memory": []})
             if in_place:
                 config.ai_policy = denial
                 _publish_worker_config(worker, config)
             else:
-                current = config.model_copy(update={"ai_policy": denial})
+                _publish_worker_config(worker, config.model_copy(update={"ai_policy": denial}))
         return await extractor(**kwargs)
 
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_reload)
@@ -1426,10 +1422,9 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
     with pytest.raises(StopIteration):
         _entry(tmp_path, second)
 
-    current = config
     if in_place:
         config.ai_policy = None
-        _publish_worker_config(worker, config)
+    _publish_worker_config(worker, config)
     await worker._run_cycle()
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
 
@@ -2019,6 +2014,55 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
     assert not worker._pending  # The stopped service unsubscribed while the test still owns the worker.
     assert worker.redacted_event_ids is _no_redactions
     assert not service._loop.running
+
+
+@pytest.mark.asyncio
+async def test_service_flushes_after_config_publication_even_if_runtime_sync_fails(
+    tmp_path: Path,
+    extractor: _Extractor,
+) -> None:
+    """An unrelated reload failure after publication must not strand queued conversations."""
+    config, clock = _config(tmp_path), _Clock()
+    runtime_paths = runtime_paths_for(config)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=config)
+    service = orchestrator._memory_auto_flush
+    service.redacted_event_ids = _no_redactions
+    started = asyncio.get_running_loop().create_future()
+
+    async def capture_worker(worker: _MemoryAutoFlushWorker) -> None:
+        started.set_result(worker)
+        await asyncio.Event().wait()
+
+    with (
+        patch.object(_MemoryAutoFlushWorker, "run", capture_worker),
+        patch("mindroom.orchestrator.reconcile_knowledge_mode_transition_states", side_effect=OSError("disk error")),
+    ):
+        await service.sync(config)
+        try:
+            worker = await asyncio.wait_for(started, timeout=5)
+            worker.clock = clock
+            await worker._run_cycle()
+
+            reloaded = bind_runtime_paths(config.model_copy(deep=True), runtime_paths)
+            reloaded.memory.auto_flush.idle_seconds = 2
+            orchestrator.config = reloaded
+            with pytest.raises(OSError, match="disk error"):
+                await orchestrator._sync_runtime_support_services(reloaded, previous_config=config)
+
+            clock.now = T0 + 1000
+            session = _thread("post-reload")
+            _seed(reloaded, session, [_run("r1", session, T0 + 10)])
+            await worker._run_cycle()
+            assert _entry(tmp_path, session)["seq"] == 1
+            refreshed = worker.plan_provider()
+            assert refreshed is not None
+            assert refreshed.config is reloaded
+            await worker._run_cycle()
+            assert worker.plan_provider() is refreshed
+        finally:
+            await service.stop()
+
+    assert extractor.lines() == [_lines("r1")]
 
 
 @pytest.mark.asyncio

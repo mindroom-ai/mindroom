@@ -78,6 +78,7 @@ __all__ = ["FlushConversationState", "FlushScope", "MemoryAutoFlushService", "mi
 logger = get_logger(__name__)
 
 _STATE_FILENAME = "memory_auto_flush.json"
+_DISABLED_POLL_SECONDS = 30
 _MAX_LINE_CHARS = 500
 _TAG_PREFIX = "[auto_flush:"
 type _Target = tuple[str, str | None]
@@ -445,10 +446,11 @@ class _FlushPlan:
 
     config: Config
     agents: dict[str, bool]
+    enabled: bool
 
     @classmethod
     def build(cls, config: Config) -> _FlushPlan:
-        """Collect the file-memory roster once per config sync."""
+        """Collect the file-memory roster for one config publication or sync."""
         return cls(
             config,
             {
@@ -456,6 +458,7 @@ class _FlushPlan:
                 for name, agent in config.agents.items()
                 if memory_backend(config, name) == "file"
             },
+            enabled=config.memory.auto_flush.enabled and config.uses_file_memory(),
         )
 
 
@@ -464,7 +467,6 @@ class _MemoryAutoFlushWorker:
     """At each tick, flush quiet conversations in the file-memory scopes that still have work."""
 
     runtime_paths: RuntimePaths
-    config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
     plan_provider: Callable[[], _FlushPlan | None]
     clock: Callable[[], float] = time.time
@@ -509,14 +511,18 @@ class _MemoryAutoFlushWorker:
                 # A failed pass, such as an unwritable progress file, must not end flushing until a restart.
                 logger.exception("Memory auto-flush pass failed")
             plan = self.plan_provider()
-            interval = plan.config.memory.auto_flush.flush_interval_seconds if plan is not None else None
+            interval = (
+                plan.config.memory.auto_flush.flush_interval_seconds
+                if plan is not None and plan.enabled
+                else _DISABLED_POLL_SECONDS
+            )
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._wake_event.wait(), timeout=interval)
 
     async def _run_cycle(self) -> None:
         """Flush up to ``max_sessions_per_cycle`` quiet conversations with new turns."""
         plan = self.plan_provider()
-        if plan is None or self._superseded(plan):
+        if plan is None or not plan.enabled:
             return
         config = plan.config
         settings = config.memory.auto_flush
@@ -641,8 +647,7 @@ class _MemoryAutoFlushWorker:
         return spent
 
     def _superseded(self, plan: _FlushPlan) -> bool:
-        # The orchestrator can publish a new config before it gets to syncing services.
-        return self.plan_provider() is not plan or self.config_provider() is not plan.config
+        return self.plan_provider() is not plan
 
     def _due(
         self,
@@ -853,9 +858,10 @@ class MemoryAutoFlushService:
 
     async def sync(self, config: Config) -> None:
         """Start the worker when ``config`` enables auto-flush, and stop it otherwise."""
-        if config.memory.auto_flush.enabled and config.uses_file_memory():
-            # Publish even when sync receives the same Config object after editing it in place.
-            self._plan = _FlushPlan.build(config)
+        # Publish even when sync receives the same Config object after editing it in place.
+        plan = _FlushPlan.build(config)
+        if plan.enabled:
+            self._plan = plan
             self._loop.start()
             self._wake_event.set()
         else:
@@ -866,12 +872,20 @@ class MemoryAutoFlushService:
         self._plan = None
         await self._loop.stop()
 
+    def _current_plan(self) -> _FlushPlan | None:
+        config = self.config_provider()
+        if config is None or self._plan is None:
+            return None
+        if config is not self._plan.config:
+            # A reload can publish the config and then fail before it gets to syncing services.
+            self._plan = _FlushPlan.build(config)
+        return self._plan
+
     async def _run_worker(self) -> None:
         worker = _MemoryAutoFlushWorker(
             runtime_paths=self.runtime_paths,
-            config_provider=self.config_provider,
             redacted_event_ids=self.redacted_event_ids,
-            plan_provider=lambda: self._plan,
+            plan_provider=self._current_plan,
             _wake_event=self._wake_event,
         )
         try:
