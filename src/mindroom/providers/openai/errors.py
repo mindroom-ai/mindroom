@@ -115,6 +115,16 @@ def _upstream_error_fields(metadata: object) -> tuple[str | None, str | None, st
     )
 
 
+def _proxy_detail_fields(detail: object) -> tuple[str | None, object, object]:
+    """Read the message, code and type an OpenAI-compatible proxy puts in its detail field."""
+    if isinstance(detail, str):
+        return detail or None, None, None
+    if isinstance(detail, Mapping):
+        message = detail.get("message")
+        return message if isinstance(message, str) and message else None, detail.get("code"), detail.get("type")
+    return None, None, None
+
+
 def _error_fields(
     body: object,
     *,
@@ -127,9 +137,12 @@ def _error_fields(
     fields = cast("Mapping[str, Any]", body)
     message, raw_code, raw_type = fields.get("message"), fields.get("code"), fields.get("type")
     text = message if isinstance(message, str) else None
-    if not text and isinstance(detail := fields.get("detail"), str) and detail:
-        text = detail
-    code = str(raw_code) if raw_code is not None else None
+    if not text:
+        detail, detail_code, detail_type = _proxy_detail_fields(fields.get("detail"))
+        text = detail or text
+        raw_code = detail_code if raw_code is None else raw_code
+        raw_type = detail_type if raw_type is None else raw_type
+    code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
     error_type = raw_type if isinstance(raw_type, str) else None
     stream_code = None
     if openrouter and text == _OPENROUTER_PROVIDER_ERROR:

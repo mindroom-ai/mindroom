@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -192,9 +193,23 @@ def _truncate_error_text(text: str, max_chars: int) -> str:
     return f"{text[: max_chars - 1].rstrip()}…"
 
 
-def _quota_error_detail(error: ProviderError, safe_error: str) -> str:
-    """Keep the redacted quota reason and symbolic provider code without billing links."""
-    detail = safe_error.strip()
+def _is_raw_json_envelope(text: str) -> bool:
+    """Detect provider response bodies that are not safe to show as quota prose."""
+    stripped = text.strip()
+    if (stripped[:1], stripped[-1:]) not in {("{", "}"), ("[", "]")}:
+        return False
+    try:
+        return isinstance(json.loads(stripped), dict | list)
+    except json.JSONDecodeError:
+        return False
+    except (ValueError, RecursionError):
+        # Keep potential envelopes private even when the decoder hits a size or depth limit.
+        return True
+
+
+def _quota_error_detail(error: ProviderError, safe_error: str, *, raw_error: str) -> str:
+    """Keep the redacted quota reason and symbolic provider code without billing links or raw JSON."""
+    detail = "" if _is_raw_json_envelope(raw_error) else safe_error.strip()
     if _QUOTA_URL_RE.search(detail):
         detail = " ".join(_QUOTA_URL_RE.sub("", detail).split())
 
@@ -409,7 +424,9 @@ def describe_reply_error(
         summary = _missing_provider_key_message(runtime_paths, safe_error)
         code = MISSING_API_KEY
     elif provider_error is not None:
-        safe_error = _quota_error_detail(provider_error, safe_error) if quota_exhausted else safe_error
+        safe_error = (
+            _quota_error_detail(provider_error, safe_error, raw_error=raw_error) if quota_exhausted else safe_error
+        )
         kind, title, summary, retryable, action = _classify_provider_error(
             provider_error,
             raw_error=raw_error,
