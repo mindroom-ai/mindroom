@@ -17,7 +17,7 @@ from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.start import workflow_limits
-from mindroom.workflow_runs.store import WorkflowRunStore
+from mindroom.workflow_runs.store import open_workflow_run_store
 from mindroom.workflow_runs.view import RunViews
 
 if TYPE_CHECKING:
@@ -135,7 +135,11 @@ def build_workflow_runtime(
 ) -> WorkflowRuntimeLifecycle:
     """Construct the workflow store, beside the script store, and the engine on the script runtime's manager and broker."""
     control_root = script_runtime.store.database_path.parents[1]
-    store = WorkflowRunStore(control_root / "workflow_runs" / "workflow_runs.sqlite3")
+    store = open_workflow_run_store(
+        script_runtime.runtime_paths,
+        config=script_runtime.config_provider(),
+        sqlite_path=control_root / "workflow_runs" / "workflow_runs.sqlite3",
+    )
     engine = WorkflowEngine(store, script_runtime.manager, script_runtime.broker)
 
     def client(account: str) -> nio.AsyncClient | None:

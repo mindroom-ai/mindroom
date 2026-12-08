@@ -54,6 +54,9 @@ def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
             return None
         seen.add(parent)
         run = engine.store.get_run(parent)
+    if engine.store.is_postgres and (run.owner or "").startswith("inline:") and run.room_id.startswith("headless:"):
+        # Only the headless supervisor with a local owner lock can reclaim detached work.
+        return None
     return run
 
 

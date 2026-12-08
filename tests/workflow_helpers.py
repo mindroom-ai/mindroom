@@ -38,6 +38,7 @@ from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
+from mindroom.config.database import ResolvedStoreDatabase
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
@@ -718,10 +719,18 @@ def set_run(store: WorkflowRunStore, run_id: str, **changes: object) -> Workflow
 class WorkflowStack:
     """The engine harness: real stores, broker and engine around a fake script manager (see the module docstring)."""
 
-    def __init__(self, tmp_path: Path, counting_tool: CountingTool, **owner_options: Any) -> None:  # noqa: ANN401
+    def __init__(
+        self,
+        tmp_path: Path,
+        counting_tool: CountingTool,
+        *,
+        database: ResolvedStoreDatabase | None = None,
+        **owner_options: Any,  # noqa: ANN401
+    ) -> None:
         self.tmp_path = tmp_path
         self.counting_tool = counting_tool
         self.owner_options = owner_options
+        self.database = database or ResolvedStoreDatabase(backend="sqlite")
         self.run_id = ""
         self.tokens: dict[str, str] = {}
         self.admission: JobGrant = "allowed"
@@ -771,7 +780,10 @@ class WorkflowStack:
         """Build the runtimes on the stack's databases, as a starting primary does."""
         self.context = owner_context(self.tmp_path, **self.owner_options)
         self.script_store = ScriptRunStore(self.context.runtime_paths)
-        self.store = WorkflowRunStore(self.tmp_path / "control" / "workflow_runs" / "workflow_runs.sqlite3")
+        self.store = WorkflowRunStore.from_database(
+            self.database,
+            sqlite_path=self.tmp_path / "control" / "workflow_runs" / "workflow_runs.sqlite3",
+        )
         self.resolver = _StackResolver(self.context)
         self.broker = ScriptToolBroker(store=self.script_store, runtime_resolver=self.resolver)
         self.broker.open_call_admission()

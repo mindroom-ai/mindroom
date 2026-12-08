@@ -3964,8 +3964,21 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.workflow_runs.postgres_backend"
+depends_on = ["mindroom.postgres_utils"]
+visibility = ["mindroom.workflow_runs.store", "mindroom.workflow_runs.peers"]
+
+[[interfaces]]
+from = ["mindroom.workflow_runs.postgres_backend"]
+expose = ["RESULT_CHUNK_BYTES", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+
+[[modules]]
 path = "mindroom.workflow_runs.store"
 depends_on = [
+    "mindroom.config.database",
+    "mindroom.database_runtime",
+    "mindroom.postgres_utils",
+    "mindroom.workflow_runs.postgres_backend",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.replay",
@@ -3992,6 +4005,10 @@ expose = [
     "owned_run",
     "redact_json_text",
     "sum_usage",
+    "WorkflowConnection",
+    "WorkflowRow",
+    "is_sandboxed_workflow_request",
+    "open_workflow_run_store",
 ]
 
 [[modules]]
@@ -4171,6 +4188,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.peers"
 depends_on = [
+    "mindroom.workflow_runs.postgres_backend",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
     "mindroom.redaction",

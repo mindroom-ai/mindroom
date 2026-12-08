@@ -100,6 +100,7 @@ from mindroom.coalescing.gate import CoalescingDrainResult
 from mindroom.command_turn_executor import CommandTurnExecutor
 from mindroom.config import runtime as config_runtime
 from mindroom.config.ai_policy import AIPurpose
+from mindroom.config.database import ResolvedStoreDatabase
 from mindroom.config.load_attempt import ConfigLoad
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
@@ -177,7 +178,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT
 from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle
-from mindroom.postgres_utils import validate_postgres_schema_name
+from mindroom.postgres_utils import PostgresPoolSettings, validate_postgres_schema_name
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import connectivity as connectivity_pipeline
 from mindroom.providers.pipeline import media as media_pipeline
@@ -1468,6 +1469,20 @@ def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaT
         db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
     separator = "&" if "?" in database_url else "?"
     return PostgresSchemaTarget(database_url, schema, f"{database_url}{separator}options=-csearch_path%3D{schema}")
+
+
+@pytest.fixture(params=("sqlite", "postgres"))
+def workflow_database(request: pytest.FixtureRequest) -> ResolvedStoreDatabase:
+    """Open workflow parity cases on SQLite or an isolated schema on the real PostgreSQL server."""
+    if request.param == "sqlite":
+        return ResolvedStoreDatabase(backend="sqlite")
+    target = postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix="workflow")
+    return ResolvedStoreDatabase(
+        backend="postgres",
+        database_url=target.database_url,
+        postgres_schema=target.schema,
+        pool=PostgresPoolSettings(),
+    )
 
 
 def postgres_journal_schema_url(database_url: str) -> str:

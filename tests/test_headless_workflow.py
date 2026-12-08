@@ -8,6 +8,7 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -22,6 +23,7 @@ from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.workflow import _detached_store
 from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessConfigError,
@@ -54,10 +56,11 @@ from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
 from mindroom.workflow_runs.peers import NodeRef, peek_unread
+from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import install_model_providers, publish_hook_plugin
+from tests.conftest import install_model_providers, postgres_schema_target, publish_hook_plugin
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
@@ -1516,3 +1519,73 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
         assert _assert_stopped(tmp_path, info["attempt"]) is WorkflowRunState.CANCELLED
         assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").iterdir())
         assert (await session.send("Continue")).text == "Still here"
+
+
+@pytest.mark.asyncio
+async def test_postgres_headless_recovery_only_reclaims_local_owner_locks(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second pod can use the same workflow store but must never cancel a run for which it has no lock file."""
+    db = postgres_schema_target(postgres_journal_url, prefix="workflow_headless")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", db.database_url)
+    authored = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": db.schema}}
+    root_a, root_b = tmp_path / "pod-a", tmp_path / "pod-b"
+    paths_a = resolve_runtime_paths(config_path=root_a / "config.yaml", storage_path=root_a)
+    paths_b = resolve_runtime_paths(config_path=root_b / "config.yaml", storage_path=root_b)
+    assert paths_a.control_state_root is not None
+    assert paths_b.control_state_root is not None
+    config = validate_config(authored, agent="coder", storage=root_b, workflow=True)
+    identity = ToolExecutionIdentity(
+        "headless",
+        "coder",
+        "@alice:localhost",
+        None,
+        None,
+        None,
+        f"headless:{uuid4().hex}",
+    )
+    owner_id = f"inline:{uuid4().hex}"
+    plugins = config_plugins(config, paths_b)
+    async with headless._requester_context(config, paths_b, identity, plugins=plugins) as authority:
+        pod_b = DetachedToolRuntime(authority, identity)
+        pod_a = replace(pod_b, authority=replace(authority, runtime_paths=paths_a))
+        with _detached_store(pod_a) as store_a, _detached_store(pod_b) as store_b:
+            engine = _headless_workflow._new_engine(_Owner(pod_a, store_a))
+            try:
+                run = await reserve_workflow(WorkflowLimits(), engine, pod_a, owner_id, {"source": "pass"})
+                run = store_a.update_run(run.run_id, run.epoch, state=WorkflowRunState.RUNNING, attempt=1)
+            finally:
+                await engine.close()
+            lock = paths_a.control_state_root / "workflow_runs" / "locks" / f"{owner_id}.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch(mode=0o600)
+            with advisory_file_lock(lock):
+                assert await _headless_workflow.recover_tool_workflows(pod_a, store_a, [run]) == [run]
+                assert await _headless_workflow.recover_tool_workflows(pod_b, store_b, [run]) == [run]
+                other_engine = _headless_workflow._new_engine(_Owner(pod_b, store_b))
+                try:
+                    assert await recover_runs(other_engine, lambda _job: "ended", lambda _job: asyncio.Lock()) == []
+                    assert store_b.get_run(run.run_id) == run
+                finally:
+                    await other_engine.close()
+                async with _headless_workflow.execute_workflow(
+                    pod_b,
+                    {"source": "def main(args): return 42"},
+                    workdir=None,
+                    mcp=None,
+                    headers=lambda *_: nullcontext(),
+                    wall_deadline=monotonic() + 12,
+                    recover_storage=True,
+                ) as (completed, active_store):
+                    assert (completed.state, completed.result) == (WorkflowRunState.COMPLETED, 42)
+                    assert active_store.get_run(run.run_id) == run
+                    locks_b = paths_b.control_state_root / "workflow_runs" / "locks"
+                    assert (locks_b / f"{completed.owner}.lock").is_file()
+                    assert not (locks_b / lock.name).exists()
+            assert not store_b.database_path.exists()
+            (abandoned,) = await _headless_workflow.recover_tool_workflows(pod_a, store_a, [run])
+            assert abandoned.state is WorkflowRunState.INTERRUPTED
+            assert store_b.get_run(run.run_id) == abandoned
+            assert not lock.exists()

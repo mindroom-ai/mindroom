@@ -81,6 +81,7 @@ from mindroom.workflow_runs.store import (
     WorkflowRunStore,
     WorkflowRunStoreError,
     matches_detached_owner,
+    open_workflow_run_store,
     owned_run,
 )
 
@@ -882,7 +883,7 @@ def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max
         detail["error"] = node.error
     elif node.result_file is not None:
         try:
-            if (store.directory / node.result_file).stat().st_size > max_bytes:
+            if store.result_size(node) > max_bytes:
                 msg = "The workflow node result exceeds the output size limit."
                 raise WorkflowRunStoreError(msg)
             detail["result"] = store.whole_result(node)
@@ -959,9 +960,7 @@ def _headless_context() -> DetachedToolRuntime | None:
 
 
 def _detached_store(context: DetachedToolRuntime) -> closing[WorkflowRunStore]:
-    root = context.runtime_paths.control_state_root
-    assert root is not None
-    return closing(WorkflowRunStore(root / "workflow_runs" / "workflow_runs.sqlite3"))
+    return closing(open_workflow_run_store(context.runtime_paths, config=context.config))
 
 
 @contextmanager

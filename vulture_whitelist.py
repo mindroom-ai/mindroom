@@ -97,6 +97,7 @@ system_fingerprint  # OpenAI chat completion response field (src/mindroom/api/op
 template_exists  # dashboard response field (src/mindroom/api/main.py)
 drop_retired_sweep_fields  # Pydantic model validator (src/mindroom/config/models.py)
 _.validate_pool_size  # Pydantic model validator (src/mindroom/config/database.py)
+_.itersize  # psycopg server cursor fetch size (src/mindroom/workflow_runs/postgres_backend.py)
 _.prepare_threshold  # psycopg connection setting (src/mindroom/postgres_utils.py)
 # Phase 1 infrastructure consumed by the PostgreSQL stores in the next phases.
 acquire_postgres_pool

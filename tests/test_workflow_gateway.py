@@ -9,27 +9,37 @@ import asyncio
 import json
 import socket
 from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from starlette.requests import ClientDisconnect
 
 import mindroom.api.main as api_main
 from mindroom.api.script_gateway import serve_script_gateway_listener
 from mindroom.api.workflow_gateway import router as workflow_router
+from mindroom.config.database import ResolvedStoreDatabase
 from mindroom.constants import RuntimePaths
+from mindroom.custom_tools.workflow import _serialize_full_node_detail
+from mindroom.postgres_utils import PostgresPoolSettings
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from mindroom.workflow_runs import store as store_module
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.store import WorkflowRunStoreError
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_schema_target
 from tests.workflow_helpers import WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from starlette.types import Message, Receive, Scope, Send
+
 
 _MEBIBYTE = 1024 * 1024
 _NODE = {"key": "@0", "kind": "tool", "args": tool_args("counter", "append", line="a"), "meta": {"label": "First"}}
@@ -282,3 +292,158 @@ async def test_routes_are_served_by_the_gateway_only_listener(stack: WorkflowSta
 
     assert (answer.status_code, answer.json()["run_id"]) == (200, stack.run_id)
     assert any(getattr(route, "path", "").endswith("/workflow/{script_run_id}/run") for route in api_main.app.routes)
+
+
+@pytest.mark.asyncio
+async def test_spilled_result_streams_via_gateway_and_survives_generation_changes(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stream committed parts in order, enforce the reader's size cap, and cascade pruned generations."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    payload = {"output": "snow 雪\0\n" + "x" * (2 * _MEBIBYTE)}
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            await stack.start()
+            run = stack.store.get_run(stack.run_id)
+            node = stack.store.put_node(
+                WorkflowNode(
+                    run_id=run.run_id,
+                    key="@0",
+                    kind="tool",
+                    lane="",
+                    idx=0,
+                    digest="first",
+                    request={},
+                    attempt=run.attempt,
+                ),
+                run.epoch,
+            )
+            assert stack.store.settle_node(
+                node.run_id,
+                node.key,
+                1,
+                run.epoch,
+                state=WorkflowNodeState.COMPLETED,
+                result=payload,
+            )
+            saved = stack.store.get_node(node.run_id, node.key)
+            assert saved is not None
+            assert saved.result_file == f"results/{run.run_id}/1-1.json"
+            size = stack.store.result_size(saved)
+            assert size > 2 * _MEBIBYTE
+            with pytest.raises(WorkflowRunStoreError, match="output size limit"):
+                _serialize_full_node_detail(stack.store, saved, size - 1)
+            assert json.loads(_serialize_full_node_detail(stack.store, saved, size))["result"] == payload
+            assert stack.store.whole_result(saved) == payload
+
+            app = stack.app()
+            parts: list[int] = []
+
+            async def gateway(scope: Scope, receive: Receive, send: Send) -> None:
+                async def record(message: Message) -> None:
+                    if message["type"] == "http.response.body" and (chunk := message.get("body", b"")):
+                        parts.append(len(chunk))
+                    await send(message)
+
+                await app(scope, receive, record)
+
+            async with (
+                stack.http() as client,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=gateway),
+                    base_url=client.base_url,
+                    headers=client.headers,
+                ) as streaming,
+            ):
+                response = await streaming.get("results/n1")
+            assert response.status_code == 200
+            assert response.json() == payload
+            assert len(parts) >= 3
+            assert max(parts) <= _MEBIBYTE
+            assert sum(parts) == size
+
+            next_payload = {"next": "y" * 8192}
+            replacement = stack.store.put_node(
+                replace(saved, generation=2, digest="next", result=next_payload),
+                run.epoch,
+            )
+            assert replacement.result_file == f"results/{run.run_id}/1-2.json"
+            assert stack.store.whole_result(replacement) == next_payload
+            assert json.loads(b"".join(stack.store.iter_result_bytes(saved))) == payload
+            assert (stack.store.directory / saved.result_file).is_file() is not stack.store.is_postgres
+            set_run(stack.store, run.run_id, state=WorkflowRunState.COMPLETED, finished_at="2025-01-01T00:00:00+00:00")
+            assert stack.store.prune("2025-02-01T00:00:00+00:00") == 1
+            if stack.store.is_postgres:
+                with stack.store.read_connection() as db:
+                    assert not db.execute("SELECT part FROM workflow_result_chunks").fetchall()
+            for old in (saved, replacement):
+                with pytest.raises(FileNotFoundError):
+                    stack.store.whole_result(old)
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_spill_client_disconnect_releases_the_pool_slot(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted ASGI send closes the active result cursor and returns the single pool connection."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_stream")
+    database = ResolvedStoreDatabase(
+        backend="postgres",
+        database_url=target.database_url,
+        postgres_schema=target.schema,
+        pool=PostgresPoolSettings(
+            max_size=1,
+            acquire_timeout_seconds=2,
+            prepared_statements=False,
+            statement_timeout_ms=0,
+        ),
+    )
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    with workflow_stack(tmp_path, database=database) as stack:
+        try:
+            await stack.start()
+            run = stack.store.get_run(stack.run_id)
+            stack.store.put_node(
+                WorkflowNode(
+                    run_id=run.run_id,
+                    key="@0",
+                    kind="tool",
+                    lane="",
+                    idx=0,
+                    digest="digest",
+                    request={},
+                    attempt=run.attempt,
+                    state=WorkflowNodeState.COMPLETED,
+                    result="x" * (2 * _MEBIBYTE),
+                ),
+                run.epoch,
+            )
+            app = stack.app()
+
+            async def disconnected(scope: Scope, receive: Receive, send: Send) -> None:
+                async def fail_on_body(message: Message) -> None:
+                    if message["type"] == "http.response.body":
+                        raise BrokenPipeError
+                    await send(message)
+
+                await app({**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, fail_on_body)
+
+            async with (
+                stack.http() as client,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=disconnected),
+                    base_url=client.base_url,
+                    headers=client.headers,
+                ) as streaming,
+            ):
+                with pytest.raises(ClientDisconnect):
+                    await streaming.get("results/n1")
+            assert stack.store.get_run(run.run_id) == run
+        finally:
+            await stack.engine.close()

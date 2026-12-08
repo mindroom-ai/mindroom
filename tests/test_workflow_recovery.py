@@ -67,6 +67,7 @@ from tests.workflow_live import kill_after_write
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -489,19 +490,28 @@ async def test_intent_without_a_job_is_deleted(stack: WorkflowStack) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_with_no_job_is_replayed_under_its_owner_and_keeps_its_report(stack: WorkflowStack) -> None:
-    """A run that a call started and waited for itself goes on too; with no caller left, its report can be read."""
-    await stack.start(SCRIPT)
-    await stack.result("@0", "tool", _A)
+async def test_run_with_no_job_is_replayed_under_its_owner_and_keeps_its_report(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """After a restart the committed node is reused, the next attempt runs, and the final report can be read."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        stack.continues = coordinator_module._continues
+        await stack.open_jobs()
+        try:
+            await stack.start(SCRIPT)
+            await stack.result("@0", "tool", _A)
 
-    await stack.restart(kill=True)
-    assert await stack.recover() == [stack.run_id]
+            await stack.restart(kill=True)
+            assert await stack.recover() == [stack.run_id]
 
-    assert (await stack.submit("@0", "tool", _A)).cached
-    await stack.finish_attempt(result="the report")
-    status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
-    assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
-    assert stack.counting_tool.lines == ["a"]
+            assert (await stack.submit("@0", "tool", _A)).cached
+            await stack.finish_attempt(result="the report")
+            status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
+            assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
+            assert stack.counting_tool.lines == ["a"]
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio
