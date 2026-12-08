@@ -23,19 +23,22 @@ from mindroom.tool_system.worker_routing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 __all__ = [
     "PrivateInstance",
     "PrivateInstanceIdentity",
     "PrivateInstanceIdentityError",
+    "PrivateInstanceListing",
     "ensure_private_instance_identity",
+    "is_recorded_private_instance",
     "load_private_instance_identity",
     "load_private_instance_record_payload",
     "parse_private_instance_identity_payload",
     "private_instances_for_agent",
     "reconstruct_private_instance_worker_key",
+    "scan_private_instances_for_agent",
 ]
 
 _RECORD_FILENAME: Final = ".mindroom-private-instance.json"
@@ -70,65 +73,146 @@ class PrivateInstance:
     requester_id: str | None
 
 
+@dataclass(frozen=True)
+class PrivateInstanceListing:
+    """Private instances found by a scan, with I/O failures that require a retry."""
+
+    instances: tuple[PrivateInstance, ...]
+    directory_errors: tuple[OSError, ...] = ()
+    owner_errors: tuple[PrivateInstanceIdentityError | OSError, ...] = ()
+
+    @property
+    def errors(self) -> tuple[Exception, ...]:
+        """Return all failures that require retrying requester discovery."""
+        return self.directory_errors + self.owner_errors
+
+    @property
+    def complete(self) -> bool:
+        """Return whether the scan finished without an I/O failure."""
+        return not self.errors
+
+
 def private_instances_for_agent(
+    base_storage_path: Path,
+    agent_name: str,
+    worker_scope: WorkerScope,
+) -> tuple[PrivateInstance, ...]:
+    """Return the private-instance roots, sorted by path, or raise if directory traversal was incomplete."""
+    listing = scan_private_instances_for_agent(base_storage_path, agent_name, worker_scope)
+    if listing.directory_errors:
+        raise listing.directory_errors[0]
+    return listing.instances
+
+
+def scan_private_instances_for_agent(
     base_storage_path: Path,
     agent_name: str,
     worker_scope: WorkerScope,
     *,
     on_owner_error: Callable[[Path, OSError], None] | None = None,
-) -> tuple[PrivateInstance, ...]:
-    """Return roots sorted by path; startup can observe owner I/O errors at current state paths and fail on scans."""
-    trusted_base_path = shared_storage_root(base_storage_path)
-    instances_root = private_instances_root_path(trusted_base_path)
-    strict = on_owner_error is not None
-    if not _is_instance_directory(instances_root, raise_io_errors=strict):
-        return ()
-    instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
-    instances = [
-        PrivateInstance(
-            state_root,
-            _instance_requester(trusted_base_path, scope_root, agent_name, worker_scope, on_owner_error),
-        )
-        for scope_root in instances_root.iterdir()
-        if scope_root.name not in OS_NOISE_ENTRY_NAMES and _is_instance_directory(scope_root, raise_io_errors=strict)
-        for state_root in scope_root.iterdir()
-        if state_root.name in instance_dir_names and _is_instance_directory(state_root, raise_io_errors=strict)
-    ]
-    return tuple(sorted(instances, key=lambda instance: instance.state_root))
-
-
-def _is_instance_directory(path: Path, *, raise_io_errors: bool) -> bool:
-    if not raise_io_errors:
-        return path.is_dir(follow_symlinks=False)
-    # Path.is_dir can suppress permission and I/O errors, making an unreadable instance look absent.
+) -> PrivateInstanceListing:
+    """Scan the private namespace, keeping healthy siblings when individual entries cannot be read."""
     try:
-        return stat.S_ISDIR(path.lstat().st_mode)
+        trusted_base_path = shared_storage_root(base_storage_path)
+        instances_root = private_instances_root_path(trusted_base_path)
+        if not _is_real_directory(instances_root):
+            return PrivateInstanceListing(())
+        scope_roots = tuple(instances_root.iterdir())
+        names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
     except (FileNotFoundError, NotADirectoryError):
-        return False
+        return PrivateInstanceListing(())
+    except OSError as exc:
+        return PrivateInstanceListing((), directory_errors=(exc,))
+
+    instances: list[PrivateInstance] = []
+    directory_errors: list[OSError] = []
+    owner_errors: list[PrivateInstanceIdentityError | OSError] = []
+    for scope_root in scope_roots:
+        if scope_root.name in OS_NOISE_ENTRY_NAMES:
+            continue
+        for state_root in _instance_state_roots(scope_root, names):
+            if isinstance(state_root, OSError):
+                directory_errors.append(state_root)
+                continue
+            try:
+                requester_id = _instance_requester(trusted_base_path, scope_root, worker_scope)
+            except (PrivateInstanceIdentityError, OSError) as exc:
+                if _is_record_io_error(exc):
+                    owner_errors.append(exc)
+                    _notify_owner_error(on_owner_error, scope_root / agent_name, exc)
+                requester_id = None
+            instances.append(PrivateInstance(state_root, requester_id))
+    return PrivateInstanceListing(
+        tuple(sorted(instances, key=lambda instance: instance.state_root)),
+        directory_errors=tuple(directory_errors),
+        owner_errors=tuple(owner_errors),
+    )
 
 
-def _instance_requester(
-    trusted_base_path: Path,
-    scope_root: Path,
-    agent_name: str,
-    worker_scope: WorkerScope,
-    on_owner_error: Callable[[Path, OSError], None] | None,
-) -> str | None:
-    """Return the requester the primary's copy of one scope record names, when it is valid for ``worker_scope``."""
+def _notify_owner_error(
+    callback: Callable[[Path, OSError], None] | None,
+    state_root: Path,
+    error: PrivateInstanceIdentityError | OSError,
+) -> None:
+    cause = error.__cause__ if isinstance(error, PrivateInstanceIdentityError) else error
+    if (
+        callback is not None
+        and isinstance(cause, OSError)
+        and not isinstance(cause, FileNotFoundError | NotADirectoryError)
+    ):
+        callback(state_root, cause)
+
+
+def _instance_state_roots(scope_root: Path, names: set[str]) -> Iterator[Path | OSError]:
     try:
-        identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
-    except (PrivateInstanceIdentityError, OSError) as exc:
-        error = exc.__cause__ if isinstance(exc, PrivateInstanceIdentityError) else exc
-        if (
-            on_owner_error is not None
-            and isinstance(error, OSError)
-            and not isinstance(error, FileNotFoundError | NotADirectoryError)
-        ):
-            on_owner_error(scope_root / agent_name, error)
-        return None
+        if not _is_real_directory(scope_root):
+            return
+        for path in scope_root.iterdir():
+            if path.name not in names:
+                continue
+            try:
+                if _is_real_directory(path):
+                    yield path
+            except OSError as exc:
+                yield exc
+    except OSError as exc:
+        yield exc
+
+
+def _is_real_directory(path: Path) -> bool:
+    # Unlike Path.is_dir() on Python 3.14, lstat preserves I/O failures and does not follow symlinks.
+    return stat.S_ISDIR(path.lstat().st_mode)
+
+
+def _instance_requester(trusted_base_path: Path, scope_root: Path, worker_scope: WorkerScope) -> str | None:
+    """Report an owner only when the primary's record verifies it for this worker scope."""
+    identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
     if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
         return None
     return identity.requester_id
+
+
+def is_recorded_private_instance(
+    base_storage_path: Path,
+    worker_key: str,
+    requester_id: str,
+    *,
+    strict: bool = False,
+) -> bool:
+    """Check one instance's owner record, propagating I/O failures in strict mode so callers can retry."""
+    trusted_base_path = shared_storage_root(base_storage_path)
+    scope_root = private_instance_scope_root_path(trusted_base_path, worker_key)
+    try:
+        identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
+    except (PrivateInstanceIdentityError, OSError) as exc:
+        if strict and _is_record_io_error(exc):
+            raise
+        return False
+    return identity == PrivateInstanceIdentity(worker_key, requester_id)
+
+
+def _is_record_io_error(error: PrivateInstanceIdentityError | OSError) -> bool:
+    return isinstance(error, OSError) or isinstance(error.__cause__, OSError)
 
 
 def _worker_key_scope(worker_key: str) -> str:
@@ -181,10 +265,17 @@ def ensure_private_instance_identity(
         # LEGACY_COMPAT: Private scope records without the primary's copy below `tracking/`.
         # Legacy format: only `private_instances/<scope>/.mindroom-private-instance.json`, which the static-runner sidecar can write.
         # Last legacy release: v2026.10.52; replacement: v2026.10.53 also keeps a copy at `tracking/private_instances/<scope>/.mindroom-private-instance.json`.
-        # Handling: the requester's next turn copies its matching record; until then the thread exporter gives that instance no target and clears its export tree.
-        # Coverage: tests/test_private_instance_identity.py::test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote.
-        if not _primary_record_path(trusted_base_path, scope_root).exists():
-            _write_record(_primary_record_path(trusted_base_path, scope_root), identity)
+        # Handling: the requester's next materialization copies its matching record. Until then, exports are cleared
+        # and auto-flush cannot discover the scope; the backfill prompts auto-flush to look again.
+        # Coverage: tests/test_private_instance_identity.py::test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote
+        # and tests/test_memory_auto_flush.py::test_workspace_owner_backfill_flushes_existing_turns_for_all_agents_in_that_scope.
+        primary_record = _primary_record_path(trusted_base_path, scope_root)
+        if not primary_record.exists():
+            # Keep registry imports free of session storage.
+            from mindroom.session_storage.activity import PrivateOwnerBackfill, notify_session_activity  # noqa: PLC0415
+
+            _write_record(primary_record, identity)
+            notify_session_activity(PrivateOwnerBackfill(trusted_base_path))
         return identity
 
     trusted_scope_root = _trusted_scope_root(trusted_base_path, scope_root, create=True)

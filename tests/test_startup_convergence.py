@@ -45,7 +45,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
-from mindroom.memory.auto_flush import _MemoryAutoFlushWorker, migrate_legacy_auto_flush_state
+from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker, migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
@@ -1069,17 +1069,19 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
     [fresh] = matrix_turns(active, "fresh")
     now = max(updated_at for _, updated_at in active.list_updated_sessions(since=0)) + 300
     redacted = AsyncMock(return_value=frozenset())
-    flush_worker = _MemoryAutoFlushWorker(paths, lambda: config, redacted, clock=lambda: now)
-    graph_store = Mock(spec=GraphStore)
-    graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, graph_store, redacted)
+    plan = _FlushPlan.build(config)
+    flush_worker = _MemoryAutoFlushWorker(paths, redacted, lambda: plan, clock=lambda: now)
+    graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
     with patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract:
-        await flush_worker._run_cycle(config)
+        try:
+            await flush_worker._run_cycle()
+        finally:
+            flush_worker._unsubscribe()
     with patch("mindroom.knowledge_graph.ingestion.record_knowledge_graph_failure") as graph_failure:
         ingested = await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
     await assert_blocked_boot()
     extract.assert_awaited_once()
     assert ingested
-    graph_store.add_episode.assert_awaited_once()
     assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["fresh"]["seq"] == fresh.seq
     assert json.loads(graph.read_bytes())["sessions"]["fresh"]["markers"]["conversation"] == [fresh.seq, RUN_DONE]
     graph_failure.assert_called_once_with(

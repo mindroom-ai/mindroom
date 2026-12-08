@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import stat
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.history.types import HistoryScope
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
+from mindroom.session_storage.activity import SessionActivityScope
 from mindroom.session_storage.legacy_agno3_conversion import (
     convert_conversation_database,
     migrate_configured_conversation_storage,
@@ -115,7 +117,13 @@ def create_session_storage(
     resolved_storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
     # A turn can read its session before it builds the agent, which is the other place this record is written.
     record_private_instance_owner(agent_name, resolved_storage.execution, runtime_paths)
-    return create_agent_state_storage(agent_name, resolved_storage.session_state_root)
+    identity = resolved_storage.execution.execution_identity
+    scope = SessionActivityScope(
+        storage_root=runtime_paths.storage_root.expanduser().resolve(),
+        owner=HistoryScope(kind="agent", scope_id=agent_name),
+        requester_id=identity.requester_id if resolved_storage.execution.is_private and identity is not None else None,
+    )
+    return replace(create_agent_state_storage(agent_name, resolved_storage.session_state_root), activity_scope=scope)
 
 
 def agent_session_database_path(

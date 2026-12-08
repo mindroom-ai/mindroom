@@ -98,6 +98,8 @@ class _DueScan:
     empty: list[tuple[str, int]] = field(default_factory=list)
     unreadable: list[_UnreadableConversation] = field(default_factory=list)
     legacy_ambiguity: AmbiguousConversationDatabaseError | None = None
+    # Earliest deferred conversation, or 0.0 when this listing hit the limit and has more ready work.
+    next_due_at: float | None = None
 
 
 def updated_sessions(storage: ConversationStore, *, since: int) -> list[tuple[str, int]]:
@@ -158,6 +160,22 @@ def start_seq(turns: Sequence[LoggedRun], older: Callable[[AnyRunRecord], bool])
     return turns[-1].seq if turns else 0
 
 
+def _legacy_scan_blockers(
+    storage: ConversationStore,
+    cursors: Mapping[str, Cursor],
+    needs_legacy_history: Callable[[Mapping[str, object]], bool],
+) -> tuple[set[str], AmbiguousConversationDatabaseError | None]:
+    legacy = {
+        session_id for session_id, entry in cursors.items() if isinstance(entry, dict) and needs_legacy_history(entry)
+    }
+    if legacy:
+        try:
+            require_unambiguous_conversation_database(storage.path)
+        except AmbiguousConversationDatabaseError as exc:
+            return legacy, exc
+    return set(), None
+
+
 def due_conversations(
     storage: ConversationStore,
     cursors: Mapping[str, Cursor],
@@ -168,39 +186,36 @@ def due_conversations(
     idle_seconds: float,
     limit: int,
     needs_legacy_history: Callable[[Mapping[str, object]], bool] = lambda _entry: False,
+    track_deadline: bool = False,
     skip: Callable[[str], bool] = lambda _session_id: False,
 ) -> _DueScan:
     """Return up to ``limit`` conversations updated after ``since`` and quiet for ``idle_seconds`` that have news.
 
     A conversation has news when it was updated after its cursor caught up and its cursor waits for no retry.
     Conversations ``skip`` names are left out, and ones without Matrix turns, such as conversations through the
-    OpenAI-compatible API, take no place among the ``limit``.
+    OpenAI-compatible API, take no place among the ``limit``. With ``track_deadline``, look past the limit to tell
+    when the remaining work is ready.
     When a sibling database could own a legacy cursor, leave those conversations out without touching their progress.
     """
     scan = _DueScan()
-    blocked = {
-        session_id for session_id, entry in cursors.items() if isinstance(entry, dict) and needs_legacy_history(entry)
-    }
-    if blocked:
-        try:
-            require_unambiguous_conversation_database(storage.path)
-        except AmbiguousConversationDatabaseError as exc:
-            scan.legacy_ambiguity = exc
-        else:
-            blocked.clear()
+    blocked, scan.legacy_ambiguity = _legacy_scan_blockers(storage, cursors, needs_legacy_history)
     # At least a second, so a conversation updated after a pass always carries a later update time than it had then.
     idle_seconds = max(idle_seconds, 1)
     for session_id, updated_at in updated_sessions(storage, since=since):
-        if len(scan.due) >= limit:
+        at_limit = len(scan.due) >= limit
+        if at_limit and not track_deadline:
             break
         cursor = cursors.get(session_id)
-        if (
-            session_id in blocked
-            or skip(session_id)
-            or now - updated_at < idle_seconds
-            or (cursor is not None and (cursor["retry_at"] > now or updated_at <= cursor["updated_at"]))
-        ):
+        if session_id in blocked or skip(session_id) or (cursor is not None and updated_at <= cursor["updated_at"]):
             continue
+        ready_at = max(updated_at + idle_seconds, cursor["retry_at"] if cursor is not None else 0)
+        if ready_at > now:
+            if track_deadline and (scan.next_due_at is None or ready_at < scan.next_due_at):
+                scan.next_due_at = ready_at
+            continue
+        if at_limit:
+            scan.next_due_at = 0.0
+            break
         try:
             conversation = _read_conversation(storage, session_id, agent_name=agent_name, updated_at=updated_at)
         except Exception as exc:
