@@ -1161,7 +1161,6 @@ async def _run_agent_node(engine: WorkflowEngine, run: WorkflowRun, node: Workfl
     """Wait for the job of an agent node and settle the node as its turn ended, then wake the run's waiters."""
     try:
         await settle_agent(engine, run, node, epoch)
-        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
         engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
@@ -1180,6 +1179,7 @@ async def settle_agent(
     The turn's usage and its answer are saved before the job's outcome is acknowledged, so a primary that dies
     in between reads the same job again. A run that moved on meanwhile reads the job itself. Without *block*,
     for a caller that holds the run's lock, a job that cannot be read now raises `ScriptRuntimeUnavailableError`.
+    A blocking waiter releases the node's slot when the last turn settles.
 
     An answer that does not match the call's schema starts a further turn of the same agent, which is waited
     for here, unless the run is ending or the turn was the last the agent gets.
@@ -1205,6 +1205,7 @@ async def _settle_turn(
 ) -> WorkflowNode | None:
     """Read the job of one turn of an agent node and settle the node, or return it with its further turn started."""
     assert node.handle is not None
+    job_id = node.handle.ref
     if (runtime := engine.agents()) is None:
         # Without a job runtime nobody can read the job, now.
         raise ScriptRuntimeUnavailableError(NO_AGENTS)
@@ -1226,35 +1227,52 @@ async def _settle_turn(
     further = None
     settled = False
     try:
-        with suppress(SupersededAttemptError):
-            await write_turn_usage(engine.store, node, epoch, usage)
-            outcome: Outcome | str | WorkflowNode = _turn_outcome(
-                node,
-                child_outcome,
-                last=turn >= SCHEMA_TURNS,
-                made=made,
-                stopping=engine.is_stopping(node.run_id),
-            )
-            if isinstance(outcome, str):
-                outcome = await _correct(engine, run, node, epoch, outcome, turn=turn + 1, made=made, block=block)
-            if isinstance(outcome, WorkflowNode):
-                further = outcome
-            else:
-                state, result, error = outcome
-                settled = await engine.settle_node(node, epoch, state=state, result=result, error=error)
-            if claim is not None:
-                await runtime.jobs.acknowledge_wait(node.handle.ref, claim)
+        try:
+            with suppress(SupersededAttemptError):
+                await write_turn_usage(engine.store, node, epoch, usage)
+                outcome: Outcome | str | WorkflowNode = _turn_outcome(
+                    node,
+                    child_outcome,
+                    last=turn >= SCHEMA_TURNS,
+                    made=made,
+                    stopping=engine.is_stopping(node.run_id),
+                )
+                if isinstance(outcome, str):
+                    outcome = await _correct(engine, run, node, epoch, outcome, turn=turn + 1, made=made, block=block)
+                if isinstance(outcome, WorkflowNode):
+                    further = outcome
+                else:
+                    state, result, error = outcome
+                    settled = await engine.settle_node(
+                        node,
+                        epoch,
+                        state=state,
+                        result=result,
+                        error=error,
+                        wake=not block,
+                    )
+                if claim is not None:
+                    await runtime.jobs.acknowledge_wait(job_id, claim)
+        finally:
+            # An outcome this wait did not save, because the run moved on or the wait was cancelled, is the next
+            # reader's. After the acknowledgement there is no claim left to give back.
+            await runtime.jobs.release_wait(job_id, claim)
+        if settled and node.kind == "agent":
+            _retire_agent_worker(runtime, job_id)
+        if block and further is None:
+            await engine.release_slot(node.run_id, node.key, epoch)
     finally:
-        # An outcome this wait did not save, because the run moved on or the wait was cancelled, is the next
-        # reader's. After the acknowledgement there is no claim left to give back.
-        await runtime.jobs.release_wait(node.handle.ref, claim)
-    if settled and further is None and node.kind == "agent":
-        job = runtime.jobs.retained_job(node.handle.ref)
-        child = None if job is None else delegation_child(job)
-        worker_key = None if child is None else subagent_sandbox_worker_key(child, runtime.config, runtime.paths)
-        if worker_key is not None:
-            schedule_subagent_worker_retirement(runtime.paths, worker_key)
+        if block and settled:
+            engine.wake_node(node.run_id, f"n{node.seq}")
     return further
+
+
+def _retire_agent_worker(runtime: AgentRuntime, job_id: str) -> None:
+    job = runtime.jobs.retained_job(job_id)
+    child = None if job is None else delegation_child(job)
+    worker_key = None if child is None else subagent_sandbox_worker_key(child, runtime.config, runtime.paths)
+    if worker_key is not None:
+        schedule_subagent_worker_retirement(runtime.paths, worker_key)
 
 
 def _node_generation_spend_usd(store: WorkflowRunStore, run_id: str, node: WorkflowNode) -> float:

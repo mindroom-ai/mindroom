@@ -834,7 +834,7 @@ async def _resumption(
     if accepted is not None or owner in (run.owner, *run.claims):
         return run, accepted or {}
     max_cost = await _resume_cost_limit(engine, run, max_cost, context.config)
-    await engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost)
+    await engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost, epoch=run.epoch)
     delivered = ("absent", "stopped", "ended")
     if run.job_id is not None and workflow_job_standing(context.runtime_paths, run.job_id) not in delivered:
         msg = f"Run {run.run_id} is still delivering its report. Try again in a moment."

@@ -947,7 +947,7 @@ async def start_gated(
 ) -> None:
     """Start the agent of a call the broker let pass, in its turn among the run's calls; a refusal is its end."""
     outcome = await gate()
-    async with engine.condition(run.run_id):
+    async with (cond := engine.condition(run.run_id)):
         now = await asyncio.to_thread(engine.store.get_run, run.run_id)
         if now.epoch != run.epoch or engine.is_stopping(run.run_id):
             # The run ended while the gate was open: its end settled the call, and nothing of it starts now.
@@ -958,7 +958,8 @@ async def start_gated(
             engine.enqueue(run, node.key, partial(dispatch_agent, engine, run, node, timeout=None))
         else:
             await engine.settle_node(node, run.epoch, state=outcome[0], error=outcome[2], ignore=True)
-    await engine.notify(run.run_id)
+        await engine.restate(run.run_id)
+        cond.notify_all()
 
 
 async def _dispatch_tool(
@@ -1098,17 +1099,20 @@ async def _run_tool_node(
     """Run one tool call and settle its node."""
     # A `workflow_write(action="start", ...)` this call makes starts a run inside this one, under this node.
     CALLING_NODE.set((node.run_id, node.key, node.generation))
+    settled = False
     try:
         resolution = await call()
         await hold("before_settle")
         # A run that moved on meanwhile reads the call's receipt itself.
         with suppress(SupersededAttemptError):
-            await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
-            engine.wake_node(node.run_id, f"n{node.seq}")
+            _, settled = await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
         await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
         engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
+    finally:
+        if settled:
+            engine.wake_node(node.run_id, f"n{node.seq}")
 
 
 def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -> WorkflowNodeState:
@@ -1130,7 +1134,8 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
         except ScriptRunNotFoundError:
             started = None
         resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None
-    return _settle_broker(engine, node, epoch, resolution)
+    state, _ = _settle_broker(engine, node, epoch, resolution)
+    return state
 
 
 def _settle_broker(
@@ -1138,12 +1143,12 @@ def _settle_broker(
     node: WorkflowNode,
     epoch: int,
     resolution: _BrokerOutcome,
-) -> WorkflowNodeState:
+) -> tuple[WorkflowNodeState, bool]:
     outcome, links = resolution
     if outcome[0] is WorkflowNodeState.COMPLETED and (interrupted := _nested_interrupted(engine, node)) is not None:
         outcome = interrupted
     state, result, error = outcome
-    engine.store.settle_node(
+    settled = engine.store.settle_node(
         node.run_id,
         node.key,
         node.generation,
@@ -1154,7 +1159,7 @@ def _settle_broker(
         links=links,
         dirty_after=changed(node, outcome),
     )
-    return state
+    return state, settled
 
 
 def _is_nested_workflow_start(request: dict[str, object]) -> bool:
@@ -1269,6 +1274,11 @@ async def node_receipt(
             event = engine.node_event(run_id, node_id)
             run = await _served_run(engine, attempt, run_id)
             saved = await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
+            if saved.state not in LIVE_NODE_STATES:
+                # An off-lock settlement can be visible before its task frees the slot and restates the run.
+                if run.state is WorkflowRunState.WAITING:
+                    await engine.restate(run_id)
+                return receipt(saved)
             remaining = deadline - loop.time()
             if saved.kind == "sleep" and saved.state is WorkflowNodeState.WAITING and not engine.is_stopping(run_id):
                 timer = sleep_remaining(saved)
@@ -1280,7 +1290,7 @@ async def node_receipt(
             waiting_changed = known_state is not None and (
                 (saved.state is WorkflowNodeState.WAITING) != (known_state == WorkflowNodeState.WAITING)
             )
-            if saved.state not in LIVE_NODE_STATES or waiting_changed or remaining <= 0:
+            if waiting_changed or remaining <= 0:
                 return receipt(saved)
         with suppress(TimeoutError):
             async with asyncio.timeout(timeout):

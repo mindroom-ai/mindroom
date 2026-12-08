@@ -127,6 +127,39 @@ async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(st
 
 
 @pytest.mark.asyncio
+async def test_agent_wakes_receipt_waiters_after_releasing_its_slot(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent's node is saved before releasing its slot, but the wake comes after the run is restated."""
+    answer_now, releasing, continue_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_slot = stack.engine.release_slot
+
+    async def held_release(run_id: str, key: str, epoch: int) -> None:
+        releasing.set()
+        await continue_release.wait()
+        await release_slot(run_id, key, epoch)
+
+    async def wait_for_answer() -> None:
+        await answer_now.wait()
+
+    monkeypatch.setattr(stack.engine, "release_slot", held_release)
+    stack.child_script([Await(wait_for_answer), *answer("hi")])
+    submitted = await stack.submit("@0", "agent", _PROMPT)
+    event = stack.engine.node_event(stack.run_id, submitted.id)
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            answer_now.set()
+            await releasing.wait()
+            assert _node(stack).state is WorkflowNodeState.COMPLETED
+            assert not event.is_set()
+            continue_release.set()
+            await event.wait()
+    finally:
+        continue_release.set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source_kind", [None, REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND])
 async def test_inline_workflow_agent_inherits_silent_delivery(
     stack: WorkflowStack,

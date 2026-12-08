@@ -1287,37 +1287,94 @@ _EDITED = "def main(args):\n    return 'edited {}'\n"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("loser_stage", ["reopen", "resumable"])
 async def test_two_resume_calls_at_once_give_the_run_to_one_job(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    loser_stage: str,
 ) -> None:
-    """Both calls were admitted against the same ended attempt: one job takes the run, and the other owns nothing."""
+    """Both calls were admitted against the same ended attempt; the loser sees the winner's newer epoch."""
     first = await _failed(stack)
-    both_admitted, reopen = asyncio.Event(), stack.engine.reopen
+    admitted, loser_ready, launched = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reopen, resumable, launch = stack.engine.reopen, stack.engine.resumable, stack.engine.launch
 
-    async def held(*args: Any, **options: Any) -> tuple[WorkflowRun, bool]:  # noqa: ANN401
-        await both_admitted.wait()
+    async def held_reopen(*args: Any, **options: Any) -> WorkflowRun:  # noqa: ANN401
+        await admitted.wait()
+        if options["rerun"]:
+            if loser_stage == "reopen":
+                loser_ready.set()
+                await launched.wait()
+        else:
+            await loser_ready.wait()
         return await reopen(*args, **options)
 
-    monkeypatch.setattr(stack.engine, "reopen", held)
-    handles = [
+    async def held_resumable(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+        # Before admission we leave both preflight reads alone. In the job this holds the loser's second read.
+        if admitted.is_set() and args[2] and loser_stage == "resumable":
+            loser_ready.set()
+            await launched.wait()
+        return await resumable(*args, **options)
+
+    async def observe_launch(*args: Any, **options: Any) -> WorkflowRun:  # noqa: ANN401
+        run = await launch(*args, **options)
+        if run.state is WorkflowRunState.RUNNING:
+            launched.set()
+        return run
+
+    monkeypatch.setattr(stack.engine, "reopen", held_reopen)
+    monkeypatch.setattr(stack.engine, "resumable", held_resumable)
+    monkeypatch.setattr(stack.engine, "launch", observe_launch)
+    winner, loser = [
         json.loads(
-            await stack.call("workflow_write", action="resume", run_id=first["run_id"], source=_EDITED.format(name)),
+            await stack.call(
+                "workflow_write",
+                action="resume",
+                run_id=first["run_id"],
+                source=_EDITED.format(name),
+                rerun=rerun,
+            ),
         )
-        for name in ("a", "b")
+        for name, rerun in (("a", []), ("b", ["n1"]))
     ]
-    both_admitted.set()
-    await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
+    admitted.set()
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await launched.wait()
+        lost = await _ended_job(stack, loser["job_id"])
 
     run = stack.store.get_run(stack.run_id)
-    winner, loser = sorted(handles, key=lambda handle: handle["job_id"] != run.job_id)
-    lost = await _ended_job(stack, loser["job_id"])
-    assert run.job_id == winner["job_id"]
-    assert run.source == _EDITED.format("a" if winner is handles[0] else "b")
+    assert (run.job_id, run.source) == (winner["job_id"], _EDITED.format("a"))
     assert (lost.status, await stack.collect(lost)) == ("failed", f"Run {run.run_id} was resumed by another call.")
     # The job that lost cleans up nothing of the run it does not own.
-    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+    assert run.state is WorkflowRunState.RUNNING
     assert (stack.attempt.state, len(stack.scripts.launched)) == (ScriptRunState.RUNNING, 2)
+
+
+@pytest.mark.asyncio
+async def test_resume_preflight_names_a_takeover_since_its_first_read(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that read the ended run but lost before admission still reports that another resume took it."""
+    first = await _failed(stack)
+    checking, taken = asyncio.Event(), asyncio.Event()
+    resumable = stack.engine.resumable
+
+    async def hold_preflight(*args: Any, **options: Any) -> tuple[frozenset[str], float]:  # noqa: ANN401
+        if args[2]:
+            checking.set()
+            await taken.wait()
+        return await resumable(*args, **options)
+
+    monkeypatch.setattr(stack.engine, "resumable", hold_preflight)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as group:
+        refused = group.create_task(
+            _refused(stack, "workflow_write", action="resume", run_id=first["run_id"], rerun=["n1"]),
+        )
+        await checking.wait()
+        await stack.resume(first["run_id"])
+        taken.set()
+
+    assert refused.result() == f"Run {stack.run_id} was resumed by another call."
 
 
 @pytest.mark.asyncio
