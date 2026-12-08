@@ -20,7 +20,12 @@ from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.types import HistoryScope
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.store import ConversationStore
-from tests.approval_continuation_helpers import approval_continuation
+from tests.approval_continuation_helpers import (
+    advance_continuation,
+    approval_continuation,
+    claim_continuation,
+    decided_calls,
+)
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -220,6 +225,113 @@ async def test_startup_backfills_only_legacy_waits_named_by_the_journal(  # noqa
             assert isinstance(result, CompletedApprovalRun)
             assert report.written == ["written"]
         assert {path: json.loads(payload) for path, payload in after.items()} == handles
+
+
+@pytest.mark.asyncio
+async def test_backfill_does_not_bind_a_completed_grandchild_to_its_parents_new_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prior generation's completed grandchild belongs to the attempt before its parent switched models."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.models["alternate"] = config.models["default"].model_copy(update={"id": "alternate-model"})
+    identity = replace(_leader_identity(), transport_agent_name="leader")
+    ScriptedAgents(
+        {
+            "leader": ScriptedModel([calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report"))]),
+            "code": ScriptedModel(
+                [
+                    calls(tool_call("run_subagent", "nested", agent_name="code", task="Nested report")),
+                    calls(tool_call("write_report", "nested-report")),
+                    answer("Grandchild done"),
+                    calls(
+                        tool_call(
+                            "thread_model",
+                            "switch",
+                            action="switch",
+                            model_name="alternate",
+                            when="after-toolcall",
+                        ),
+                    ),
+                    calls(tool_call("write_report", "second-report")),
+                ],
+            ),
+        },
+    ).install(monkeypatch)
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+    toolkit_names = {"write_report": "report"}
+    root = subagent_sessions_dir(paths)
+    journal_path = tmp_path / "journal.db"
+    async with _open_journal(journal_path) as store:
+        with registered_report_tool():
+            first = await respond("leader", "Delegate", run_id="parent-run", **options)
+            assert isinstance(first, PausedAttempt)
+            [first_card] = approval_calls_for(first, default_agent="code", toolkit_names=toolkit_names)
+            child_id, grandchild_id, _ = first_card.tool_call_id.split(":")
+            child_path, grandchild_path = root / f"{child_id}.json", root / f"{grandchild_id}.json"
+            first_attempt = json.loads(child_path.read_text())["child"]["run_id"]
+            decisions = {first_card.tool_call_id: True}
+            first_generation = await _save_pause(
+                store,
+                approval_continuation(
+                    run_id=first.run_id,
+                    session_id=first.session_id,
+                    entity_name="leader",
+                    room_id=identity.room_id,
+                    thread_id=identity.thread_id,
+                    requester_id=identity.requester_id,
+                    execution_identity=identity,
+                    calls=decided_calls((first_card,), decisions),
+                ),
+            )
+            principal = store.principal(first_generation.approval_id)
+            claimed = await claim_continuation(
+                principal,
+                first_generation.approval_id,
+                runtime_generation="resume-test",
+            )
+            assert claimed is not None
+            second = await resume(
+                approval_executor(config, paths),
+                first,
+                claimed.calls,
+                agent_name="leader",
+                decisions=decisions,
+                **options,
+            )
+            assert isinstance(second, PausedAttempt)
+        next_cards = approval_calls_for(second, default_agent="code", toolkit_names=toolkit_names)
+        generation = await advance_continuation(
+            principal,
+            claimed.approval_id,
+            claimant_generation=claimed.generation,
+            run_id=second.run_id,
+            session_id=second.session_id,
+            calls=next_cards,
+        )
+        assert generation is not None
+        assert generation.generation == 1
+        assert generation.earlier_calls == claimed.calls
+        assert [card.tool_call_id for card in generation.calls] == [f"{child_id}:second-report"]
+
+    child, grandchild = (json.loads(path.read_text()) for path in (child_path, grandchild_path))
+    assert child["child"]["status"] == "paused"
+    assert child["child"]["run_id"] != first_attempt
+    assert child["child"]["model_name"] == "alternate"
+    assert grandchild["child"]["status"] == "completed"
+    assert grandchild.pop("parent_run_id") == first_attempt
+    assert child.pop("parent_run_id") == generation.run_id
+    child_path.write_text(json.dumps(child))
+    grandchild_path.write_text(json.dumps(grandchild))
+    before = grandchild_path.read_bytes()
+
+    async with _open_journal(journal_path) as store:
+        assert await store.hold_exclusively("install")
+        await backfill_legacy_subagent_parent_runs(store, paths)
+
+    assert json.loads(child_path.read_text()) == {**child, "parent_run_id": generation.run_id}
+    assert grandchild_path.read_bytes() == before
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.delegation.sessions import subagent_owner
-from mindroom.delegation.state import DelegationChild, child_execution_identity
+from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, child_execution_identity
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
@@ -116,11 +116,17 @@ def _claims(
         if continuation.entity_kind == "team"
         else (subagent_owner(identity),)
     )
-    for call in (*continuation.calls, *continuation.earlier_calls):
+    # Earlier cards can describe descendants of an attempt the current handle has already left behind.
+    for call in continuation.calls:
         parent_run_id, owners = continuation.run_id, root_owners
         for delegation_id in call.tool_call_id.split(":")[:-1]:
             entry = sessions.get(delegation_id)
-            if entry is None or entry.payload.get("owner") not in owners or not entry.child.parent_requirement_id:
+            if (
+                entry is None
+                or entry.payload.get("owner") not in owners
+                or not entry.child.parent_requirement_id
+                or entry.child.status in TERMINAL_CHILD_STATUSES
+            ):
                 break
             if "parent_run_id" not in entry.payload:
                 yield entry, parent_run_id
