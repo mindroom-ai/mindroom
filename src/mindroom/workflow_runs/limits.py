@@ -131,12 +131,25 @@ def run_usage(
     return _run_usage(store, run, summary, _child_usage(store, run_id))
 
 
-async def receive_workflow_attempt_cost(store: WorkflowRunStore, run: WorkflowRun, *, nested: bool) -> None:
-    """Give an inline caller the latest attempt's spend, apart from nested work already in its usage tree."""
-    if not nested and run.script_run_id is not None:
+async def receive_workflow_attempt_cost(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    nested: bool,
+    owner: str | None = None,
+    receipt_id: str | None = None,
+) -> None:
+    """Give an inline caller its invocation's spend, excluding work already charged to an enclosing workflow."""
+    if nested:
+        return
+    key = receipt_id or run.budget_scope_key
+    if (resolved_owner := owner or run.owner) is not None:
+        if (cost := await asyncio.to_thread(store.invocation_cost, run.run_id, resolved_owner)) is not None:
+            receive_subagent_cost(key, cost.usd, unknown=cost.unknown)
+    elif run.script_run_id is not None:
         usage = await asyncio.to_thread(run_usage, store, run.run_id)
         if usage["attempt_cost_usd"] or usage["cost_unknown"]:
-            receive_subagent_cost(run.budget_scope_key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
+            receive_subagent_cost(key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
 
 
 def _child_usage(store: WorkflowRunStore, run_id: str) -> Iterator[_ChildUsage]:

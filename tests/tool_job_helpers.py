@@ -256,6 +256,7 @@ async def tool_job_runtime(
     continues: Callable[[BackgroundJob], bool] = _never_continues,
     source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
     reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
+    workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
 ) -> ProcessRuntime:
     """Start one process's runtime whose grants allow every job and call and whose adapters need no extra cleanup.
 
@@ -271,6 +272,7 @@ async def tool_job_runtime(
         continues=continues,
         source_turn=source_turn,
         reply_stopped=reply_stopped,
+        workflow_cost=workflow_cost,
     )
     await runtime._store.take_ownership()
     return runtime

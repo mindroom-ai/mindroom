@@ -23,6 +23,7 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
+    JOB_ACKNOWLEDGED_BY_KEY,
     LEGACY_COST_ID,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -31,7 +32,7 @@ from mindroom.constants import (
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
 )
 from mindroom.delegation import hooks as delegation_hooks
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, delegation_child
+from mindroom.delegation.background import _job_acknowledgers, delegation_child
 from mindroom.delegation.cost import (
     SubagentCost,
     merge_by_key,
@@ -1716,7 +1717,8 @@ async def test_a_continuation_starts_from_the_nested_jobs_its_cut_short_turn_s_r
         before_switch, _cut_short = worker_storage.list_runs(child.session_id)
         await _completed_research_job(runtime, nested_owner, "acknowledged")
         waited = await runtime.wait("acknowledged", owner=nested_owner, depth=0)
-        await runtime.acknowledge_wait("acknowledged", waited.claim, adapter={ACKNOWLEDGED_BY: before_switch.run_id})
+        ack = {JOB_ACKNOWLEDGED_BY_KEY: before_switch.run_id}
+        await runtime.acknowledge_wait("acknowledged", waited.claim, adapter=ack)
         await _completed_research_job(runtime, nested_owner, "unacknowledged")
 
     switch = tool_call("thread_model", "sw", action="switch", model_name="worker_model", when="after-toolcall")
