@@ -163,6 +163,25 @@ def _configure_mock_access(
         agent.access = ResponderAccessConfig(members_of_rooms=grants.get(agent_name, []))
 
 
+def _mock_startup_config(*, members_of_rooms: dict[str, list[str]] | None = None) -> MagicMock:
+    """Keep storage selection real while mocking the rest of the startup config."""
+    defaults = Config()
+    config = MagicMock(
+        spec=Config,
+        source_fingerprint=None,
+        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
+        database=defaults.database,
+        session_storage=defaults.session_storage,
+        workflow_runs=defaults.workflow_runs,
+        agents={"general": MagicMock()},
+        teams={},
+        mcp_servers={},
+        event_journal=MagicMock(),
+    )
+    _configure_mock_access(config, members_of_rooms=members_of_rooms)
+    return config
+
+
 class _FakeBot:
     """Minimal bot stub for watchdog tests."""
 
@@ -2483,16 +2502,7 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
     journal_store: EventJournalStore,
 ) -> None:
     """A hot-reload restart of the first sync task generation must not end the service."""
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config)
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config()
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     router_bot = _shutdown_bot_mock()
@@ -2559,16 +2569,7 @@ async def test_start_runtime_publishes_after_every_first_sync_without_waiting_fo
     journal_store: EventJournalStore,
 ) -> None:
     """Semantic work waits for every started bot's first sync and the grant refresh, not for startup room setup."""
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config, members_of_rooms={"general": ["grant"]})
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config(members_of_rooms={"general": ["grant"]})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     router_bot = _shutdown_bot_mock()
@@ -2673,16 +2674,7 @@ def _orchestrator_with_membership_startup_bots(
 ) -> tuple[_MultiAgentOrchestrator, AsyncMock, AsyncMock]:
     """Build the narrow startup runtime used by publication-ordering tests."""
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0.0)
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config, members_of_rooms={"general": ["grant"]})
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config(members_of_rooms={"general": ["grant"]})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
     router_bot = _shutdown_bot_mock()
     router_bot.agent_name = "router"
