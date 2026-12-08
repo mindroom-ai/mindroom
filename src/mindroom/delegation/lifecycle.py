@@ -27,7 +27,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import unsupported_level_message
-from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
+from mindroom.constants import LEGACY_COST_ID, MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -180,8 +180,20 @@ class ChildRunObservation:
     previews: bool = False
     # What the subagent turns whose results the child's run received cost, which its settlement adds to its own.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
-    restore_budget_receipts: bool = False
     budget_hard_stop: bool = False
+
+    def restore_approval_spend(self, carried_cost: SubagentCost | None) -> None:
+        """Charge settled descendants of this paused run, excluding receipts already deducted at restart."""
+        if (budget := current_run_cost_budget()) is None:
+            return
+        parent = self.child.delegation_id
+        carried = carried_cost.receipts if carried_cost is not None else {}
+        receipts = {
+            f"{parent}:{key}" if key == LEGACY_COST_ID else key: current_usd
+            for key, usd in self.subagent_cost.receipts.items()
+            if (current_usd := usd - carried.get(key, 0.0)) > 0
+        }
+        budget.restore_child_receipts(parent, receipts, unknown=self.subagent_cost.unknown)
 
     def owns(self, record: AnyRunRecord | None) -> TypeGuard[RunRecord]:
         """Return whether a record is of the child's current run and session, the run this context streams."""
@@ -488,13 +500,6 @@ async def price_child(
     observation, budget = running_child_run(), current_run_cost_budget()
     if budget is not None and observation is not None and observation.child is child:
         budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
-        if observation.restore_budget_receipts:
-            # Seed the fresh ledger once, separately from live own spend. An existing ledger already tracks
-            # descendants individually; adding their inclusive receipts there would double-count them.
-            key = f"{child.delegation_id}:retained-descendants"
-            budget.register_child(key, child.delegation_id, None)
-            budget.record_spend(key, child.subagents_cost_usd, is_child=True, unknown=child.subagents_cost_unknown)
-            observation.restore_budget_receipts = False
     return tokens, own_usd
 
 
@@ -779,7 +784,17 @@ async def child_run_context(
     # always hides its calls, so the nested child takes its parent's previews instead.
     context = get_tool_runtime_context()
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
-    received = carried_cost or SubagentCost(unknown=child.subagents_cost_unknown)
+    # Keep the pre-restart receipts unchanged for subsequent approval resumes of this turn.
+    received = (
+        SubagentCost(unknown=child.subagents_cost_unknown)
+        if carried_cost is None
+        else replace(
+            carried_cost,
+            receipts=carried_cost.receipts.copy(),
+            received=carried_cost.received.copy(),
+            direct=carried_cost.direct.copy(),
+        )
+    )
     retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
     observation = ChildRunObservation(
         child,
@@ -796,7 +811,6 @@ async def child_run_context(
     parent_key = None if parent is None or budget is None else parent.child.delegation_id
     if budget is None and child.max_cost_usd is not None:
         budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
-        observation.restore_budget_receipts = resume
     if budget is not None:
         budget.register_child(child.delegation_id, parent_key, child.max_cost_usd)
     token = _CHILD_RUN.set(observation)

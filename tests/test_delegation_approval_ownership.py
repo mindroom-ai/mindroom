@@ -481,31 +481,37 @@ async def test_an_approved_childs_call_and_its_delegation_keep_their_own_results
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cap", "request_count"), [(1.0, 2), (1.2, 3)])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct-approval", "nested-approval"])
 async def test_approved_child_counts_prior_descendant_spend_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cap: float,
     request_count: int,
+    nested: bool,
 ) -> None:
     """Approval settles the pending tool, but only a child with headroom can make another request."""
     paths = _runtime_paths(tmp_path)
+    approving_agent = "middle" if nested else "child"
+    agents = {
+        "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
+        approving_agent: AgentConfig(
+            display_name="Approving agent",
+            tools=[{"calculator": {"defer": True}}],
+            delegate_to=["grandchild"],
+        ),
+        "grandchild": AgentConfig(display_name="Grandchild"),
+    }
+    if nested:
+        agents["child"] = AgentConfig(display_name="Child", delegate_to=[approving_agent])
     config = native_delegation_config(
-        agents={
-            "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
-            "child": AgentConfig(
-                display_name="Child",
-                tools=[{"calculator": {"defer": True}}],
-                delegate_to=["grandchild"],
-            ),
-            "grandchild": AgentConfig(display_name="Grandchild"),
-        },
+        agents=agents,
         models={"default": {"provider": "openai", "id": "priced", "pricing": {"input": 1, "output": 1}}},
         tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
     )
     entity_ids(config, paths)
     identity = _identity()
     model_identity = ModelIdentity(id="priced", provider="OpenAI")
-    child = ScriptedModel(
+    approver = ScriptedModel(
         [
             calls(tool_call("run_subagent", "nested", agent_name="grandchild", task="Investigate")),
             calls(_deferred_call("child-add", "calculate", action="add", a=2, b=3), metrics=usage(600_000, 0)),
@@ -521,17 +527,34 @@ async def test_approved_child_counts_prior_descendant_spend_once(
         ],
         identity=model_identity,
     )
-    ScriptedAgents({"leader": parent, "child": child, "grandchild": grandchild}).install(monkeypatch)
+    models = {"leader": parent, approving_agent: approver, "grandchild": grandchild}
+    if nested:
+        models["child"] = ScriptedModel(
+            [
+                calls(
+                    tool_call("run_subagent", "middle", agent_name=approving_agent, task="Investigate"),
+                    metrics=usage(50_000, 0),
+                ),
+                answer("Child finished."),
+            ],
+            identity=model_identity,
+        )
+    ScriptedAgents(models).install(monkeypatch)
     paused = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity, run_id="p")
     assert isinstance(paused, PausedAttempt)
     (retained,) = DelegationState.from_metadata(_stored_parent(config, paths, "p").metadata).children
+    if nested:
+        assert retained.subagents_cost_usd is None  # The middle agent hasn't handed over its result yet.
+        paused_child = await read_child_run(retained, config, paths)
+        assert paused_child is not None
+        (retained,) = DelegationState.from_metadata(paused_child.metadata).children
     assert retained.cost_usd == pytest.approx(1.1)
     assert retained.subagents_cost_usd == pytest.approx(0.5)
     (pending,) = paused.tools
     call = ApprovalCall(
         tool_call_id=pending.tool_call_id,
         tool_name="calculate",
-        invoking_agent="child",
+        invoking_agent=approving_agent,
         toolkit_name="calculator",
         expires_at_ns=2**62,
         arguments_digest=approval_arguments_digest(pending.tool_args),
@@ -553,4 +576,6 @@ async def test_approved_child_counts_prior_descendant_spend_once(
     assert stored is not None
     (calculation,) = [tool for tool in stored.tools or () if tool.tool_name == "calculate"]
     assert calculation.result == '{"operation": "addition", "result": 5.0}'
-    assert len(child.requests) == request_count
+    assert len(approver.requests) == request_count
+    if nested:
+        assert len(models["child"].requests) == request_count - 1

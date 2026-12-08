@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.workflow_runs.limits import limit_reached, validate_max_cost_usd
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 __all__ = [
     "RunCostBudget",
@@ -92,13 +92,26 @@ class RunCostBudget:
         if self._session is not None:
             self._session.register_child(key, parent, explicit_cap_usd)
         with self._lock:
+            self._branch[key] = key if parent is None else self._branch.get(parent, parent)
             if parent is None:
                 self._active.add(key)
             else:
                 self._parents[key] = parent
-                self._branch[key] = self._branch.get(parent, parent)
             if explicit_cap_usd is not None:
                 self._explicit_caps[key] = explicit_cap_usd
+
+    def restore_child_receipts(self, parent: str, receipts: Mapping[str, float], *, unknown: bool) -> None:
+        """Restore inclusive receipts only for settled subtrees not already represented in the ledger."""
+        if self._session is not None:
+            self._session.restore_child_receipts(parent, receipts, unknown=unknown)
+        with self._lock:
+            self._unknown |= unknown
+            for key, usd in receipts.items():
+                if key in self._branch:
+                    continue
+                self._parents[key] = parent
+                self._branch[key] = self._branch[parent]
+                self._child_spend[key] = usd
 
     def unregister_child(self, key: str) -> None:
         """Release an attempt's slot while retaining charges already attributed to its branch."""

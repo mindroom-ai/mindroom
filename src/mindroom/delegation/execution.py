@@ -313,6 +313,7 @@ async def _run_child(
                 approval_calls=approval_calls,
                 fresh=fresh,
                 prompt=prompt,
+                carried_cost=carried_cost,
             )
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
         # retained for it.
@@ -356,6 +357,7 @@ async def _execute_child(
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
     prompt: str | None,
+    carried_cost: SubagentCost | None = None,
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
@@ -406,6 +408,7 @@ async def _execute_child(
         ),
     )
     observation.running = persisted
+    observation.restore_approval_spend(carried_cost)
     await settle_child_response(
         child,
         persisted,
@@ -900,6 +903,7 @@ async def _run_job_child(  # noqa: C901
                     config=live_delegation_config(config),
                     approval_calls=calls,
                     fresh=False,
+                    carried_cost=carried_cost,
                     steering=steering,
                 )
         except asyncio.CancelledError:
@@ -1205,7 +1209,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         depth=delegation_depth,
         model=target.model,
     )
-    if retained is not None and retained.result is None and budget_refusal is not None:
+    # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
+    if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
         authorization = budget_refusal
     if not isinstance(authorization, str):
         sandbox_refusal = validate_sandbox_target(

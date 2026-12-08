@@ -1506,6 +1506,42 @@ async def test_restart_preserves_the_remaining_explicit_child_cap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("new_receipt", "status"), [(0.25, "completed"), (0.65, "failed")])
+async def test_restarted_subagent_approval_only_charges_receipts_from_the_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    new_receipt: float,
+    status: str,
+) -> None:
+    """The restarted job's $1.80 remaining cap excludes the original $1.20 request."""
+    turns = [
+        calls(tool_call("stall", "first"), metrics=_REQ_USAGE),
+        calls(tool_call("charge_subagent", "new", usd=new_receipt)),
+        calls(tool_call("checked", "approve"), metrics=_REQ_USAGE),
+        answer("Worker finished.", metrics=usage(20_000, 0)),
+    ]
+    _, ended, _ = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_turns=turns,
+        restarts=1,
+        expected_status=status,
+        start_source="$start-cost-capped-approved-subagent",
+        collect_source="$collect-cost-capped-approved-subagent",
+        max_cost_usd=3.0,
+    )
+    assert CostProbeTools.received_when_checked == pytest.approx(1.2 + new_receipt)
+    child = delegation_child(ended)
+    assert child.max_cost_usd == pytest.approx(1.8)
+    if status == "completed":
+        assert not turns
+        assert child.cost_usd == pytest.approx(2.6 + new_receipt)
+    else:
+        assert len(turns) == 1
+        assert child.budget_stopped
+
+
+@pytest.mark.asyncio
 async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost_to_parent_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

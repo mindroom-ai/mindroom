@@ -73,6 +73,25 @@ def test_explicit_cap_limits_only_its_own_subtree() -> None:
     assert budget.child_limit_decision("branch", request_index=1, explicit_cap_usd=None) == "allow"
 
 
+def test_restoring_receipts_skips_subtrees_the_ledger_already_tracks() -> None:
+    """Restoring a pause adds missing receipts once, not inclusive totals for live-accounted descendants."""
+    budget = RunCostBudget(2)
+    budget.register_child("parent", None, 1.0)
+    budget.register_child("child", "parent", None)
+    budget.register_child("grandchild", "child", None)
+    budget.record_spend("parent", 0.2, is_child=True)
+    budget.record_spend("child", 0.15, is_child=True)
+    budget.record_spend("grandchild", 0.15, is_child=True)
+    budget.unregister_child("child")
+
+    receipts = {"child": 0.3, "recovered": 0.4}
+    budget.restore_child_receipts("parent", receipts, unknown=False)
+    budget.restore_child_receipts("parent", receipts, unknown=False)
+
+    assert budget.child_spend_usd == pytest.approx(0.9)
+    assert budget.remaining_for_child("parent") == pytest.approx(0.1)
+
+
 @pytest.mark.parametrize(
     ("root_spend", "request_index", "expected"),
     [(0.25, 1, "wrap_up"), (0.65, 1, "stop"), (0, 0, "stop")],
