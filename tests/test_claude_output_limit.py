@@ -23,8 +23,9 @@ from mindroom.llm.messages import Message
 from mindroom.loop_hooks import _answer_tool_calls
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, make_turn_context, runtime_paths_for, test_runtime_paths
 from tests.providers.golden_support import httpx2_transport
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import NewerMessageWaits
 
 if TYPE_CHECKING:

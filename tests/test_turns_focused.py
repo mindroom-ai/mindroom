@@ -31,7 +31,6 @@ from structlog.testing import capture_logs
 from mindroom import constants, interactive
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
-from mindroom.attachments.storage import register_local_attachment
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
@@ -186,26 +185,23 @@ from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_n
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_relation_lookup,
-    make_visible_message,
-    parsed_route,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.reply_span_helpers import no_reply_jobs
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import parsed_route
+from tests.support.turn_inputs import make_ingress_facts, make_pending_event, request_envelope
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
@@ -858,7 +854,6 @@ def _build_harness(
             runtime_paths=runtime_paths,
             agent_name=agent_name,
             resolver=resolver,
-            normalizer=normalizer,
             ingress=ingress_validator,
             response_runner=cast("ResponseRunner", runner),
             delivery_gateway=cast("DeliveryGateway", gateway),
@@ -7970,88 +7965,20 @@ async def test_interactive_selection_redacted_after_ack_is_suppressed_under_lock
 
 
 @pytest.mark.asyncio
-async def test_interactive_selection_rehydrates_attachment_context_from_thread(
-    config: Config,
-    tmp_path: Path,
-) -> None:
-    """A selection callback turn reaches the attachments of the conversation that asked the question.
-
-    The selection is a synthetic turn with no Matrix message of its own, so it
-    must rebuild the attachment context from the originating thread; before the
-    fix the callback request carried no attachment IDs and ``get_attachment``
-    rejected IDs that were available when the question was asked.
-    """
-    harness = _build_harness(config, tmp_path)
-    media_path = tmp_path / "incoming_media" / "report.pdf"
-    media_path.parent.mkdir(parents=True, exist_ok=True)
-    media_path.write_bytes(b"%PDF-1.4 fake report")
-    record = register_local_attachment(
-        tmp_path,
-        media_path,
-        kind="file",
-        filename="report.pdf",
-        room_id=_ROOM_ID,
-        thread_id="$thread-root:localhost",
-        sender=_SENDER,
-    )
-    assert record is not None
-    triggering_message = make_visible_message(
-        sender=_SENDER,
-        body="here is the report",
-        content={
-            "msgtype": "m.text",
-            "body": "here is the report",
-            constants.ATTACHMENT_IDS_KEY: [record.attachment_id],
-        },
-        thread_id="$thread-root:localhost",
-    )
-    _serve_conversation(harness, [triggering_message])
-    room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = InteractiveSelection(
-        question_event_id="$question:localhost",
-        question_text="Process the attached report?",
-        selection_key="1",
-        selected_label="Yes",
-        selected_value="Yes",
-        thread_id="$thread-root:localhost",
-    )
-
-    await harness.selections._handle_interactive_selection(
-        room,
-        selection=selection,
-        facts=_SELECTION_FACTS,
-        source_event_id="$selection:localhost",
-        response_target=harness.selections._interactive_selection_target(room.room_id, selection),
-    )
-
-    assert len(harness.runner.requests) == 1
-    request = harness.runner.requests[0]
-    assert request.attachment_ids == (record.attachment_id,)
-    assert request.response_envelope.attachment_ids == (record.attachment_id,)
-
-
-@pytest.mark.asyncio
-async def test_interactive_selection_attachment_setup_failure_finalizes_ack(
+async def test_interactive_selection_dispatch_setup_failure_finalizes_ack(
     config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An attachment-resolution failure visibly terminates the processing acknowledgment through its reply."""
+    """A failure before the runner adopts the reply still terminates the processing acknowledgment."""
     harness = _build_harness(config, tmp_path)
     harness.gateway.replies_own_events = True
 
-    async def fail_attachment_resolution(
-        _normalizer: InboundTurnNormalizer,
-        _request: object,
-    ) -> object:
-        msg = "attachment lookup failed"
+    def fail_prompt_build(_selection: InteractiveSelection) -> str:
+        msg = "selection prompt failed"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(
-        InboundTurnNormalizer,
-        "build_dispatch_payload_with_attachments",
-        fail_attachment_resolution,
-    )
+    monkeypatch.setattr("mindroom.interactive.build_selection_prompt", fail_prompt_build)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
     selection = InteractiveSelection(
         question_event_id="$question:localhost",
@@ -8072,7 +7999,7 @@ async def test_interactive_selection_attachment_setup_failure_finalizes_ack(
 
     assert harness.runner.requests == []
     assert len(harness.gateway.sent) == 1
-    assert harness.gateway.failed_dispatches == [("$sent-1:localhost", "⚠️ attachment lookup failed")]
+    assert harness.gateway.failed_dispatches == [("$sent-1:localhost", "⚠️ selection prompt failed")]
     assert await harness.turn_store.is_handled(_ROOM_ID, selection.question_event_id) is True
     assert await harness.turn_store.is_handled(_ROOM_ID, "$selection:localhost") is True
 

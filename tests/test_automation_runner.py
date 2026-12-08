@@ -47,9 +47,10 @@ from mindroom.thread_tags import ThreadTagsError
 from mindroom.token_counting import families
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.access_schema_support import joined_members_response
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, delivered_matrix_side_effect
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import persist_entity_accounts
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import delivered_matrix_side_effect
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -71,6 +71,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
@@ -155,7 +156,7 @@ from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_model import (
     ModelScope,
     TeamTurnModelSelection,
@@ -407,16 +408,25 @@ class _TerminalClaimedSource:
     source_deleted: bool
 
 
-def _reraise_post_placeholder_error(error: Exception, *, owns_placeholder: bool) -> NoReturn:
-    """Wrap post-placeholder preparation errors so the claimed reply shows and settles them."""
-    if not owns_placeholder or isinstance(
-        error,
-        (
-            ReplyMembershipPendingError,
-            RevisionSnapshotChangedError,
-            ResponseAdmissionRefusedError,
-            _PostLockRequestPreparationError,
-        ),
+def _reraise_preparation_error(
+    error: Exception,
+    *,
+    show_on_reply: bool = True,
+    retry_selection_history: bool = False,
+) -> NoReturn:
+    """Wrap terminal preparation errors so the claimed reply shows and settles them."""
+    if (
+        not show_on_reply
+        or (retry_selection_history and isinstance(error, ConversationReadError))
+        or isinstance(
+            error,
+            (
+                ReplyMembershipPendingError,
+                RevisionSnapshotChangedError,
+                ResponseAdmissionRefusedError,
+                _PostLockRequestPreparationError,
+            ),
+        )
     ):
         raise error
     raise _PostLockRequestPreparationError from error
@@ -684,6 +694,7 @@ class ResponseRunner:
                                 self._mid_turn_gate(request)
                                 if install_mid_turn_judge
                                 and not request.can_refresh_route
+                                and request.selection_thread_id is None
                                 and (request.disposition is None or request.disposition.fixed_reply is None)
                                 else None
                             ),
@@ -1232,6 +1243,10 @@ class ResponseRunner:
                 request.pipeline_timing.mark("thread_refresh_start")
             if not route_refreshed:
                 request = await self.locked.refresh_model_history(request, exclude_event_id=exclude_history_event_id)
+        except Exception as exc:
+            # Leave the selection pending for a fresh read on replay, without losing its acknowledgement.
+            _reraise_preparation_error(exc, retry_selection_history=request.selection_thread_id is not None)
+        try:
             self.locked.bind_mid_turn_context(request)
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_ready")
@@ -1251,13 +1266,20 @@ class ResponseRunner:
                     instructions,
                 )
             request = replace(request, system_enrichment_items=system_enrichment_items)
+            if request.selection_thread_id is not None:
+                request = await self.deps.request_preparer.prepare_selection(request)
+                # A selection's media eligibility is known only after locked preparation.
+                self.lifecycle_coordinator.install_mid_turn_gate(
+                    request.response_envelope.target,
+                    self._mid_turn_gate(request),
+                )
+                self.locked.bind_mid_turn_context(request)
+                return request
             if request.payload_preparation is None:
                 return request
             return await self.deps.request_preparer.prepare(request)
-        except (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError):
-            raise
         except Exception as exc:
-            raise _PostLockRequestPreparationError from exc
+            _reraise_preparation_error(exc)
 
     def _turn_context(
         self,
@@ -2114,9 +2136,10 @@ class ResponseRunner:
                     history_scope=history_scope,
                 )
             except Exception as error:
-                _reraise_post_placeholder_error(
+                _reraise_preparation_error(
                     error,
-                    owns_placeholder=new_placeholder_event_id is not None
+                    retry_selection_history=request.selection_thread_id is not None,
+                    show_on_reply=new_placeholder_event_id is not None
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id
@@ -2149,13 +2172,15 @@ class ResponseRunner:
         if preparation is not None and preparation.on_model_response_selected is not None:
             await preparation.on_model_response_selected()
         if team is not None and preparation is not None and preparation.select_team_mode and request.prompt:
-            mode = await select_ad_hoc_team_mode(
-                request.prompt,
-                team.member_names,
-                self.deps.runtime.config,
-                self.deps.runtime_paths,
-                fallback_mode=TeamMode.COLLABORATE if preparation.dispatch.routed_team else TeamMode(team.team_mode),
-            )
+            fallback_mode = TeamMode.COLLABORATE if preparation.dispatch.routed_team else TeamMode(team.team_mode)
+            with live_config_context(lambda: self.deps.runtime.config):
+                mode = await select_ad_hoc_team_mode(
+                    request.prompt,
+                    team.member_names,
+                    self.deps.runtime.config,
+                    self.deps.runtime_paths,
+                    fallback_mode=fallback_mode,
+                )
             return replace(team, team_mode=mode.value)
         return team
 

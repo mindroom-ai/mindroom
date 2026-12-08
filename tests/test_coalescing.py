@@ -54,7 +54,13 @@ from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLi
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_record import SourceDisposition
-from tests.conftest import live_turn_claim, make_ingress_facts, make_pending_event, request_envelope, turn_claim_is_live
+from tests.support.turn_inputs import (
+    live_turn_claim,
+    make_ingress_facts,
+    make_pending_event,
+    request_envelope,
+    turn_claim_is_live,
+)
 from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:

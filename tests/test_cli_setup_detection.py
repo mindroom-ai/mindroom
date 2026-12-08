@@ -32,7 +32,8 @@ from mindroom.cli.setup_detection import (
     verify_provider_api_key,
 )
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
-from tests.conftest import load_config_yaml, normalize_console_output
+from tests.support.common import normalize_console_output
+from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence

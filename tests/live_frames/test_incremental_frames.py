@@ -34,7 +34,12 @@ from mindroom.streaming import _StreamingResponse
 from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry, tool_trace_identity
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.streaming_helpers import FakeReplyRecords
 
 if TYPE_CHECKING:

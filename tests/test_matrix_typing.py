@@ -15,7 +15,7 @@ from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.typing import typing_indicator
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
-from tests.conftest import TEST_ACCESS_TOKEN
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

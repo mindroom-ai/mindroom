@@ -40,13 +40,13 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from tests.agent_loop.helpers import add, echo, external, gated, toolkit
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.gemini_ollama_support import build_adapter, ollama_ndjson
 from tests.providers.golden_support import Wire, hide_provider_environment, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter
 from tests.run_record_helpers import PROVIDER, execution, reply, result, run_metrics, settled
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.teams.squad import (
     CHECKER_PAUSED_PIECE,
     PANEL,

@@ -40,7 +40,6 @@ from mindroom.session_storage.schema import quote_identifier, usage_table_sql
 from mindroom.session_storage.store import connect_conversation_database, save_compaction_usage
 from mindroom.session_storage.summary_rows import Fold, latest_row
 from mindroom.session_storage.types import session_state_snapshot
-from tests.conftest import delete_runs, seed_session_state
 from tests.session_storage.agno_layout import replacing_database
 from tests.storage_oracle.backend import (
     REQUESTER_ID,
@@ -51,6 +50,7 @@ from tests.storage_oracle.backend import (
     FoldBasisView,
 )
 from tests.storage_oracle.observe import observe
+from tests.support.sessions import delete_runs, seed_session_state
 
 if TYPE_CHECKING:
     import sqlite3

@@ -15,8 +15,8 @@ from mindroom.memory._backend import resolve_memory_backend
 from mindroom.memory._mem0_backend import Mem0MemoryBackend
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.shared import MemoryNotFoundError
-from tests.conftest import bind_runtime_paths, runtime_paths_for
 from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake_mem0_stores
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path

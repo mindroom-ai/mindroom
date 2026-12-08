@@ -42,8 +42,9 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.sandbox_proxy import _make_progress_sink
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test
 from tests.minimal_agent_fixtures import capture_bash_batch
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
@@ -1450,7 +1451,7 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
 
     from mindroom.event_journal.approval_calls import CallKey  # noqa: PLC0415
     from mindroom.final_delivery import TurnProgress  # noqa: PLC0415
-    from tests.conftest import unwrap_extracted_collaborator  # noqa: PLC0415
+    from tests.support.turn_deps import unwrap_extracted_collaborator  # noqa: PLC0415
     from tests.test_response_runner_focused import (  # noqa: PLC0415
         _admit_approval_source,
         _bot,

@@ -29,8 +29,8 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
-from tests.conftest import persist_runs, seed_session, stored_session_state
 from tests.history_helpers import store_fold
+from tests.support.sessions import persist_runs, seed_session, stored_session_state
 
 if TYPE_CHECKING:
     from pathlib import Path

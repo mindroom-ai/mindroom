@@ -34,7 +34,7 @@ async def test_bootstrap_calls_ensure_with_password() -> None:
     client.olm = MagicMock()
     client.ensure_cross_signing.return_value = "uploaded_and_signed"
 
-    await ensure_agent_cross_signing(client, _agent_user())
+    assert await ensure_agent_cross_signing(client, _agent_user()) is True
 
     client.ensure_cross_signing.assert_awaited_once_with(password="pw")  # noqa: S106
 
@@ -45,7 +45,7 @@ async def test_bootstrap_skipped_without_olm() -> None:
     client = AsyncMock(spec=nio.AsyncClient)
     client.olm = None
 
-    await ensure_agent_cross_signing(client, _agent_user())
+    assert await ensure_agent_cross_signing(client, _agent_user()) is False
 
     client.ensure_cross_signing.assert_not_awaited()
 
@@ -60,7 +60,7 @@ async def test_bootstrap_failure_does_not_raise() -> None:
     client.cross_signing_identity = None
     client.ensure_cross_signing.side_effect = nio.exceptions.LocalProtocolError("rejected")
 
-    await ensure_agent_cross_signing(client, _agent_user())  # no exception
+    assert await ensure_agent_cross_signing(client, _agent_user()) is False
 
 
 def _client_with_uploaded_identity(tmp_path: Path) -> tuple[AsyncMock, MagicMock]:
@@ -87,7 +87,7 @@ async def test_recovery_reuploads_when_server_lost_identity(tmp_path: Path) -> N
     ]
 
     with patch.object(cross_signing, "_server_master_public_key", new=AsyncMock(return_value=None)):
-        await ensure_agent_cross_signing(client, _agent_user())
+        assert await ensure_agent_cross_signing(client, _agent_user()) is True
 
     assert client.ensure_cross_signing.await_count == 2
     assert identity.uploaded is False
@@ -118,7 +118,7 @@ async def test_recovery_failure_still_does_not_raise(tmp_path: Path) -> None:
     ]
 
     with patch.object(cross_signing, "_server_master_public_key", new=AsyncMock(return_value=None)):
-        await ensure_agent_cross_signing(client, _agent_user())  # no exception
+        assert await ensure_agent_cross_signing(client, _agent_user()) is False
 
     assert client.ensure_cross_signing.await_count == 2
 
@@ -133,7 +133,7 @@ async def test_failing_sidecar_write_during_recovery_does_not_raise(tmp_path: Pa
     identity.save.side_effect = OSError("disk full")
 
     with patch.object(cross_signing, "_server_master_public_key", new=AsyncMock(return_value=None)):
-        await ensure_agent_cross_signing(client, _agent_user())  # no exception
+        assert await ensure_agent_cross_signing(client, _agent_user()) is False
 
     assert client.ensure_cross_signing.await_count == 1  # the retry never ran
 

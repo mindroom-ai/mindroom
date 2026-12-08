@@ -18,7 +18,7 @@ from mindroom.hooks.types import (
     default_timeout_ms_for_event,
     validate_event_name,
 )
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.test_tool_hooks import _config, _plugin
 
 if TYPE_CHECKING:

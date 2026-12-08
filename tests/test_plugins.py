@@ -43,7 +43,8 @@ from mindroom.tool_system.plugins import (
     publish_plugins,
 )
 from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX, ToolMetadataValidationError
-from tests.conftest import bind_runtime_paths, cached_plugin_module, publish_test_plugins, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.plugins import cached_plugin_module, publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

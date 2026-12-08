@@ -70,11 +70,12 @@ from mindroom.tool_system.tool_function import (
     ToolFunction,
     ToolGate,
 )
-from tests.conftest import FakeApprovalTransport, delivered_matrix_side_effect
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
 from tests.reply_span_helpers import reply_span
+from tests.support.approvals import FakeApprovalTransport
+from tests.support.delivery import delivered_matrix_side_effect
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,

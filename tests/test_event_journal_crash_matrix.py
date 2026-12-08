@@ -35,14 +35,9 @@ from mindroom.event_journal.views import _DEFAULT_UNACKNOWLEDGED_LIMIT as _UNACK
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.pending_event_worker import PendingEventWorker
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from tests.conftest import (
-    CrashError,
-    DiesAfterAcknowledgement,
-    DiesAfterNextWriteCommit,
-    ignore_delivered_projection,
-    ignore_final_delivery_handoff,
-)
 from tests.journal_membership_helpers import admit_room_membership
+from tests.support.outbox import ignore_delivered_projection, ignore_final_delivery_handoff
+from tests.support.outbox_crashes import CrashError, DiesAfterAcknowledgement, DiesAfterNextWriteCommit
 
 if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import ApprovalSignals

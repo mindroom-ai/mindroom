@@ -28,7 +28,7 @@ from mindroom.hooks.types import (
     RoomStateEvent,
 )
 from mindroom.logging_config import get_logger
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

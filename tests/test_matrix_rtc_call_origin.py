@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -34,8 +35,8 @@ from mindroom.token_counting.families import openai_model_counter
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from tests.access_schema_support import membership_config, membership_index
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -220,7 +221,11 @@ def _resolve_context(*, rooms: dict | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         room_id="!call:example.org",
         requester_id=CALLER,
-        client=SimpleNamespace(user_id=AGENT, rooms={ORIGIN_ROOM: _origin_room()} if rooms is None else rooms),
+        client=SimpleNamespace(
+            user_id=AGENT,
+            rooms={ORIGIN_ROOM: _origin_room()} if rooms is None else rooms,
+            room_get_state=AsyncMock(return_value=_initial_shared_state(ORIGIN_ROOM)),
+        ),
         conversation_reader=make_conversation_reader_mock(),
         config=object(),
         runtime_paths=object(),
@@ -240,6 +245,10 @@ def allowed_access(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 def _history(*messages: ResolvedVisibleMessage) -> ThreadHistoryResult:
     return ThreadHistoryResult(messages=list(messages), is_full_history=True)
+
+
+def _initial_shared_state(room_id: str) -> nio.RoomGetStateResponse:
+    return nio.RoomGetStateResponse([{"type": "m.room.create", "state_key": "", "content": {}}], room_id)
 
 
 def _page(*messages: tuple[str, str | None, dict]) -> ConversationPage:
@@ -633,6 +642,7 @@ async def _integration_context(tmp_path: Path, *, requester_joined: bool) -> Too
     client = AsyncMock()
     client.user_id = agent_id
     client.rooms = {_INTEGRATION_ORIGIN_ROOM_ID: room}
+    client.room_get_state.return_value = _initial_shared_state(_INTEGRATION_ORIGIN_ROOM_ID)
     client.joined_members.return_value = nio.JoinedMembersResponse(
         members=[nio.RoomMember(user_id, None, None) for user_id in origin_members],
         room_id=_INTEGRATION_ORIGIN_ROOM_ID,
@@ -705,6 +715,164 @@ async def test_resolve_titles_the_thread_with_its_current_summary(
 
     assert resolved is not None
     assert resolved.thread_title == "Person title"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("direct", [False, True])
+async def test_call_origin_history_window_hides_older_messages_and_derived_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    direct: bool,
+) -> None:
+    """Both transports brief the caller only on history they can read, including title sources."""
+    context = await _integration_context(tmp_path, requester_joined=True)
+    room_id = _INTEGRATION_ORIGIN_ROOM_ID
+    if direct:
+        context = replace(context, target=MessageTarget.resolve(room_id, "$root", None))
+    resolve = call_origin.resolve_direct_call_origin_context if direct else resolve_call_origin_context
+    origin = CallOrigin(room_id, "$root")
+    old_root = _message("$root", context.client.user_id, "Older message")
+    local_reply = replace(_message("$reply", _REQUESTER_ID, "New message"), timestamp=3_000)
+    title = replace(_summary_message("$summary", context.client.user_id, "Derived from the root"), timestamp=4_000)
+    read = AsyncMock(return_value=_history(old_root, local_reply, title))
+    monkeypatch.setattr(call_origin, "complete_thread_history", read)
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 0,
+                "content": {"history_visibility": "joined"},
+            },
+            {
+                "type": "m.room.member",
+                "state_key": _REQUESTER_ID,
+                "origin_server_ts": 2_000,
+                "content": {"membership": "join"},
+            },
+        ],
+        room_id,
+    )
+    resolved = await resolve(origin, context=context)
+    assert resolved is not None
+    assert resolved.thread_title is None
+    assert [message.body for message in resolved.messages] == ["New message"]
+
+    read.reset_mock()
+    for unavailable in (nio.RoomGetStateError("forbidden"), nio.RoomGetStateResponse([], room_id)):
+        context.client.room_get_state.return_value = unavailable
+        assert await resolve(origin, context=context) is None
+        read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requester_joined", [True, False])
+async def test_direct_origin_restricted_history_uses_only_the_requester_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    requester_joined: bool,
+) -> None:
+    """A non-human requester never borrows the earlier join of a human or the agent."""
+    room_id = _INTEGRATION_ORIGIN_ROOM_ID
+    bot = "@bridge_bot:example.com"
+    context = replace(
+        await _integration_context(tmp_path, requester_joined=True),
+        target=MessageTarget.resolve(room_id, "$root", None),
+        requester_id=bot,
+    )
+    context.config.bot_accounts = [bot]
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 0,
+                "content": {"history_visibility": "joined"},
+            },
+            *(
+                {
+                    "type": "m.room.member",
+                    "state_key": user_id,
+                    "origin_server_ts": timestamp,
+                    "content": {"membership": membership},
+                }
+                for user_id, timestamp, membership in (
+                    (context.client.user_id, 100, "join"),
+                    (_REQUESTER_ID, 200, "join"),
+                    (bot, 2_000, "join" if requester_joined else "leave"),
+                )
+            ),
+        ],
+        room_id,
+    )
+    history = _history(
+        _message("$root", _REQUESTER_ID, "Before the bot joined"),
+        replace(_message("$reply", _REQUESTER_ID, "After the bot joined"), timestamp=3_000),
+    )
+    monkeypatch.setattr(call_origin, "complete_thread_history", AsyncMock(return_value=history))
+
+    resolved = await call_origin.resolve_direct_call_origin_context(CallOrigin(room_id, "$root"), context=context)
+
+    assert resolved is not None
+    assert [message.body for message in resolved.messages] == (["After the bot joined"] if requester_joined else [])
+
+
+@pytest.mark.asyncio
+async def test_direct_room_origin_checks_edited_messages_concurrently(tmp_path: Path) -> None:
+    """Original-event reads are bounded and parallel, and only verified messages survive in order."""
+    room_id = _INTEGRATION_ORIGIN_ROOM_ID
+    context = replace(
+        await _integration_context(tmp_path, requester_joined=True),
+        target=MessageTarget.resolve(room_id, None, None),
+    )
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 0,
+                "content": {"history_visibility": "shared"},
+            },
+        ],
+        room_id,
+    )
+    page = _page(*[(f"${i}", None, {"msgtype": "m.text", "body": f"Edited {i}"}) for i in range(20)])
+    context.conversation_reader.read_strict.return_value = replace(
+        page,
+        messages=tuple(
+            replace(message, room_id=room_id, revision_event_id=f"$edit{i}", revision_ts=2_000)
+            for i, message in enumerate(page.messages)
+        ),
+    )
+    in_flight = peak = 0
+
+    async def read_original(_room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
+        if event_id == "$1":
+            return nio.RoomGetEventError("unavailable")
+        return nio.RoomGetEventResponse.from_dict(
+            {
+                "event_id": event_id,
+                "sender": _REQUESTER_ID,
+                "type": "m.room.message",
+                "origin_server_ts": 1_000,
+                "content": {"msgtype": "m.text", "body": "Original"},
+            },
+        )
+
+    context.client.room_get_event.side_effect = read_original
+    resolved = await call_origin.resolve_direct_call_origin_context(CallOrigin(room_id, None), context=context)
+
+    assert resolved is not None
+    assert [message.body for message in resolved.messages] == [f"Edited {i}" for i in range(20) if i != 1]
+    assert 1 < peak <= 8
 
 
 @pytest.mark.parametrize(

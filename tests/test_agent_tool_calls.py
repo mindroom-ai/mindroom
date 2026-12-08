@@ -55,8 +55,9 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import gc_paused, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.support.common import gc_paused
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence

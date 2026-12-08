@@ -13,8 +13,8 @@ from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_response_runner_focused import _admit_approval_source, _in_reply_span, _ordered_pause
 
 if TYPE_CHECKING:

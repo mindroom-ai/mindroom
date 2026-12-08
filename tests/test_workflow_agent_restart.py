@@ -27,8 +27,8 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.structured import schema_prompt
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 

@@ -34,7 +34,8 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for, swap_fleet_bot, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.config_reload import swap_fleet_bot
 from tests.thread_export_helpers import write_thread_export_matrix_state
 
 if TYPE_CHECKING:

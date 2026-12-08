@@ -69,17 +69,16 @@ from mindroom.voice.handler import _process_transcription
 from tests.agno_parity.golden_files import sorted_keys, turn_message
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fakes import openai_compat_app
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
-    make_visible_message,
-    seed_session_row,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.runtime_fakes import openai_compat_app
+from tests.support.sessions import seed_session_row
+from tests.support.turn_mocks import make_turn_context, make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator

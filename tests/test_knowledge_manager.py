@@ -165,7 +165,6 @@ from mindroom.tool_system.worker_routing import (
 from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
 from tests.knowledge_test_support import (
     _config,
@@ -180,6 +179,8 @@ from tests.knowledge_test_support import (
     stored_rows,
 )
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 pytestmark = pytest.mark.usefixtures("patch_vector_store")
 

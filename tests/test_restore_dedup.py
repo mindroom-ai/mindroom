@@ -14,7 +14,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.scheduling.runtime import _MISSED_TASK_MAX_AGE_SECONDS, _TaskRunner
 from mindroom.scheduling.tasks import ScheduledWorkflow
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     schedule_runtime_paths,

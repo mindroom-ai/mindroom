@@ -23,8 +23,8 @@ from mindroom.personal_agents import (
     _settle_roster_entry,
     provision_personal_agent,
 )
-from tests.conftest import test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_personal_agents_config import BASE, _entry
 
 if TYPE_CHECKING:

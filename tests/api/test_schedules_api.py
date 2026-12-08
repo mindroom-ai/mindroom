@@ -22,8 +22,8 @@ from mindroom.config.main import Config
 from mindroom.matrix.state import update_matrix_state
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.scheduling.tasks import CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
-from tests.conftest import make_matrix_client_mock, test_runtime_paths
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     scheduled_task_runtime,

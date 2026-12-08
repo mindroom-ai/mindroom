@@ -24,9 +24,10 @@ from mindroom.matrix.conversation_hydration import (
 )
 from mindroom.matrix.users import AgentMatrixUser
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import TEST_PASSWORD, bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.journal_helpers import record_room_history_recovery
 from tests.journal_membership_helpers import admit_room_membership
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

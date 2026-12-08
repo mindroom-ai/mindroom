@@ -701,9 +701,7 @@ class MatrixMessageOperations:
                     hop=hop,
                     requester_id=context.requester_id,
                     nonblocking=False,
-                    target_room=context.room if context.room is not None and context.room.room_id == room_id else None,
                     output_room_id=context.room_id,
-                    output_room=context.room,
                 ),
                 logger=logger,
             )

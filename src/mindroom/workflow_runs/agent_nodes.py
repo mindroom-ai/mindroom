@@ -773,7 +773,9 @@ async def _job_outcome(
         if rec is None:
             if not (is_final and vetoed):
                 # Only the final run is the one the retained child snapshot actually describes.
-                usage.append((key, attempt, {"cost_usd": child.cost_usd if is_final else None, "cost_unknown": True}))
+                cost = child.cost_usd if is_final else None
+                mutation = {} if is_final else {"mutation_unknown": True}
+                usage.append((key, attempt, {"cost_usd": cost, "cost_unknown": True, **mutation}))
             continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
@@ -1120,9 +1122,11 @@ async def _settle_turn(
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
         child_outcome, usage, claim = _ChildOutcome("indeterminate", str(exc)), unreadable_turn_usage(node), None
-    # A further turn keeps whether an earlier one made a potentially mutating call.
+    # A further turn keeps whether an earlier one made or may have made a mutating call.
     turn = int(node.links.get("turn", 1))
-    made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)
+    made = bool(node.links.get("made")) or any(
+        used.get("mutating_tool_calls") or used.get("mutation_unknown") for _, _, used in usage
+    )
     further = None
     settled = False
     try:

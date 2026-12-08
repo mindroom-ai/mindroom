@@ -19,7 +19,7 @@ from mindroom.matrix.thread_forks import (
     with_fork_prefix,
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
-from tests.conftest import make_visible_message
+from tests.support.turn_mocks import make_visible_message
 
 _ROOM = "!room:localhost"
 _ROOM_A = "!roomA:localhost"

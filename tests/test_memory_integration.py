@@ -28,9 +28,9 @@ from mindroom.providers.identity import model_identity
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.conftest import install_model_providers, make_turn_context
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -47,7 +47,7 @@ from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import WorkerHandle, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import ExecuteRequest
 from tests.access_schema_support import membership_index
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _answer_worker_setup, _backend, _run_on_one_clock
 
 if TYPE_CHECKING:

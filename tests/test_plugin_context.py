@@ -19,13 +19,13 @@ from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.plugins import PluginInactiveError
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    publish_test_plugins,
     test_runtime_paths,
 )
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
 
 if TYPE_CHECKING:

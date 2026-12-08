@@ -40,7 +40,6 @@ from mindroom.run_telemetry import project_run_telemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, spec, toolkit
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
@@ -52,6 +51,7 @@ from tests.history_helpers import (
     record_native_checkpoint,
 )
 from tests.providers.openai_family_support import responses_adapter
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

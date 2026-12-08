@@ -29,8 +29,8 @@ from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.knowledge_test_support import _FakeEmbedder
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Hashable

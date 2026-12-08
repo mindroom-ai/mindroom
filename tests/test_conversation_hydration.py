@@ -53,8 +53,8 @@ from mindroom.matrix.conversation_reads import (
 )
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
-from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
 from tests.journal_helpers import record_room_history_recovery
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
 from tests.tool_position_helpers import _SENT_CASES, _sent, _wire, reply_with_calls
 
 if TYPE_CHECKING:

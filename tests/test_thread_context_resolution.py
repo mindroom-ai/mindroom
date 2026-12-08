@@ -30,11 +30,9 @@ from mindroom.matrix.thread_membership import (
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_policy import DispatchPlan
-from tests.conftest import (
-    install_relation_lookup,
-    request_envelope,
-    unwrap_extracted_collaborator,
-)
+from tests.support.delivery import install_relation_lookup
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import request_envelope
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _matrix_room,

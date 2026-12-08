@@ -17,9 +17,10 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.state import MatrixState
 from mindroom.topic_generator import ensure_room_has_topic, generate_room_topic_ai
 from tests.access_schema_support import membership_config
-from tests.conftest import bind_runtime_paths, install_model_providers, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from pathlib import Path

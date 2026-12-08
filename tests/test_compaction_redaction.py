@@ -28,7 +28,6 @@ from mindroom.session_storage.legacy_scope_metadata import (
     LEGACY_MATRIX_HISTORY_METADATA_KEY,
 )
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
 from tests.history_helpers import (
     _summarizer,
     checkpointed_answer,
@@ -38,6 +37,7 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection

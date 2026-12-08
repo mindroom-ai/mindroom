@@ -36,9 +36,9 @@ from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.budget_helpers import set_month_spend
-from tests.conftest import persist_session
 from tests.identity_helpers import fixture_entity_matrix_id
 from tests.matrix_state_helpers import persist_owner_account
+from tests.support.sessions import persist_session
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

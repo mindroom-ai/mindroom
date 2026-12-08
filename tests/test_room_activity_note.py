@@ -24,9 +24,9 @@ from mindroom.room_activity.note import (
     _room_activity_note,
     room_activity_context_message,
 )
-from tests.conftest import make_turn_context, make_visible_message
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import _make_config
+from tests.support.turn_mocks import make_turn_context, make_visible_message
 from tests.test_event_journal_store import OTHER_ROOM, ROOM, admit, summary_notice, text
 
 if TYPE_CHECKING:

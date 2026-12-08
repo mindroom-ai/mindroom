@@ -19,7 +19,7 @@ from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, up
 from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallBusyError, WsCallEnd
 from mindroom.matrix_rtc.transcript import CallTranscript
 from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, DAVE, ROOM, _agents, _Room, _room
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import _load, _personal, _with_template
 
 if TYPE_CHECKING:

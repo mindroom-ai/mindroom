@@ -19,6 +19,7 @@ __all__ = [
     "MatrixOpenIDToken",
     "homeserver_binds_openid_audience",
     "homeserver_openid_binding",
+    "is_eligible_local_matrix_user",
     "openid_audience",
     "verify_bound_matrix_openid",
     "verify_matrix_openid",
@@ -160,14 +161,19 @@ async def _verify_openid_subject(
         raise MatrixOpenIDError(503, "Matrix OpenID verifier is unavailable.") from None
     except (ValueError, UnicodeError):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID response.") from None
-    subject = storable_matrix_id(payload.get("sub")) if isinstance(payload, dict) else None
-    if (
-        subject is None
-        or not is_concrete_matrix_user_id(subject)
-        or subject.partition(":")[2] != runtime_matrix_domain(paths)
-    ):
+    subject = payload.get("sub") if isinstance(payload, dict) else None
+    if not isinstance(subject, str) or not is_eligible_local_matrix_user(subject, paths):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID subject.")
     return subject
+
+
+def is_eligible_local_matrix_user(user_id: str, paths: RuntimePaths) -> bool:
+    """Use the same concrete, local-domain Matrix subject policy for OpenID and authenticated Olm."""
+    return (
+        storable_matrix_id(user_id) == user_id
+        and is_concrete_matrix_user_id(user_id)
+        and user_id.partition(":")[2] == runtime_matrix_domain(paths)
+    )
 
 
 async def homeserver_openid_binding(paths: RuntimePaths) -> bool | None:

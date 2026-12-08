@@ -97,7 +97,6 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import delete_runs, install_model_providers, seed_session
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -117,6 +116,8 @@ from tests.providers.gemini_ollama_support import build_adapter as build_gemini_
 from tests.providers.gemini_ollama_support import runtime_paths_for
 from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, write_cli_logins
+from tests.support.sessions import delete_runs, seed_session
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

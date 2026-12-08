@@ -20,10 +20,10 @@ from mindroom.api.auth import is_administrator
 from mindroom.api.client_sessions import (
     SESSION_PROTOCOL,
     allowed_client_origin,
+    authenticated_client_user_id,
     client_session_store,
     has_any_session_subprotocol,
     offered_session,
-    presented_session,
     presented_ws_session,
 )
 from mindroom.api.config_lifecycle import (
@@ -140,8 +140,8 @@ class ClientUser:
 
 
 async def require_client_user(request: Request) -> ClientUser:
-    """Resolve ``Authorization: Bearer <session_token>`` to its user, or answer 401."""
-    return ClientUser(presented_session(request).user_id)
+    """Resolve an authenticated client user, or answer 401."""
+    return ClientUser(authenticated_client_user_id(request))
 
 
 async def require_room_member(request: Request, room_id: Annotated[str, Path()]) -> ClientUser:

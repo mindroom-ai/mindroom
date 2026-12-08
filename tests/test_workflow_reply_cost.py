@@ -28,8 +28,8 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.store import InvocationCost, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import make_turn_context
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.support.turn_mocks import make_turn_context
 from tests.test_restart_turn_cost import (
     _FOLLOW_UP_ID,
     _collect,

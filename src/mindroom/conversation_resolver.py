@@ -561,14 +561,12 @@ class ConversationResolver:
                 room.room_id,
                 thread_id,
                 requester_id=requester_id,
-                target_room=room,
             )
             history = (
                 await self.fetch_thread_history(
                     room.room_id,
                     thread_id,
                     requester_id=requester_id,
-                    target_room=room,
                 )
                 if is_thread_history_degraded(snapshot)
                 else snapshot
@@ -614,7 +612,6 @@ class ConversationResolver:
                 room.room_id,
                 thread_id,
                 requester_id=requester_id,
-                target_room=room,
             )
         )
         return await self._message_context(
@@ -645,7 +642,6 @@ class ConversationResolver:
         *,
         mode: ThreadReadMode,
         requester_id: str | None = None,
-        target_room: nio.MatrixRoom | None = None,
     ) -> ThreadHistoryResult:
         """Read a thread and, when it is a fork, put its parent chain's messages in front.
 
@@ -669,7 +665,6 @@ class ConversationResolver:
                 hop=hop,
                 requester_id=requester_id,
                 nonblocking=mode is ThreadReadMode.NONBLOCKING,
-                target_room=target_room,
             ),
             logger=self.deps.logger,
         )
@@ -680,7 +675,6 @@ class ConversationResolver:
         thread_id: str,
         *,
         requester_id: str | None = None,
-        target_room: nio.MatrixRoom | None = None,
     ) -> ThreadHistoryResult:
         """Read one thread, and the parents it forks from, without waiting for the homeserver.
 
@@ -692,7 +686,6 @@ class ConversationResolver:
             thread_id,
             mode=ThreadReadMode.NONBLOCKING,
             requester_id=requester_id,
-            target_room=target_room,
         )
 
     async def fetch_thread_history(
@@ -701,7 +694,6 @@ class ConversationResolver:
         thread_id: str,
         *,
         requester_id: str | None = None,
-        target_room: nio.MatrixRoom | None = None,
     ) -> ThreadHistoryResult:
         """Fetch complete thread history, and the parents it forks from, from the conversation projection."""
         return await self._with_fork_prefix(
@@ -709,7 +701,6 @@ class ConversationResolver:
             thread_id,
             mode=ThreadReadMode.STRICT,
             requester_id=requester_id,
-            target_room=target_room,
         )
 
     async def consecutive_agent_messages(self, room_id: str, thread_id: str | None, *, limit: int) -> int:
@@ -732,21 +723,23 @@ async def read_fresh_thread_history(
     resolver: ConversationResolver,
     target: MessageTarget,
     *,
+    history_thread_id: str | None = None,
     strict: bool = False,
     requester_id: str | None = None,
 ) -> ThreadHistoryResult | None:
-    """Read a locked target's thread with its fork parents, or None in a room; ``strict`` refuses a degraded read."""
-    if target.resolved_thread_id is None:
+    """Read the source or locked target thread with its fork parents; ``strict`` refuses degraded history."""
+    thread_id = history_thread_id or target.resolved_thread_id
+    if thread_id is None:
         return None
     history = (
-        await resolver.fetch_thread_history(target.room_id, target.resolved_thread_id)
+        await resolver.fetch_thread_history(target.room_id, thread_id)
         if requester_id is None
         else await resolver.fetch_thread_history(
             target.room_id,
-            target.resolved_thread_id,
+            thread_id,
             requester_id=requester_id,
         )
     )
     if strict and is_thread_history_degraded(history):
-        raise DegradedThreadHistoryError(target.resolved_thread_id)
+        raise DegradedThreadHistoryError(thread_id)
     return history

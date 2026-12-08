@@ -80,14 +80,14 @@ from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestri
 from mindroom.workers.backend import WorkerStartTimeoutError
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    bound_worker_launch_config,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
 )
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_inputs import bound_worker_launch_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

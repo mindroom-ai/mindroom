@@ -29,8 +29,8 @@ from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.progress import tool_progress_reporter
 from tests.access_schema_support import membership_config, membership_index
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path

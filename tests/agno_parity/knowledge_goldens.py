@@ -37,8 +37,8 @@ from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from tests.agno_parity.golden_files import sorted_keys
 from tests.agno_parity.knowledge_vectors import parity_vector
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.providers.golden_support import hide_provider_environment
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

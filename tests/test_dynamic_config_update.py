@@ -17,9 +17,9 @@ from mindroom.matrix.state import MatrixState
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import install_bots, orchestrator_runtime_paths, published_config_load
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

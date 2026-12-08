@@ -68,7 +68,6 @@ from tests.approval_continuation_helpers import (
     decided_calls,
     repeats_each_request,
 )
-from tests.conftest import record_store_threads
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
     ScriptedAgents,
@@ -89,6 +88,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
+from tests.support.sessions import record_store_threads
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import NewerMessageWaits, job_child

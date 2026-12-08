@@ -28,7 +28,7 @@ from mindroom.orchestration.plugin_http_runtime import bind_room_members, unbind
 from mindroom.orchestrator import _MultiAgentOrchestrator, _run_api_server
 from mindroom.plugin_http import ClientUser, require_room_member
 from tests.access_schema_support import joined_members_response
-from tests.conftest import install_bots
+from tests.support.config_reload import install_bots
 
 ROOM = "!room:example.org"
 OTHER_ROOM = "!other:example.org"

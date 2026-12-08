@@ -31,14 +31,14 @@ from mindroom.thread_tags import (
 )
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

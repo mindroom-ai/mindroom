@@ -59,9 +59,9 @@ from mindroom.turn_model import (
     resolve_turn_model,
 )
 from mindroom.voice.handler import require_voice_message_stt_allowed, resolve_stt_connection
-from tests.conftest import test_runtime_paths
 from tests.fakes.knowledge import published_index_lookup
 from tests.providers.openai_family_support import provider_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

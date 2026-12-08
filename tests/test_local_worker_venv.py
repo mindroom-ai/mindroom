@@ -16,7 +16,7 @@ import pytest
 from mindroom.api.sandbox_exec import resolve_subprocess_worker_context
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import local as local_workers
-from tests.conftest import requires_linux
+from tests.support.common import requires_linux
 
 _requires_uv_seed = pytest.mark.skipif(
     shutil.which("uv") is None

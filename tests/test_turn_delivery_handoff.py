@@ -38,9 +38,10 @@ from mindroom.message_target import MessageTarget
 from mindroom.pending_event_worker import PendingEventWorker
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
-from tests.conftest import CrashError, DiesAfterNextWriteCommit, ignore_delivered_projection
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership
+from tests.support.outbox import ignore_delivered_projection
+from tests.support.outbox_crashes import CrashError, DiesAfterNextWriteCommit
 from tests.test_live_message_coalescing import _make_bot
 
 if TYPE_CHECKING:

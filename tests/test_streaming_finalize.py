@@ -41,19 +41,18 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment
 from mindroom.response_sources import ResponseSources
 from mindroom.streaming import StreamCompletion, send_streaming_response
-from tests.conftest import (
+from tests.reply_span_helpers import reply_span
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    ignore_final_delivery_handoff,
     make_conversation_reader_mock,
     make_matrix_client_mock,
-    make_membership_stub,
-    make_outbox_mock,
-    message_origin,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.reply_span_helpers import reply_span
 from tests.streaming_helpers import FakeReplyRecords
+from tests.support.delivery import make_membership_stub
+from tests.support.outbox import ignore_final_delivery_handoff, make_outbox_mock
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

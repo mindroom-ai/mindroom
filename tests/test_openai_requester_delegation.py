@@ -30,10 +30,11 @@ from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import membership_index
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import bind_runtime_paths, completed_ai_response_mock, completing
 from tests.delegation_helpers import default_delegation_executor, direct_failure_text
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.turn_mocks import completed_ai_response_mock, completing
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 

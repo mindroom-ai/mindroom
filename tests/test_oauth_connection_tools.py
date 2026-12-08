@@ -36,8 +36,9 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup, write_config_yaml
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.plugins import write_config_yaml
 
 if TYPE_CHECKING:
     from pathlib import Path

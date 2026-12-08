@@ -30,8 +30,8 @@ from mindroom.providers.model_http_client import (
     closing_model_connections,
 )
 from mindroom.providers.registry import build_model_provider
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.providers.family_support import FAMILIES
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping

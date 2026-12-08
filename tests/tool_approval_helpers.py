@@ -12,7 +12,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.tool_system.declarations import ApprovalAlias
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import register_test_tool
+from tests.support.plugins import register_test_tool
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence

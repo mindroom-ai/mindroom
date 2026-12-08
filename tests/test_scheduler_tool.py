@@ -41,18 +41,18 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel
+from tests.identity_helpers import entity_ids
+from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel
-from tests.identity_helpers import entity_ids
-from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _call_and_wait, _helper_runtime, _respond, _tool_outputs
 from tests.turn_model_helpers import turn_model

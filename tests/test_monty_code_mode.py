@@ -78,6 +78,7 @@ from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget,
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -104,9 +105,9 @@ from tests.access_schema_support import joined_members_response, member_event, r
 from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -722,6 +723,38 @@ tool('data.total', scores=record['scores'])
     assert not any(isinstance(event, ToolProgress) for event in events)
     assert observed == ["connect", "code_mode", "read", "total", "close"]
     assert not opened
+
+
+@pytest.mark.asyncio
+async def test_large_inner_tool_outputs_stay_in_monty(authority: DetachedRequesterContext, tmp_path: Path) -> None:
+    """Both helpers pass full sync and async results to the guest without triggering auto-save."""
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=100)
+    chunk, repeats = "large intermediate ", 4096
+    payload = chunk * repeats
+
+    def fetch_sync() -> str:
+        return payload
+
+    async def fetch_async() -> str:
+        return payload
+
+    data = adapt_toolkit(Toolkit(name="data", tools=[fetch_sync, fetch_async]), key="data")
+    wrapped = replace(data, functions=tuple(with_output_files(function, policy) for function in data.functions))
+    result = await _script_result(
+        f"""\
+expected = {chunk!r} * {repeats}
+assert tool('data.fetch_sync') == expected
+assert tool('data.fetch_async') == expected
+rows = batch([('data', 'fetch_sync', {{}}), ('data', 'fetch_async', {{}})])
+assert rows == [{{'ok': True, 'result': expected}}] * 2
+len(expected)
+""",
+        authority,
+        wrapped,
+    )
+    assert f"Result: {len(payload)}\n" in result
+    assert chunk not in result
+    assert not policy.saved_output_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -2257,6 +2290,37 @@ print('before OS call')
     assert "Tool calls: 1 attempted" in result
     assert "host file content" not in result
     assert path.read_text(encoding="utf-8") == "host file content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("access", ["available", "unavailable", "read-gated"])
+async def test_open_permission_error_suggests_scoped_recovery(
+    authority: DetachedRequesterContext,
+    access: str,
+) -> None:
+    """The hint keeps the external fallback and names the scoped reader only if authorized."""
+    config = authority.config
+    if access != "unavailable":
+        config.agents["code"].tools.append(ToolConfigEntry(name="filesystem", defer="code_mode"))
+    if access == "read-gated":
+        config.tool_approval.rules.append(ApprovalRuleConfig(match="read_file", action="require_approval"))
+    workspace = agent_workspace_root_path(authority.runtime_paths.storage_root, "code")
+    workspace.mkdir(parents=True)
+    path = workspace / "notes.txt"
+    path.write_text("host file content", encoding="utf-8")
+
+    _, record = await _run_configured(_script(f"open({str(path)!r}).read()"), authority)
+    error = _result(record, error=True).partition("\n\n")[0]
+
+    assert "PermissionError:" in error
+    assert "Code Mode has no direct host filesystem access" in error
+    assert "file or shell tools outside Code Mode, if available" in error
+    assert "call a read-only tool available in Code Mode via tool(...)" in error
+    assert "filter its full result in memory without saving to disk" in error
+    if access == "available":
+        assert "tool('filesystem.read_file', ...) within its allowed scope" in error
+    else:
+        assert "filesystem.read_file" not in error
 
 
 @pytest.mark.parametrize(

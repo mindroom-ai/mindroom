@@ -20,9 +20,9 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval, resumed_approval
-from tests.conftest import unwrap_extracted_collaborator
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from pathlib import Path

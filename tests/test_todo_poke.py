@@ -30,7 +30,7 @@ from mindroom.custom_tools.todo_state import read_json
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.message_builder import markdown_to_html
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
