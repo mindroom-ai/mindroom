@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, LiteralString, cast
 
 import pytest
@@ -24,24 +23,11 @@ from mindroom.postgres_utils import (
     run_with_retry,
     validate_postgres_schema_name,
 )
-from tests.support.postgres import postgres_schema_target
+from tests.support.postgres import postgres_schema_target, trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
-
-    from psycopg import Connection
-
-
-@contextmanager
-def trace_protocol(conn: Connection, path: Path) -> Iterator[None]:
-    """Capture libpq traffic across checkouts of one connection."""
-    with path.open("wb") as trace:
-        conn.pgconn.trace(trace.fileno())
-        try:
-            yield
-        finally:
-            conn.pgconn.untrace()
 
 
 def test_keepalive_defaults_respect_dsn() -> None:

@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from psycopg_pool import ConnectionPool
 
 __all__ = [
-    "CLIENT_KEEPALIVES",
     "PostgresPoolRegistry",
     "PostgresPoolSettings",
     "acquire_postgres_pool",
@@ -40,7 +39,7 @@ __all__ = [
 
 
 # Detect dead TCP peers and keep idle connections alive through middleboxes.
-CLIENT_KEEPALIVES: dict[str, Any] = {
+_CLIENT_KEEPALIVES: dict[str, Any] = {
     "keepalives": 1,
     "keepalives_idle": 30,
     "keepalives_interval": 10,
@@ -56,7 +55,7 @@ _UNPARSEABLE_CONNECTION = "postgres (a connection URL that could not be parsed)"
 _MISSING_POSTGRES_EXTRA = "PostgreSQL support requires installing mindroom[postgres]"
 _RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})
 _MAX_RETRY_DELAY_SECONDS = 1.0
-_IDLE_CHECK_SECONDS = 30.0  # Match the default keepalives_idle.
+_IDLE_CHECK_SECONDS = float(_CLIENT_KEEPALIVES["keepalives_idle"])
 
 
 def default_keepalive_kwargs(dsn: str) -> dict[str, Any]:
@@ -65,7 +64,7 @@ def default_keepalive_kwargs(dsn: str) -> dict[str, Any]:
 
     parsed = conninfo_to_dict(dsn)
     keepalives = parsed.get("keepalives") != "0"
-    return {k: v for k, v in CLIENT_KEEPALIVES.items() if k not in parsed and (keepalives or k == "tcp_user_timeout")}
+    return {k: v for k, v in _CLIENT_KEEPALIVES.items() if k not in parsed and (keepalives or k == "tcp_user_timeout")}
 
 
 def _url_connection_fields(dsn: str) -> dict[str, str | None]:
@@ -219,15 +218,11 @@ def _socket_readable(fd: int) -> bool:
         poller = select.poll()
         poller.register(fd, select.POLLIN | errors)
         events = poller.poll(0)
-        if events:
-            flags = events[0][1]
-            if flags & errors:
-                msg = "PostgreSQL connection socket is no longer usable"
-                raise OperationalError(msg)
-            return bool(flags & select.POLLIN)
-        return False
-    readable, _, exceptional = select.select([fd], [], [fd], 0)
-    if exceptional:
+        flags = events[0][1] if events else 0
+        unusable, readable = flags & errors, flags & select.POLLIN
+    else:
+        readable, _, unusable = select.select([fd], [], [fd], 0)
+    if unusable:
         msg = "PostgreSQL connection socket is no longer usable"
         raise OperationalError(msg)
     return bool(readable)
@@ -261,9 +256,7 @@ def _open_pool(dsn: str, settings: PostgresPoolSettings) -> ConnectionPool:
 
     def _check_connection(conn: _PooledConnection) -> None:
         if (
-            conn.closed
-            or conn.broken
-            or conn.pgconn.status != ConnStatus.OK
+            conn.pgconn.status != ConnStatus.OK
             or conn.info.transaction_status != TransactionStatus.IDLE
             or (fd := conn.pgconn.socket) < 0
         ):

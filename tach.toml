@@ -20995,7 +20995,6 @@ depends_on = []
 [[interfaces]]
 from = ["mindroom.postgres_utils"]
 expose = [
-    "CLIENT_KEEPALIVES",
     "PostgresPoolRegistry",
     "PostgresPoolSettings",
     "acquire_postgres_pool",

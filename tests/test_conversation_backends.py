@@ -59,8 +59,7 @@ from mindroom.usage.stats_storage import (
     iter_usage_storage_rows,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
-from tests.support.postgres import postgres_schema_target
-from tests.test_postgres_utils import trace_protocol
+from tests.support.postgres import postgres_schema_target, trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -298,22 +297,24 @@ def test_postgres_read_round_trips(tmp_path: Path, pg_database: ResolvedStoreDat
         assert session.runs[-1].member_responses == [paused]
         with store.postgres.pool.connection() as raw:
             pass
-        for read in (
-            lambda: store.read_session_metadata("s"),
-            lambda: store.get_run("team"),
-            lambda: store.load_session("s"),
+        path = tmp_path / "wire"
+        for read, snapshot in (
+            (lambda: store.read_session_metadata("s"), False),
+            (lambda: store.get_run("team"), False),
+            (lambda: store.load_session("s"), True),
         ):
-            path = tmp_path / "wire"
             with trace_protocol(raw, path):
                 read()
             wire = path.read_bytes()
             assert wire.count(b"ReadyForQuery") == 1, wire
-        assert b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" in wire
+            assert (b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" in wire) is snapshot, wire
         loaded_team = store.get_run("team")
         assert isinstance(loaded_team, TeamRunRecord)
         assert loaded_team.member_responses == [paused]
         for operation, allocates in (
             (lambda: store.update_metadata(session, lambda _: {"updated": True}), False),
+            (lambda: store.update_metadata(session, lambda current: current), False),
+            (lambda: store.update_metadata(_session("metadata-only"), lambda _: {"created": True}), False),
             (lambda: store.save_run(session, _run("new", status=RunStatus.paused), record_usage=True), True),
             (lambda: store.save_run(session, _run("new", status=RunStatus.paused), record_usage=False), False),
             (lambda: store.save_run(session, _run("new"), record_usage=False), True),
@@ -420,6 +421,19 @@ def test_removed_run_takes_precedence_over_cross_session_collision(
     assert store.save_run(_session("other"), _run("same", "other"), record_usage=False) == "written"
     assert store.save_run(session, run, record_usage=False) == "removed"
     assert session.runs == []
+    assert store.log_end() == 2
+
+
+def test_final_parent_takes_precedence_over_cross_session_collision(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
+    store = _store(tmp_path, conversation_database)
+    session = _session()
+    team = TeamRunRecord(run_id="team", team_id="crew", session_id=session.session_id, status=RunStatus.completed)
+    assert store.save_run(session, team, record_usage=False) == "written"
+    assert store.save_run(_session("other"), _run("same", "other"), record_usage=False) == "written"
+    assert store.save_run(session, _run("same", parent_run_id="team"), record_usage=False) == "final"
     assert store.log_end() == 2
 
 

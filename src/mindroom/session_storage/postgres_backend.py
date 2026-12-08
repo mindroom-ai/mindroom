@@ -6,7 +6,7 @@ import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cache, lru_cache
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, LiteralString, cast
 
 from mindroom.postgres_utils import (
@@ -48,7 +48,7 @@ class StoreKey:
 
 @dataclass(frozen=True, slots=True)
 class PostgresSession:
-    """One borrowed connection, bound to a verified store ID or to its catalog key."""
+    """A borrowed connection scoped by a store ID, a catalog key, or neither when lookup found no store."""
 
     raw: Connection[tuple[Any, ...]]
     schema: str
@@ -75,7 +75,7 @@ class PostgresSession:
     def execute(self, statement: str, params: tuple[object, ...] = ()) -> Cursor[tuple[Any, ...]]:
         """Execute package SQL with bound parameters, never interpolating user values."""
         if self.store_key is not None:
-            target = qualify_identifier(self.schema, "ss_stores")
+            target = self.table(self.names.log_meta)
             statement = f"WITH target_store AS (SELECT * FROM {target} WHERE store_key = ?) {statement}"  # noqa: S608
             params = (self.store_key, *params)
         return _execute(self.raw, statement, params)
@@ -175,13 +175,18 @@ class PostgresBackend:
             if self._store_ids.get(key.store_key) == hint:
                 del self._store_ids[key.store_key]
 
+    @property
+    def _stores_table(self) -> str:
+        return qualify_identifier(self.schema, "ss_stores")
+
+    def _session_lock(self, store_id: int, session_id: str) -> int:
+        return advisory_lock_key("msess", self.generation, str(store_id), session_id)
+
     def _verified_lock(self, raw: Connection, key: StoreKey, store_id: int, session_id: str) -> Cursor[tuple[Any, ...]]:
-        stores = qualify_identifier(self.schema, "ss_stores")
-        lock = advisory_lock_key("msess", self.generation, str(store_id), session_id)
         return _execute(
             raw,
-            f"SELECT pg_advisory_xact_lock(?) FROM {stores} WHERE store_id = ? AND store_key = ?",  # noqa: S608
-            (lock, store_id, key.store_key),
+            f"SELECT pg_advisory_xact_lock(?) FROM {self._stores_table} WHERE store_id = ? AND store_key = ?",  # noqa: S608
+            (self._session_lock(store_id, session_id), store_id, key.store_key),
         )
 
     @contextmanager
@@ -206,8 +211,11 @@ class PostgresBackend:
                 self._store_ids[key.store_key] = store_id
 
     def _lookup_store(self, raw: Connection, key: StoreKey) -> int | None:
-        stores = qualify_identifier(self.schema, "ss_stores")
-        row = _execute(raw, f"SELECT store_id FROM {stores} WHERE store_key = ?", (key.store_key,)).fetchone()  # noqa: S608
+        row = _execute(
+            raw,
+            f"SELECT store_id FROM {self._stores_table} WHERE store_key = ?",  # noqa: S608
+            (key.store_key,),
+        ).fetchone()
         return None if row is None else row[0]
 
     def _lock_store(self, raw: Connection, key: StoreKey, session_id: str) -> int:
@@ -215,7 +223,6 @@ class PostgresBackend:
             if self._verified_lock(raw, key, hint, session_id).fetchone() is not None:
                 return hint
             self._forget_store_id(key, hint)
-        stores = qualify_identifier(self.schema, "ss_stores")
         store_id = self._lookup_store(raw, key)
         if store_id is None:
             # Only unpublished stores take the catalog lock. Recheck after a concurrent first publisher commits.
@@ -228,19 +235,23 @@ class PostgresBackend:
         new = store_id is None
         if new:
             # Reserve the identity so even the first writer takes the session lock before inserting in the catalog.
-            row = _execute(raw, "SELECT nextval(pg_get_serial_sequence(?, 'store_id'))", (stores,)).fetchone()
+            row = _execute(
+                raw,
+                "SELECT nextval(pg_get_serial_sequence(?, 'store_id'))",
+                (self._stores_table,),
+            ).fetchone()
             assert row is not None
             store_id = cast("int", row[0])
         assert store_id is not None
         _execute(
             raw,
             "SELECT pg_advisory_xact_lock(?)",
-            (advisory_lock_key("msess", self.generation, str(store_id), session_id),),
+            (self._session_lock(store_id, session_id),),
         )
         if new:
             _execute(
                 raw,
-                f"INSERT INTO {stores} "  # noqa: S608
+                f"INSERT INTO {self._stores_table} "  # noqa: S608
                 "(store_id, store_key, storage_name, source_class, owner_kind, owner_id, private_requester, next_seq) "
                 "OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
                 (
@@ -256,7 +267,6 @@ class PostgresBackend:
         return store_id
 
     @staticmethod
-    @cache
     def pipeline_supported() -> bool:
         """Whether libpq supports queuing a batch before the next round trip."""
         from psycopg import Pipeline  # noqa: PLC0415 - optional postgres extra
@@ -300,7 +310,6 @@ class PostgresBackend:
 
     def stores(self, *, keys: list[str] | None = None) -> list[StoreKey]:
         """Discover only published catalog entries, optionally restricted to resolved store keys."""
-        stores = qualify_identifier(self.schema, "ss_stores")
         where = " WHERE store_key = ANY(?::text[])" if keys is not None else ""
         with _borrow(self.pool, write=None) as raw:
             return [
@@ -308,7 +317,7 @@ class PostgresBackend:
                 for row in _execute(
                     raw,
                     "SELECT store_key, storage_name, source_class, owner_kind, owner_id, private_requester "  # noqa: S608
-                    f"FROM {stores}{where} ORDER BY store_key",
+                    f"FROM {self._stores_table}{where} ORDER BY store_key",
                     () if keys is None else (keys,),
                 )
             ]

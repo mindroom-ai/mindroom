@@ -190,8 +190,6 @@ class PostgresBackend:
 
     def _apply_write(self, operations: list[Operation[Any]]) -> list[WriteOutcome]:
         """Commit queued writes together, using savepoints only when failures must be isolated."""
-        if not operations:
-            return []
         if len(operations) == 1:
             return [self._apply_single(operations[0])]
         try:
@@ -232,6 +230,7 @@ class PostgresBackend:
         transaction = _PostgresTransaction(cursor)
         try:
             result = operation(transaction)
+            cursor.execute("RELEASE SAVEPOINT journal_write")
         except Exception as error:
             if self._writer.broken:
                 # The error took the connection, and the batch with it.
@@ -239,7 +238,6 @@ class PostgresBackend:
             cursor.execute("ROLLBACK TO SAVEPOINT journal_write")
             cursor.execute("RELEASE SAVEPOINT journal_write")
             return WriteOutcome(error=error)
-        cursor.execute("RELEASE SAVEPOINT journal_write")
         return WriteOutcome(result=result, signals=tuple(transaction.signals))
 
     async def read[T](self, operation: Operation[T]) -> T:
@@ -280,7 +278,7 @@ class PostgresBackend:
         connection: psycopg.Connection[tuple[Any, ...]],
         operation: Operation[T],
     ) -> T:
-        """Run one read so all its statements see the snapshot its first one took, as READ COMMITTED does not."""
+        """Run one read in the connection's REPEATABLE READ, READ ONLY transaction."""
         try:
             with connection.cursor(row_factory=dict_row) as cursor:
                 return operation(_PostgresTransaction(cursor))

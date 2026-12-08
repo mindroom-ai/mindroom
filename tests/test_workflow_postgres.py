@@ -21,10 +21,9 @@ from mindroom.postgres_utils import PostgresPoolSettings
 from mindroom.session_storage.postgres_backend import PostgresBackend as SessionPostgresBackend
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs.models import WorkflowNodeState
-from mindroom.workflow_runs.postgres_backend import PostgresConnection, _dict_connection
+from mindroom.workflow_runs.postgres_backend import PostgresBackend, PostgresConnection
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
-from tests.support.postgres import postgres_schema_target
-from tests.test_postgres_utils import trace_protocol
+from tests.support.postgres import postgres_schema_target, trace_protocol
 from tests.test_workflow_run_store import _node, _run
 
 if TYPE_CHECKING:
@@ -150,7 +149,7 @@ def test_dirty_workflow_connection_is_discarded_without_masking_the_failure(clea
     pool.connection.return_value = nullcontext(raw)
 
     msg = "write failed"
-    with pytest.raises(RuntimeError, match=msg), _dict_connection(pool, write=True):
+    with pytest.raises(RuntimeError, match=msg), PostgresBackend(pool, "test").transaction():
         raise RuntimeError(msg)
 
     raw.close.assert_called_once_with()

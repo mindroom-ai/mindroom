@@ -26,14 +26,14 @@ def table(connection: Connection, name: str) -> str:
 
 def relation(connection: Connection, name: str) -> str:
     """A read relation containing only the current store, including when joined to other relations."""
-    target = table(connection, name)
-    if isinstance(connection, PostgresSession):
-        if connection.store_key is not None:
-            if name == connection.names.log_meta:
-                return "target_store"
-            return f"(SELECT * FROM {target} WHERE store_id = (SELECT store_id FROM target_store))"  # noqa: S608
-        return f"(SELECT * FROM {target} WHERE store_id = {connection.store_id or 'NULL'})"  # noqa: S608
-    return target
+    if not isinstance(connection, PostgresSession):
+        return quote_identifier(name)
+    if connection.store_key is not None and name == connection.names.log_meta:
+        return "target_store"
+    store_id = (
+        "(SELECT store_id FROM target_store)" if connection.store_key is not None else connection.store_id or "NULL"
+    )
+    return f"(SELECT * FROM {connection.table(name)} WHERE store_id = {store_id})"  # noqa: S608
 
 
 def stamp(connection: Connection) -> tuple[str, str]:

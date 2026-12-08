@@ -117,8 +117,7 @@ from tests.reply_span_helpers import (
     seed_finished_reply,
 )
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.support.postgres import postgres_journal_schema_url
-from tests.test_postgres_utils import trace_protocol
+from tests.support.postgres import postgres_journal_schema_url, trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -9604,7 +9603,7 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         read = backend.read if method == "read" else backend.recovery_read
         reading = asyncio.create_task(read(interleaved_snapshot))
         try:
-            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), "recovery read did not start"
+            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), f"{method} did not start"
             await journal_store.backend.write(
                 lambda transaction: transaction.execute(
                     "UPDATE room_membership SET membership_epoch = ? WHERE principal_id = ? AND room_id = ?",
@@ -9941,22 +9940,22 @@ class TestQueuedWritesCommitTogether:
     ) -> None:
         """One commit covers the writes queued behind another; one that fails leaves the rest committed."""
         backend = cast("SqliteBackend | PostgresBackend", journal_database().backend)
-        await backend.write(lambda transaction: transaction.execute("CREATE TABLE probe (n INTEGER)"))
+        # The PostgreSQL backend imports an optional dependency; the cast has just these two variants.
+        postgres = not isinstance(backend, SqliteBackend)
+        await backend.write(lambda transaction: transaction.execute("CREATE TABLE probe (n INTEGER PRIMARY KEY)"))
         writes = backend._writes
-        apply = writes.apply
+        apply, path = writes.apply, tmp_path / "batch-wire"
         batches: list[int] = []
-        path = tmp_path / "batch-wire"
 
         def counted(operations: list[Operation[Any]]) -> list[WriteOutcome]:
             batches.append(len(operations))
-            if len(operations) > 1 and not isinstance(backend, SqliteBackend):
+            if len(operations) > 1 and postgres:
                 with trace_protocol(backend._writer, path):
                     return apply(operations)
             return apply(operations)
 
         writes.apply = counted
-        started = threading.Event()
-        release = threading.Event()
+        started, release = threading.Event(), threading.Event()
 
         def hold(_transaction: Transaction) -> None:
             started.set()
@@ -9965,7 +9964,12 @@ class TestQueuedWritesCommitTogether:
         def insert(n: int) -> Operation[int]:
             def operation(transaction: Transaction) -> int:
                 transaction.execute("INSERT INTO probe (n) VALUES (?)", (n,))
-                if n == 2:
+                if n == 2 and postgres:
+                    from psycopg.errors import UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+                    with suppress(UniqueViolation):
+                        transaction.execute("INSERT INTO probe (n) VALUES (?)", (n,))
+                elif n == 2:
                     message = "abandon this write"
                     raise RuntimeError(message)
                 return n
@@ -9985,15 +9989,19 @@ class TestQueuedWritesCommitTogether:
         rows = await backend.read(lambda transaction: transaction.fetchall("SELECT n FROM probe ORDER BY n"))
 
         assert outcomes[0] == 1
-        assert isinstance(outcomes[1], RuntimeError)
         assert outcomes[2] == 3
         assert [row["n"] for row in rows] == [1, 3]
         assert batches == [1, 3], "the writes queued behind the held one did not share one commit"
-        if path.exists():
+        if postgres:
+            from psycopg.errors import InFailedSqlTransaction  # noqa: PLC0415 - optional postgres extra
+
+            assert isinstance(outcomes[1], InFailedSqlTransaction)
             wire = path.read_bytes()
             assert wire.count(b'"SAVEPOINT journal_write"') == 3
             assert wire.count(b'"ROLLBACK TO SAVEPOINT journal_write"') == 1
-            assert wire.count(b'"RELEASE SAVEPOINT journal_write"') == 3
+            assert wire.count(b'"RELEASE SAVEPOINT journal_write"') == 4  # Includes the release that failed.
+        else:
+            assert isinstance(outcomes[1], RuntimeError)
 
 
 async def test_postgres_single_write_uses_no_savepoint(tmp_path: Path, postgres_journal_url: str) -> None:

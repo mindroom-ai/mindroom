@@ -1204,10 +1204,10 @@ class WorkflowRunStore:
             yield connection
 
     @contextmanager
-    def read_connection(self, *, snapshot: bool = False) -> Iterator[WorkflowConnection]:
+    def read_connection(self) -> Iterator[WorkflowConnection]:
         """Borrow a connection for a read or stream."""
         if (postgres := self._postgres) is not None:
-            with self._using_store(), postgres.read_connection(snapshot=snapshot) as connection:
+            with self._using_store(), postgres.read_connection() as connection:
                 yield connection
         else:
             with self._sqlite_connection() as connection:
@@ -1215,13 +1215,13 @@ class WorkflowRunStore:
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[WorkflowConnection]:
-        with self.read_connection(snapshot=True) as connection:
-            if isinstance(connection, PostgresConnection):
+        if (postgres := self._postgres) is not None:
+            with self._using_store(), postgres.read_connection(snapshot=True) as connection:
                 yield connection
-            else:
-                with connection:
-                    connection.execute("BEGIN")
-                    yield connection
+        else:
+            with self._sqlite_connection() as connection, connection:
+                connection.execute("BEGIN")
+                yield connection
 
     @contextmanager
     def _sqlite_transaction(self) -> Iterator[sqlite3.Connection]:
@@ -1238,7 +1238,7 @@ class WorkflowRunStore:
     def write_transaction(self, *, run_id: str | None = None) -> Iterator[WorkflowConnection]:
         """Borrow a write transaction, optionally locking one run before mutations."""
         if (postgres := self._postgres) is not None:
-            with self._using_store(), postgres.transaction(write=True) as connection:
+            with self._using_store(), postgres.transaction() as connection:
                 if run_id is not None:
                     connection.lock_run(run_id)
                 yield connection

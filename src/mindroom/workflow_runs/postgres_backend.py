@@ -135,15 +135,15 @@ class PostgresBackend:
             raise
 
     @contextmanager
-    def transaction(self, *, write: bool) -> Iterator[PostgresConnection]:
+    def transaction(self) -> Iterator[PostgresConnection]:
         """Borrow a pooled connection through commit or rollback."""
-        with _dict_connection(self.pool, write=write) as raw:
+        with _dict_connection(self.pool, write=True) as raw:
             yield PostgresConnection(raw, self.schema)
 
     @contextmanager
     def read_connection(self, *, snapshot: bool = False) -> Iterator[PostgresConnection]:
         """Read in autocommit or hold a repeatable snapshot across statements."""
-        with _dict_connection(self.pool, write=False, snapshot=snapshot) as raw:
+        with _dict_connection(self.pool, write=False if snapshot else None) as raw:
             yield PostgresConnection(raw, self.schema)
 
 
@@ -151,9 +151,9 @@ class PostgresBackend:
 def _dict_connection(
     pool: ConnectionPool,
     *,
-    write: bool,
-    snapshot: bool = False,
+    write: bool | None,
 ) -> Iterator[Connection[dict[str, Any]]]:
+    """Borrow for a write transaction, read-only snapshot, or autocommit read (``write=None``)."""
     from psycopg import Error, IsolationLevel  # noqa: PLC0415 - optional postgres extra
     from psycopg.pq import TransactionStatus  # noqa: PLC0415
     from psycopg.rows import dict_row  # noqa: PLC0415
@@ -164,17 +164,17 @@ def _dict_connection(
         original_read_only, original_autocommit = raw.read_only, raw.autocommit
         db.row_factory = dict_row
         try:
-            if write or snapshot:
+            if write is None:
+                db.autocommit = True
+                yield db
+            else:
                 # Quota and origin reads must see commits made while waiting for an advisory lock,
                 # even if the server or role defaults to REPEATABLE READ.
                 db.isolation_level = IsolationLevel.READ_COMMITTED if write else IsolationLevel.REPEATABLE_READ
-                if snapshot:
+                if not write:
                     db.read_only = True
                 with db.transaction():
                     yield db
-            else:
-                db.autocommit = True
-                yield db
         finally:
             if not raw.closed:
                 if raw.broken or raw.info.transaction_status != TransactionStatus.IDLE:
@@ -182,18 +182,18 @@ def _dict_connection(
                 else:
                     try:
                         raw.row_factory = original_factory
-                        if write or snapshot:
-                            raw.isolation_level = original_isolation  # Other stores share this pool.
-                            if snapshot:
-                                raw.read_only = original_read_only
-                        else:
+                        if write is None:
                             raw.autocommit = original_autocommit
+                        else:
+                            raw.isolation_level = original_isolation  # Other stores share this pool.
+                            if not write:
+                                raw.read_only = original_read_only
                     except Error:
                         raw.close()
 
 
 def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None) -> PostgresBackend:
-    with _dict_connection(pool, write=expected is None, snapshot=expected is not None) as raw:
+    with _dict_connection(pool, write=expected is None) as raw:
         target = ensure_postgres_schema(
             raw,
             schema=schema,
