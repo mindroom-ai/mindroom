@@ -145,6 +145,7 @@ path = "mindroom.http_error_detail"
 depends_on = []
 visibility = [
     "mindroom.cli.connect",
+    "mindroom.cli.thread_export",
     "mindroom.matrix.provisioning",
     "mindroom.plugin_worker_services",
     "mindroom.script_runs.worker_client",
@@ -12843,7 +12844,7 @@ visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.cli.thread_export"
-depends_on = ["mindroom.cli.api", "mindroom.thread_export.models"]
+depends_on = ["mindroom.cli.api", "mindroom.http_error_detail", "mindroom.thread_export.models"]
 visibility = ["mindroom.cli.main"]
 
 
