@@ -135,7 +135,7 @@ def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create
     return _verify_database_path(connection, path, expected)
 
 
-def _connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
+def connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
     """Open an existing database without following links at the database or its sessions directory."""
     expected = _expected_database_path(path)
     try:
@@ -181,7 +181,7 @@ def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     ):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise ValueError(msg)
-    connection = _connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+    connection = connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
         return None
     with closing(connection):
@@ -267,7 +267,7 @@ class ConversationStore:
             if write:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
-            connection = _connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+            connection = connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
             if connection is None:
                 raise FileNotFoundError(self.path)
         with closing(connection), begun(connection, write=write):
@@ -284,7 +284,7 @@ class ConversationStore:
             with self.transaction(write=False) as connection:
                 yield connection
             return
-        sqlite = _connect_read_only_by_name(self.path)
+        sqlite = connect_read_only_by_name(self.path)
         if sqlite is None:
             yield None
             return
@@ -1906,6 +1906,7 @@ __all__ = [
     "SaveOutcome",
     "connect_by_name",
     "connect_conversation_database",
+    "connect_read_only_by_name",
     "database_owner",
     "delete_runs_in_transaction",
     "ensure_session_row",

@@ -797,4 +797,4 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "WorkerRelay",
   "WorkerTerminals",
 ]
-"mindroom.workflow_runs.peers" = ["is_sandboxed_workflow_request"]
+"mindroom.workflow_runs.peers" = [ "is_sandboxed_workflow_request" ]

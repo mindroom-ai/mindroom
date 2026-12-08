@@ -171,10 +171,11 @@ async def migrate_legacy_auto_flush_state(
     config: Config,
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
-    """Convert the old progress cursors before the auto-flush worker starts, even if disabled."""
+    """Convert old progress cursors before the worker starts, or report pending conversions without writing."""
     return await run_blocking_until_complete(
-        partial(migrate_auto_flush_progress, blockers=blockers),
+        partial(migrate_auto_flush_progress, blockers=blockers, defer=defer),
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,

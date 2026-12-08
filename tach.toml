@@ -5550,6 +5550,11 @@ visibility = [
     "mindroom.memory.legacy_auto_flush",
 ]
 
+[[interfaces]]
+from = ["mindroom.session_storage.store"]
+expose = ["connect_read_only_by_name"]
+visibility = ["mindroom.session_storage.legacy_agno3_conversion"]
+
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
 depends_on = [

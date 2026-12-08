@@ -219,13 +219,13 @@ async def prepare_configured_conversation_storage(
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         await run_blocking_until_complete(partial(get_postgres_backend, settings, verify=True))
-    else:
-        await migrate_configured_conversation_storage(
-            runtime_paths,
-            config,
-            agent_session_database_path,
-            blockers=blockers,
-        )
+    await migrate_configured_conversation_storage(
+        runtime_paths,
+        config,
+        agent_session_database_path,
+        blockers=blockers,
+        defer=settings.backend == "postgres",
+    )
 
 
 __all__ = [

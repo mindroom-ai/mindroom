@@ -673,7 +673,7 @@ def test_repeated_open_uses_one_process_pool_reference(tmp_path: Path, pg_databa
 
 
 @pytest.mark.asyncio
-async def test_startup_rejects_uninitialized_generation_without_sqlite_migration(
+async def test_startup_rejects_uninitialized_generation_without_creating_local_databases(
     tmp_path: Path,
     pg_database: ResolvedStoreDatabase,
 ) -> None:
@@ -709,9 +709,7 @@ async def test_startup_rejects_uninitialized_generation_without_sqlite_migration
             update={"session_storage": config.session_storage.model_copy(update={"expected_generation": uuid4()})},
         )
         pin_database_settings(guarded, paths)
-        with patch("mindroom.orchestration.storage_preparation.migrate_conversation_storage") as migrate:
-            await prepare_runtime_storage(paths)
-        migrate.assert_not_called()
+        assert await prepare_runtime_storage(paths) == ()
         with pytest.raises(ValueError, match="generation is missing or does not match"):
             await prepare_configured_storage(paths, guarded)
         assert not list(paths.storage_root.rglob("*.db"))

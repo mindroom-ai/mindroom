@@ -93,8 +93,11 @@ async def prepare_runtime_storage(
     )
     if before_conversion is not None:
         await before_conversion()
-    if session_database_settings(runtime_paths).backend == "sqlite":
-        await migrate_conversation_storage(runtime_paths, blockers=blockers)
+    await migrate_conversation_storage(
+        runtime_paths,
+        blockers=blockers,
+        defer=session_database_settings(runtime_paths).backend == "postgres",
+    )
     await run_blocking_until_complete(
         partial(migrate_legacy_attachments, runtime_paths.storage_root, blockers=blockers),
     )
@@ -110,9 +113,10 @@ async def prepare_configured_storage(runtime_paths: RuntimePaths, config: Config
     await migrate_team_memory(runtime_paths, config, blockers=blockers)
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
     await prepare_configured_conversation_storage(runtime_paths, config, blockers=blockers)
-    if session_database_settings(runtime_paths, config).backend == "sqlite":
-        await migrate_legacy_auto_flush_state(runtime_paths, config, blockers=blockers)
-        await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, config, blockers=blockers)
+    # PostgreSQL does not import SQLite history. Check the retained ledger's progress before certifying the volume.
+    defer = session_database_settings(runtime_paths, config).backend == "postgres"
+    await migrate_legacy_auto_flush_state(runtime_paths, config, blockers=blockers, defer=defer)
+    await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, config, blockers=blockers, defer=defer)
     await migrate_startup_slack_watches(runtime_paths, config, blockers=blockers)
     await migrate_legacy_knowledge_git_checkouts(runtime_paths, config, blockers=blockers)
     return tuple(blockers)

@@ -68,6 +68,7 @@ from mindroom.session_storage.schema import (
 )
 from mindroom.session_storage.store import (
     connect_by_name,
+    connect_read_only_by_name,
     database_owner,
     flag_folded,
     set_visible_messages,
@@ -167,9 +168,14 @@ def _compact(connection: sqlite3.Connection, path: Path) -> bool:
     return True
 
 
-async def migrate_conversation_storage(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
-    """Convert every conversation database under the session state root before the runtime starts."""
-    await run_blocking_until_complete(_migrate_databases, runtime_paths, blockers)
+async def migrate_conversation_storage(
+    runtime_paths: RuntimePaths,
+    *,
+    blockers: list[str] | None = None,
+    defer: bool = False,
+) -> None:
+    """Convert conversation databases under the session root, or report pending conversions without writing."""
+    await run_blocking_until_complete(partial(_migrate_databases, defer=defer), runtime_paths, blockers)
 
 
 async def migrate_configured_conversation_storage(
@@ -178,9 +184,16 @@ async def migrate_configured_conversation_storage(
     database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> None:
     """Prepare existing configured databases the directory-based sweep could not identify."""
-    await run_blocking_until_complete(_migrate_configured_databases, runtime_paths, config, database_path, blockers)
+    await run_blocking_until_complete(
+        partial(_migrate_configured_databases, defer=defer),
+        runtime_paths,
+        config,
+        database_path,
+        blockers,
+    )
 
 
 def _path_mode(path: Path) -> int:
@@ -202,12 +215,20 @@ def _migrate_configured_databases(
     config: Config,
     database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
     blockers: list[str] | None,
+    *,
+    defer: bool,
 ) -> None:
     for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
             path = database_path(agent, config, runtime_paths, identity)
             if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
-                _convert_at_startup(path, TableNames(agent), HistoryScope(kind="agent", scope_id=agent))
+                _prepare_at_startup(
+                    path,
+                    TableNames(agent),
+                    HistoryScope(kind="agent", scope_id=agent),
+                    blockers,
+                    defer=defer,
+                )
         except Exception as exc:
             if blockers is not None:
                 blockers.append(f"conversation_storage: skipped agent {agent}: {type(exc).__name__}")
@@ -222,14 +243,14 @@ def _migrate_configured_databases(
             )
             path = names.database_path(state_root)
             if stat.S_ISDIR(_path_mode(path.parent)) and stat.S_ISREG(_path_mode(path)):
-                _convert_at_startup(path, names, scope)
+                _prepare_at_startup(path, names, scope, blockers, defer=defer)
         except Exception as exc:
             if blockers is not None:
                 blockers.append(f"conversation_storage: skipped team {team_name}: {type(exc).__name__}")
             logger.warning("Configured conversation database conversion skipped", team=team_name, error=str(exc))
 
 
-def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
+def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, *, defer: bool) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
         (directory, names, HistoryScope(kind="agent", scope_id=names.storage_name))
@@ -257,7 +278,7 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None) 
         try:
             # A store that never wrote has no database to convert; its first open creates one.
             if _path_mode(path):
-                _convert_at_startup(path, names, owner)
+                _prepare_at_startup(path, names, owner, blockers, defer=defer)
         except Exception as error:
             # Worker code can write session databases, so one that is linked, unreadable, locked, or malformed must not
             # stop startup. Its owner converts it with the full lock timeout when it next opens it, or fails alone.
@@ -285,14 +306,29 @@ def _shared_agent_databases(directory: Path, blockers: list[str] | None) -> list
     return [TableNames(name) for name in sorted(names)]
 
 
-def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | None) -> None:
-    """Convert one database the sweep found, ``owner``'s, or a team's, whose rows name it, when it needs converting."""
-    with (
-        ExitStack() as descriptors,
-        closing(connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)) as connection,
-    ):
+def _prepare_at_startup(
+    path: Path,
+    names: TableNames,
+    owner: HistoryScope | None,
+    blockers: list[str] | None,
+    *,
+    defer: bool,
+) -> None:
+    """Convert a discovered database when it needs converting, or record why the stamp must wait."""
+    connection = (
+        connect_read_only_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
+        if defer
+        else connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
+    )
+    if connection is None:
+        return
+    with ExitStack() as descriptors, closing(connection):
         version = layout_version(connection, names)
         if (version is not None and version >= LOG_VERSION) or not table_names(connection):
+            return
+        if defer:
+            if blockers is not None:
+                blockers.append(f"conversation_storage: start with session_storage.backend=sqlite to convert {path}")
             return
         if version is not None and version >= OWNER_VERSION:
             # The meta row names the owner from version 4 on, and a team's rows no longer do.

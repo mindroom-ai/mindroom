@@ -130,10 +130,11 @@ async def migrate_legacy_knowledge_graph_ingestion_state(
     config: Config,
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
-    """Convert progress for every resolvable graph, without starting ingestion or creating databases."""
+    """Convert old progress for every resolvable graph, or report pending conversions without writing."""
     return await run_blocking_until_complete(
-        partial(migrate_ingestion_progress, blockers=blockers),
+        partial(migrate_ingestion_progress, blockers=blockers, defer=defer),
         runtime_paths,
         config,
         _new_session_state,
