@@ -291,15 +291,15 @@ def agent_instances(
     agent_names: Iterable[str],
     *,
     strict: bool = False,
-    owner_read_failures: set[str] | None = None,
+    incomplete_agents: set[str] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
-    ``strict`` propagates directory listing errors. ``owner_read_failures``, if supplied, records agents whose owner
-    records could not be read so callers can retry discovery while still using verified results.
+    ``strict`` raises on a failed namespace scan, or a partial listing without an ``incomplete_agents`` collector.
+    The collector lets callers keep verified results and retry agents with unreadable directories or owner records.
     """
     instances: list[tuple[str, str | None]] = []
     for agent_name in agent_names:
@@ -307,17 +307,27 @@ def agent_instances(
         if private is None:
             instances.append((agent_name, None))
             continue
+        entry_errors: list[Exception] = []
         try:
-            records = private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+            records = private_instances_for_agent(
+                runtime_paths.storage_root,
+                agent_name,
+                private.per,
+                entry_errors=entry_errors,
+            )
         except OSError as exc:
             if strict:
                 raise
             # Instances can be created or removed while they are listed; the next pass lists them again.
             logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))
             continue
-        if owner_read_failures is not None and any(record.owner_io_failed for record in records):
-            owner_read_failures.add(agent_name)
-            logger.warning("Some private instance owners could not be read", agent=agent_name)
+        if entry_errors:
+            if incomplete_agents is not None:
+                incomplete_agents.add(agent_name)
+            elif strict:
+                msg = "Private instance listing is incomplete"
+                raise OSError(msg) from entry_errors[0]
+            logger.warning("Private instance listing is incomplete", agent=agent_name, failures=len(entry_errors))
         requesters = {
             record.requester_id
             for record in records

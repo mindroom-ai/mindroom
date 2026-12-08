@@ -1443,14 +1443,14 @@ async def test_a_failed_pass_does_not_end_the_worker(
     passes = 0
     second_pass = asyncio.Event()
 
-    def scopes(*args: object) -> object:
+    def scopes(*args: object, **kwargs: object) -> object:
         nonlocal passes
         passes += 1
         if passes == 1:
             msg = "private instances could not be listed"
             raise OSError(msg)
         second_pass.set()
-        return private_instances_for_agent(*args)
+        return private_instances_for_agent(*args, **kwargs)
 
     monkeypatch.setattr(requester_identity, "private_instances_for_agent", scopes)
     task = asyncio.create_task(worker.run())
@@ -1473,11 +1473,12 @@ async def test_private_discovery_retries_directory_stat_errors(
     config, clock = _private_config(tmp_path), _Clock()
     config.agents["general"] = AgentConfig(display_name="General", rooms=[])
     (await _started(config, clock))._unsubscribe()
-    shared, private = _thread("shared"), _thread("private")
-    alice = _requester(config, ALICE)
+    shared, private, healthy = _thread("shared"), _thread("private"), _thread("healthy")
+    alice, bob = _requester(config, ALICE), _requester(config, BOB)
     # These writes precede the new worker's subscription, so discovery must find them.
     _seed(config, shared, [_run("r1", shared, T0 + 10)])
     _seed(config, private, [_run("r2", private, T0 + 10)], agent="mind", identity=alice)
+    _seed(config, healthy, [_run("r3", healthy, T0 + 10)], agent="mind", identity=bob)
     worker = _worker(config, clock)
     worker_key = resolve_worker_key("user", alice, agent_name="mind")
     assert worker_key is not None
@@ -1493,19 +1494,24 @@ async def test_private_discovery_retries_directory_stat_errors(
 
         return checked
 
+    healthy_instances = [] if stat_level == "namespace" else [("mind", BOB)]
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
         with patch.object(os, "stat", fail_stat(os.stat)), patch.object(os, "lstat", fail_stat(os.lstat)):
+            # Non-strict callers such as automations must also keep the healthy requester.
+            assert requester_identity.agent_instances(config, runtime_paths_for(config), ["mind"]) == healthy_instances
             await worker._run_cycle(config)
             await worker._run_cycle(config)
-        open_store.assert_called_once_with("general", config, runtime_paths_for(config), execution_identity=None)
-        assert extractor.lines() == [_lines("r1")]
+        before = [_lines("r1")] if stat_level == "namespace" else [_lines("r3"), _lines("r1")]
+        assert extractor.lines() == before
+        assert open_store.call_count == len(before)
         open_store.reset_mock()
 
         await worker._run_cycle(config)
         await worker._run_cycle(config)
 
-    open_store.assert_called_once_with("mind", config, runtime_paths_for(config), execution_identity=alice)
-    assert extractor.lines() == [_lines("r1"), _lines("r2")]
+    after = [_lines("r2"), _lines("r3")] if stat_level == "namespace" else [_lines("r2")]
+    assert extractor.lines() == before + after
+    assert open_store.call_count == len(after)
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ from mindroom.tool_system.worker_routing import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 __all__ = [
@@ -64,40 +65,56 @@ class PrivateInstance:
     ``requester_id`` is ``None`` when the primary's copy of the scope record is missing,
     unreadable, invalid, or belongs to a different worker scope than the agent runs under
     today; sandbox runner code can write a record into the scope itself, but not that copy.
-    ``owner_io_failed`` distinguishes a failed read from a conclusively unverified owner.
     """
 
     state_root: Path
     requester_id: str | None
-    owner_io_failed: bool = False
 
 
 def private_instances_for_agent(
     base_storage_path: Path,
     agent_name: str,
     worker_scope: WorkerScope,
+    *,
+    entry_errors: list[Exception] | None = None,
 ) -> tuple[PrivateInstance, ...]:
-    """Return every private-instance root that exists on disk for one agent, sorted by path."""
+    """List private-instance roots for one agent, reporting per-entry I/O errors separately."""
     trusted_base_path = shared_storage_root(base_storage_path)
     instances_root = private_instances_root_path(trusted_base_path)
     if not _is_real_directory(instances_root):
         return ()
+    errors = entry_errors if entry_errors is not None else []
     instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
     instances = [
-        _discovered_instance(trusted_base_path, scope_root, state_root, worker_scope)
+        _discovered_instance(trusted_base_path, scope_root, state_root, worker_scope, errors)
         for scope_root in instances_root.iterdir()
-        if scope_root.name not in OS_NOISE_ENTRY_NAMES and _is_real_directory(scope_root)
-        for state_root in scope_root.iterdir()
-        if state_root.name in instance_dir_names and _is_real_directory(state_root)
+        if scope_root.name not in OS_NOISE_ENTRY_NAMES and _is_real_directory(scope_root, entry_errors=errors)
+        for state_root in _instance_state_roots(scope_root, instance_dir_names, errors)
     ]
     return tuple(sorted(instances, key=lambda instance: instance.state_root))
 
 
-def _is_real_directory(path: Path) -> bool:
+def _instance_state_roots(scope_root: Path, names: set[str], entry_errors: list[Exception]) -> Iterator[Path]:
+    try:
+        for path in scope_root.iterdir():
+            if path.name in names and _is_real_directory(path, entry_errors=entry_errors):
+                yield path
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        entry_errors.append(exc)
+
+
+def _is_real_directory(path: Path, *, entry_errors: list[Exception] | None = None) -> bool:
     # Path.is_dir() on Python 3.14 also suppresses I/O errors that must trigger a discovery retry.
     try:
         return stat.S_ISDIR(path.lstat().st_mode)
     except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if entry_errors is None:
+            raise
+        entry_errors.append(exc)
         return False
 
 
@@ -106,12 +123,15 @@ def _discovered_instance(
     scope_root: Path,
     state_root: Path,
     worker_scope: WorkerScope,
+    entry_errors: list[Exception],
 ) -> PrivateInstance:
     """Report an owner only when the primary's record verifies it for this worker scope."""
     try:
         identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
     except (PrivateInstanceIdentityError, OSError) as exc:
-        return PrivateInstance(state_root, None, owner_io_failed=_is_record_io_error(exc))
+        if _is_record_io_error(exc):
+            entry_errors.append(exc)
+        return PrivateInstance(state_root, None)
     if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
         return PrivateInstance(state_root, None)
     return PrivateInstance(state_root, identity.requester_id)

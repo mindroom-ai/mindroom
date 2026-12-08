@@ -564,7 +564,7 @@ class _MemoryAutoFlushWorker:
         for name in self._undiscovered_agents:
             try:
                 discovered.extend(
-                    agent_instances(config, self.runtime_paths, (name,), strict=True, owner_read_failures=incomplete),
+                    agent_instances(config, self.runtime_paths, (name,), strict=True, incomplete_agents=incomplete),
                 )
             except OSError as exc:
                 logger.warning("Memory auto-flush could not list agent instances", agent=name, error=str(exc))
