@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -65,6 +66,7 @@ from tests.providers.gemini_ollama_support import gemini_sse
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from os import stat_result
     from pathlib import Path
 
@@ -1461,8 +1463,13 @@ async def test_a_failed_pass_does_not_end_the_worker(
 
 
 @pytest.mark.asyncio
-async def test_private_discovery_failure_does_not_block_shared_flush(tmp_path: Path, extractor: _Extractor) -> None:
-    """A restart catches up healthy scopes even when another agent's discovery keeps failing."""
+@pytest.mark.parametrize("stat_level", ["namespace", "instance", "agent"])
+async def test_private_discovery_retries_directory_stat_errors(
+    tmp_path: Path,
+    extractor: _Extractor,
+    stat_level: str,
+) -> None:
+    """A restart catches up shared scopes and retries private directories that could not be checked."""
     config, clock = _private_config(tmp_path), _Clock()
     config.agents["general"] = AgentConfig(display_name="General", rooms=[])
     (await _started(config, clock))._unsubscribe()
@@ -1472,12 +1479,24 @@ async def test_private_discovery_failure_does_not_block_shared_flush(tmp_path: P
     _seed(config, shared, [_run("r1", shared, T0 + 10)])
     _seed(config, private, [_run("r2", private, T0 + 10)], agent="mind", identity=alice)
     worker = _worker(config, clock)
+    worker_key = resolve_worker_key("user", alice, agent_name="mind")
+    assert worker_key is not None
+    scope_root = private_instance_scope_root_path(tmp_path, worker_key)
+    unreadable = {"namespace": scope_root.parent, "instance": scope_root, "agent": scope_root / "mind"}[stat_level]
+
+    def fail_stat(stat_path: Callable[..., stat_result]) -> Callable[..., stat_result]:
+        def checked(path: object, **kwargs: object) -> stat_result:
+            if path == unreadable:
+                msg = "private directory could not be checked"
+                raise PermissionError(msg)
+            return stat_path(path, **kwargs)
+
+        return checked
 
     with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
-        with patch.object(requester_identity, "private_instances_for_agent", side_effect=PermissionError) as scan:
+        with patch.object(os, "stat", fail_stat(os.stat)), patch.object(os, "lstat", fail_stat(os.lstat)):
             await worker._run_cycle(config)
             await worker._run_cycle(config)
-            assert scan.call_count == 2
         open_store.assert_called_once_with("general", config, runtime_paths_for(config), execution_identity=None)
         assert extractor.lines() == [_lines("r1")]
         open_store.reset_mock()

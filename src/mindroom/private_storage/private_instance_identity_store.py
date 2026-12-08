@@ -80,17 +80,25 @@ def private_instances_for_agent(
     """Return every private-instance root that exists on disk for one agent, sorted by path."""
     trusted_base_path = shared_storage_root(base_storage_path)
     instances_root = private_instances_root_path(trusted_base_path)
-    if not instances_root.is_dir() or instances_root.is_symlink():
+    if not _is_real_directory(instances_root):
         return ()
     instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
     instances = [
         _discovered_instance(trusted_base_path, scope_root, state_root, worker_scope)
         for scope_root in instances_root.iterdir()
-        if scope_root.name not in OS_NOISE_ENTRY_NAMES and scope_root.is_dir() and not scope_root.is_symlink()
+        if scope_root.name not in OS_NOISE_ENTRY_NAMES and _is_real_directory(scope_root)
         for state_root in scope_root.iterdir()
-        if state_root.is_dir() and not state_root.is_symlink() and state_root.name in instance_dir_names
+        if state_root.name in instance_dir_names and _is_real_directory(state_root)
     ]
     return tuple(sorted(instances, key=lambda instance: instance.state_root))
+
+
+def _is_real_directory(path: Path) -> bool:
+    # Path.is_dir() on Python 3.14 also suppresses I/O errors that must trigger a discovery retry.
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def _discovered_instance(

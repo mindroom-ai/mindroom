@@ -39,6 +39,7 @@ __all__ = [
     "is_managed_entity_id",
     "is_persisted_managed_entity_id",
     "is_platform_administrator",
+    "is_private_instance_requester_id",
     "managed_entity_user_ids",
     "memoized_entity_identities",
     "mindroom_user_id",
@@ -237,6 +238,14 @@ def resolve_human_requester_alias(
     return canonical_user_id
 
 
+def is_private_instance_requester_id(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
+    """Check that a private instance requester still routes to their own scope."""
+    return (
+        is_access_checked_requester_id(user_id, config, runtime_paths)
+        and resolve_human_requester_alias(user_id, config, runtime_paths) == user_id
+    )
+
+
 def canonical_human_requester_id(user_id: str | None, config: Config, runtime_paths: RuntimePaths) -> str | None:
     """Resolve a human credential owner; never grant account access through a bot identity."""
     if user_id is None or not (parsed := try_parse_historical_matrix_user_id(user_id.strip())):
@@ -313,8 +322,7 @@ def agent_instances(
             record.requester_id
             for record in records
             if record.requester_id is not None
-            and is_access_checked_requester_id(record.requester_id, config, runtime_paths)
-            and resolve_human_requester_alias(record.requester_id, config, runtime_paths) == record.requester_id
+            and is_private_instance_requester_id(record.requester_id, config, runtime_paths)
         }
         instances.extend((agent_name, requester_id) for requester_id in sorted(requesters))
     return instances

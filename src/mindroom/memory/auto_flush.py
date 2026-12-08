@@ -53,7 +53,7 @@ from mindroom.memory.prompting import redact_memory_text
 from mindroom.memory.shared import daily_memory_refresh_loop
 from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.providers import registry as provider_registry
-from mindroom.requester_identity import agent_instances, is_access_checked_requester_id, resolve_human_requester_alias
+from mindroom.requester_identity import agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -597,13 +597,7 @@ class _MemoryAutoFlushWorker:
             agent is not None
             and memory_backend(config, agent_name) == "file"
             and (agent.private is None) == (requester_id is None)
-            and (
-                requester_id is None
-                or (
-                    is_access_checked_requester_id(requester_id, config, self.runtime_paths)
-                    and resolve_human_requester_alias(requester_id, config, self.runtime_paths) == requester_id
-                )
-            )
+            and (requester_id is None or is_private_instance_requester_id(requester_id, config, self.runtime_paths))
         )
 
     def _ready_targets(self, config: Config, now: float) -> list[_Target]:
