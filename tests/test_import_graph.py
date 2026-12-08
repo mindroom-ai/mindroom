@@ -184,6 +184,7 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
             "authlib",
             "email_validator",
             "fastapi",
+            "opentelemetry",  # A direct FastAPI dependency in 0.165.2.
             "orjson",
             "pydantic_extra_types",
             "python_multipart",

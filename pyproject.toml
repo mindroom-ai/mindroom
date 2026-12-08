@@ -30,8 +30,8 @@ dependencies = [
   "cryptography>=47",
   # Tool descriptions and parameter descriptions come from docstrings (tool_system/tool_schema.py).
   "docstring-parser>=0.18",
-  # Matrix HTTP filters resolved routes; FastAPI 0.137 stopped flattening included routers.
-  "fastapi>=0.136.3,<0.137",
+  # Matrix HTTP uses the public iter_route_contexts() helper to inspect included routers.
+  "fastapi>=0.165.2",
   "google-auth>=2.40.3",
   # 3.x sends through httpx2 and defaults the Gemini Developer API to v1; our clients keep v1beta (providers/gemini).
   "google-genai>=3.6",
@@ -581,6 +581,8 @@ version_scheme = "no-guess-dev"
 
 [tool.uv]
 override-dependencies = [
+  # OpenBB Core 1.6.13 pins FastAPI 0.136.3; the OpenBB tool adapts its SDK route inspection.
+  "fastapi>=0.165.2",
   # composio-core 0.7.21 declares Pillow<11,>=10.2.0.
   # The locked Pillow 10.4.0 has no cp314 Linux wheels.
   # On Python 3.14 it source-builds against zlib, so use Pillow 11.x there.

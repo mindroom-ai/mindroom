@@ -10,8 +10,9 @@ from functools import partial
 from traceback import walk_tb
 from typing import TYPE_CHECKING, Any, Never, Protocol
 
+from fastapi import Request  # noqa: TC002 - FastAPI resolves the handler annotation at runtime.
+from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.json_utils import object_with_unique_keys
@@ -26,8 +27,6 @@ from mindroom.mcp_gateway.accounts import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-
-    from starlette.requests import Request
 
     from mindroom.mcp_gateway.accounts import GatewayAccounts
 
@@ -435,7 +434,7 @@ async def _dispatch(request: Request, runtime: _ScimRuntime) -> Response:
     raise _ScimError(404, "Unknown provisioning resource.")
 
 
-def scim_routes(runtime_for_request: Callable[[Request], _ScimRuntime]) -> list[Route]:
+def scim_routes(runtime_for_request: Callable[[Request], _ScimRuntime]) -> list[APIRoute]:
     """Register SCIM before the gateway catch-all; no browser or CORS fallback."""
 
     async def handle(request: Request) -> Response:
@@ -455,4 +454,12 @@ def scim_routes(runtime_for_request: Callable[[Request], _ScimRuntime]) -> list[
         except _ScimError as error:
             return _error(error)
 
-    return [Route(_BASE + "/{path:path}", handle, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])]
+    return [
+        APIRoute(
+            _BASE + "/{path:path}",
+            handle,
+            # Keep HEAD explicit; Starlette Route would silently add it to GET.
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+            include_in_schema=False,
+        ),
+    ]

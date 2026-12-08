@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 
 import scripts.local_mindroom_provisioning_service as provisioning
@@ -1089,7 +1090,8 @@ def test_cli_device_pairing_messages_match_service_models(tmp_path: Path) -> Non
 
     (start_url, start_payload), (poll_url, poll_payload) = calls
     service_paths = {
-        route.path for route in provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes
+        route.path
+        for route in iter_route_contexts(provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes)
     }
     assert urlparse(start_url).path in service_paths
     assert urlparse(poll_url).path in service_paths
@@ -1130,7 +1132,8 @@ async def test_cli_register_agent_messages_match_service_models(
 
     (request,) = requests
     service_paths = {
-        route.path for route in provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes
+        route.path
+        for route in iter_route_contexts(provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes)
     }
     assert request.url.path in service_paths
     payload = json.loads(request.content)

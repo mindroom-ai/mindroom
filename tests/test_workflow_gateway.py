@@ -15,6 +15,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 
 import mindroom.api.main as api_main
 from mindroom.api.script_gateway import serve_script_gateway_listener
@@ -281,4 +282,7 @@ async def test_routes_are_served_by_the_gateway_only_listener(stack: WorkflowSta
         answer = await client.get(route, headers={"Authorization": f"Bearer {stack.token}"})
 
     assert (answer.status_code, answer.json()["run_id"]) == (200, stack.run_id)
-    assert any(getattr(route, "path", "").endswith("/workflow/{script_run_id}/run") for route in api_main.app.routes)
+    assert any(
+        route.path and route.path.endswith("/workflow/{script_run_id}/run")
+        for route in iter_route_contexts(api_main.app.routes)
+    )

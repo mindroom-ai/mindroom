@@ -7,6 +7,9 @@ import importlib.util
 import json
 import subprocess
 import sys
+from copy import copy
+from functools import cache
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -67,6 +70,41 @@ def _build_isolated_openbb_app(obb: Any) -> Any:  # noqa: ANN401 - OpenBB app ob
     return type(obb)(command_runner=CommandRunner(user_settings=isolated_settings))
 
 
+@cache
+def _install_openbb_route_adapter() -> None:
+    """Give OpenBB 4's SDK builder flattened routes without changing MindRoom's FastAPI routing."""
+    # OpenBB Core 2 understands nested include_router entries, but many of the supported provider extensions
+    # still require Core 1.x. Only replace the router constructor used by the older SDK.
+    if not version("openbb-core").startswith("1."):
+        return
+
+    from fastapi import APIRouter
+    from fastapi.routing import APIRoute, iter_route_contexts
+    from openbb_core.app import router as sdk_routing
+    from starlette.routing import compile_path
+
+    class SDKRouter(APIRouter):
+        def include_router(self, router: APIRouter, **kwargs: Any) -> None:  # noqa: ANN401 - FastAPI router options
+            super().include_router(router, **kwargs)
+            routes = []
+            for context in iter_route_contexts(self.routes[-1:]):
+                if not isinstance(context.original_route, APIRoute):
+                    continue
+                assert context.path is not None
+                route = copy(context.original_route)
+                route.path = context.path
+                route.path_regex, route.path_format, route.param_convertors = compile_path(route.path)
+                route.app = context.app
+                route.dependant = context.dependant
+                route.dependencies = context.dependencies
+                route.tags = context.tags
+                route.responses = context.responses
+                routes.append(route)
+            self.routes[-1:] = routes
+
+    sdk_routing.APIRouter = SDKRouter  # ty: ignore[invalid-assignment] - replace the SDK module's imported class
+
+
 def _import_openbb_singleton() -> Any:  # noqa: ANN401 - openbb.obb is dynamically generated on first import
     """Import ``openbb.obb`` under an install-local lock so concurrent first-import builds wait safely."""
     spec = importlib.util.find_spec("openbb")
@@ -74,12 +112,21 @@ def _import_openbb_singleton() -> Any:  # noqa: ANN401 - openbb.obb is dynamical
         msg = "No module named 'openbb'"
         raise ModuleNotFoundError(msg, name="openbb")
     with advisory_file_lock(Path(spec.origin).parent / ".mindroom-build.lock"):
+        _install_openbb_route_adapter()
         try:
             from openbb import obb
         except ValueError:
             # OpenBB's build installs a signal handler, which only the main thread may do,
             # so a build needed off the main thread runs in a child process before retrying.
-            subprocess.run([sys.executable, "-c", "import openbb"], check=True)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from mindroom.tools.openbb import _install_openbb_route_adapter; "
+                    "_install_openbb_route_adapter(); import openbb",
+                ],
+                check=True,
+            )
             importlib.invalidate_caches()
             from openbb import obb
     return obb

@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
@@ -188,7 +189,11 @@ def test_listener_app_has_only_three_routes(api_app: FastAPI) -> None:
     """The listener serves the gateway's three routes: no docs, no schema, nothing of the primary API."""
     app = _gateway_app(api_app, "tok")
 
-    assert {route.path for route in app.routes} == {"/links", "/status", "/links/{link_id}/connect"}  # type: ignore[attr-defined]
+    assert {route.path for route in iter_route_contexts(app.routes)} == {
+        "/links",
+        "/status",
+        "/links/{link_id}/connect",
+    }
 
 
 def test_get_links_returns_desired_rows(

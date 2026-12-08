@@ -18,7 +18,7 @@ import jwt
 import pytest
 import yaml
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from structlog.testing import capture_logs
@@ -580,9 +580,11 @@ def test_every_route_is_a_404_while_the_broker_is_off(
     monkeypatch.setattr(egress_credentials, "get_runtime_credentials_manager", stores_opened.append)
     routes = sorted(
         (method, route.path)
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/connections/egress")
-        for method in route.methods
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute)
+        and route.path
+        and route.path.startswith("/api/connections/egress")
+        for method in route.methods or ()
     )
     assert {("GET", "/api/connections/egress"), ("GET", "/api/connections/egress/presets")} <= set(routes)
 

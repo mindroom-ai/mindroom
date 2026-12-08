@@ -10,7 +10,7 @@ import jwt
 import pytest
 import yaml
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 
 from mindroom.api import auth, egress_status, oauth
 from mindroom.api import egress_broker as egress_broker_api
@@ -396,8 +396,8 @@ def test_routes_require_dashboard_auth() -> None:
 
     routes = [
         route
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/egress-broker/")
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute) and route.path and route.path.startswith("/api/egress-broker/")
     ]
     assert "/api/egress-broker/presets" in {route.path for route in routes}
     for route in routes:
@@ -419,9 +419,9 @@ def test_every_route_is_a_404_while_the_broker_is_off(
     )
     routes = sorted(
         (method, route.path)
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/egress-broker/")
-        for method in route.methods
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute) and route.path and route.path.startswith("/api/egress-broker/")
+        for method in route.methods or ()
     )
     assert {("GET", "/api/egress-broker/presets"), ("GET", "/api/egress-broker/ca.pem")} <= set(routes)
 

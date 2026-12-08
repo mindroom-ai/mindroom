@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 
 from mindroom.agent_cli.session import CliAuthenticationError
 from mindroom.api import main as api_main
@@ -133,11 +133,15 @@ def _listener(
 def _primary_api_requests() -> list[tuple[str, str]]:
     """Return one concrete request for every primary API route outside the worker-facing routes."""
     requests = []
-    for route in api_main.app.routes:
-        if not isinstance(route, APIRoute) or route.path.startswith((_GATEWAY_PREFIX, _AGENT_CLI_PREFIX)):
+    for route in iter_route_contexts(api_main.app.routes):
+        if (
+            not isinstance(route.original_route, APIRoute)
+            or route.path is None
+            or route.path.startswith((_GATEWAY_PREFIX, _AGENT_CLI_PREFIX))
+        ):
             continue
         path = re.sub(r"\{[^}]+\}", "x", route.path)
-        requests.extend((method, path) for method in sorted(route.methods))
+        requests.extend((method, path) for method in sorted(route.methods or ()))
     return requests
 
 
@@ -340,7 +344,9 @@ async def test_listener_rejects_invalid_port(tmp_path: Path, raw_port: str) -> N
 
 def test_primary_api_still_serves_gateway_and_general_routes() -> None:
     """The dedicated listener is additive; the primary API route table is unchanged."""
-    primary_paths = {route.path for route in api_main.app.routes if isinstance(route, APIRoute)}
+    primary_paths = {
+        route.path for route in iter_route_contexts(api_main.app.routes) if isinstance(route.original_route, APIRoute)
+    }
 
     assert f"{_GATEWAY_PREFIX}/calls" in primary_paths
     assert f"{_GATEWAY_PREFIX}/runs/{{run_id}}/calls/{{call_id}}" in primary_paths

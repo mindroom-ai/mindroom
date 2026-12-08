@@ -23,7 +23,7 @@ import httpx2
 import pytest
 from authlib.integrations import httpx_client as authlib_httpx_client
 from fastapi import FastAPI, HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, ConnectError, MockTransport, Request, Response
 from starlette.requests import Request as StarletteRequest
@@ -7376,7 +7376,11 @@ def test_required_scope_check_accepts_refresh_token_for_offline_access() -> None
 
 def test_oauth_routes_never_take_another_credential_service() -> None:
     """Only Agent Keys stores a service's own account under another name; the tools' OAuth routes cannot ask for one."""
-    routes = {route.path: route for route in main.app.routes if isinstance(route, APIRoute)}
+    routes = {
+        route.path: route
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute)
+    }
     for action in ("connect", "disconnect", "status"):
         route = routes[f"/api/oauth/{{provider_id}}/{action}"]
         allowed = {"agent_name", "include_optional_scopes"} if action == "connect" else {"agent_name"}

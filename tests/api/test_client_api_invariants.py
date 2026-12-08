@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 import pytest
-from fastapi import FastAPI
-from fastapi.routing import APIRoute, APIWebSocketRoute
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi.routing import APIRoute, APIWebSocketRoute, iter_route_contexts
 from fastapi.testclient import TestClient
-from starlette.routing import Mount
+from starlette.routing import Mount, Route
 
 from mindroom.api import main
 from mindroom.api.app_state import app_state
 from mindroom.api.auth import verify_user
-from mindroom.api.client_api import create_client_api_app
+from mindroom.api.client_api import _include_http_only_routes, create_client_api_app
 from mindroom.api.client_sessions import router
 from mindroom.api.composer import ComposerLimiter
 from mindroom.config.access import ResponderAccessConfig
@@ -23,6 +26,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from tests.api.test_plugin_room_agents import ALICE, CAROL, ROOM, _paths, _Room
+from tests.matrix_http_routes_contract import build_matrix_http_routes_contract
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 
 if TYPE_CHECKING:
@@ -72,9 +76,10 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
 def _operations(app: FastAPI) -> set[tuple[str, str]]:
     return {
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        for method in route.methods - {"HEAD", "OPTIONS"}
+        for route in iter_route_contexts(app.routes)
+        if isinstance(route.original_route, Route) and route.path is not None
+        for method in route.methods or ()
+        if method != "HEAD" or isinstance(route.original_route, APIRoute) or "GET" not in (route.methods or ())
     }
 
 
@@ -85,16 +90,79 @@ def _uses_dashboard_auth(dependency: Dependant) -> bool:
 def test_exact_client_http_surface() -> None:
     """The Olm app is a subset, not a prefix filter or the dashboard app mounted separately."""
     client_app = main.client_api_app
-    http_routes = [route for route in client_app.routes if isinstance(route, APIRoute)]
+    routes = list(iter_route_contexts(client_app.routes))
+    http_routes = [route for route in routes if isinstance(route.original_route, APIRoute)]
     assert len(http_routes) == 28
-    assert [route.path for route in client_app.routes if isinstance(route, Mount)] == ["/api/plugins"]
-    assert not any(isinstance(route, APIWebSocketRoute) for route in client_app.routes)
-    assert len(client_app.routes) == len(http_routes) + 1
+    assert [route.path for route in routes if isinstance(route.original_route, Mount)] == ["/api/plugins"]
+    assert not any(isinstance(route.original_route, APIWebSocketRoute) for route in routes)
+    assert len(routes) == len(http_routes) + 1
     assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= _operations(main.app)
-    assert not any(_uses_dashboard_auth(route.dependant) for route in client_app.routes if isinstance(route, APIRoute))
+    assert not any(_uses_dashboard_auth(route.dependant) for route in http_routes)
     assert app_state(client_app) is app_state(main.app)
     assert re.fullmatch(r"ep_[0-9a-f]{32}", app_state(client_app).boot_epoch)
     assert app_state(create_client_api_app(FastAPI())).boot_epoch != app_state(client_app).boot_epoch
+
+
+def test_http_only_router_keeps_nested_prefixes_route_class_and_dependencies() -> None:
+    """Resolving an HTTP subset must not lose inclusion metadata or accidentally mount a WebSocket."""
+
+    class MarkedRoute(APIRoute):
+        """Distinguish the route class on the included router from the app default."""
+
+    def guard() -> None:
+        raise HTTPException(403, "Guarded")
+
+    outer = APIRouter(prefix="/outer", dependencies=[Depends(guard)])
+    nested = APIRouter(prefix="/inner", route_class=MarkedRoute)
+
+    @nested.get("/resource")
+    async def resource() -> str:
+        return "ok"
+
+    @nested.websocket("/socket")
+    async def socket() -> None:
+        pass
+
+    outer.include_router(nested, prefix="/nested")
+    app = FastAPI(openapi_url=None)
+    _include_http_only_routes(app, outer)
+    [route] = iter_route_contexts(app.routes)
+    assert type(route.original_route) is MarkedRoute
+    assert route.path == "/outer/nested/inner/resource"
+    assert TestClient(app).get(route.path).json() == {"detail": "Guarded"}
+
+
+def test_matrix_http_route_contract_cli(tmp_path: Path) -> None:
+    """The live exporter writes both complete route surfaces in canonical order."""
+    output = tmp_path / "contract" / "routes.json"
+    subprocess.run([sys.executable, "-m", "tests.matrix_http_routes_contract", "--output", str(output)], check=True)
+    serialized = output.read_text(encoding="utf-8")
+    contract = json.loads(serialized)
+    assert serialized == json.dumps(contract, indent=2, sort_keys=True) + "\n"
+    assert contract["version"] == 1
+    assert contract["client_api_mounts"] == ["/api/plugins"]
+    client_operations = _operations(main.client_api_app)
+    for key, expected in (
+        ("client_api_routes", client_operations),
+        ("direct_only_routes", _operations(main.app) - client_operations),
+    ):
+        routes = contract[key]
+        assert [route["path"] for route in routes] == sorted({path for _, path in expected})
+        assert {(method, route["path"]) for route in routes for method in route["methods"]} == expected
+        assert all(route["methods"] == sorted(set(route["methods"])) for route in routes)
+
+
+def test_matrix_http_contract_subtracts_operations_not_paths() -> None:
+    """A direct-only method on a shared URL is still exported, including explicitly registered HEAD and OPTIONS."""
+    direct_app = FastAPI(openapi_url=None)
+
+    async def status() -> None:
+        pass
+
+    direct_app.add_api_route("/api/github/status", status, methods=["GET", "HEAD", "OPTIONS"])
+    assert build_matrix_http_routes_contract(direct_app)["direct_only_routes"] == [
+        {"methods": ["HEAD", "OPTIONS"], "path": "/api/github/status"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -135,9 +203,9 @@ def test_github_token_routes_on_main_still_require_bearer_sessions() -> None:
     assert client.delete("/api/github/token").status_code == 401
     assert sorted(
         (method, route.path)
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/github/")
-        for method in route.methods
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute) and route.path and route.path.startswith("/api/github/")
+        for method in route.methods or ()
     ) == [
         ("DELETE", "/api/github/token"),
         ("GET", "/api/github/status"),

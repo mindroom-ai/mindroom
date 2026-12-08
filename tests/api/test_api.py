@@ -25,7 +25,7 @@ import jwt
 import pytest
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -94,7 +94,11 @@ TEST_WORKER_AUTH = "token"
 def test_worker_api_modules_share_response_dtos_and_serializer() -> None:
     """Primary and sandbox worker APIs should share the worker response contract."""
     for router in (sandbox_runner_api.router, workers_api.router):
-        response_models = {route.name: route.response_model for route in router.routes if isinstance(route, APIRoute)}
+        response_models = {
+            route.name: route.response_model
+            for route in iter_route_contexts(router.routes)
+            if isinstance(route.original_route, APIRoute)
+        }
         assert response_models["list_workers"] is SandboxWorkerListResponse
         assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
 

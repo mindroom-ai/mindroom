@@ -18,7 +18,7 @@ import httpx
 import nio
 import pytest
 from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from structlog.testing import capture_logs
 
 from mindroom import secret_request_cards
@@ -196,7 +196,7 @@ def _stored(room: _Room, request: PendingSecretRequest) -> str | None:
 
 def test_the_api_serves_the_route() -> None:
     """The main app mounts the route Chat calls."""
-    paths = {route.path for route in main.app.routes if isinstance(route, APIRoute)}
+    paths = {route.path for route in iter_route_contexts(main.app.routes) if isinstance(route.original_route, APIRoute)}
 
     assert "/api/rooms/{room_id}/secret-requests/{request_id}" in paths
 

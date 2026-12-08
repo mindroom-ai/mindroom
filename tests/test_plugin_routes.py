@@ -140,7 +140,7 @@ async def stream(websocket: WebSocket) -> None:
 MATRIX_ROUTES = """
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, WebSocket
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, WebSocket
 
 from mindroom.api.auth import verify_user
 from mindroom.plugin_http import (
@@ -151,6 +151,25 @@ from mindroom.tool_system.plugins import PluginInactiveError
 
 router = APIRouter()
 room = APIRouter(prefix="/rooms/{room_id}", dependencies=[Depends(require_room_member)])
+sub_router = APIRouter(prefix="/sub", dependencies=[Depends(require_client_user)], form_limits={"max_fields": 1})
+
+
+@sub_router.get("/jobs/admin", dependencies=[Depends(require_platform_administrator)])
+async def admin_job() -> str:
+    return "admin"
+
+
+@sub_router.get("/jobs/{job_id}")
+async def sub_job(job_id: str) -> str:
+    return job_id
+
+
+@sub_router.post("/form")
+async def sub_form(text: Annotated[str, Form()]) -> str:
+    return text
+
+
+router.include_router(sub_router, prefix="/nested", max_body_size=512)
 
 
 @router.get("/client/{number}")
@@ -543,6 +562,7 @@ def test_matrix_http_admits_client_dependencies(matrix_plugin_app: FastAPI) -> N
     for path, expected in {
         "client/3": {"app": matrix_plugin_app.title, "plugin": "demo", "user": ALICE, "number": 3},
         "wrapped": ALICE,
+        "nested/sub/jobs/42": "42",
         f"rooms/{room}/joined": ROOM,
         f"rooms/{room}/reader": {ALICE: "Alice"},
         f"rooms/{room}/messenger": ALICE,
@@ -588,7 +608,10 @@ def test_matrix_http_hides_excluded_plugin_routes(matrix_plugin_app: FastAPI) ->
     assert denied.value.headers["cache-control"] == "no-store"
 
 
-@pytest.mark.parametrize(("method", "path"), [("GET", "jobs/latest"), ("POST", "preferences")])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("GET", "jobs/latest"), ("POST", "preferences"), ("GET", "nested/sub/jobs/admin")],
+)
 def test_matrix_http_rejects_excluded_full_matches(matrix_plugin_app: FastAPI, method: str, path: str) -> None:
     """The first full match determines whether to deny, even if another route matches the path."""
     alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
@@ -596,6 +619,17 @@ def test_matrix_http_rejects_excluded_full_matches(matrix_plugin_app: FastAPI, m
     assert response.status_code == 404
     assert response.json() == {"detail": "Not Found"}
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_matrix_http_enforces_nested_plugin_body_and_form_limits(matrix_plugin_app: FastAPI) -> None:
+    """Resolved nested routes keep both the inclusion body cap and the sub-router's form parsing defaults."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    path = "/api/plugins/demo/nested/sub/form"
+    assert alice.post(path, files={"text": (None, "hello")}).json() == "hello"
+    too_many_fields = alice.post(path, files={"text": (None, "hello"), "extra": (None, "field")})
+    assert too_many_fields.status_code == 400
+    assert "Too many fields" in too_many_fields.json()["detail"]
+    assert alice.post(path, data={"text": "x" * 512}).status_code == 413
 
 
 def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:

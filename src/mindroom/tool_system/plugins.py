@@ -46,7 +46,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
     from types import ModuleType
 
-    from fastapi.routing import APIRoute
+    from fastapi._form_limits import _FormLimits
+    from fastapi.routing import RouteContext
     from starlette.datastructures import URLPath
     from starlette.requests import HTTPConnection
     from starlette.routing import BaseRoute
@@ -1208,12 +1209,29 @@ def _origin_serves(module: ModuleType) -> Callable[[str], Awaitable[object]] | N
     return serves
 
 
+def _router_form_limits(routes: Sequence[BaseRoute], inherited: _FormLimits) -> Iterator[_FormLimits]:
+    """Resolve inherited form defaults, which FastAPI does not expose on RouteContext."""
+    from fastapi.routing import _IncludedRouter  # noqa: PLC0415 - keep FastAPI out of slim entry points
+
+    for route in routes:
+        if isinstance(route, _IncludedRouter):
+            limits: _FormLimits = {**inherited, **route.include_context.form_limits}
+            for candidate in route.effective_candidates():
+                if isinstance(candidate, _IncludedRouter):
+                    yield from _router_form_limits((candidate,), limits)
+                else:
+                    yield limits
+        else:
+            yield inherited
+
+
 def _plugin_routes_app(module: ModuleType, *, kind: str) -> PluginRoutesApp:
     """Build the app that serves the module's ``router``, once, so a router FastAPI cannot serve fails as it loads."""
     # Deferred: workers and slim entry points load plugins too, and only routes and origin modules need FastAPI.
     from fastapi import APIRouter, FastAPI, WebSocket, status  # noqa: PLC0415
     from fastapi.exceptions import RequestValidationError  # noqa: PLC0415
     from fastapi.responses import JSONResponse  # noqa: PLC0415
+    from fastapi.routing import iter_route_contexts  # noqa: PLC0415
 
     from mindroom.http_validation import validation_error_response  # noqa: PLC0415
 
@@ -1238,13 +1256,24 @@ def _plugin_routes_app(module: ModuleType, *, kind: str) -> PluginRoutesApp:
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, exception_handlers=exception_handlers)
     try:
         app.include_router(router)
-    except Exception as error:  # FastAPI refuses some routers only here, such as one with a route at "".
+        # Only after include_router do dependency trees include router-wide guards.
+        routes = tuple(iter_route_contexts(app.routes)) if kind == "routes" else ()
+        form_limits = tuple(_router_form_limits(app.routes, app.router.form_limits)) if routes else ()
+    except Exception as error:  # FastAPI refuses some routers only at inclusion or resolution.
         msg = f"Plugin router cannot be served: {error}"
         raise plugin_imports.PluginValidationError(msg) from error
-    # Only after include_router do the routes' dependency trees include router-wide guards.
-    routes = tuple(app.routes) if kind == "routes" else ()
     # Use the stack, not the app, to keep the outer app and its client sessions and membership on ``request.app``.
-    return PluginRoutesApp(app.build_middleware_stack(), routes, exception_handlers)
+    return PluginRoutesApp(app.build_middleware_stack(), routes, form_limits, exception_handlers)
+
+
+async def _plugin_method_not_allowed(methods: set[str], scope: Scope, receive: Receive, send: Send) -> None:
+    from starlette.exceptions import HTTPException  # noqa: PLC0415 - keep Starlette out of slim entry points
+    from starlette.responses import PlainTextResponse  # noqa: PLC0415
+
+    headers = {"Allow": ", ".join(sorted(methods))}
+    if "app" in scope:
+        raise HTTPException(status_code=405, headers=headers)
+    await PlainTextResponse("Method Not Allowed", status_code=405, headers=headers)(scope, receive, send)
 
 
 @dataclass(eq=False)
@@ -1252,36 +1281,57 @@ class PluginRoutesApp:
     """One plugin's routes or origin app, which tracks its open websockets so a reload that replaces it can close them."""
 
     app: ASGIApp
-    _routes: tuple[BaseRoute, ...]
+    _routes: tuple[RouteContext, ...]
+    _form_limits: tuple[_FormLimits, ...]
     _exception_handlers: dict[Any, Any]
     # Closes one open websocket each.
     _closers: set[Callable[[], Awaitable[None]]] = field(default_factory=set, init=False)
 
-    def build_http_subset(self, is_allowed: Callable[[APIRoute], bool]) -> ASGIApp | None:
+    def build_http_subset(self, is_allowed: Callable[[RouteContext], bool]) -> ASGIApp | None:
         """Build an HTTP stack in the original route order, replacing excluded handlers with 404s."""
         from fastapi import FastAPI  # noqa: PLC0415 - keep FastAPI out of slim entry points
         from fastapi.responses import JSONResponse  # noqa: PLC0415
-        from fastapi.routing import APIRoute  # noqa: PLC0415
+        from fastapi.routing import APIRoute, _apply_router_form_limits  # noqa: PLC0415
         from starlette.routing import BaseRoute, Match  # noqa: PLC0415
 
-        admitted = {id(route) for route in self._routes if isinstance(route, APIRoute) and is_allowed(route)}
-        if not admitted:
-            return None
-
-        class DeniedRoute(BaseRoute):
-            def __init__(self, route: BaseRoute) -> None:
+        class ResolvedRoute(BaseRoute):
+            def __init__(self, route: RouteContext) -> None:
                 self._route = route
 
             def matches(self, scope: Scope) -> tuple[Match, Scope]:
-                # Keep the first full match, but don't expose excluded methods via a 405 or its Allow header.
-                match, _ = self._route.matches(scope)
-                return (Match.FULL if match is Match.FULL else Match.NONE), {}
+                return self._route.matches(scope)
 
             def url_path_for(self, name: str, /, **path_params: object) -> URLPath:
                 return self._route.url_path_for(name, **path_params)
 
+        class AdmittedRoute(ResolvedRoute):
+            def __init__(self, route: RouteContext, form_limits: _FormLimits) -> None:
+                super().__init__(route)
+                self._form_limits = form_limits
+
+            async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+                methods = self._route.methods
+                if methods and scope["method"] not in methods:
+                    await _plugin_method_not_allowed(methods, scope, receive, send)
+                    return
+                scope["route"] = self._route.original_route
+                # The effective ASGI handler already enforces max_body_size and route-level form limits.
+                # Apply the included routers' form defaults too, as FastAPI normally does during dispatch.
+                _apply_router_form_limits(scope, self._form_limits)
+                await self._route.app(scope, receive, send)
+
+        class DeniedRoute(ResolvedRoute):
+            def matches(self, scope: Scope) -> tuple[Match, Scope]:
+                # Keep the first full match, but don't expose excluded methods via a 405 or its Allow header.
+                match, _ = super().matches(scope)
+                return (Match.FULL if match is Match.FULL else Match.NONE), {}
+
             async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
                 await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+
+        admitted = tuple(isinstance(route.original_route, APIRoute) and is_allowed(route) for route in self._routes)
+        if not any(admitted):
+            return None
 
         subset = FastAPI(
             openapi_url=None,
@@ -1291,7 +1341,10 @@ class PluginRoutesApp:
             redirect_slashes=False,
             exception_handlers=self._exception_handlers,
         )
-        subset.router.routes.extend(route if id(route) in admitted else DeniedRoute(route) for route in self._routes)
+        subset.router.routes.extend(
+            AdmittedRoute(route, limits) if allowed else DeniedRoute(route)
+            for route, limits, allowed in zip(self._routes, self._form_limits, admitted, strict=True)
+        )
         return subset.build_middleware_stack()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
