@@ -687,6 +687,14 @@ async def test_unverifiable_private_requester_does_not_abort_shared_progress_mig
     else:
         target = "build_requester_execution_identity" if failure == "identity" else "resolve_worker_key"
         monkeypatch.setattr(runtime_resolution, target, Mock(side_effect=RuntimeError("cannot resolve private owner")))
+    if failure == "matrix-io" and private_history:
+        with pytest.raises(PermissionError, match="cannot read Matrix state") as raised:
+            agent_instances(config, paths, ["pal"])
+        listing = discover_agent_instances(config, paths, ["shared", "pal"])
+        assert listing.instances == [("shared", None)]
+        assert listing.incomplete_agents == {"pal"}
+        assert listing.uncertain_scopes == {("pal", private.path.parents[2])}
+        assert [str(exc) for exc in listing.errors] == [str(raised.value)]
     blockers = await prepare_configured_storage(paths, config)
     volume = finalize_storage_format(paths, blockers=blockers)[0]
 
@@ -840,8 +848,9 @@ async def test_shared_cursor_blocks_only_if_ownership_is_uncertain(
         assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
 
 
-async def test_invalid_relocated_session_path_blocks_only_its_own_progress(tmp_path: Path) -> None:
-    """A refused session path does not make its already-known primary owner ambiguous elsewhere."""
+@pytest.mark.parametrize("failure", ["relocated-path", "missing-meta-row", "invalid-version"])
+async def test_unusable_session_database_blocks_only_its_own_progress(tmp_path: Path, failure: str) -> None:
+    """A refused session path or damaged metadata does not freeze other owners' cursors."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
@@ -860,9 +869,20 @@ async def test_invalid_relocated_session_path_blocks_only_its_own_progress(tmp_p
     flush, broken_graph = _legacy_progress_files(paths, config, "broken", history="covered")
     _, healthy_graph = _legacy_progress_files(paths, config, "healthy", history="covered")
     broken_before = broken_graph.read_bytes()
-    broken_root = broken.path.parents[1]
-    outside = broken_root.rename(tmp_path / "outside-session-volume")
-    broken_root.symlink_to(outside, target_is_directory=True)
+    if failure == "relocated-path":
+        broken_root = broken.path.parents[1]
+        outside = broken_root.rename(tmp_path / "outside-session-volume")
+        broken_root.symlink_to(outside, target_is_directory=True)
+        flush_blocker = "cannot verify the session database owner"
+        graph_blocker = flush_blocker
+    else:
+        with broken.transaction(write=True) as connection:
+            if failure == "missing-meta-row":
+                connection.execute("DELETE FROM broken_sessions_log_meta WHERE id = 1")
+            else:
+                connection.execute("UPDATE broken_sessions_log_meta SET version = 'invalid' WHERE id = 1")
+        flush_blocker = "could not open the session database"
+        graph_blocker = "could not read the session database"
 
     blockers = await prepare_configured_storage(paths, config)
 
@@ -872,8 +892,8 @@ async def test_invalid_relocated_session_path_blocks_only_its_own_progress(tmp_p
     assert scopes["agents/broken"]["history"] == {"marker": [10, "covered"]}
     assert broken_graph.read_bytes() == broken_before
     assert [b for b in blockers if b.startswith(("auto_flush:", "knowledge_graph:"))] == [
-        "auto_flush: cannot verify the session database owner for agents/broken",
-        f"knowledge_graph: cannot verify the session database owner for {broken_graph.stem}",
+        f"auto_flush: {flush_blocker} for agents/broken",
+        f"knowledge_graph: {graph_blocker} for {broken_graph.stem}",
     ]
     primary, session = finalize_storage_format(paths, blockers=blockers)
     assert not primary.stamp_path.exists()

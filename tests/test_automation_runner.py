@@ -15,7 +15,7 @@ import pytest
 import tiktoken
 from structlog.testing import capture_logs
 
-from mindroom import background_tasks
+from mindroom import background_tasks, requester_identity
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations import runner as runner_module
 from mindroom.automations.builtins import resolve_automation_definition
@@ -1283,6 +1283,28 @@ async def test_a_requester_whose_personal_room_record_is_unreadable_gets_no_prom
 
     assert [m["room_id"] for m in bot.sent] == [ALICE_ROOM]
     assert ("mind", BOB) not in runner._active
+
+
+@pytest.mark.asyncio
+async def test_a_private_automation_stays_due_when_requester_routing_is_unreadable(tmp_path: Path) -> None:
+    """A transient listing failure at the deadline must not reschedule today's run to tomorrow."""
+    _config, _paths, runner, bot, _roots = _private_setup(tmp_path, {ALICE: MEMORY})
+    await _tick(runner, NOON)
+    key = f"mind:prompt_curation:{ALICE}"
+    schedule, due = runner._next_due[key]
+    with (
+        patch.object(
+            requester_identity,
+            "is_private_instance_requester_id",
+            side_effect=PermissionError("cannot read Matrix state"),
+        ),
+        pytest.raises(PermissionError, match="cannot read Matrix state"),
+    ):
+        await _tick(runner, due)
+    assert runner._next_due[key] == (schedule, due)
+
+    await _tick(runner, due + timedelta(minutes=1))
+    assert [m["room_id"] for m in bot.sent] == [ALICE_ROOM]
 
 
 @pytest.mark.asyncio

@@ -168,7 +168,8 @@ def _expected_database_path(path: Path) -> str:
 
 
 def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: str) -> sqlite3.Connection:
-    (opened,) = connection.execute("SELECT file FROM pragma_database_list WHERE name = 'main'").fetchone()
+    # A table named pragma_database_list can shadow the table-valued form of the pragma.
+    opened = next((file for _, name, file in connection.execute("PRAGMA database_list") if name == "main"), None)
     if opened != expected:
         connection.close()
         msg = f"Refusing to open {path}: SQLite opened {opened} instead"

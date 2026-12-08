@@ -302,8 +302,12 @@ def agent_instances(
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
+    Exceptions that escape the scan or routing check propagate; diagnostics collected by the scan do not.
     """
-    return discover_agent_instances(config, runtime_paths, agent_names).instances
+    listing = discover_agent_instances(config, runtime_paths, agent_names)
+    if listing.errors:
+        raise listing.errors[0]
+    return listing.instances
 
 
 @dataclass(frozen=True)
@@ -313,6 +317,8 @@ class AgentInstanceListing:
     instances: list[tuple[str, str | None]]
     incomplete_agents: frozenset[str]
     uncertain_scopes: frozenset[tuple[str, Path | None]]
+    # Exceptions that escaped a scan or routing check, not the scan's ordinary per-entry diagnostics.
+    errors: tuple[Exception, ...] = ()
 
 
 def discover_agent_instances(
@@ -324,6 +330,7 @@ def discover_agent_instances(
     instances: list[tuple[str, str | None]] = []
     incomplete_agents: set[str] = set()
     uncertain_scopes: set[tuple[str, Path | None]] = set()
+    errors: list[Exception] = []
     for agent_name in agent_names:
         private = config.get_agent(agent_name).private
         if private is None:
@@ -334,23 +341,25 @@ def discover_agent_instances(
         except (OSError, ValueError, RuntimeError) as exc:
             incomplete_agents.add(agent_name)
             uncertain_scopes.add((agent_name, None))
+            errors.append(exc)
             logger.warning("Could not scan private instances", agent=agent_name, error=str(exc))
             continue
         uncertain_scopes.update((agent_name, scope) for scope in listing.uncertain_scopes)
-        if errors := listing.errors:
+        if scan_errors := listing.errors:
             incomplete_agents.add(agent_name)
             logger.warning(
                 "Private instance listing is incomplete",
                 agent=agent_name,
-                failures=len(errors),
-                error=str(errors[0]),
+                failures=len(scan_errors),
+                error=str(scan_errors[0]),
             )
         requesters, routing_failures = _verified_requesters(agent_name, listing.instances, config, runtime_paths)
         if routing_failures:
             incomplete_agents.add(agent_name)
-            uncertain_scopes.update((agent_name, scope) for scope in routing_failures)
+            uncertain_scopes.update((agent_name, scope) for scope, _ in routing_failures)
+            errors.extend(exc for _, exc in routing_failures)
         instances.extend((agent_name, requester) for requester in requesters)
-    return AgentInstanceListing(instances, frozenset(incomplete_agents), frozenset(uncertain_scopes))
+    return AgentInstanceListing(instances, frozenset(incomplete_agents), frozenset(uncertain_scopes), tuple(errors))
 
 
 def _verified_requesters(
@@ -358,10 +367,10 @@ def _verified_requesters(
     records: Iterable[PrivateInstance],
     config: Config,
     runtime_paths: RuntimePaths,
-) -> tuple[list[str], set[Path]]:
+) -> tuple[list[str], list[tuple[Path, Exception]]]:
     """Deduplicate owners that still route to their scope, without letting one failed check hide siblings."""
     requesters: set[str] = set()
-    failed_scopes: set[Path] = set()
+    failures: list[tuple[Path, Exception]] = []
     for record in records:
         requester = record.requester_id
         if requester is None:
@@ -371,9 +380,9 @@ def _verified_requesters(
                 requesters.add(requester)
         except (OSError, ValueError, RuntimeError, YAMLError) as exc:
             # Discovery enumerates each observed leaf directly under its scope, even for normalized aliases.
-            failed_scopes.add(record.state_root.parent)
+            failures.append((record.state_root.parent, exc))
             logger.warning("Could not verify private requester routing", agent=agent_name, error=str(exc))
-    return sorted(requesters), failed_scopes
+    return sorted(requesters), failures
 
 
 def agent_execution_instances(

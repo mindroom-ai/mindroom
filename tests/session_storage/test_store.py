@@ -269,6 +269,13 @@ def _fold(
 # --- seq ----------------------------------------------------------------------------------------------------------
 
 
+def test_prepared_database_path_proof_does_not_read_a_table_named_like_the_pragma(store: ConversationStore) -> None:
+    """A table in the DB cannot replace SQLite's report of the path it actually opened."""
+    with store.transaction(write=True) as connection:
+        connection.execute("CREATE TABLE pragma_database_list (name TEXT, file TEXT)")
+    assert open_prepared_conversation_store(store.path) is not None
+
+
 @pytest.mark.parametrize("sibling", ["windows-metadata", "sqlite", "unreadable-link"])
 def test_a_thumbs_db_sibling_is_ignored_only_when_it_is_os_metadata(tmp_path: Path, sibling: str) -> None:
     """A real SQLite DB (or a file we cannot safely inspect) can still own a legacy cursor."""

@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 import pytest
 
+from mindroom import requester_identity
 from mindroom.ai_policy import current_ai_policy_scope, require_embedder_allowed
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
@@ -32,6 +33,7 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.contacts.test_store import _record as _contact_record
 from tests.history_helpers import unreadable_conversations
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -1210,6 +1212,34 @@ async def test_a_pass_that_waited_for_a_place_runs_on_the_settings_after_the_wai
 
     # Only the pass already running when the generation changed added to an old graph.
     assert len({graph for graph, _, _ in store.episodes if graph in old}) == 1
+
+
+@pytest.mark.asyncio
+async def test_unreadable_requester_routing_counts_as_a_graph_listing_failure(tmp_path: Path) -> None:
+    """An unreadable private owner route must not look like a successful list with no graphs."""
+    config, paths = _config(), _paths(tmp_path)
+    config.agents["mind"].private = AgentPrivateConfig(per="user")
+    identity = build_requester_execution_identity(
+        agent_name="mind",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+    )
+    create_session_storage("mind", config, paths, identity)
+    worker = _worker(config, paths, _FakeStore())
+    scopes = await worker._maintained_graphs(config)
+    assert len(scopes) == 1
+    with (
+        patch.object(
+            requester_identity,
+            "is_private_instance_requester_id",
+            side_effect=PermissionError("cannot read Matrix state"),
+        ),
+        pytest.raises(PermissionError, match="cannot read Matrix state"),
+    ):
+        await worker._maintained_graphs(config)
+    assert worker._clean[ingestion._LISTING] is False
+    assert await worker._maintained_graphs(config) == scopes
+    assert ingestion._LISTING not in worker._clean
 
 
 @pytest.mark.asyncio

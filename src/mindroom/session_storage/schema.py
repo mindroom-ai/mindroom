@@ -215,8 +215,14 @@ def layout_version(connection: sqlite3.Connection, names: TableNames) -> int | N
 
 def meta_version(connection: sqlite3.Connection, names: TableNames) -> int:
     """Return the layout version the meta row of a database in the current layout records."""
-    (version,) = connection.execute(f"SELECT version FROM {quote_identifier(names.log_meta)} WHERE id = 1").fetchone()  # noqa: S608
-    return version
+    row = connection.execute(f"SELECT version FROM {quote_identifier(names.log_meta)} WHERE id = 1").fetchone()  # noqa: S608
+    if row is None:
+        msg = f"Conversation database meta row missing in {names.log_meta}"
+        raise ValueError(msg)
+    if not isinstance(row[0], int):
+        msg = f"Invalid conversation database version in {names.log_meta}"
+        raise ValueError(msg)  # noqa: TRY004 - malformed persisted data, not an argument type error
+    return row[0]
 
 
 def table_names(connection: sqlite3.Connection) -> set[str]:
