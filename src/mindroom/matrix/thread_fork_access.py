@@ -112,7 +112,7 @@ async def _allow_parent_segment_for_audience(
     parent_state: RoomHistoryState,
     audience_parent_id_groups: set[frozenset[str]],
 ) -> CrossRoomForkDecision:
-    """Require each audience member's join to predate every original message and edit."""
+    """Require the current broad policy or every audience member's join to predate the segment."""
     if not segment:
         return CrossRoomForkDecision.ALLOWED
     timestamps: list[int] = []
@@ -128,6 +128,15 @@ async def _allow_parent_segment_for_audience(
         if edited_timestamp is not None:
             timestamps.append(edited_timestamp)
     earliest_timestamp = min(timestamps)
+    visibility_ts = (
+        parent_state.visibility_event.get("origin_server_ts") if parent_state.visibility_event is not None else None
+    )
+    if (
+        parent_state.visibility in ("shared", "world_readable")
+        and is_valid_history_timestamp(visibility_ts)
+        and visibility_ts < earliest_timestamp
+    ):
+        return CrossRoomForkDecision.ALLOWED
 
     # Config disallows shared aliases and alias chains, so distinct groups never repeat a membership walk.
     for parent_ids in audience_parent_id_groups:

@@ -698,7 +698,7 @@ async def test_invalid_parent_encryption_is_not_treated_as_clear(tmp_path: Path,
 
 
 @pytest.mark.asyncio
-async def test_initial_shared_visibility_is_the_only_full_history_fast_path(tmp_path: Path) -> None:
+async def test_default_shared_visibility_needs_no_segment_check(tmp_path: Path) -> None:
     """Complete parent state with default shared visibility needs no segment check."""
     config, paths = _setup(tmp_path)
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
@@ -749,6 +749,7 @@ def _serve_explicit_parent_history(
     client: AsyncMock,
     *members: dict[str, object],
     visibility: str = "shared",
+    visibility_timestamp: int = 500,
     encrypted: bool = False,
 ) -> None:
     _serve_room_state(
@@ -760,7 +761,7 @@ def _serve_explicit_parent_history(
                 {
                     "type": "m.room.history_visibility",
                     "state_key": "",
-                    "origin_server_ts": 500,
+                    "origin_server_ts": visibility_timestamp,
                     "content": {"history_visibility": visibility},
                 },
                 _member_state_event(_AGENT, membership="join", origin_server_ts=0),
@@ -828,7 +829,87 @@ async def test_parent_as_output_room_checks_encryption_and_audience(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("visibility", ["shared", "invited", "joined"])
+@pytest.mark.parametrize("visibility", ["shared", "world_readable"])
+@pytest.mark.parametrize("previous_state", [pytest.param(None, id="late-join"), pytest.param("$leave", id="rejoin")])
+async def test_explicit_broad_parent_history_skips_membership_walks(
+    tmp_path: Path,
+    visibility: str,
+    previous_state: str | None,
+) -> None:
+    """An explicit broad policy at creation covers messages from before an audience member's current join."""
+    config, paths = _setup(tmp_path)
+    client = _client({key: _room(key, joined=(_AGENT, _ALICE, _BOB)) for key in (_SOURCE, _TARGET)})
+    _serve_explicit_parent_history(
+        client,
+        _member_state_event(_ALICE, membership="join", origin_server_ts=0),
+        _member_state_event(_BOB, membership="join", origin_server_ts=2000, replaces_state=previous_state),
+        visibility=visibility,
+    )
+    if previous_state is not None:
+        client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+            {"event_id": previous_state, **_member_state_event(_BOB, membership="leave", origin_server_ts=1400)},
+        )
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+    )
+    assert auth.allow_segment is not None
+    segment = [make_visible_message(sender=_ALICE, timestamp=1500)]
+    assert await auth.allow_segment(segment) is CrossRoomForkDecision.ALLOWED
+    client.room_get_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timestamp", "bob_joined_at", "expected"),
+    [
+        pytest.param(1499, 2000, CrossRoomForkDecision.DENIED, id="before-change-late-join"),
+        pytest.param(1499, 1499, CrossRoomForkDecision.DENIED, id="before-change-same-millisecond-join"),
+        pytest.param(1499, 1000, CrossRoomForkDecision.ALLOWED, id="before-change-all-joined"),
+        pytest.param(1500, 2000, CrossRoomForkDecision.DENIED, id="at-change-late-join"),
+        pytest.param(1501, 2000, CrossRoomForkDecision.ALLOWED, id="after-change-late-join"),
+    ],
+)
+async def test_parent_switched_to_shared_only_skips_walks_for_later_segments(
+    tmp_path: Path,
+    timestamp: int,
+    bob_joined_at: int,
+    expected: CrossRoomForkDecision,
+) -> None:
+    """Messages at or before the switch from joined still need proof of every audience member's earlier join."""
+    config, paths = _setup(tmp_path)
+    client = _client({key: _room(key, joined=(_AGENT, _ALICE, _BOB)) for key in (_SOURCE, _TARGET)})
+    _serve_explicit_parent_history(
+        client,
+        _member_state_event(_ALICE, membership="join", origin_server_ts=900),
+        _member_state_event(_BOB, membership="join", origin_server_ts=2500, replaces_state="$bob-join"),
+        visibility_timestamp=1500,
+    )
+    client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        {"event_id": "$bob-join", **_member_state_event(_BOB, membership="join", origin_server_ts=bob_joined_at)},
+    )
+    auth = await authorize_cross_room_fork_access(
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        hop=_hop(),
+        requester_id=_ALICE,
+        nonblocking=False,
+    )
+    assert auth.allow_segment is not None
+    assert await auth.allow_segment([make_visible_message(sender=_ALICE, timestamp=timestamp)]) is expected
+    if timestamp > 1500:
+        client.room_get_event.assert_not_awaited()
+    else:
+        client.room_get_event.assert_awaited_once_with(_SOURCE, "$bob-join")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["invited", "joined"])
 @pytest.mark.parametrize(
     ("join_timestamp", "prefix"),
     [
@@ -843,14 +924,17 @@ async def test_clear_parent_fork_prefix_requires_a_strictly_earlier_join(
     join_timestamp: int,
     prefix: list[str],
 ) -> None:
-    """Even an explicit shared policy cannot establish visibility at the parent events."""
+    """A restrictive policy predating the segment still requires a strictly earlier join, not just an invite."""
     config, paths = _setup(tmp_path)
     client = _client({key: _room(key, joined=(_AGENT, _ALICE, _BOB)) for key in (_SOURCE, _TARGET)})
     _serve_explicit_parent_history(
         client,
         _member_state_event(_ALICE, membership="join", origin_server_ts=1000),
-        _member_state_event(_BOB, membership="join", origin_server_ts=join_timestamp),
+        _member_state_event(_BOB, membership="join", origin_server_ts=join_timestamp, replaces_state="$invite"),
         visibility=visibility,
+    )
+    client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+        {"event_id": "$invite", **_member_state_event(_BOB, membership="invite", origin_server_ts=1300)},
     )
     fork = make_visible_message(
         event_id="$fork",
@@ -883,16 +967,18 @@ async def test_clear_parent_fork_prefix_requires_a_strictly_earlier_join(
     assert not is_thread_history_degraded(result)
     assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
     client.send.assert_not_awaited()
-    client.room_get_event.assert_not_awaited()
+    client.room_get_event.assert_awaited_once_with(_SOURCE, "$invite")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [
-        pytest.param({"edited_timestamp": 1001}, CrossRoomForkDecision.ALLOWED, id="backdated-but-visible"),
-        pytest.param({"edited_timestamp": 1000}, CrossRoomForkDecision.DENIED, id="edit-at-join"),
-        pytest.param({"edited_timestamp": 999}, CrossRoomForkDecision.DENIED, id="edit-before-join"),
+        pytest.param({"edited_timestamp": 501}, CrossRoomForkDecision.ALLOWED, id="edit-after-policy-before-join"),
+        pytest.param({"edited_timestamp": 500}, CrossRoomForkDecision.DENIED, id="edit-at-policy"),
+        pytest.param({"edited_timestamp": 499}, CrossRoomForkDecision.DENIED, id="edit-before-policy"),
+        pytest.param({"timestamp": 500}, CrossRoomForkDecision.DENIED, id="original-at-policy"),
+        pytest.param({"timestamp": 499}, CrossRoomForkDecision.DENIED, id="original-before-policy"),
         pytest.param({"original_timestamp_known": False}, CrossRoomForkDecision.DENIED, id="unknown-original"),
         pytest.param({"timestamp": "2500"}, CrossRoomForkDecision.DENIED, id="noninteger-original"),
         pytest.param({"edited_timestamp": 2600.0}, CrossRoomForkDecision.DENIED, id="noninteger-edit"),
@@ -905,7 +991,7 @@ async def test_parent_segment_validates_every_original_and_edit_timestamp(
     changes: dict[str, object],
     expected: CrossRoomForkDecision,
 ) -> None:
-    """A later message with an unproven original or a pre-join edit denies the entire segment."""
+    """Broad visibility cannot bypass invalid timestamps or cover an original or edit at or before the policy."""
     config, paths = _setup(tmp_path)
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
     _serve_explicit_parent_history(client, _member_state_event(_ALICE, membership="join", origin_server_ts=1000))
@@ -936,6 +1022,7 @@ async def test_equivalent_parent_member_can_prove_an_earlier_join(tmp_path: Path
         client,
         _member_state_event(_ALICE, membership="join", origin_server_ts=2000),
         _member_state_event(_ALICE_BRIDGE, membership="join", origin_server_ts=2000, replaces_state="$bridge-join"),
+        visibility="joined",
     )
     client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
         {"event_id": "$bridge-join", **_member_state_event(_ALICE_BRIDGE, membership="join", origin_server_ts=1000)},
