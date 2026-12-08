@@ -2413,7 +2413,6 @@ expose = [
     "GOOGLE_DRIVE_WRITE_SCOPE",
     "GOOGLE_GMAIL_SETTINGS_SCOPE",
     "google_cloud_oauth_provider",
-    "google_oauth_client_can_be_provisioned",
     "google_oauth_provider",
     "google_oauth_providers",
     "google_service_scopes",

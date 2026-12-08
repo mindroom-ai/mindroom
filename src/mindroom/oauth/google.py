@@ -40,7 +40,6 @@ __all__ = [
     "GOOGLE_DRIVE_WRITE_SCOPE",
     "GOOGLE_GMAIL_SETTINGS_SCOPE",
     "google_cloud_oauth_provider",
-    "google_oauth_client_can_be_provisioned",
     "google_oauth_provider",
     "google_oauth_providers",
     "google_service_scopes",
@@ -174,9 +173,9 @@ def _provisioning_client_credentials(runtime_paths: RuntimePaths) -> tuple[str, 
     return provisioning_url, *credentials
 
 
-def google_oauth_client_can_be_provisioned(provider: OAuthProvider, runtime_paths: RuntimePaths) -> bool:
+def _can_attempt_client_setup(runtime_paths: RuntimePaths, on_loopback: bool) -> bool:
     """Check local pairing for an OAuth client that the connect action can fetch on demand."""
-    if provider.runtime_bootstrapper is not _google_runtime_bootstrapper:
+    if not on_loopback:
         return False
     try:
         return _provisioning_client_credentials(runtime_paths) is not None
@@ -401,6 +400,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         extra_auth_params=extra_auth_params,
         pkce_code_challenge_method="S256",
         runtime_bootstrapper=_google_runtime_bootstrapper,
+        can_attempt_client_setup=_can_attempt_client_setup,
         status_capabilities=spec.status_capabilities,
         optional_scopes=dict(spec.optional_service_scopes),
         token_parser=_google_token_parser,

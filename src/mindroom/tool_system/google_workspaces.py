@@ -81,6 +81,7 @@ def google_workspace_oauth_providers(workspace: GoogleWorkspaceConfig) -> tuple[
                 client_config_services=(),
                 shared_client_config_services=(workspace.client_config_service,),
                 runtime_bootstrapper=None,
+                can_attempt_client_setup=None,
                 allowed_email_domains_env=None,
                 allowed_hosted_domains_env=None,
                 allowed_hosted_domains=workspace.allowed_hosted_domains,

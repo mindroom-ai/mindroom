@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.mcp.toolkit import require_mcp_server_manager
@@ -15,6 +16,7 @@ from mindroom.oauth.providers import OAuthProvider
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping
 
+    from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
 
@@ -117,6 +119,13 @@ def _oauth_discovery_config(server_config: MCPServerConfig) -> OAuthDiscoveryCon
     )
 
 
+def _can_attempt_client_setup(config: OAuthDiscoveryConfig, _runtime_paths: RuntimePaths, _on_loopback: bool) -> bool:
+    """Manual mode needs an endpoint; automatic discovery may find registration or client metadata support."""
+    return config.dynamic_client_registration and (
+        config.discovery == "auto" or bool(_configured_endpoint(config.registration_url))
+    )
+
+
 def mcp_oauth_provider(server_id: str, server_config: MCPServerConfig) -> OAuthProvider:
     """Build the generated OAuth provider for one OAuth-backed MCP server."""
     auth_config = server_config.auth
@@ -138,6 +147,7 @@ def mcp_oauth_provider(server_id: str, server_config: MCPServerConfig) -> OAuthP
     else:
         authorization_url = _configured_endpoint(auth_config.authorization_url)
         token_url = _configured_endpoint(auth_config.token_url)
+    discovery_config = _oauth_discovery_config(server_config)
     return OAuthProvider(
         id=provider_id,
         display_name=_display_name(server_id, auth_config),
@@ -154,7 +164,8 @@ def mcp_oauth_provider(server_id: str, server_config: MCPServerConfig) -> OAuthP
         pkce_code_challenge_method=auth_config.pkce_code_challenge_method,
         allow_empty_scopes=True,
         status_capabilities=(f"{_display_name(server_id, auth_config)} MCP access",),
-        runtime_bootstrapper=oauth_runtime_bootstrapper(_oauth_discovery_config(server_config)),
+        runtime_bootstrapper=oauth_runtime_bootstrapper(discovery_config),
+        can_attempt_client_setup=partial(_can_attempt_client_setup, discovery_config),
     )
 
 

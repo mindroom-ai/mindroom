@@ -706,6 +706,13 @@ class OAuthProvider:
     token_exchanger: _OAuthTokenExchanger | None = None
     claim_validator: _OAuthClaimValidator | None = None
     runtime_bootstrapper: _OAuthRuntimeBootstrapper | None = None
+    # Offline eligibility for trying first-time client setup, with whether the browser is on loopback.
+    # The connect action still discovers or provisions the client and may fail.
+    can_attempt_client_setup: Callable[[RuntimePaths, bool], bool] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
     # Reads verified account claims with the token a standard code exchange just returned, for a provider whose
     # token response carries none (GitHub's login). It runs once per connection and never on refresh, which keeps
     # the claims already stored. It is best effort: it may return no claims or raise, and a failed read (an

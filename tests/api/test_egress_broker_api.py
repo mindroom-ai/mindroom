@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
@@ -22,6 +24,7 @@ from mindroom.egress_broker.audit import AuditLog, AuditRecord
 from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
 from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import save_user_service
+from mindroom.oauth import google as google_oauth
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope, resolve_worker_target
 from tests.api.conftest import (
     trusted_upstream_env,
@@ -766,6 +769,32 @@ def test_services_status_has_key_and_oauth_parts(oauth_broker_client: TestClient
     drive = _service(oauth_broker_client, "drive")
     assert drive["oauth"] == _oauth_block()
     assert _service(oauth_broker_client, "ghost")["oauth"] is None
+
+
+def test_dashboard_agent_keys_offers_connect_before_provisioning_an_oauth_client(
+    egress_config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Show Connect for a paired localhost Drive service, but only provision when it is clicked."""
+    _add_services(egress_config_file, drive=_oauth_services()["drive"])
+    client = _admin_client(egress_config_file, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
+    monkeypatch.setattr(
+        google_oauth,
+        "local_provisioning_client_credentials_from_env",
+        Mock(return_value=("test-pairing-id", "test-pairing-proof")),
+    )
+    provision = AsyncMock(return_value=("test-client", "test-secret"))
+    monkeypatch.setattr(google_oauth, "_fetch_provisioned_google_client", provision)
+
+    drive = _service(client, "drive")["oauth"]
+    provision.assert_not_awaited()
+    assert not drive["connected"]
+    assert drive["can_connect"]
+
+    response = client.post("/api/egress-broker/services/drive/connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
+    provision.assert_awaited_once()
 
 
 @pytest.mark.parametrize("agent_name", [None, "test_agent"])

@@ -469,8 +469,8 @@ async def agent_state(agent_name: str, request: Request, context: _ConnectionsCo
     Egress rows exist only while the egress broker is on. They follow the personal egress API's eligibility rule,
     only agents the user may use, and carry the stored OAuth state of their services. That state is read only here,
     so status, connect and disconnect of other providers never depend on it, and one service whose state cannot be
-    read is shown as not connectable. Reading it skips the token refresh; resolving the OAuth client of an egress
-    service's provider can still bootstrap it over the network once when none is stored.
+    read is shown as not connectable. Like other listed connections, egress rows never refresh tokens or provision
+    clients; they can offer a separate Connect action to provision a client when eligible.
     """
     agent = _agent(context, agent_name)
     egress_services, connected = await asyncio.gather(

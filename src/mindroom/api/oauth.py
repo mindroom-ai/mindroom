@@ -73,7 +73,7 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.discovery import client_id_metadata_document
-from mindroom.oauth.google import google_oauth_client_can_be_provisioned, with_google_account_picker
+from mindroom.oauth.google import with_google_account_picker
 from mindroom.oauth.providers import (
     OAuthAccessVerificationContext,
     OAuthAccessVerificationResult,
@@ -269,6 +269,19 @@ def _client_returns_to_request(
         return True
     hostname = oauth_callback_hostname(request)
     return _dynamic_client_matches_hosted_callback(resolution, provider, runtime_paths, hostname)
+
+
+def _can_attempt_client_setup(request: Request, provider: OAuthProvider, runtime_paths: RuntimePaths) -> bool:
+    """Offer offline setup only where a bootstrapped client can return to the browser."""
+    if provider.runtime_bootstrapper is None or provider.can_attempt_client_setup is None:
+        return False
+    on_loopback = is_oauth_loopback_hostname(request.url.hostname)
+    if not on_loopback and not is_valid_hosted_oauth_callback_for_request(
+        provider.default_redirect_uri(runtime_paths),
+        oauth_callback_hostname(request),
+    ):
+        return False
+    return provider.can_attempt_client_setup(runtime_paths, on_loopback)
 
 
 async def _client_config_resolution_for_request(
@@ -1642,8 +1655,8 @@ async def connection_status(
 
     `refresh=False` is offline: it skips refresh, access verification, and OAuth client bootstrap, and reads a
     scope that never stored anything as not connected without creating its store.
-    `offer_client_setup` lets Agent Keys offer Connect before a paired install has fetched its OAuth client.
-    Only the connect action fetches it in that flow; `has_client_config` stays false until a client is stored.
+    `offer_client_setup` lets Agent Keys offer Connect when the provider can attempt to provision a client.
+    Only Connect provisions it in that flow; `has_client_config` stays false until a client is stored.
     """
     provider, runtime_paths = context.provider, context.runtime_paths
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
@@ -1707,8 +1720,7 @@ async def connection_status(
             offer_client_setup
             and not has_client_config
             and not has_service_account_config
-            and is_oauth_loopback_hostname(request.url.hostname)
-            and google_oauth_client_can_be_provisioned(provider, runtime_paths)
+            and _can_attempt_client_setup(request, provider, runtime_paths)
         ),
         has_custom_client_config=(client_config_resolution is not None and client_config_resolution.custom),
         has_service_account_config=has_service_account_config,

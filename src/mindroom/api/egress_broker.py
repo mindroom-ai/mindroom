@@ -146,6 +146,7 @@ async def _load_service_statuses_for_target(
                 request,
                 oauth.dashboard_oauth_context(request, provider.id, agent_name=target.agent_name),
                 refresh=False,
+                offer_client_setup=True,
             ),
             reuse_target=lambda provider: _oauth_reuse_target(request, target, worker_target, provider),
         )
