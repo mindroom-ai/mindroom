@@ -391,7 +391,8 @@ export function Integrations() {
 
   const loadIntegrations = async (forceRefresh = false) => {
     const scopeKey = currentScopeKey;
-    if (!isCurrentScope(scopeKey)) {
+    // A live status check can consume a one-time reauth notice. Wait for this scope's tools.
+    if (!isCurrentScope(scopeKey) || (toolsLoading && !forceRefresh)) {
       return;
     }
 
@@ -506,7 +507,7 @@ export function Integrations() {
   const reloadIntegrations = useEffectEvent(loadIntegrations);
   useEffect(() => {
     reloadIntegrations();
-  }, [backendTools, currentScopeKey]);
+  }, [backendTools, currentScopeKey, toolsLoading]);
   useEffect(() => subscribeOAuthConnected(() => void reloadIntegrations()), []);
 
   // OAuth cards connect for the selected agent's scope; other credentials stay shared-only.
@@ -517,9 +518,15 @@ export function Integrations() {
       hasConfigFields(integration)) &&
     !integration.oauth_provider_id;
 
+  // Private scopes can only write the provider's declared tool settings service.
+  const canEditToolSettings = (integration: Integration) =>
+    !disablesDashboardCredentialManagement ||
+    (integration.config_service ?? integration.id) ===
+      integration.oauth_tool_config_service;
+
   const openToolConfigDialog = (integration: Integration) => {
     const configFields = integration.config_fields;
-    if (!configFields?.length) {
+    if (!configFields?.length || !canEditToolSettings(integration)) {
       return false;
     }
     setConfigDialog({
@@ -788,8 +795,11 @@ export function Integrations() {
     const manualFallbackAvailable = hasManualOAuthFallback(integration);
     const manualFallbackLabel = manualOAuthFallbackLabel(integration);
     const manualFallbackActionLabel = manualFallbackLabel.toLocaleLowerCase();
+    const canEditSettings = canEditToolSettings(integration);
     const manualFallbackButton =
-      manualFallbackAvailable && !hasConfiguredOAuthFallback(integration) ? (
+      canEditSettings &&
+      manualFallbackAvailable &&
+      !hasConfiguredOAuthFallback(integration) ? (
         <Button
           onClick={() => openToolConfigDialog(integration)}
           disabled={loading}
@@ -803,6 +813,7 @@ export function Integrations() {
     const toolSettingsButton =
       integration.setup_type === "oauth" &&
       integration.status !== "connected" &&
+      canEditSettings &&
       hasConfigFields(integration) &&
       !manualFallbackButton ? (
         <Button
@@ -817,43 +828,37 @@ export function Integrations() {
       ) : null;
     const disconnectedSettingsButton =
       manualFallbackButton ?? toolSettingsButton;
+    const manualFallbackConfigured =
+      integration.manual_auth_configured === true;
     const configuredFallbackControls =
-      manualFallbackAvailable &&
-      integration.environment_auth_configured === true &&
-      integration.manual_auth_configured !== true ? (
+      manualFallbackAvailable && hasConfiguredOAuthFallback(integration) ? (
         <>
           <SuccessBadge icon={Key}>
-            Environment {manualFallbackLabel}
+            {!manualFallbackConfigured && "Environment "}
+            {manualFallbackLabel}
           </SuccessBadge>
-          <Button
-            onClick={() => openToolConfigDialog(integration)}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Configure
-          </Button>
-        </>
-      ) : manualFallbackAvailable &&
-        integration.manual_auth_configured === true ? (
-        <>
-          <SuccessBadge icon={Key}>{manualFallbackLabel}</SuccessBadge>
-          <Button
-            onClick={() => openToolConfigDialog(integration)}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Edit {manualFallbackActionLabel}
-          </Button>
-          <Button
-            onClick={() => handleStoredCredentialDelete(integration)}
-            disabled={loading}
-            variant="destructive"
-            size="sm"
-          >
-            Remove {manualFallbackActionLabel}
-          </Button>
+          {canEditSettings && (
+            <Button
+              onClick={() => openToolConfigDialog(integration)}
+              disabled={loading}
+              variant="outline"
+              size="sm"
+            >
+              {manualFallbackConfigured
+                ? `Edit ${manualFallbackActionLabel}`
+                : "Configure"}
+            </Button>
+          )}
+          {canEditSettings && manualFallbackConfigured && (
+            <Button
+              onClick={() => handleStoredCredentialDelete(integration)}
+              disabled={loading}
+              variant="destructive"
+              size="sm"
+            >
+              Remove {manualFallbackActionLabel}
+            </Button>
+          )}
         </>
       ) : null;
 
@@ -1075,14 +1080,16 @@ export function Integrations() {
     if (integration.status === "connected") {
       return (
         <div className="flex gap-2">
-          <Button
-            onClick={() => handleIntegrationAction(integration)}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Edit
-          </Button>
+          {(!hasConfigFields(integration) || canEditSettings) && (
+            <Button
+              onClick={() => handleIntegrationAction(integration)}
+              disabled={loading}
+              variant="outline"
+              size="sm"
+            >
+              Edit
+            </Button>
+          )}
           {oauthClientConfigButton}
           <Button
             onClick={

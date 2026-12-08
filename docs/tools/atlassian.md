@@ -210,7 +210,9 @@ agents:
 ```
 
 A connection's tool entry accepts the space lists of its products and, when the connection's `write` is `True`, `write: false`, as described in [Limit What An Agent Can Do](#limit-what-an-agent-can-do).
-Access verification for a named connection checks whether the account can use at least one of the connection's configured products at the configured site. An agent's narrower product and space settings are enforced by the toolkit on each call.
+Access verification for a named connection checks whether the account can access at least one enabled product at the configured site.
+When an agent is selected, verification considers only products with at least one function enabled after applying the agent's product settings and function filters.
+The toolkit enforces individual space keys within enabled products on each call.
 
 | Field | Default | Notes |
 | --- | --- | --- |

@@ -548,11 +548,34 @@ describe("Integrations", () => {
     );
   });
 
-  it.each([
-    ["while tools load", true],
-    ["when no tools are listed", false],
-  ])("shows built-in provider cards %s", async (_label, loading) => {
-    listTools([], { loading });
+  it("waits for the tool catalog before checking a revoked OAuth grant", async () => {
+    const detail = "Google Drive access was revoked. Reconnect to restore it.";
+    const loadDriveStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "available",
+        oauth_issue: "reauth_required",
+        helper_text: detail,
+      })
+      .mockResolvedValue({ status: "available" });
+    mockOAuthLoadStatus.mockImplementation(async (id: string) =>
+      id === "google_drive" ? loadDriveStatus() : { status: "available" },
+    );
+    listTools([], { loading: true });
+
+    const { rerender } = render(<Integrations />);
+    listTools(mockTools);
+    rerender(<Integrations />);
+
+    await screen.findByText("Weather");
+    const drive = within(await findCard("Google Drive"));
+    expect(drive.getByText(detail)).toBeInTheDocument();
+    expect(drive.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    expect(loadDriveStatus).toHaveBeenCalledOnce();
+  });
+
+  it("shows built-in provider cards when no tools are listed", async () => {
+    listTools([]);
 
     render(<Integrations />);
 
@@ -1782,6 +1805,61 @@ describe("Integrations", () => {
       }),
     );
   });
+
+  it.each([
+    [false, "Connect", "Edit tool settings"],
+    [true, "Disconnect", "Edit"],
+  ])(
+    "only offers writable OAuth tool settings in a private scope (connected: %s)",
+    async (connected, connectionAction, editAction) => {
+      const { oauthIntegrationProvider } = await vi.importActual<
+        typeof import("./integrations/index")
+      >("./integrations/index");
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+        Response.json({
+          connected,
+          has_client_config: true,
+          tool_config_service: String(url).startsWith("/api/oauth/atlassian/")
+            ? "atlassian"
+            : null,
+        }),
+      );
+      mockOAuthLoadStatus.mockImplementation((id, scope) =>
+        id === "atlassian" || id === "google_cloud"
+          ? oauthIntegrationProvider(id, id).loadStatus(scope)
+          : { status: "available" },
+      );
+      const bigQuery = googleCloudTool(
+        "google_bigquery",
+        "BigQuery",
+        "project_id",
+      );
+      listTools([atlassianTool, bigQuery]);
+      useConfigStore.setState(privateAgentState);
+
+      render(<Integrations />);
+
+      const sharedCloud = within(await findCard("Google Cloud"));
+      expect(
+        sharedCloud.getByRole("button", { name: editAction }),
+      ).toBeEnabled();
+      await selectScope("Private Agent");
+
+      const cloud = within(await findCard("Google Cloud"));
+      expect(cloud.queryByRole("button", { name: editAction })).toBeNull();
+      expect(
+        cloud.getByRole("button", { name: connectionAction }),
+      ).toBeEnabled();
+
+      const atlassian = within(await findCard("Atlassian"));
+      fireEvent.click(atlassian.getByRole("button", { name: editAction }));
+      expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+        service: "atlassian",
+        configFields: atlassianTool.config_fields,
+      });
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+    },
+  );
 
   it("cancels the pending OAuth popup when leaving Tools without reloading or showing an error", async () => {
     const { unmount } = render(<Integrations />);

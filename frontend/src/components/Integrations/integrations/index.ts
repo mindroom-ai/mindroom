@@ -146,6 +146,10 @@ export function oauthIntegrationProvider(
             typeof data.client_config_service === "string"
               ? data.client_config_service
               : undefined,
+          oauth_tool_config_service:
+            typeof data.tool_config_service === "string"
+              ? data.tool_config_service
+              : undefined,
           oauth_client_redirect_uri_supported:
             data.client_config_redirect_uri_supported === true,
           oauth_default_redirect_uri:
