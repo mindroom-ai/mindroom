@@ -183,6 +183,27 @@ def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("service", [True, "true"])
+async def test_workflow_shell_refuses_service_without_reserving_a_worker(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    service: object,
+) -> None:
+    """Reject an impossible service call before it persists the named worker's settings."""
+    with _k8s_shell_harness(stack, monkeypatch) as (_backend, requests, _workspace):
+        with pytest.raises(NodeFailed) as error:
+            await stack.result(
+                "@0",
+                "tool",
+                _shell_call("true", service=service, worker="box", resource_profile="small"),
+            )
+        assert _persisted_lock(stack.store, stack.run_id, "box") is None
+        assert not requests
+        message = "requires a managed top-level" if service is True else "service must be a boolean"
+        assert message in str(error.value)
+
+
+@pytest.mark.asyncio
 async def test_named_worker_reuse_inheritance_pure_output_conflict_and_retirement(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,

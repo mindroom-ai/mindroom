@@ -4358,6 +4358,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.models",
     "mindroom.workers.named",

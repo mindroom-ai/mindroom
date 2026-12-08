@@ -34,7 +34,6 @@ from mindroom.tool_system.runtime_context import tool_runtime_model_context
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
-    SERVICE_REQUIRES_MANAGED_CALL,
     ToolOutcome,
     ToolValue,
     media_reference,
@@ -162,6 +161,18 @@ def _call_result(value: object) -> CallResult:
 
 type ToolNext = Callable[[dict[str, Any]], Awaitable[object]]
 type ToolMiddleware = Callable[[ToolCall, ToolNext], Awaitable[object]]
+
+
+@dataclass(frozen=True, slots=True)
+class JobAdmission:
+    """Outermost middleware that decides whether a call can run as a job, before policy hooks."""
+
+    admit: ToolMiddleware
+
+    async def __call__(self, call: ToolCall, call_next: ToolNext) -> object:
+        """Run admission before the rest of the call chain."""
+        return await self.admit(call, call_next)
+
 
 # One way a parameter schema admits a value: its allowed JSON types and its choices, each None when unrestricted.
 type _Alternative = tuple[frozenset[str] | None, tuple[object, ...] | None]
@@ -320,7 +331,9 @@ async def run_tool_call(
         msg = f"{OUTPUT_PATH_ARGUMENT} is not available in this turn; the result stays in the call's answer."
         return CallResult("failed", error=ValueError(msg))
     try:
-        read_service(function, call.arguments)
+        # Only job admission may accept service intent; policies must not see an unsupported service request.
+        has_job_admission = bool(middleware) and isinstance(middleware[0], JobAdmission)
+        read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)
     except Exception as error:
@@ -403,11 +416,10 @@ async def _run_entrypoint(function: ToolFunction, arguments: dict[str, Any]) -> 
     # Arguments skip ``parse_tool_arguments`` when a paused call resumes from its stored arguments or middleware
     # rewrites them, so values for reserved names are dropped here as well.
     kwargs = model_arguments(arguments, function)
-    # A managed admission removes this metadata before the body. Outside it a service must never run inline.
-    if function.offer_service and SERVICE_ARGUMENT in kwargs:
-        if read_service(function, kwargs):
-            raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
-        kwargs.pop(SERVICE_ARGUMENT)
+    # Job admission strips service metadata. No middleware may send service intent straight to the tool body.
+    read_service(function, kwargs, allow=False)
+    if function.offer_service:
+        kwargs.pop(SERVICE_ARGUMENT, None)
     if inspect.iscoroutinefunction(entrypoint) or inspect.isasyncgenfunction(entrypoint):
         result = entrypoint(**kwargs)
     else:
@@ -454,6 +466,7 @@ __all__ = [
     "MISSING_TOOL_ERROR_TEXT",
     "CallResult",
     "CallStatus",
+    "JobAdmission",
     "ToolArgumentError",
     "ToolCall",
     "ToolCallContext",

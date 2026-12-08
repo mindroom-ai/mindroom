@@ -60,7 +60,7 @@ from mindroom.tool_system.call_record import record_call
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
-from mindroom.tool_system.invocation import run_tool_call
+from mindroom.tool_system.invocation import JobAdmission, run_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
@@ -363,7 +363,7 @@ def with_job_admission(actor: JobActor | None, inner: Sequence[ToolMiddleware]) 
                     return await _admit(actor, rest, call, call_next)
             return await _admit(actor, rest, call, call_next)
 
-    return (admit, *rest)
+    return (JobAdmission(admit), *rest)
 
 
 def agent_tool_middleware(build: AgentBuild) -> tuple[ToolMiddleware, ...]:

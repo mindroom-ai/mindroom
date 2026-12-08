@@ -157,6 +157,21 @@ def test_a_job_handle_result_keeps_its_handle_in_frames() -> None:
     assert json.loads(short_bare["result_preview"]) == minimal
 
 
+@pytest.mark.parametrize("service", [True, False, "true"])
+def test_compact_job_handles_keep_only_true_service_flags(service: object) -> None:
+    """Both frame fitting and recovery from a truncated result preserve the optional service marker."""
+    minimal = {"job_id": "j1", "tool": "run_shell_command", "status": "running"}
+    raw = json.dumps({**minimal, "service": service, "note": "n" * 300})
+    entry = {"type": "tool_call_completed", "tool_name": "run_shell_command", "result_preview": raw}
+    expected = {**minimal, "service": True} if service is True else minimal
+
+    bare, cut = fitted_tools((entry, entry), bare=1)
+
+    assert json.loads(bare["result_preview"]) == expected
+    assert json.loads(cut["result_preview"]) == expected
+    assert frames.recover_job_handle(raw[:199] + "…", raw) == json.dumps(expected)
+
+
 def test_recover_job_handle_does_not_cache_results(monkeypatch: pytest.MonkeyPatch) -> None:
     """Recovery never retains unredacted tool results in the frame cache."""
     frames._parse_job_handle.cache_clear()

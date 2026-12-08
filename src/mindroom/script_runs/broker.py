@@ -58,7 +58,13 @@ from mindroom.tool_system.invocation import (
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.tool_calls import sanitize_failure_text
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions, turn_restrictions_refusal
+from mindroom.tool_system.tool_function import (
+    ToolGate,
+    ToolOutcome,
+    check_turn_restrictions,
+    read_service,
+    turn_restrictions_refusal,
+)
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
@@ -718,6 +724,8 @@ class ScriptToolBroker:
                 call,
                 correlation_id,
             )
+            # The broker runs calls inline, and authored approval can happen before run_tool_call.
+            read_service(prepared.function, request.arguments, allow=False)
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
                 # A failed connect raises before the call starts; the close finishes before its receipt is published.
                 async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):

@@ -26,6 +26,7 @@ from mindroom.script_runs.store import (
     ScriptRunStoreError,
 )
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
+from mindroom.tool_system.tool_function import read_shell_service
 from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
 from mindroom.workers.named import (
@@ -501,6 +502,7 @@ def _prepare_shell_worker(
     commit: bool,
 ) -> _ShellExecutionPlan:
     """Validate and optionally lock one workflow shell call's worker/sandbox plan before broker dispatch."""
+    read_shell_service(arguments, allow=False)
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
@@ -608,7 +610,7 @@ async def _new_call_error(
     if grant == _SHELL_COMMAND and authorized is not None and _has_shell_worker_options(arguments):
         try:
             await asyncio.to_thread(_prepare_shell_worker, engine, run, node, authorized, arguments, commit=False)
-        except (NamedWorkerError, WorkflowRunStoreError) as exc:
+        except (NamedWorkerError, ValueError) as exc:
             return {"kind": "failed", "message": str(exc)}
     return None
 
@@ -994,7 +996,7 @@ async def _dispatch_tool(
                     tool_call[1],
                     commit=True,
                 )
-            except (NamedWorkerError, WorkflowRunStoreError) as exc:
+            except (NamedWorkerError, ValueError) as exc:
                 refusal_message = str(exc)
         if refusal_message is not None:
             error: dict[str, object] = {"kind": "failed", "message": refusal_message}

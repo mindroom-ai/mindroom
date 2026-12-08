@@ -418,7 +418,9 @@ async def test_service_rejected_by_direct_unmanaged_invocation(tmp_path: Path) -
     entrypoint = AsyncMock(return_value="inline")
     shell = replace(shell, entrypoint=entrypoint)
     context = ToolCallContext(run_id="run", session_id="session", user_id=None)
-    rejected = await run_tool_call(shell, {"args": "true", "service": True}, context, middleware=())
+    policy = AsyncMock(side_effect=AssertionError("invalid service reached policy"))
+    rejected = await run_tool_call(shell, {"args": "true", "service": True}, context, middleware=(policy,))
+    policy.assert_not_awaited()
     assert not rejected.succeeded
     assert "requires a managed top-level" in rejected.failure_text
     entrypoint.assert_not_called()

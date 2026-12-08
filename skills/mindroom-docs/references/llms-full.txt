@@ -12503,7 +12503,7 @@ A managed top-level job still saves `mindroom_output_path` when it completes; a 
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
 A command that exits non-zero or stops at its `kill_after` limit returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <N>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
-A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
+In an unmanaged shell call outside the local sandbox, a process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](https://docs.mindroom.chat/deployment/sandbox-proxy/#stopping-and-background-commands).
 
 Non-interactive commands default to `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, and `GIT_PAGER=cat` unless explicitly overridden.
@@ -12566,7 +12566,12 @@ agents:
 run_shell_command("git status --short", tail=50, workdir="projects/site")
 run_shell_command(["git", "status", "--short"], tail=50)
 run_shell_command(["bash", "-lc", "make test"])
-run_shell_command("nohup npm run dev > dev.log 2>&1 &")
+```
+
+For a development server that should stay running, use a [managed service](https://docs.mindroom.chat/tools/agent-orchestration/#keeping-a-service-running) and run it in the foreground of the call.
+
+```python
+run_shell_command("npm run dev", service=True)
 ```
 
 ### Linux resource isolation
@@ -17830,7 +17835,6 @@ Adding `delegate` excludes both fresh subagent calls and follow-up turns, while 
 
 A shell command that runs as a top-level job has no time limit unless the call sets `kill_after`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `kill_after` would.
 For shell calls in subagent or minimal-mode replies, with `shell` excluded, or with jobs off, see [turn-scoped shell commands](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
-A command that never exits, such as a server, keeps its job running until it is cancelled; start it detached (`nohup cmd > server.log 2>&1 &`) to keep it running after its call.
 Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-proxy/) are not limited by the worker's request timeouts while they run as a job, except browser calls: a `browser` call stops after its own 120-second limit, and a `browser_mcp` call after the worker's request timeouts, 120 seconds by default.
 
 ### When a call becomes a job

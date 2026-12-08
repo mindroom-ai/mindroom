@@ -45,6 +45,7 @@ __all__ = [
     "media_reference",
     "normalize_output_path_argument",
     "read_service",
+    "read_shell_service",
     "read_tool_value",
     "tool_outcome",
     "turn_restrictions_refusal",
@@ -59,20 +60,29 @@ SERVICE_ARGUMENT = "service"
 SERVICE_REQUIRES_MANAGED_CALL = "service=True requires a managed top-level run_shell_command call"
 
 
-def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None) -> bool:
-    """Read reserved service intent for the managed shell, not an application argument with the same name."""
-    if arguments is None or SERVICE_ARGUMENT not in arguments:
-        return False
-    if not function.offer_service:
-        if (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command"):
-            msg = "service is not supported for run_unsandboxed_shell_command"
-            raise ValueError(msg)
-        return False
-    value = arguments[SERVICE_ARGUMENT]
+def read_shell_service(arguments: Mapping[str, Any] | None, *, allow: bool) -> bool:
+    """Validate service intent on a known ``shell/run_shell_command`` call, even before resolving the tool."""
+    value = None if arguments is None else arguments.get(SERVICE_ARGUMENT)
     if value is not None and not isinstance(value, bool):
         msg = "service must be a boolean or null"
         raise ValueError(msg)
+    if value is True and not allow:
+        raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)
     return value is True
+
+
+def read_service(function: ToolFunction, arguments: Mapping[str, Any] | None, *, allow: bool = True) -> bool:
+    """Read reserved service intent for the managed shell, not an application argument with the same name."""
+    if function.offer_service:
+        return read_shell_service(arguments, allow=allow)
+    if (
+        (function.registered_toolkit, function.name) == ("shell", "run_unsandboxed_shell_command")
+        and arguments is not None
+        and SERVICE_ARGUMENT in arguments
+    ):
+        msg = "service is not supported for run_unsandboxed_shell_command"
+        raise ValueError(msg)
+    return False
 
 
 def normalize_output_path_argument(raw_path: object) -> object | None:
