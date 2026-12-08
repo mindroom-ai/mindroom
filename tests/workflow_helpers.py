@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import traceback
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -38,6 +39,7 @@ from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
+from mindroom.config.database import ResolvedStoreDatabase
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
@@ -716,13 +718,42 @@ def set_run(store: WorkflowRunStore, run_id: str, **changes: object) -> Workflow
     return store.update_run(run_id, store.get_run(run_id).epoch, when=frozenset(WorkflowRunState), **changes)
 
 
+@contextmanager
+def assert_workflow_store_off_loop(store: WorkflowRunStore, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Watch actual store I/O, including calls from helpers or background engine tasks."""
+    loop_thread = threading.get_ident()
+    on_loop: list[str] = []
+
+    def guard[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
+        def checked(*args: P.args, **kwargs: P.kwargs) -> T:
+            if threading.get_ident() == loop_thread:
+                on_loop.append(traceback.extract_stack(limit=2)[0].name)
+            return operation(*args, **kwargs)
+
+        return checked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "read_connection", guard(store.read_connection))
+        patch.setattr(store, "write_transaction", guard(store.write_transaction))
+        yield
+    assert not on_loop, f"Workflow store I/O on the event loop: {on_loop}"
+
+
 class WorkflowStack:
     """The engine harness: real stores, broker and engine around a fake script manager (see the module docstring)."""
 
-    def __init__(self, tmp_path: Path, counting_tool: CountingTool, **owner_options: Any) -> None:  # noqa: ANN401
+    def __init__(
+        self,
+        tmp_path: Path,
+        counting_tool: CountingTool,
+        *,
+        database: ResolvedStoreDatabase | None = None,
+        **owner_options: Any,  # noqa: ANN401
+    ) -> None:
         self.tmp_path = tmp_path
         self.counting_tool = counting_tool
         self.owner_options = owner_options
+        self.database = database or ResolvedStoreDatabase(backend="sqlite")
         self.run_id = ""
         self.tokens: dict[str, str] = {}
         self.admission: JobGrant = "allowed"
@@ -772,7 +803,10 @@ class WorkflowStack:
         """Build the runtimes on the stack's databases, as a starting primary does."""
         self.context = owner_context(self.tmp_path, **self.owner_options)
         self.script_store = ScriptRunStore(self.context.runtime_paths)
-        self.store = WorkflowRunStore(self.tmp_path / "control" / "workflow_runs" / "workflow_runs.sqlite3")
+        self.store = WorkflowRunStore.from_database(
+            self.database,
+            sqlite_path=self.tmp_path / "control" / "workflow_runs" / "workflow_runs.sqlite3",
+        )
         self.resolver = _StackResolver(self.context)
         self.broker = ScriptToolBroker(store=self.script_store, runtime_resolver=self.resolver)
         self.broker.open_call_admission()
@@ -847,13 +881,15 @@ class WorkflowStack:
 
     def tree_usage_entries(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Read the usage ledger of a run and all nested workflows from one snapshot."""
+        seed = 'CAST(? AS TEXT) COLLATE "C"' if self.store.is_postgres else "CAST(? AS TEXT)"
         with self.store.read_connection() as connection:
             rows = connection.execute(
-                "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+                f"WITH RECURSIVE runs(id) AS (SELECT {seed} UNION ALL "  # noqa: S608 - fixed seed expressions
+                "SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
                 "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
                 (self.run_id if run_id is None else run_id,),
             )
-            return [json.loads(raw) for (raw,) in rows]
+            return [json.loads(row["usage_json"]) for row in rows]
 
     def node_job(self, key: str) -> BackgroundJob:
         """Return the job of the agent node at *key*, as the job runtime holds it."""

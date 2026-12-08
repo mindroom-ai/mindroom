@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from mindroom.delegation.legacy_snapshots import rewrite_run_snapshots
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
 from mindroom.session_storage.legacy_conversion_backup import leave_write_ahead_log, write_conversion_backup
 from mindroom.session_storage.legacy_paused_runs import rewrite_paused_runs
@@ -35,7 +36,6 @@ from mindroom.session_storage.schema import (
     quote_identifier,
     table_names,
 )
-from mindroom.session_storage.store import decoded_mapping
 from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:

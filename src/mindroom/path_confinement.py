@@ -30,6 +30,7 @@ __all__ = [
     "OS_NOISE_ENTRY_NAMES",
     "is_git_metadata_path",
     "open_directory_within_root",
+    "open_durable_directory_within_root",
     "open_regular_file_at",
     "open_regular_file_within_root",
     "read_regular_file_within_root",
@@ -180,10 +181,30 @@ def open_directory_within_root(
     A supplied root descriptor is borrowed, never closed. A supplied root path
     must already be trusted, with trusted ancestors; its final entry cannot be
     a symlink. Directory creation is relative to each pinned parent, which is
-    synced after it gains a new entry. Symlink swaps cannot redirect traversal;
-    arbitrary directory renames and hard links require the caller's storage
+    synced after it gains a new entry. Symlink swaps cannot redirect
+    traversal; arbitrary directory renames and hard links require the caller's storage
     ownership/isolation policy.
     """
+    with _open_directory_within_root(root, relative_path, create=create, mode=mode, durable=False) as directory:
+        yield directory
+
+
+@contextmanager
+def open_durable_directory_within_root(root: Path | int, relative_path: str | Path, *, mode: int) -> Iterator[int]:
+    """Create and pin a directory, syncing every traversed entry even if it already existed."""
+    with _open_directory_within_root(root, relative_path, create=True, mode=mode, durable=True) as directory:
+        yield directory
+
+
+@contextmanager
+def _open_directory_within_root(
+    root: Path | int,
+    relative_path: str | Path,
+    *,
+    create: bool,
+    mode: int,
+    durable: bool,
+) -> Iterator[int]:
     parts = _relative_parts(relative_path)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     walk_flags = flags if create else flags | _WALK_ONLY
@@ -191,11 +212,16 @@ def open_directory_within_root(
     try:
         for index, part in enumerate(parts, start=1):
             if create:
+                created = False
                 try:
                     os.mkdir(part, mode=mode, dir_fd=directory)
                 except FileExistsError:
                     pass
                 else:
+                    created = True
+                if durable:
+                    os.fsync(directory)
+                elif created:
                     with suppress(OSError):
                         os.fsync(directory)
             child = os.open(part, flags if index == len(parts) else walk_flags, dir_fd=directory)

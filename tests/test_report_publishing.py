@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 import mindroom.tools  # noqa: F401
 from mindroom.config.agent import AgentConfig
+from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.report_publishing import ReportPublishingTools
@@ -746,11 +747,28 @@ async def test_report_publishing_tool_publishes_workflow_run_report_links(
     tmp_path: Path,
     public_url: str,
     link_base: str | None,
+    workflow_database: ResolvedStoreDatabase,
 ) -> None:
-    """Report Publishing should expose completed workflow runs through a source reference."""
-    control_root, run_id = _seed_workflow_run(tmp_path)
+    """Completed runs can be published without a local database when the resolved backend is PostgreSQL."""
+    control_root, run_id = _seed_workflow_run(tmp_path, database=workflow_database)
     report_tool = ReportPublishingTools()
     context = _make_workflow_report_context(tmp_path, control_state_root=control_root, public_url=public_url)
+    if workflow_database.backend == "postgres":
+        assert workflow_database.database_url is not None
+        config = context.config.model_copy(
+            update={
+                "workflow_runs": StoreDatabaseConfig(
+                    backend="postgres",
+                    postgres_schema=workflow_database.postgres_schema,
+                ),
+            },
+        )
+        paths = replace(
+            context.runtime_paths,
+            env_file_values={"MINDROOM_DATABASE_URL": workflow_database.database_url},
+        )
+        context = replace(context, config=config, runtime_paths=paths)
+        assert not (control_root / "workflow_runs" / "workflow_runs.sqlite3").exists()
 
     with tool_runtime_context(context):
         with_scope = _tool_payload(
@@ -1004,10 +1022,10 @@ def _seed_workflow_run(
     owner_user_id: str = "@user:localhost",
     state: WorkflowRunState = WorkflowRunState.COMPLETED,
     title: str | None = "Weekly Research",
+    database: ResolvedStoreDatabase | None = None,
     result: object = "Summary <script>alert(1)</script>",
 ) -> tuple[Path, str]:
     control_state_root = tmp_path / "control_state"
-    store = WorkflowRunStore(control_state_root / "workflow_runs" / "workflow_runs.sqlite3")
     actual_run_id = run_id or new_workflow_run_id()
     run = WorkflowRun(
         run_id=actual_run_id,
@@ -1029,7 +1047,11 @@ def _seed_workflow_run(
         state=state,
         result=result,
     )
-    store.reserve_run(run)
+    path = control_state_root / "workflow_runs" / "workflow_runs.sqlite3"
+    with closing(
+        WorkflowRunStore.from_database(database or ResolvedStoreDatabase(backend="sqlite"), sqlite_path=path),
+    ) as store:
+        store.reserve_run(run)
     return control_state_root, actual_run_id
 
 

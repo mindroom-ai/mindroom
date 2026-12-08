@@ -460,7 +460,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     scope_fold = compaction.scope_fold
     if scope_fold is not None:
         store, session = scope_fold
-        remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
+        remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), live_request)
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
     if policy is None or (
         not requested
@@ -588,7 +588,7 @@ async def _prune_before_fold(
         return None
     state.messages[:] = messages
     state.request_template = replace(state.request_template, native_compaction=None)
-    remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), trial_request)
+    remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), trial_request)
     return trial
 
 

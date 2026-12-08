@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
@@ -105,11 +106,15 @@ def _wire(turn: _Turn, stack: WorkflowStack) -> ToolRuntimeContext:
 
 
 @pytest_asyncio.fixture
-async def direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[_Turn, WorkflowStack]]:
+async def direct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[tuple[_Turn, WorkflowStack]]:
     """Use the real reply, job and workflow stores; tests play the workflow process over its existing gateway seam."""
     monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
     turn = await _turn(tmp_path / "bot", monkeypatch, streaming=True, scripts={"default": []}, tools=("workflow",))
-    with workflow_stack(tmp_path / "workflow") as stack:
+    with workflow_stack(tmp_path / "workflow", database=workflow_database) as stack:
         _wire(turn, stack)
         await stack.open_jobs()
         try:
@@ -185,7 +190,7 @@ async def test_reply_owned_watch_workflow_persists_restrictions_for_its_child(
     stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack, restrictions=restrictions)
     try:
-        with closing(WorkflowRunStore(stack.store.database_path)) as reopened:
+        with closing(WorkflowRunStore.from_database(stack.database, sqlite_path=stack.store.database_path)) as reopened:
             run = reopened.get_run(stack.run_id)
         assert run.job_id is None
         assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions

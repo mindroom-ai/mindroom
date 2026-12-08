@@ -218,7 +218,9 @@ class WorkflowNode:
     ended_at: str | None = None
     result: object | None = None
     result_file: str | None = None
-    """Set when the result was too large for the row: the file's path relative to the store's directory."""
+    """A spill identifier when the result was too large for the row (a relative file path on SQLite)."""
+    result_size_bytes: int | None = None
+    """Encoded size of a PostgreSQL spill, available without reading the chunks."""
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
     """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""

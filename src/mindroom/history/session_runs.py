@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.session_storage.store import logged_runs
-from mindroom.session_storage.summary_rows import read_redaction_basis
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -21,8 +19,8 @@ if TYPE_CHECKING:
     from pydantic import FiniteFloat, NonNegativeInt
 
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.redaction import RedactionBasis
     from mindroom.session_storage.store import ConversationStore, LoggedRun
-    from mindroom.session_storage.summary_rows import RedactionBasis
 
 __all__ = [
     "DELEGATION_SESSION_PREFIX",
@@ -123,14 +121,10 @@ def _read_conversation(
     updated_at: int,
 ) -> DueConversation:
     """Read a conversation's Matrix turns and what a redaction would cut of the agent's history, in one snapshot."""
-    with storage.transaction(write=False) as connection:
-        logged = logged_runs(connection, storage.names, session_id)
-        redaction = read_redaction_basis(
-            connection,
-            storage.names,
-            session_id=session_id,
-            scope_key=HistoryScope(kind="agent", scope_id=agent_name).key,
-        )
+    logged, redaction = storage.read_runs_and_redaction_basis(
+        session_id,
+        HistoryScope(kind="agent", scope_id=agent_name).key,
+    )
     return DueConversation(session_id, updated_at, _matrix_turns(logged), redaction)
 
 

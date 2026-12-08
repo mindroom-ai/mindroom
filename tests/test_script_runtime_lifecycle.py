@@ -4010,7 +4010,7 @@ async def test_stalled_workflow_maintenance_never_skips_script_pruning(tmp_path:
 
     # An engine with one unfinished run, whose look at that run's ended attempt never returns.
     run = SimpleNamespace(run_id="wf-1", job_id=None, owner=None, attempt=1)
-    runs = SimpleNamespace(list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
+    runs = SimpleNamespace(is_postgres=False, list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
     engine = SimpleNamespace(settle=stall, store=runs, started_at="")
     workflows = WorkflowRuntimeLifecycle(engine=engine, script_runtime=runtime)  # type: ignore[arg-type]
     await workflows.start()

@@ -29,12 +29,15 @@ from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
+from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
@@ -46,6 +49,7 @@ from mindroom.script_runs.reasons import (
     RUNTIME_SHUTDOWN,
     WORKFLOW_TOOL_REMOVED,
 )
+from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.consumption import consume_tool_job
 from mindroom.tool_jobs.runtime import workflow_job_standing
@@ -56,20 +60,30 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs import store as store_module
+from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.postgres import postgres_schema_target
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import (
+    NodeFailed,
+    WorkflowStack,
+    assert_workflow_store_off_loop,
+    owner_context,
+    set_run,
+    tool_args,
+    workflow_stack,
+)
 from tests.workflow_live import kill_after_write
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -90,9 +104,9 @@ def _scripts_can_run_here(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
+async def stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime, which keeps the jobs the coordinator continues after a restart."""
-    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
         stack.continues = coordinator_module._continues
         await stack.open_jobs()
         yield stack
@@ -491,19 +505,28 @@ async def test_intent_without_a_job_is_deleted(stack: WorkflowStack) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_with_no_job_is_replayed_under_its_owner_and_keeps_its_report(stack: WorkflowStack) -> None:
-    """A run that a call started and waited for itself goes on too; with no caller left, its report can be read."""
-    await stack.start(SCRIPT)
-    await stack.result("@0", "tool", _A)
+async def test_run_with_no_job_is_replayed_under_its_owner_and_keeps_its_report(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """After a restart the committed node is reused, the next attempt runs, and the final report can be read."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        stack.continues = coordinator_module._continues
+        await stack.open_jobs()
+        try:
+            await stack.start(SCRIPT)
+            await stack.result("@0", "tool", _A)
 
-    await stack.restart(kill=True)
-    assert await stack.recover() == [stack.run_id]
+            await stack.restart(kill=True)
+            assert await stack.recover() == [stack.run_id]
 
-    assert (await stack.submit("@0", "tool", _A)).cached
-    await stack.finish_attempt(result="the report")
-    status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
-    assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
-    assert stack.counting_tool.lines == ["a"]
+            assert (await stack.submit("@0", "tool", _A)).cached
+            await stack.finish_attempt(result="the report")
+            status = json.loads(await stack.call("workflow_read", action="get", run_id=stack.run_id))
+            assert (status["status"], status["attempt"], status["result"]) == ("completed", 2, "the report")
+            assert stack.counting_tool.lines == ["a"]
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -1067,6 +1090,43 @@ async def test_call_that_may_have_run_is_not_run_because_a_call_before_it_ran_ag
 
 
 @pytest.mark.asyncio
+async def test_postgres_orchestrator_rejects_foreign_maintenance_with_a_live_job(
+    tmp_path: Path,
+    postgres_journal_url: str,
+) -> None:
+    """With separate control volumes and job journals, the second primary cannot start maintenance."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_journal_owner")
+    database = target.store_database()
+    config = Config(workflow_runs=StoreDatabaseConfig(backend="postgres", postgres_schema=target.schema))
+
+    def primary(paths: RuntimePaths) -> _MultiAgentOrchestrator:
+        paths = replace(paths, env_file_values={config.database.database_url_env: target.database_url})
+        return _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+
+    with workflow_stack(tmp_path / "owner", database=database, extra_tools=("workflow",)) as owner:
+        local = primary(owner.context.runtime_paths)
+        foreign = primary(owner_context(tmp_path / "foreign").runtime_paths)
+        try:
+            await local._bind_event_journal()
+            await owner.open_jobs()
+            try:
+                handle = await _started(owner)
+                run = owner.store.get_run(owner.run_id)
+                assert run.job_id == handle["job_id"]
+                assert foreign.workflow_engine.store.get_run(run.run_id) == run
+                with pytest.raises(PermanentStartupError, match="belongs to another event journal"):
+                    await foreign._bind_event_journal()
+                assert owner.store.get_run(run.run_id) == run
+                await owner.finish_attempt(result="still running")
+                assert (await _ended_job(owner, handle["job_id"])).status == "completed"
+            finally:
+                await owner.close()
+        finally:
+            await foreign.stop()
+            await local.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prior_cost", [None, 0.25], ids=["no-usage", "subtotal"])
 async def test_run_whose_job_ended_without_a_stop_is_replayed_under_its_owner(
     stack: WorkflowStack,
@@ -1373,6 +1433,96 @@ def _script_runtime(
         retention_seconds=3600.0,
         after_reconcile=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True], ids=["descendant", "cross-tree"])
+async def test_maintenance_reads_live_runs_and_nested_owners_off_loop(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    external: bool,
+) -> None:
+    """A live nested workflow follows its reply owner without reading the store on the event loop."""
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        views = stack.show()
+        try:
+            owner = stack.reserve(owner="turn:reply:delivery")
+            if external:
+                owned_run = stack.reserve(owner=f"nested-caller:{owner.run_id}:inline")
+            else:
+                owned_run = stack.reserve(owner="nested:child", parent_run_id=owner.run_id)
+            loop_thread = threading.get_ident()
+            checked: list[tuple[str, str, str]] = []
+
+            async def reply_open(agent: str, reply: str, delivery: str) -> bool:
+                assert threading.get_ident() == loop_thread
+                checked.append((agent, reply, delivery))
+                return True
+
+            lifecycle = WorkflowRuntimeLifecycle(
+                engine=stack.engine,
+                script_runtime=_script_runtime(stack),  # type: ignore[arg-type]
+                reply_open=reply_open,
+            )
+            with assert_workflow_store_off_loop(stack.store, monkeypatch):
+                await views.start()
+                await lifecycle._maintain()
+
+            assert checked == [(owner.agent_name, "reply", "delivery")] * 2
+            assert stack.store.get_run(owned_run.run_id).state is WorkflowRunState.STARTING
+        finally:
+            await views.close()
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_leaves_shared_headless_runs_to_their_owner(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matrix retention and card discovery must not claim a separate volume's headless work."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 16)
+    finished = {"attempt": 1, "state": WorkflowRunState.COMPLETED, "finished_at": "2025-01-01T00:00:00Z"}
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            matrix = stack.reserve(**finished)
+            headless = stack.reserve(room_id="headless:" + "a" * 32, owner="inline:" + "b" * 32, attempt=1)
+            child = stack.reserve(parent_run_id=headless.run_id, **finished)
+            result = "a detached result stored out of row"
+            spill = stack.store.put_node(
+                WorkflowNode(
+                    run_id=headless.run_id,
+                    key="@0",
+                    kind="tool",
+                    lane="",
+                    idx=0,
+                    digest="first",
+                    attempt=headless.attempt,
+                    request={},
+                    state=WorkflowNodeState.COMPLETED,
+                    result=result,
+                ),
+                headless.epoch,
+            )
+            assert spill.result_file is not None
+            set_run(stack.store, headless.run_id, **finished)
+            targets = {matrix.run_id} if stack.store.is_postgres else {matrix.run_id, headless.run_id}
+            card_targets = set(stack.store.unshown_runs())
+
+            lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+            await lifecycle._maintain()
+
+            saved_ids = {run.run_id for run in stack.store.list_runs()}
+            if stack.store.is_postgres:
+                assert saved_ids == {headless.run_id, child.run_id}
+                assert stack.store.whole_result(spill) == result
+            else:
+                assert not saved_ids
+            assert card_targets == targets
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

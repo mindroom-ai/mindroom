@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, LiteralString, NamedTuple, cast
 
-from mindroom.session_storage.schema import quote_identifier, table_columns, table_names
+from mindroom.postgres_utils import qualify_identifier
+from mindroom.session_storage.schema import LOG_VERSION, quote_identifier, table_columns, table_names
 from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.session_storage.postgres_backend import PostgresBackend
     from mindroom.session_storage.schema import TableNames
 
 type UnreadableLayout = Literal["session table unavailable", "session schema unsupported", "usage schema unsupported"]
@@ -287,6 +289,43 @@ def read_stored_usage(
     return StoredUsageRead(meta=meta, has_usage=has_usage, sessions=sessions, usage_by_session=usage_by_session)
 
 
+def read_postgres_usage(backend: PostgresBackend, store_key: str, *, since: float | None) -> StoredUsageRead | None:
+    """Read the indexed ledger and its sessions in two queries of one read-only snapshot."""
+    stores, usage, sessions = (
+        qualify_identifier(backend.schema, name) for name in ("ss_stores", "ss_usage", "ss_sessions")
+    )
+    dated = " AND (u.effective_at >= %s OR u.malformed)" if since is not None else ""
+    selected = " AND s.session_id = ANY(%s::text[])" if since is not None else ""
+    by_session: dict[object, list[object]] = {}
+    with backend.read_transaction() as db:
+        for session_id, data in db.execute(
+            cast(
+                "LiteralString",
+                f"SELECT u.session_id, u.usage_data FROM {usage} AS u JOIN {stores} AS c USING (store_id) "  # noqa: S608
+                f"WHERE c.store_key = %s{dated} ORDER BY u.id",
+            ),
+            (store_key,) if since is None else (store_key, since),
+        ):
+            by_session.setdefault(session_id, []).append(data)
+        rows = db.execute(
+            cast(
+                "LiteralString",
+                f"SELECT owner_kind, owner_id, s.session_id, s.user_id FROM {stores} AS c "  # noqa: S608
+                f"LEFT JOIN {sessions} AS s ON s.store_id = c.store_id{selected} WHERE c.store_key = %s ORDER BY s.session_no",
+            ),
+            (store_key,) if since is None else (list(by_session), store_key),
+        ).fetchall()
+    if not rows:
+        return None
+    kind, owner, *_ = rows[0]
+    return StoredUsageRead(
+        RecordedMeta(kind, owner, LOG_VERSION),
+        True,
+        [StoredSession(session_id, user_id) for _, _, session_id, user_id in rows if session_id is not None],
+        by_session,
+    )
+
+
 def _stored_usage(
     connection: sqlite3.Connection,
     names: TableNames,
@@ -312,5 +351,6 @@ __all__ = [
     "StoredSession",
     "StoredUsageRead",
     "UnreadableLayout",
+    "read_postgres_usage",
     "read_stored_usage",
 ]

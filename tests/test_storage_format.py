@@ -5,10 +5,14 @@ from __future__ import annotations
 import errno
 import json
 import os
+import sqlite3
 import stat
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -17,12 +21,17 @@ from typer.testing import CliRunner
 
 from mindroom import __version__, storage_format
 from mindroom.cli.main import app
+from mindroom.config.agent import AgentConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.orchestration import storage_preparation
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
+from mindroom.session_storage import agent_storage
+from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.storage_format import (
     STORAGE_FORMAT_FILENAME,
@@ -37,8 +46,6 @@ from mindroom.storage_format import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from mindroom.constants import RuntimePaths
 
 _STAMP = f"tracking/{STORAGE_FORMAT_FILENAME}"
@@ -442,7 +449,7 @@ async def test_startup_gate_runs_before_migrations_probe_and_lock(tmp_path: Path
     outside.mkdir()
     paths.storage_root.mkdir()
     (paths.storage_root / "tracking").symlink_to(outside, target_is_directory=True)
-    probe = Mock()
+    probe = AsyncMock()
     with pytest.raises(StorageFormatError):
         await prepare_runtime_storage(paths, before_conversion=probe)
     probe.assert_not_called()
@@ -532,6 +539,107 @@ async def test_fresh_split_startup_does_not_stamp_before_finalization(
     assert not await prepare_runtime_storage(paths)
     assert not any(v.stamp_path.exists() for v in initial)
     assert [v.status for v in finalize_storage_format(paths, initial_statuses=initial)] == ["current", "current"]
+
+
+@pytest.fixture
+def postgres_storage_config(monkeypatch: pytest.MonkeyPatch) -> Config:
+    """Exercise filesystem preparation with PostgreSQL connectivity stubbed at its boundary."""
+    monkeypatch.setattr(agent_storage, "get_postgres_backend", Mock())
+    return Config(session_storage=StoreDatabaseConfig(backend="postgres"))
+
+
+async def _prepare_postgres_storage(paths: RuntimePaths, config: Config) -> tuple[str, ...]:
+    paths = replace(paths, env_file_values={"MINDROOM_DATABASE_URL": "postgresql://db.invalid/mindroom"})
+
+    async def pin_config() -> None:
+        pin_database_settings(config, paths)
+
+    try:
+        before = await prepare_runtime_storage(paths, before_conversion=pin_config)
+        after = await prepare_configured_storage(paths, config)
+    finally:
+        clear_pinned_database_settings(paths)
+    return (*before, *after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained_ledger", [False, True])
+async def test_postgres_startup_stamps_storage_without_pending_sqlite_conversions(
+    tmp_path: Path,
+    postgres_storage_config: Config,
+    *,
+    retained_ledger: bool,
+) -> None:
+    """Fresh volumes and unstamped volumes with already-current files both converge."""
+    root, sessions = tmp_path / "data", tmp_path / "sessions"
+    paths = _paths(root, sessions)
+    if retained_ledger:
+        create_agent_state_storage("code", sessions / "agents" / "code")
+        _write(root / "tracking" / "memory_auto_flush.json", b'{"scopes":{"agents/code":{"session":{"seq":1}}}}')
+        _write(
+            root / "knowledge_graph" / "ingestion" / "code.json",
+            b'{"sessions":{"session":{"markers":{"conversation":[1,0]}}},"postgres_sessions":{}}',
+        )
+    initial = check_storage_format(paths)
+    blockers = await _prepare_postgres_storage(paths, postgres_storage_config)
+    assert blockers == ()
+    volumes = finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
+    assert len(volumes) == 2
+    assert all(volume.status == "current" and volume.stamp_path.is_file() for volume in volumes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("legacy_input", "blocker"),
+    [
+        ("sqlite", "conversation_storage:"),
+        ("split_sqlite", "conversation_storage:"),
+        ("aliased_sqlite", "conversation_storage:"),
+        ("auto_flush_queue", "auto_flush:"),
+        ("auto_flush_progress", "auto_flush:"),
+        ("graph_progress", "knowledge_graph:"),
+    ],
+)
+async def test_postgres_startup_withholds_stamp_for_unconverted_sqlite_storage(
+    tmp_path: Path,
+    postgres_storage_config: Config,
+    legacy_input: str,
+    blocker: str,
+) -> None:
+    """A PostgreSQL startup must not certify a retained SQLite ledger it has not converted."""
+    root = tmp_path / "data"
+    sessions = tmp_path / "sessions" if legacy_input == "split_sqlite" else None
+    paths = _paths(root, sessions)
+    if legacy_input in {"sqlite", "split_sqlite", "aliased_sqlite"}:
+        agent = "alias" if legacy_input == "aliased_sqlite" else "code"
+        state_root = (sessions or root) / "agents" / "code"
+        legacy = state_root / "sessions" / f"{agent}.db"
+        legacy.parent.mkdir(parents=True)
+        if agent == "alias":
+            state_root.with_name(agent).symlink_to(state_root, target_is_directory=True)
+            postgres_storage_config.agents[agent] = AgentConfig(display_name="Alias")
+        fixture = Path(__file__).parent / "fixtures" / "legacy_agno3" / "storage" / "agent_code.sql"
+        with closing(sqlite3.connect(legacy)) as db:
+            db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", f"{agent}_sessions"))
+    elif legacy_input == "auto_flush_queue":
+        legacy = _write(root / "memory_flush_state.json", b"{}")
+    elif legacy_input == "auto_flush_progress":
+        legacy = _write(
+            root / "tracking" / "memory_auto_flush.json",
+            b'{"scopes":{"agents/code":{"session":{"marker":[1,"run"]}}}}',
+        )
+    else:
+        legacy = _write(
+            root / "knowledge_graph" / "ingestion" / "code.json",
+            b'{"sessions":{"session":{"markers":{"conversation":[1,"run",0]}}}}',
+        )
+    before = legacy.read_bytes()
+    initial = check_storage_format(paths)
+    blockers = await _prepare_postgres_storage(paths, postgres_storage_config)
+    volumes = finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
+    assert all(not volume.stamp_path.exists() for volume in volumes)
+    assert any(reason.startswith(blocker) and str(legacy) in reason for reason in blockers)
+    assert legacy.read_bytes() == before
 
 
 @pytest.mark.asyncio
