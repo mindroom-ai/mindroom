@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import time
@@ -134,6 +135,54 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> _ProviderHTTP:
 
     monkeypatch.setattr(RealtimeVoiceBridge, "_start_session", start_headless)
     return client
+
+
+@pytest.mark.asyncio
+async def test_live_sdk_limits_audio_burst_after_delayed_start(provider: _ProviderHTTP) -> None:
+    """A delayed handshake retains recent audio without overflowing the provider's startup buffer."""
+    provider.socket.acknowledge_start = False
+    bridge = LiveVoiceBridge(local_identity="@bot:example.org:DEVICE", e2ee_enabled=False)
+    bridge._room = SimpleNamespace(disconnect=AsyncMock())
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(return_value="Delegate requests."),
+        model="gpt-live-1",
+        api_key="test-key",
+        voice="marin",
+        respond=AsyncMock(return_value=CallAgentResponse("Done.")),
+    )
+
+    def audio_frame(marker: int) -> rtc.AudioFrame:
+        return rtc.AudioFrame(marker.to_bytes(2, "little") * 2400, 24000, 1, 2400)
+
+    try:
+        await bridge.start_agent(options)
+        await provider.socket.next_event("session.start")
+        session = cast("Agent", bridge._live_agent).duplex_session
+        assert isinstance(session, GPTLiveSession)
+
+        # Let the sender start waiting on the handshake with the first frame in flight.
+        session.push_audio(audio_frame(0))
+        await asyncio.sleep(0)
+        for marker in range(1, 70):
+            session.push_audio(audio_frame(marker))
+        session.append_instructions("A command queued during the handshake must still be delivered.")
+        assert [event["type"] for event in provider.socket.sent] == ["session.start"]
+
+        provider.socket.feed({"type": "session.started", "session": {"id": provider.socket.session_id}})
+        await provider.socket.next_event("session.instructions.append")
+        audio = [
+            base64.b64decode(event["audio"])
+            for event in provider.socket.sent
+            if event["type"] == "session.input_audio.append"
+        ]
+        assert sum(map(len, audio)) <= 4 * 24000 * 2
+        assert [int.from_bytes(data[:2], "little") for data in audio[-39:]] == list(range(31, 70))
+
+        session.push_audio(audio_frame(70))
+        event = await provider.socket.next_event("session.input_audio.append")
+        assert base64.b64decode(event["audio"]) == audio_frame(70).data.tobytes()
+    finally:
+        await bridge.aclose()
 
 
 @pytest.mark.asyncio

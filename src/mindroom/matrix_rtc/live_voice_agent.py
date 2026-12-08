@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from livekit.agents import Agent, ErrorEvent
     from livekit.agents.llm import ChatContext, RealtimeSessionReconnectedEvent
-    from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveSession
+    from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveModel, GPTLiveSession
 
 __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
 
@@ -485,6 +485,47 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
     return agent, agent.set_speaking_rate
 
 
+def _build_live_model(options: LiveVoiceAgentOptions) -> GPTLiveModel:
+    """Create a GPT-Live model that caps audio flushed after a delayed handshake."""
+    from livekit.agents import APIConnectOptions  # noqa: PLC0415
+    from livekit.plugins.openai.realtime import GPTLiveModel, GPTLiveSession, gpt_live_types  # noqa: PLC0415
+
+    class BoundedStartupSession(GPTLiveSession):
+        def _handle_session_started(self, event: gpt_live_types.SessionStartedEvent) -> None:
+            # Backport LiveKit 1.8.11's four-second cap. The older sender may already
+            # hold one 100 ms chunk while waiting, so keep at most 39 more.
+            queue = self._msg_ch
+            if not queue.closed:
+                queued = [queue.recv_nowait() for _ in range(queue.qsize())]
+                kept = []
+                remaining = 39
+                for message in reversed(queued):
+                    if isinstance(message, gpt_live_types.InputAudioAppendEvent):
+                        if not remaining:
+                            continue
+                        remaining -= 1
+                    kept.append(message)
+                for message in reversed(kept):
+                    queue.send_nowait(message)
+            super()._handle_session_started(event)
+
+    class BoundedStartupModel(GPTLiveModel):
+        def session(self) -> GPTLiveSession:
+            return BoundedStartupSession(self)
+
+    model_class = GPTLiveModel if hasattr(GPTLiveSession, "_trim_queued_audio") else BoundedStartupModel
+    return model_class(
+        model=options.model,
+        api_key=options.api_key,
+        base_url=OPENAI_BASE_URL_DEFAULT,
+        voice=options.voice,
+        delegation="client",
+        # CallManager retries transport failures with a fresh provider queue.
+        # The SDK can still reconnect after a graceful moderation close.
+        conn_options=APIConnectOptions(max_retry=0),
+    )
+
+
 class LiveVoiceSession(VoiceSession):
     """GPT-Live speech with client-side delegation, regardless of audio transport."""
 
@@ -506,8 +547,7 @@ class LiveVoiceSession(VoiceSession):
         return super()._describe_session_error(event)
 
     async def _start_live_agent(self, options: LiveVoiceAgentOptions) -> None:
-        from livekit.agents import AgentSession, APIConnectOptions  # noqa: PLC0415
-        from livekit.plugins.openai.realtime import GPTLiveModel  # noqa: PLC0415
+        from livekit.agents import AgentSession  # noqa: PLC0415
 
         if options.close_responder is not None:
             self._owned_speech_resource_closers += (options.close_responder,)
@@ -516,16 +556,7 @@ class LiveVoiceSession(VoiceSession):
         self._pending_speaking_rate = None
         if startup_speed is not None and startup_speed != 1.0:
             instructions = f"{instructions}\n\n{_live_speaking_rate_instruction(startup_speed)}"
-        model = GPTLiveModel(
-            model=options.model,
-            api_key=options.api_key,
-            base_url=OPENAI_BASE_URL_DEFAULT,
-            voice=options.voice,
-            delegation="client",
-            # CallManager retries transport failures with a fresh provider queue.
-            # The SDK can still reconnect after a graceful moderation close.
-            conn_options=APIConnectOptions(max_retry=0),
-        )
+        model = _build_live_model(options)
         self._owned_speech_resource_closers += (model.aclose,)
         session: AgentSession = AgentSession(llm=model)
         self._live_agent, self._set_model_speaking_rate = _build_live_agent(
