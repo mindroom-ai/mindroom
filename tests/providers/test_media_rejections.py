@@ -223,6 +223,22 @@ async def test_chat_rejecting_an_image_retries_without_the_images(rejection: dic
 
 
 @pytest.mark.asyncio
+async def test_chat_unauthorized_image_download_retries_with_pdf(tmp_path: Path) -> None:
+    """A download error naming only the image in its code leaves the PDF on the retry."""
+    url = "https://media.test/map.png"
+    fetched = Image(id="att_map", url=url)
+    message = Message(role="user", content=_PROMPT, images=[fetched], files=[_REPORT])
+    rejection = _rejected({"code": "failed_to_download_image", "message": "Unauthorized"})
+
+    first, retry = await _sent_after("openai_chat", tmp_path, rejection, message)
+
+    assert user_parts(first)[1]["image_url"]["url"] == url
+    assert sends(first, b"%PDF-1.4 report")
+    assert sends(retry, b"%PDF-1.4 report"), "retry dropped the unrelated PDF"
+    assert [part["type"] for part in user_parts(retry)] == ["text", "file"]
+
+
+@pytest.mark.asyncio
 async def test_chat_refusing_the_file_part_type_retries_without_every_file(tmp_path: Path) -> None:
     """A path to a file part's ``type`` says the model takes no files, so files of every type are left out."""
     notes = File(id="att_notes", content=b"# notes one", filename="notes.md", mime_type="text/markdown")

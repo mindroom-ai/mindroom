@@ -52,9 +52,11 @@ _PART_KINDS: dict[str, MediaKind] = {
 # How OpenAI names a rejected image whose ``param`` names no part. Recorded in October 2026: Chat's unreadable image
 # ("You uploaded an unsupported image. ...", ``invalid_image_format``) and its image URL it could not download ("Failed
 # to download file.", ``invalid_image_url``), and Responses' unreadable image ("The image data you provided does not
-# represent a valid image. ...", ``invalid_value`` with ``param: "input"``). The other codes are reported for images
-# OpenAI could not parse.
-_IMAGE_CODES = frozenset({"invalid_image_format", "invalid_image_url", "image_parse_error", "invalid_image"})
+# represent a valid image. ...", ``invalid_value`` with ``param: "input"``). The other codes identify image download
+# or parse failures.
+_IMAGE_CODES = frozenset(
+    {"invalid_image_format", "invalid_image_url", "failed_to_download_image", "image_parse_error", "invalid_image"},
+)
 _IMAGE_WORDING = ("does not represent a valid image",)
 # How OpenAI names a rejected file whose ``param`` names no part: Azure's ``unsupported_file`` code, Responses'
 # unreadable file, recorded in October 2026 without a code or ``param`` ("You uploaded an invalid file. Please try again
