@@ -424,8 +424,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         shown = _NODE_FILTERS[nodes]
         previews = await run_blocking_until_complete(store.node_previews, run.run_id) if nodes == "all" else {}
         logs = await run_blocking_until_complete(partial(store.log, run.run_id, _LOG_LINES, attempt=run.attempt))
-        # What each call used, over every time it ran; a call that asked no model has none.
-        summary = await run_blocking_until_complete(partial(store.usage_summary, run.run_id, attempt=run.attempt))
+        # Each call shows usage for its current generation only.
+        summary = await run_blocking_until_complete(
+            partial(
+                store.usage_summary,
+                run.run_id,
+                attempt=run.attempt,
+                current_generations={node.key: node.generation for node in listed},
+            ),
+        )
         used = summary.by_node
         usage, breakdown = await run_blocking_until_complete(
             run_usage_with_breakdown,
