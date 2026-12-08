@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import httpx2
 import jwt
 import pytest
@@ -14,7 +15,10 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import main
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.oauth.credential_lifecycle import oauth_credentials_worker_target
 from mindroom.oauth.registry import oauth_provider_registry
+from mindroom.oauth.service import oauth_connect_url
+from mindroom.tool_system.worker_routing import resolve_worker_target
 from tests.api.conftest import (
     publish_api_payload,
     trusted_upstream_env,
@@ -27,11 +31,25 @@ from tests.api.test_oauth_api import (
     _runtime_paths,
     _stored_oauth_credentials,
 )
+from tests.atlassian_test_support import (
+    ALICE,
+    GATEWAY,
+    JIRA_SCOPES,
+    OTHER_CLOUD_ID,
+    OTHER_SITE_URL,
+    SITE_URL,
+    FakeGateway,
+    execution_identity,
+    grant,
+    site,
+)
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.oauth.providers import OAuthProvider
 
 _SITES = """
 from mindroom.tool_system.atlassian_connections import (
@@ -120,6 +138,8 @@ def atlassian_portal(
         for name in ("alice", "bob")
     }
     return {
+        "gateway": FakeGateway().install(monkeypatch),
+        "payload": payload,
         "client": TestClient(main.app, base_url="https://chat.example.com"),
         "headers": headers,
         "paths": paths,
@@ -175,19 +195,13 @@ def test_callback_stores_only_that_connection_for_that_requester(
     client = atlassian_portal["client"]
     headers = atlassian_portal["headers"]
     default_provider, partner_provider = providers["atlassian"], providers["partner_atlassian"]
-    default_credentials = {
-        "token": "default-access",
-        "refresh_token": "default-refresh",
-        "client_id": "atlassian-client",
-        "scopes": list(default_provider.scopes),
-        "expires_at": 4_102_444_800.0,
-        "_source": "oauth",
-        "_oauth_provider": default_provider.id,
-    }
+    atlassian_portal["gateway"].sites_by_token.update(
+        {"default-access": [site()], "partner-access": [site(OTHER_CLOUD_ID, OTHER_SITE_URL)]},
+    )
     _publish_stored_oauth_credentials(
         default_provider,
         paths,
-        default_credentials,
+        grant("default-access", default_provider),
         requester_id="@alice:example.org",
         agent_name="personal",
     )
@@ -197,40 +211,8 @@ def test_callback_stores_only_that_connection_for_that_requester(
         requester_id="@alice:example.org",
         agent_name="personal",
     )
-    token_requests: list[dict[str, list[str]]] = []
-
-    def token_endpoint(request: httpx2.Request) -> httpx2.Response:
-        token_requests.append(parse_qs(request.content.decode()))
-        return httpx2.Response(
-            200,
-            json={
-                "access_token": "partner-access",
-                "refresh_token": "partner-refresh",
-                "token_type": "Bearer",
-                "expires_in": 3600,
-                "scope": " ".join(partner_provider.scopes),
-            },
-        )
-
-    real_client = authlib_httpx_client.AsyncOAuth2Client
-    monkeypatch.setattr(
-        authlib_httpx_client,
-        "AsyncOAuth2Client",
-        lambda **kwargs: real_client(transport=httpx2.MockTransport(token_endpoint), **kwargs),
-    )
-
-    connect = client.post(
-        "/api/connections/agents/personal/partner_atlassian/connect",
-        headers=headers["alice"],
-        json={},
-    )
-    state = parse_qs(urlparse(connect.json()["auth_url"]).query)["state"][0]
-    callback = client.get(
-        "/api/oauth/partner_atlassian/callback",
-        params={"code": "partner-code", "state": state},
-        headers=headers["alice"],
-        follow_redirects=False,
-    )
+    token_requests = _mock_token_endpoint(monkeypatch, partner_provider, issued="partner-access")
+    callback = _connect(atlassian_portal, partner_provider.id)
 
     assert callback.status_code == 307, callback.text
     assert token_requests[0]["redirect_uri"] == ["https://chat.example.com/api/oauth/partner_atlassian/callback"]
@@ -268,3 +250,242 @@ def test_callback_stores_only_that_connection_for_that_requester(
         _stored_oauth_credentials(default_provider, paths, requester_id="@alice:example.org", agent_name="personal")
         == default_before
     )
+
+
+def _mock_token_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: OAuthProvider,
+    *,
+    issued: str,
+) -> list[dict[str, list[str]]]:
+    token_requests: list[dict[str, list[str]]] = []
+
+    def token_endpoint(request: httpx2.Request) -> httpx2.Response:
+        token_requests.append(parse_qs(request.content.decode()))
+        return httpx2.Response(
+            200,
+            json={
+                "access_token": issued,
+                "refresh_token": f"{issued}-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": " ".join(provider.scopes),
+            },
+        )
+
+    real_client = authlib_httpx_client.AsyncOAuth2Client
+    monkeypatch.setattr(
+        authlib_httpx_client,
+        "AsyncOAuth2Client",
+        lambda **kwargs: real_client(transport=httpx2.MockTransport(token_endpoint), **kwargs),
+    )
+    return token_requests
+
+
+def _connect(portal: dict[str, Any], provider_id: str, *, conversation: bool = False) -> httpx.Response:
+    client, headers = portal["client"], portal["headers"]["alice"]
+    if conversation:
+        provider, paths = portal["providers"][provider_id], portal["paths"]
+        worker_target = resolve_worker_target("user_agent", "personal", execution_identity=execution_identity())
+        oauth_target = oauth_credentials_worker_target(provider, paths, worker_target)
+        url = oauth_connect_url(provider, paths, worker_target=oauth_target)
+        connect = client.get(url, headers=headers, follow_redirects=False)
+        assert connect.status_code == 307, connect.text
+        auth_url = connect.headers["location"]
+    else:
+        connect = client.post(f"/api/connections/agents/personal/{provider_id}/connect", headers=headers, json={})
+        assert connect.status_code == 200, connect.text
+        auth_url = connect.json()["auth_url"]
+    state = parse_qs(urlparse(auth_url).query)["state"][0]
+    return client.get(
+        f"/api/oauth/{provider_id}/callback",
+        params={"code": "test-code", "state": state},
+        headers=headers,
+        follow_redirects=False,
+    )
+
+
+def _status(portal: dict[str, Any], provider_id: str) -> dict[str, Any]:
+    response = portal["client"].get(
+        f"/api/connections/agents/personal/{provider_id}/status",
+        headers=portal["headers"]["alice"],
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "conversation"),
+    [("atlassian", False), ("atlassian", True), ("partner_atlassian", False)],
+)
+def test_wrong_site_callback_preserves_prior_grant(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    provider_id: str,
+    *,
+    conversation: bool,
+) -> None:
+    """Pins reject a new grant to the wrong site without replacing the usable one."""
+    paths = atlassian_portal["paths"]
+    provider = atlassian_portal["providers"][provider_id]
+    manager = get_runtime_credentials_manager(paths)
+    # The built-in tool follows the agent's scope for settings, but the token follows the requester.
+    manager.for_primary_runtime_scope(ALICE, "personal").save_credentials("atlassian", {"site_url": OTHER_SITE_URL})
+    manager.for_primary_runtime_scope(ALICE, None).save_credentials("atlassian", {"site_url": SITE_URL})
+    gateway = atlassian_portal["gateway"]
+    scopes = JIRA_SCOPES if provider_id == "atlassian" else None
+    gateway.sites_by_token.update(
+        {
+            "prior-access": [site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=scopes)],
+            "wrong-access": [site()],
+        },
+    )
+    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    prior = _stored_oauth_credentials(provider, paths, agent_name="personal")
+    assert _status(atlassian_portal, provider_id)["connected"] is True
+    _mock_token_endpoint(monkeypatch, provider, issued="wrong-access")
+
+    callback = _connect(atlassian_portal, provider_id, conversation=conversation)
+
+    assert callback.status_code == 400, callback.text
+    assert "cannot access the configured destination" in callback.text
+    assert SITE_URL not in callback.text
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") == prior
+    assert _status(atlassian_portal, provider_id)["connected"] is True
+
+
+@pytest.mark.parametrize(
+    ("resources", "callback_code", "issue"),
+    [
+        ([], 400, "destination_mismatch"),
+        ([site(scopes=JIRA_SCOPES)], 307, None),
+        ([site(), site(OTHER_CLOUD_ID, OTHER_SITE_URL)], 307, "destination_mismatch"),
+    ],
+)
+def test_unpinned_atlassian_callback_and_live_status(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    resources: list[dict[str, object]],
+    callback_code: int,
+    issue: str | None,
+) -> None:
+    """Allow a multi-site sign-in, but ask the manager to pin a site before use."""
+    provider = atlassian_portal["providers"]["atlassian"]
+    paths = atlassian_portal["paths"]
+    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    gateway = atlassian_portal["gateway"]
+    gateway.sites_by_token.update({"prior-access": resources, "new-access": resources})
+    _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+
+    callback = _connect(atlassian_portal, provider.id)
+
+    assert callback.status_code == callback_code, callback.text
+    status = _status(atlassian_portal, provider.id)
+    assert status["issue"] == issue
+    assert status["connected"] is (issue is None)
+    assert len(gateway.requests) == 2
+    assert OTHER_SITE_URL not in (status["issue_detail"] or "")
+
+
+def test_atlassian_checks_only_enabled_products(atlassian_portal: dict[str, Any]) -> None:
+    """An authored empty space list removes that product from destination verification."""
+    portal = atlassian_portal
+    provider = portal["providers"]["atlassian"]
+    portal["payload"]["agents"]["personal"]["tools"] = [{"atlassian": {"confluence_spaces": []}}]
+    publish_api_payload(main.app, portal["payload"])
+    manager = get_runtime_credentials_manager(portal["paths"])
+    manager.for_primary_runtime_scope(ALICE, "personal").save_credentials("atlassian", {"site_url": SITE_URL})
+    _publish_stored_oauth_credentials(provider, portal["paths"], grant("prior-access", provider), agent_name="personal")
+    sites = portal["gateway"].sites_by_token
+    sites["prior-access"] = [site(scopes=["search:confluence"])]
+    assert _status(portal, provider.id)["issue"] == "destination_mismatch"
+    sites["prior-access"] = [site(scopes=JIRA_SCOPES)]
+    assert _status(portal, provider.id)["connected"] is True
+    manager.for_primary_runtime_scope(ALICE, "personal").save_credentials("atlassian", {"cloud_id": "not-a-uuid"})
+    assert _status(portal, provider.id)["issue"] == "destination_mismatch"
+    assert len(portal["gateway"].requests) == 2  # An invalid pin needs no upstream request.
+
+
+@pytest.mark.parametrize(
+    ("response_code", "message", "issue"),
+    [
+        (401, "authorization denied", "reauth_required"),
+        (401, "scope does not match", "destination_mismatch"),
+        (500, "upstream unavailable", "temporarily_unavailable"),
+        (None, "read timeout", "temporarily_unavailable"),
+    ],
+)
+def test_atlassian_live_check_does_not_undo_token_rotation(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    response_code: int | None,
+    message: str,
+    issue: str,
+) -> None:
+    """Live checks classify upstream failures after the new grant has committed."""
+    portal = atlassian_portal
+    provider = portal["providers"]["partner_atlassian"]
+    paths = portal["paths"]
+    _publish_stored_oauth_credentials(
+        provider,
+        paths,
+        grant("prior-access", provider, expires_at=1.0),
+        agent_name="personal",
+    )
+    token_requests = _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+    gateway = portal["gateway"]
+
+    def provider_response(_request: httpx.Request) -> httpx.Response:
+        # The rotated token must already be committed while the site check is still running.
+        stored = _stored_oauth_credentials(provider, paths, agent_name="personal")
+        assert stored is not None
+        assert stored["token"] == "new-access"  # noqa: S105
+        if response_code is None:
+            raise httpx.ReadTimeout(message)
+        return httpx.Response(response_code, json={"message": f"{message}: {OTHER_SITE_URL}"})
+
+    gateway.route("GET", f"{GATEWAY}/oauth/token/accessible-resources", provider_response)
+    state = portal["client"].get("/api/connections/agents/personal/state", headers=portal["headers"]["alice"])
+    assert state.status_code == 200, state.text
+    assert state.json()["connected"][provider.id] is True
+    assert not gateway.requests
+    assert not token_requests
+
+    status = _status(portal, provider.id)
+    assert status["issue"] == issue
+    assert status["connected"] is False
+    assert status["reset_required"] is False
+    assert message not in status["issue_detail"]
+    assert OTHER_SITE_URL not in status["issue_detail"]
+    assert token_requests[0]["grant_type"] == ["refresh_token"]
+    assert len(gateway.requests) == 1
+    assert gateway.requests[0].headers["authorization"] == "Bearer new-access"
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_atlassian_callback_stores_grant_when_site_check_is_unavailable(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timeout: bool,
+) -> None:
+    """Keep the new grant when a consumed code cannot be verified due to an outage."""
+    portal = atlassian_portal
+    provider = portal["providers"]["partner_atlassian"]
+    _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+
+    def provider_response(_request: httpx.Request) -> httpx.Response:
+        if timeout:
+            msg = "Atlassian timed out"
+            raise httpx.ReadTimeout(msg)
+        return httpx.Response(503)
+
+    portal["gateway"].route("GET", f"{GATEWAY}/oauth/token/accessible-resources", provider_response)
+    callback = _connect(portal, provider.id)
+    assert callback.status_code == 307, callback.text
+    stored = _stored_oauth_credentials(provider, portal["paths"], agent_name="personal")
+    assert stored is not None
+    assert stored["token"] == "new-access"  # noqa: S105
+    assert len(portal["gateway"].requests) == 1

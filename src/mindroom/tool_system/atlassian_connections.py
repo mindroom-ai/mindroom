@@ -20,6 +20,7 @@ from mindroom.oauth.atlassian import (
     normalize_cloud_id,
     normalize_site_url,
 )
+from mindroom.oauth.atlassian_sites import make_atlassian_access_verifier
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import builtin_tool_registry, plugin_load_active
 
@@ -102,6 +103,11 @@ def atlassian_connection_oauth_provider(connection: AtlassianConnectionConfig) -
         write=connection.write,
         client_config_service=connection.oauth_client_service,
         requester_scoped=connection.requester_scoped,
+        access_verifier=make_atlassian_access_verifier(
+            products=connection.products,
+            site_url=connection.site_url,
+            cloud_id=connection.cloud_id,
+        ),
     )
 
 

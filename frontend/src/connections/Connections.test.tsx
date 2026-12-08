@@ -115,6 +115,159 @@ it("shows shared connection availability without account controls for agent user
   ).toBeEnabled();
 });
 
+const mailPath = "/api/connections/agents/personal/mail";
+const issueDetail = "MindRoom could not verify access to the destination.";
+
+it.each([
+  [
+    "temporarily_unavailable",
+    "Check unavailable",
+    ["Retry check", "Disconnect for Mail"],
+  ],
+  ["reauth_required", "Reconnect required", ["Reconnect Mail"]],
+  [
+    "destination_mismatch",
+    "Destination unavailable",
+    ["Reconnect Mail", "Disconnect for Mail"],
+  ],
+])(
+  "shows the %s status and its actions to a manager",
+  async (issue, label, actions) => {
+    installApi({
+      [`${mailPath}/status`]: async () =>
+        json({ ...status, issue, issue_detail: issueDetail }),
+    });
+    render(<Connections />);
+    await expandAgent();
+    const statusLabel = await screen.findByText(label);
+    expect(statusLabel.previousElementSibling).toHaveClass("bg-amber-600");
+    expect(screen.getByText(issueDetail)).toBeVisible();
+    for (const name of [
+      "Retry check",
+      "Reconnect Mail",
+      "Disconnect for Mail",
+    ]) {
+      const button = screen.queryByRole("button", { name });
+      if (actions.includes(name)) expect(button).toBeEnabled();
+      else expect(button).not.toBeInTheDocument();
+    }
+    expect(
+      screen.queryByRole("button", { name: /Reset connection/ }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("rechecks a temporary connection failure without reconnecting", async () => {
+  let checks = 0;
+  installApi({
+    [`${mailPath}/status`]: async () =>
+      json(
+        ++checks === 1
+          ? {
+              ...status,
+              issue: "temporarily_unavailable",
+              issue_detail: issueDetail,
+            }
+          : { ...status, connected: true },
+      ),
+  });
+  render(<Connections />);
+  await expandAgent();
+  fireEvent.click(await screen.findByRole("button", { name: "Retry check" }));
+  await waitFor(() =>
+    expect(
+      screen.getByText("Connected", { selector: "td span span" }),
+    ).toBeVisible(),
+  );
+  expect(screen.queryByText(issueDetail)).not.toBeInTheDocument();
+  expect(requests(`${mailPath}/status`)).toBe(2);
+  expect(requests(`${mailPath}/connect`)).toBe(0);
+});
+
+it("uses the normal confirmation to disconnect a mismatched destination", async () => {
+  installApi({
+    [`${mailPath}/status`]: async () =>
+      json({ ...status, issue: "destination_mismatch" }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Disconnect for Mail" }),
+  );
+  expect(requests(`${mailPath}/disconnect`)).toBe(0);
+  await pressInDialog("Disconnect");
+  await waitFor(() => expect(requests(`${mailPath}/disconnect`)).toBe(1));
+});
+
+it("requires the shared-account confirmation before reconnecting", async () => {
+  const popup = {
+    closed: false,
+    close: vi.fn(),
+    location: { href: "about:blank" },
+    document: document.implementation.createHTMLDocument(),
+  };
+  const open = vi
+    .spyOn(window, "open")
+    .mockReturnValue(popup as unknown as Window);
+  installApi({
+    "/api/connections": async () =>
+      json(catalog([{ ...service, is_shared: true }])),
+    [`${mailPath}/status`]: async () =>
+      json({ ...status, issue: "reauth_required" }),
+    [`${mailPath}/connect`]: async () =>
+      json({
+        provider: service.provider,
+        auth_url: "https://auth.example.com/authorize",
+        completion_origin: window.location.origin,
+      }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Reconnect Mail" }),
+  );
+  expect(
+    screen.getByRole("dialog", { name: "Connect a shared account?" }),
+  ).toBeVisible();
+  expect(open).not.toHaveBeenCalled();
+  await pressInDialog("Continue");
+  await waitFor(() =>
+    expect(popup.location.href).toBe("https://auth.example.com/authorize"),
+  );
+  expect(requests(`${mailPath}/connect`)).toBe(1);
+  expect(open).toHaveBeenCalledOnce();
+});
+
+it("does not show a shared connection's issue or disconnected account to a viewer", async () => {
+  installApi({
+    "/api/connections": async () =>
+      json(catalog([{ ...service, is_shared: true, can_manage: false }])),
+    [`${mailPath}/status`]: async () =>
+      json({
+        ...status,
+        can_connect: false,
+        issue: "destination_mismatch",
+        issue_detail: issueDetail,
+        account_label: "account@example.com",
+      }),
+  });
+  render(<Connections />);
+  await expandAgent();
+  expect(
+    await screen.findByText("Shared connection unavailable"),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Ask a credential manager to check this connection."),
+  ).toBeVisible();
+  expect(screen.queryByText(issueDetail)).not.toBeInTheDocument();
+  expect(screen.queryByText("account@example.com")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", {
+      name: /^(Reconnect|Disconnect|Retry check)/,
+    }),
+  ).not.toBeInTheDocument();
+});
+
 it("keeps account management available without offering MCP access to management-only agents", async () => {
   const data = catalog([service]);
   data.agents[0].can_use = false;

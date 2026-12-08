@@ -168,6 +168,33 @@ describe("Connect all", () => {
     ).toBeVisible();
   });
 
+  it("counts rejected grants, but not saved grants whose checks failed", () => {
+    const agent = agentWith([
+      service("google_drive"),
+      service("google_sheets"),
+      service("google_docs"),
+      service("google_tasks"),
+    ]);
+    renderGroup(agent, {
+      ...statusesFor("google_drive"),
+      google_sheets: {
+        ...unconnected("google_sheets"),
+        issue: "reauth_required",
+      },
+      google_docs: {
+        ...unconnected("google_docs"),
+        issue: "temporarily_unavailable",
+      },
+      google_tasks: {
+        ...unconnected("google_tasks"),
+        issue: "destination_mismatch",
+      },
+    });
+    expect(
+      screen.getByText("2 Google services are not connected."),
+    ).toBeVisible();
+  });
+
   it("offers one row per consent group", () => {
     const work = { key: "google_work", display_name: "Google Work" };
     const agent = agentWith([

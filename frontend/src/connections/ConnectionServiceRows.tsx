@@ -192,7 +192,8 @@ export function ConnectionServiceRows({
                       <StatusLabel
                         // Someone who cannot manage the account is told only whether it is there, and the dot says the same.
                         tone={
-                          status.reset_required && service.can_manage
+                          service.can_manage &&
+                          (status.reset_required || status.issue)
                             ? "attention"
                             : status.connected
                               ? "set"
@@ -210,15 +211,33 @@ export function ConnectionServiceRows({
                               : "Shared connection unavailable"
                             : status.reset_required
                               ? "Reset required"
-                              : status.connected
-                                ? "Connected"
-                                : "Not connected"}
+                              : status.issue
+                                ? {
+                                    temporarily_unavailable:
+                                      "Check unavailable",
+                                    reauth_required: "Reconnect required",
+                                    destination_mismatch:
+                                      "Destination unavailable",
+                                  }[status.issue]
+                                : status.connected
+                                  ? "Connected"
+                                  : "Not connected"}
                       </StatusLabel>
-                      {status.account_label && !sharedConnected && (
-                        <p className="mt-1 max-w-56 break-all text-xs text-muted-foreground">
-                          {status.account_label}
-                        </p>
-                      )}
+                      {service.can_manage &&
+                        !status.reset_required &&
+                        status.issue &&
+                        status.issue_detail && (
+                          <p className="mt-1 max-w-56 text-xs text-muted-foreground">
+                            {status.issue_detail}
+                          </p>
+                        )}
+                      {status.account_label &&
+                        !sharedConnected &&
+                        (service.can_manage || status.connected) && (
+                          <p className="mt-1 max-w-56 break-all text-xs text-muted-foreground">
+                            {status.account_label}
+                          </p>
+                        )}
                     </>
                   )
                 )}
@@ -247,11 +266,18 @@ export function ConnectionServiceRows({
                 )}
                 {!loading && status && !service.can_manage && (
                   <span className="text-xs text-muted-foreground">
-                    {sharedAgentNote(
-                      false,
-                      agent.managers,
-                      Array.isArray(agent.egress_services),
+                    {!status.connected && (
+                      <span className="block">
+                        Ask a credential manager to check this connection.
+                      </span>
                     )}
+                    <span>
+                      {sharedAgentNote(
+                        false,
+                        agent.managers,
+                        Array.isArray(agent.egress_services),
+                      )}
+                    </span>
                   </span>
                 )}
                 {!loading && status && service.can_manage && (
@@ -266,28 +292,52 @@ export function ConnectionServiceRows({
                       >
                         Reset connection
                       </Button>
-                    ) : status.connected ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null}
-                        aria-label={`Disconnect for ${service.display_name}`}
-                        onClick={() => setConfirmOpen(true)}
-                      >
-                        Disconnect
-                      </Button>
                     ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null || !status.can_connect}
-                        aria-label={`Connect ${service.display_name}`}
-                        onClick={() =>
-                          service.is_shared ? setSharedOpen(true) : connect()
-                        }
-                      >
-                        {busy === "connect" ? "Connecting…" : "Connect"}
-                      </Button>
+                      <>
+                        {status.issue === "temporarily_unavailable" && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy !== null}
+                            onClick={() => void loadStatus()}
+                          >
+                            Retry check
+                          </Button>
+                        )}
+                        {!status.connected &&
+                          status.issue !== "temporarily_unavailable" && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busy !== null || !status.can_connect}
+                              aria-label={`${status.issue ? "Reconnect" : "Connect"} ${service.display_name}`}
+                              onClick={() =>
+                                service.is_shared
+                                  ? setSharedOpen(true)
+                                  : connect()
+                              }
+                            >
+                              {busy === "connect"
+                                ? "Connecting…"
+                                : status.issue
+                                  ? "Reconnect"
+                                  : "Connect"}
+                            </Button>
+                          )}
+                        {(status.connected ||
+                          status.issue === "temporarily_unavailable" ||
+                          status.issue === "destination_mismatch") && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy !== null}
+                            aria-label={`Disconnect for ${service.display_name}`}
+                            onClick={() => setConfirmOpen(true)}
+                          >
+                            Disconnect
+                          </Button>
+                        )}
+                      </>
                     )}
                     {busy === "connect" && (
                       <Button

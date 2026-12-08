@@ -20,6 +20,7 @@ from mindroom.custom_tools import atlassian as atlassian_module
 from mindroom.custom_tools import atlassian_client
 from mindroom.custom_tools.atlassian import AtlassianTools
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.oauth import atlassian_sites
 from mindroom.oauth.atlassian import atlassian_oauth_provider
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import list_tool_runtime_attachment_ids, tool_runtime_context
@@ -362,8 +363,8 @@ async def test_download_checks_each_hop_even_when_the_client_would_follow_redire
     """Each download request disables redirect following itself, so a client default cannot skip the checks."""
     tool, gateway, context, _paths = _setup(tmp_path, monkeypatch)
     monkeypatch.setattr(
-        atlassian_client,
-        "_new_http_client",
+        atlassian_sites,
+        "new_http_client",
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(gateway.handle), follow_redirects=True),
     )
     gateway.route("GET", gateway_url("confluence", DOWNLOAD_PATH), _redirect("https://evil.example.com/file"))

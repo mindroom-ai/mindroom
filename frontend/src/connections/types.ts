@@ -81,11 +81,16 @@ export interface ConnectionsIdentity {
   dashboard_url: string;
 }
 
+export type ConnectionIssue =
+  "temporarily_unavailable" | "reauth_required" | "destination_mismatch";
+
 export interface ConnectionStatus {
   provider: string;
   connected: boolean;
   can_connect: boolean;
   reset_required: boolean;
+  issue?: ConnectionIssue | null;
+  issue_detail?: string | null;
   account_label: string | null;
   /** A shared service account serves this provider, so no personal account can be connected. */
   service_account: boolean;

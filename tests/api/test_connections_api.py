@@ -656,6 +656,8 @@ def test_shared_service_account_is_not_a_personal_connection(portal: dict[str, A
         "connected": False,
         "can_connect": False,
         "reset_required": False,
+        "issue": None,
+        "issue_detail": None,
         "account_label": None,
         "service_account": True,
     }
@@ -764,7 +766,10 @@ def test_catalog_lists_generated_personal_agent_as_personal(portal: dict[str, An
     }
 
 
-def test_agent_user_sees_shared_connection_without_management(shared_portal: dict[str, Any]) -> None:
+def test_agent_user_sees_shared_connection_without_management(
+    shared_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Using a shared agent reveals the connected account without shared-account mutation authority."""
     shared_portal["payload"]["agents"]["research"]["access"] = {"users": ["@bob:example.org"]}
     publish_api_payload(main.app, shared_portal["payload"])
@@ -799,6 +804,18 @@ def test_agent_user_sees_shared_connection_without_management(shared_portal: dic
             == 403
         )
     assert client.get(f"{base}/status", headers=headers["alice"]).json()["connected"] is True
+
+    monkeypatch.setattr(oauth, "refresh_oauth_credentials", AsyncMock(side_effect=OAuthProviderError("provider error")))
+    viewer = client.get(f"{base}/status", headers=headers["bob"]).json()
+    assert viewer["connected"] is False
+    assert viewer["issue"] is None
+    assert viewer["issue_detail"] is None
+    assert viewer["account_label"] is None
+    manager = client.get(f"{base}/status", headers=headers["alice"]).json()
+    assert manager["connected"] is False
+    assert manager["issue"] == "temporarily_unavailable"
+    assert manager["issue_detail"]
+    assert manager["account_label"] == "alice@example.com"
 
 
 @pytest.mark.parametrize("requester_provider", [False, True])
@@ -1511,12 +1528,24 @@ def test_group_callback_refuses_a_member_whose_connection_moved(
         assert stored is None
 
 
-def test_group_connect_leaves_a_connected_member_alone(google_group_portal: dict[str, Any]) -> None:
-    """Only members that are not connected join the sign-in, so it never replaces a connected account."""
-    _connect_one(google_group_portal, "alice", "google_drive")
-    response = _group_connect(google_group_portal, "alice")
+def test_group_connect_leaves_a_saved_grant_with_a_failed_refresh_alone(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live refresh failure does not make an otherwise usable grant a group sign-in candidate."""
+    portal = google_group_portal
+    _connect_one(portal, "alice", "google_drive")
+    refresh = AsyncMock(side_effect=OAuthProviderError("transient failure"))
+    monkeypatch.setattr(oauth, "refresh_oauth_credentials", refresh)
+    status = portal["client"].get(
+        "/api/connections/agents/personal/google_drive/status",
+        headers=portal["headers"]["alice"],
+    )
+    assert status.json()["issue"] == "temporarily_unavailable"
+    response = _group_connect(portal, "alice")
     assert response.json()["provider"] == "google_sheets"
     assert _requested_scopes(response) == {"sheets.scope"}
+    refresh.assert_awaited_once()
 
 
 @pytest.mark.parametrize("difference", ["oauth_client", "authorization_url", "token_url"])

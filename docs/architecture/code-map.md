@@ -408,6 +408,7 @@ Matrix sync callback
 | `orchestration/plugin_http_runtime.py` | Live room reads for plugin HTTP routes: the room's steward answers each read, and concurrent membership callers for one room share a lookup |
 | `matrix/history_visibility.py` | Where a joined member's view of a room's history begins under its history visibility, walking back from their member event to the join or invite that began their membership |
 | `tool_system/google_workspaces.py` | Workspace-specific Google OAuth provider construction and tool registration |
+| `oauth/atlassian_sites.py` | Atlassian Cloud site discovery, destination selection, and OAuth access checks |
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |

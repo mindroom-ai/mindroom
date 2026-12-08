@@ -27,6 +27,7 @@ from mindroom.oauth.credential_store import (
     oauth_credentials_may_exist,
 )
 from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
     OAuthClaimValidationError,
     OAuthProviderError,
     OAuthRefreshRejectedError,
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.oauth.providers import OAuthClientConfig, OAuthProvider
-    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
 
 __all__ = [
     "OAuthCredentialConflictError",
@@ -374,6 +375,7 @@ def oauth_credentials_worker_target(
             identity,
             requester_id=resolve_human_requester_alias(identity.requester_id, config, runtime_paths),
         )
+    worker_scope: WorkerScope | None
     if provider.requester_scoped_credentials:
         if identity is None or not identity.requester_id:
             return None
@@ -611,6 +613,7 @@ async def exchange_and_store_oauth_credentials(
     token_url: str,
     expected_connection_generation: str,
     include_optional_scopes: bool = False,
+    tool_settings: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Exchange one code at its authorization-bound token endpoint and publish the snapshot atomically."""
     return await _run_oauth_transaction(
@@ -621,6 +624,7 @@ async def exchange_and_store_oauth_credentials(
             token_url=token_url,
             expected_connection_generation=expected_connection_generation,
             include_optional_scopes=include_optional_scopes,
+            tool_settings=tool_settings,
         ),
     )
 
@@ -633,6 +637,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
     token_url: str,
     expected_connection_generation: str,
     include_optional_scopes: bool,
+    tool_settings: Mapping[str, object] | None,
 ) -> dict[str, Any]:
     async with oauth_credential_transaction(context) as transaction:
         if (await transaction.generations()).connection_generation != expected_connection_generation:
@@ -645,6 +650,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
             token_url=token_url,
             transaction=transaction,
             include_optional_scopes=include_optional_scopes,
+            tool_settings=tool_settings,
         )
 
 
@@ -656,6 +662,7 @@ async def _exchange_and_store_oauth_credentials_locked(
     token_url: str,
     transaction: OAuthCredentialTransaction,
     include_optional_scopes: bool,
+    tool_settings: Mapping[str, object] | None,
 ) -> dict[str, Any]:
     result = await _exchange_oauth_code(
         context.provider,
@@ -666,6 +673,7 @@ async def _exchange_and_store_oauth_credentials_locked(
         include_optional_scopes=include_optional_scopes,
     )
     safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
+    await _verify_callback_access(context.provider, safe_result.token_data, tool_settings)
     published = await _publish_connection_locked(
         transaction,
         context.provider,
@@ -676,6 +684,34 @@ async def _exchange_and_store_oauth_credentials_locked(
         msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
         raise OAuthUserFacingError(msg)
     return published
+
+
+async def _verify_callback_access(
+    provider: OAuthProvider,
+    token_data: Mapping[str, object],
+    tool_settings: Mapping[str, object] | None,
+) -> None:
+    if provider.access_verifier is None:
+        return
+    access_token = token_data.get("token") or token_data.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        msg = "The provider did not return an access token. Reconnect to try again."
+        raise OAuthUserFacingError(msg)
+    adapter_scope = _oauth_provider_adapter_active.set(True)
+    try:
+        verification_context = OAuthAccessVerificationContext(access_token, tool_settings, is_callback=True)
+        result = await provider.access_verifier(verification_context)
+    finally:
+        _oauth_provider_adapter_active.reset(adapter_scope)
+    if result.status == "destination_mismatch":
+        msg = "The connected account cannot access the configured destination. Check the destination or use another account."
+        raise OAuthUserFacingError(msg)
+    if result.status == "reauth_required":
+        msg = "The provider rejected the account's authorization. Reconnect to try again."
+        raise OAuthUserFacingError(msg)
+    if result.status == "temporarily_unavailable":
+        # The single-use code is consumed; keep the grant. The toolkit still enforces its destination pin.
+        logger.warning("oauth_callback_access_verification_unavailable", provider_id=provider.id)
 
 
 async def _exchange_oauth_code(

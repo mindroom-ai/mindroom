@@ -45,6 +45,7 @@ from mindroom.api.dashboard_credential_scope import (
 )
 from mindroom.authorization import is_sender_allowed_for_agent_oauth_connection
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.resolution import authored_tool_entries
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_binding import (
@@ -57,6 +58,7 @@ from mindroom.oauth.credential_binding import (
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialConflictError,
     OAuthCredentialContext,
+    OAuthCredentialsStatus,
     OAuthGroupMember,
     exchange_and_store_oauth_credentials,
     exchange_and_store_oauth_group_credentials,
@@ -69,13 +71,18 @@ from mindroom.oauth.credential_lifecycle import (
     refresh_oauth_credentials,
     resolve_oauth_credential_context,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.google import with_google_account_picker
 from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
     OAuthClaimValidationError,
     OAuthClientConfigResolution,
+    OAuthConnectionIssue,
     OAuthProvider,
     OAuthProviderError,
+    OAuthRefreshRejectedError,
     OAuthUserFacingError,
     is_oauth_loopback_hostname,
     is_valid_hosted_oauth_callback_for_request,
@@ -99,6 +106,8 @@ from mindroom.oauth.service import (
 )
 from mindroom.origins import dashboard_origin
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -113,6 +122,7 @@ __all__ = [
     "OAuthConnectResponse",
     "OAuthStatusResponse",
     "PersonalConnectionView",
+    "atlassian_verification_tool_settings",
     "authorize",
     "callback",
     "client_metadata",
@@ -174,6 +184,8 @@ class OAuthStatusResponse(BaseModel):
     has_custom_client_config: bool = False
     has_service_account_config: bool = False
     reset_required: bool = False
+    issue: OAuthConnectionIssue | None = None
+    issue_detail: str | None = None
     email: str | None = None
     account_label: str | None = None
     hosted_domain: str | None = None
@@ -531,7 +543,7 @@ def _conversation_context_from_pending_payload(
     provider: OAuthProvider,
     runtime_paths: RuntimePaths,
     payload: dict[str, str] | None,
-) -> OAuthCredentialContext:
+) -> tuple[OAuthCredentialContext, str | None]:
     if payload is None:
         raise HTTPException(status_code=409, detail=_OAUTH_STALE_CONNECTION_MESSAGE)
     try:
@@ -552,7 +564,7 @@ def _conversation_context_from_pending_payload(
         requester_id=requester_id,
         connection_generation=_pending_connection_generation(payload),
     )
-    return _conversation_connect_context(request, provider, runtime_paths, target)
+    return _conversation_connect_context(request, provider, runtime_paths, target), binding.requested_agent_name
 
 
 def _verify_connect_target_authorized(request: Request, requester_id: str | None, runtime_paths: RuntimePaths) -> None:
@@ -1307,6 +1319,7 @@ async def _store_callback_credentials(
         return await _store_group_credentials(members, code, pending.code_verifier, token_url=token_url)
     conversation_flow = pending.payload is not None and "conversation_requester_id" in pending.payload
     if not conversation_flow:
+        agent_name = pending.agent_name
         target = _resolve_oauth_credentials_target(
             request,
             provider,
@@ -1317,7 +1330,12 @@ async def _store_callback_credentials(
         context = _credential_context(provider, target)
     else:
         target = None
-        context = _conversation_context_from_pending_payload(request, provider, runtime_paths, pending.payload)
+        context, agent_name = _conversation_context_from_pending_payload(
+            request,
+            provider,
+            runtime_paths,
+            pending.payload,
+        )
 
     async def verify_and_store() -> dict[str, object]:
         if target is not None:
@@ -1329,10 +1347,11 @@ async def _store_callback_credentials(
             token_url=token_url,
             expected_connection_generation=_pending_connection_generation(pending.payload),
             include_optional_scopes=pending.include_optional_scopes,
+            tool_settings=await atlassian_verification_tool_settings(request, context, agent_name),
         )
 
     published = await run_coroutine_until_complete(verify_and_store())
-    missing_capabilities = ()
+    missing_capabilities: tuple[str, ...] = ()
     if pending.include_optional_scopes:
         missing_capabilities = tuple(
             capability
@@ -1477,7 +1496,12 @@ async def status(
     agent_name: str | None = None,
 ) -> OAuthStatusResponse:
     """Return scoped connection status for one provider."""
-    return await connection_status(request, dashboard_oauth_context(request, provider_id, agent_name=agent_name))
+    context = dashboard_oauth_context(request, provider_id, agent_name=agent_name)
+    return await connection_status(
+        request,
+        context,
+        tool_settings=await atlassian_verification_tool_settings(request, context, agent_name),
+    )
 
 
 def dashboard_oauth_context(
@@ -1496,6 +1520,45 @@ def dashboard_oauth_context(
     return _credential_context(provider, target)
 
 
+async def atlassian_verification_tool_settings(
+    request: Request,
+    context: OAuthCredentialContext,
+    agent_name: str | None,
+) -> Mapping[str, object] | None:
+    """Resolve the built-in tool's settings in its actual execution scope, not the OAuth token's scope."""
+    if context.provider.id != "atlassian" or context.provider.access_verifier is None:
+        return None
+    config = config_lifecycle.last_good_runtime_config(request)
+    worker_target = None
+    overrides = None
+    shared_services = None
+    if config is not None and agent_name is not None:
+        # The token follows the requester across agents. Only its identity is relevant to tool settings.
+        identity = context.worker_target.execution_identity if context.worker_target is not None else None
+        worker_target = resolve_agent_execution(agent_name, config, context.runtime_paths, identity).worker_target
+        overrides = next(
+            (
+                entry.tool_config_overrides
+                for entry in authored_tool_entries(config, agent_name)
+                if entry.name == "atlassian"
+            ),
+            None,
+        )
+        if worker_target.worker_scope is not None:
+            shared_services = config.get_worker_grantable_credentials()
+    settings = await asyncio.to_thread(
+        resolve_tool_settings,
+        "atlassian",
+        context.runtime_paths,
+        tools=builtin_tool_registry(),
+        worker_target=worker_target,
+        credentials_manager=context.credentials_manager,
+        allowed_shared_services=shared_services,
+        tool_config_overrides=overrides,
+    )
+    return settings.values
+
+
 @dataclass(frozen=True)
 class PersonalConnectionView:
     """What one viewer may see and do with a provider's connection."""
@@ -1504,6 +1567,8 @@ class PersonalConnectionView:
     can_connect: bool
     reset_required: bool
     account_label: str | None
+    issue: OAuthConnectionIssue | None = None
+    issue_detail: str | None = None
 
 
 def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -> PersonalConnectionView:
@@ -1515,11 +1580,15 @@ def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -
     own connection, and the broker refuses it on shared agents.
     """
     personal = not result.has_service_account_config
+    connected = result.connected and result.issue is None and not result.reset_required and (personal or not can_manage)
+    show_issue = personal and can_manage and not result.reset_required
     return PersonalConnectionView(
-        connected=result.connected and (personal or not can_manage),
+        connected=connected,
         can_connect=result.has_client_config and personal and can_manage,
         reset_required=result.reset_required,
-        account_label=result.account_label if personal else None,
+        account_label=result.account_label if personal and (can_manage or connected) else None,
+        issue=result.issue if show_issue else None,
+        issue_detail=result.issue_detail if show_issue else None,
     )
 
 
@@ -1535,16 +1604,39 @@ async def _credentials_usable(
     return await asyncio.to_thread(oauth_credentials_usable, provider, runtime_paths, credentials)
 
 
+async def _refresh_connection_status(
+    context: OAuthCredentialContext,
+    previous: OAuthCredentialsStatus,
+) -> tuple[OAuthCredentialsStatus, OAuthAccessVerificationResult]:
+    """Classify refresh health without verifying access or changing the refresh lifecycle's storage policy."""
+    try:
+        credentials = await refresh_oauth_credentials(context)
+    except OAuthCredentialUnreadableError:
+        return OAuthCredentialsStatus(None, reset_required=True), OAuthAccessVerificationResult("ok")
+    except OAuthRefreshRejectedError:
+        return OAuthCredentialsStatus(None, reset_required=False), OAuthAccessVerificationResult(
+            "reauth_required",
+            "The provider rejected the saved authorization. Reconnect to restore access.",
+        )
+    except OAuthProviderError:
+        return previous, OAuthAccessVerificationResult(
+            "temporarily_unavailable",
+            "MindRoom could not refresh this connection. Try again shortly.",
+        )
+    return OAuthCredentialsStatus(credentials, reset_required=False), OAuthAccessVerificationResult("ok")
+
+
 async def connection_status(
     request: Request,
     context: OAuthCredentialContext,
     *,
     refresh: bool = True,
     bootstrap_client: bool = True,
+    tool_settings: Mapping[str, object] | None = None,
 ) -> OAuthStatusResponse:
     """Load connection state after the caller has authorized the credential target.
 
-    `refresh=False` skips the token refresh, so a listing never waits on the provider's token endpoint, and reads a
+    `refresh=False` is offline: it skips refresh, access verification, and OAuth client bootstrap, and reads a
     scope that never stored anything as not connected without creating its store.
     `bootstrap_client=False` reads only the stored OAuth client and never bootstraps one over the network: `connected`
     is the same (it uses the stored client either way), and `has_client_config` stays false until a client is stored.
@@ -1553,6 +1645,7 @@ async def connection_status(
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
     credentials = credential_status.credentials or {}
     has_service_account_config = oauth_provider_service_account_configured(provider, runtime_paths)
+    bootstrap_client = refresh and bootstrap_client
     client_config_resolution = (
         await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
         if has_service_account_config or not bootstrap_client
@@ -1570,20 +1663,24 @@ async def connection_status(
         client_config_resolution = None
     has_client_config = client_config_resolution is not None
     credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
+    verification = OAuthAccessVerificationResult("ok")
     if refresh and credentials_usable and has_client_config and not has_service_account_config:
-        try:
-            refreshed_credentials = await refresh_oauth_credentials(context)
-        except OAuthProviderError as exc:
-            logger.warning(
-                "oauth_token_refresh_failed",
-                provider_id=provider.id,
-                error_type=type(exc).__name__,
-            )
-            credentials = (await load_oauth_credentials_snapshot(context)).credentials or {}
-        else:
-            credentials = refreshed_credentials or {}
+        credential_status, verification = await _refresh_connection_status(context, credential_status)
+        credentials = credential_status.credentials or {}
         credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
-    connected = has_service_account_config or credentials_usable
+        if verification.status == "ok" and credentials_usable and provider.access_verifier is not None:
+            # Refresh has committed and released the write lock; verification cannot roll back token rotation.
+            token = credentials.get("token") or credentials.get("access_token")
+            verification = (
+                await provider.access_verifier(OAuthAccessVerificationContext(token, tool_settings))
+                if isinstance(token, str) and token
+                else OAuthAccessVerificationResult("reauth_required", "Reconnect to obtain an access token.")
+            )
+    connected = (
+        not credential_status.reset_required
+        and verification.status == "ok"
+        and (has_service_account_config or credentials_usable)
+    )
     if client_config_resolution is not None:
         client_config_service = client_config_resolution.service
     elif provider.all_client_config_services:
@@ -1606,6 +1703,8 @@ async def connection_status(
         has_custom_client_config=(client_config_resolution is not None and client_config_resolution.custom),
         has_service_account_config=has_service_account_config,
         reset_required=credential_status.reset_required,
+        issue=None if verification.status == "ok" else verification.status,
+        issue_detail=None if verification.status == "ok" else verification.detail,
         email=oauth_verified_claim(credentials, "email"),
         account_label=oauth_account_label(credentials),
         hosted_domain=oauth_verified_claim(credentials, "hd"),
@@ -1613,9 +1712,7 @@ async def connection_status(
         reconnect_to_enable=[
             capability
             for scope, capability in provider.optional_scopes.items()
-            if credentials_usable
-            and not has_service_account_config
-            and not oauth_credentials_have_scopes(credentials, (scope,))
+            if connected and not has_service_account_config and not oauth_credentials_have_scopes(credentials, (scope,))
         ],
     )
 

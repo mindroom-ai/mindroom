@@ -112,11 +112,12 @@ export function oauthIntegrationProvider(
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
         const resetRequired = data.reset_required === true;
+        const temporarilyUnavailable = data.issue === "temporarily_unavailable";
         const status: IntegrationStatus = {
           status:
             data.connected === true
               ? "connected"
-              : !resetRequired && hasClientConfig
+              : !resetRequired && !temporarilyUnavailable && hasClientConfig
                 ? "available"
                 : "not_connected",
           oauth_client_configured: hasClientConfig,
@@ -139,6 +140,21 @@ export function oauthIntegrationProvider(
         if (resetRequired) {
           status.helper_text =
             "Stored OAuth credentials cannot be read. Reset the OAuth connection to remove them.";
+        } else if (temporarilyUnavailable) {
+          status.status_error =
+            typeof data.issue_detail === "string"
+              ? data.issue_detail
+              : fallback;
+          status.helper_text = status.status_error;
+        } else if (
+          data.issue === "reauth_required" ||
+          data.issue === "destination_mismatch"
+        ) {
+          // These issues need the normal connect action, not the status-error retry action.
+          status.helper_text =
+            typeof data.issue_detail === "string"
+              ? data.issue_detail
+              : `Reconnect ${displayName} to restore access.`;
         }
         return status;
       } catch (error) {

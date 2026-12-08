@@ -42,10 +42,13 @@ if TYPE_CHECKING:
     from mindroom.oauth.credential_store_types import OAuthCredentialStoreContext
 
 __all__ = [
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthCallbackRefusedError",
     "OAuthClaimValidationError",
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
+    "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthLegacyCredentials",
@@ -653,6 +656,26 @@ class OAuthConsentGroup:
             raise ValueError(msg)
 
 
+OAuthConnectionIssue = Literal["temporarily_unavailable", "reauth_required", "destination_mismatch"]
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthAccessVerificationContext:
+    """The new or refreshed access token and the destination settings of the tool that uses it."""
+
+    access_token: str = field(repr=False)
+    tool_settings: Mapping[str, object] | None = None
+    is_callback: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthAccessVerificationResult:
+    """Whether destination access was verified, with fixed MindRoom-authored copy only."""
+
+    status: Literal["ok", OAuthConnectionIssue]
+    detail: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class OAuthProvider:
     """Provider definition registered by core or a plugin."""
@@ -693,6 +716,13 @@ class OAuthProvider:
     consent_group: OAuthConsentGroup | None = None
     # Opt-in scopes, each naming the capability a reconnect would add.
     optional_scopes: Mapping[str, str] = field(default_factory=dict)
+    access_verifier: Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]] | None = (
+        field(
+            default=None,
+            compare=False,
+            repr=False,
+        )
+    )
 
     def __post_init__(self) -> None:
         """Validate provider identifiers and redirect path shape."""

@@ -289,6 +289,36 @@ describe("Generic OAuth integration provider", () => {
     });
   });
 
+  it.each([
+    ["temporarily_unavailable", "not_connected", true],
+    ["reauth_required", "available", false],
+    ["destination_mismatch", "available", false],
+  ])(
+    "maps %s to the right integration action and helper copy",
+    async (issue, expected, retry) => {
+      const detail = "MindRoom could not verify this connection.";
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          connected: false,
+          has_client_config: true,
+          issue,
+          issue_detail: detail,
+        }),
+      });
+
+      const status = await drive.loadStatus();
+
+      expect(status).toMatchObject({
+        status: expected,
+        helper_text: detail,
+        oauth_reset_required: false,
+        oauth_client_configured: true,
+      });
+      expect(status.status_error).toBe(retry ? detail : undefined);
+    },
+  );
+
   it("maps an unreadable OAuth status to a reset-required integration", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,

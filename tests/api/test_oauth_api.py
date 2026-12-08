@@ -3698,6 +3698,8 @@ def test_unreadable_oauth_status_can_be_reset_and_reconnected(
     assert unreadable_status.status_code == 200
     assert unreadable_status.json()["connected"] is False
     assert unreadable_status.json()["reset_required"] is True
+    assert unreadable_status.json()["issue"] is None
+    assert unreadable_status.json()["issue_detail"] is None
     assert disconnect_response.status_code == 200
     assert reset_status.status_code == 200
     assert reset_status.json()["reset_required"] is False
@@ -6792,7 +6794,7 @@ def test_status_refreshes_expired_access_token_with_refresh_token(
     assert stored_credentials["expires_at"] == 1300.0
 
 
-def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_token(
+def test_status_reports_transient_refresh_failure_without_deleting_credentials(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6854,7 +6856,10 @@ def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_tok
             status_response = client.get(f"/api/oauth/{provider.id}/status?agent_name=general")
 
     assert status_response.status_code == 200
-    assert status_response.json()["connected"] is True
+    assert status_response.json()["connected"] is False
+    assert status_response.json()["issue"] == "temporarily_unavailable"
+    assert status_response.json()["reset_required"] is False
+    assert "transient refresh failure" not in status_response.text
     assert seen["refresh"] is True
     stored_credentials = _stored_oauth_credentials(provider, runtime_paths)
     assert stored_credentials is not None
@@ -6862,9 +6867,12 @@ def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_tok
     assert stored_credentials["expires_at"] == 1030.0
 
 
+@pytest.mark.parametrize("endpoint_changed", [False, True])
 def test_status_disconnects_after_terminal_refresh_rejection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    endpoint_changed: bool,
 ) -> None:
     runtime_paths = _runtime_paths(
         tmp_path,
@@ -6875,17 +6883,20 @@ def test_status_disconnects_after_terminal_refresh_rejection(
         },
     )
     api_app = _make_test_app(runtime_paths, _config_payload(worker_scope="user_agent"))
+    verifier = AsyncMock(side_effect=AssertionError("Rejected credentials must not be verified"))
     provider = _fake_provider(
         provider_id="google_drive",
         credential_service="google_drive_oauth",
         tool_config_service="google_drive",
     )
+    provider = replace(provider, access_verifier=verifier)
     _publish_stored_oauth_credentials(
         provider,
         runtime_paths,
         {
             "token": "expired-access-token",
             "refresh_token": "revoked-refresh-token",
+            "token_uri": "https://prior.example.test/token" if endpoint_changed else provider.token_url,
             "client_id": "client-id",
             "expires_at": 900.0,
             "scopes": list(provider.scopes),
@@ -6908,6 +6919,7 @@ def test_status_disconnects_after_terminal_refresh_rejection(
             return None
 
         async def refresh_token(self, url: str, **_kwargs: object) -> dict[str, Any]:
+            assert not endpoint_changed  # The old binding must not be sent to any endpoint.
             request = httpx2.Request("POST", url)
             response = httpx2.Response(
                 400,
@@ -6928,7 +6940,10 @@ def test_status_disconnects_after_terminal_refresh_rejection(
 
     assert status_response.status_code == 200
     assert status_response.json()["connected"] is False
+    assert status_response.json()["issue"] == "reauth_required"
+    assert status_response.json()["reset_required"] is False
     assert _stored_oauth_credentials(provider, runtime_paths) is None
+    verifier.assert_not_awaited()
 
 
 def test_status_does_not_refresh_credentials_missing_required_scopes(

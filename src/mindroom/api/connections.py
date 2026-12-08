@@ -32,6 +32,9 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.media import MatrixMediaUpstreamError, fetch_matrix_thumbnail, matrix_profile_avatar_uri
 from mindroom.matrix.users import create_agent_http_client
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
+from mindroom.oauth.providers import (
+    OAuthConnectionIssue,  # noqa: TC001 - Pydantic resolves the response schema at runtime.
+)
 from mindroom.oauth.service import oauth_provider_service_account_configured
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
@@ -153,6 +156,8 @@ class ConnectionStatus(BaseModel):
     connected: bool
     can_connect: bool
     reset_required: bool
+    issue: OAuthConnectionIssue | None = None
+    issue_detail: str | None = None
     account_label: str | None
     service_account: bool
 
@@ -339,7 +344,16 @@ async def _connection_status(
             execution_identity=agent.execution_identity,
             config=agent.config,
         )
-    return await oauth.connection_status(request, credential_context, refresh=not listing, bootstrap_client=not listing)
+    return await oauth.connection_status(
+        request,
+        credential_context,
+        refresh=not listing,
+        tool_settings=(
+            None
+            if listing
+            else await oauth.atlassian_verification_tool_settings(request, credential_context, agent_name)
+        ),
+    )
 
 
 async def _service_connected(
@@ -524,6 +538,8 @@ async def status(agent_name: str, provider_id: str, request: Request, context: _
         connected=view.connected,
         can_connect=view.can_connect,
         reset_required=view.reset_required,
+        issue=view.issue,
+        issue_detail=view.issue_detail,
         account_label=view.account_label,
         service_account=result.has_service_account_config,
     )
