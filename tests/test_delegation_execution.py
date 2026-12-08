@@ -39,8 +39,9 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
+from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
@@ -59,6 +60,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.toolkit_run_state import load_toolkit_run_state, save_toolkit_run_state
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests import delegation_helpers
 from tests.access_schema_support import with_responder_access
@@ -288,6 +290,114 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
     assert "Delegated run's session is no longer available" in result_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["advanced", "advanced-team", "unretained", "invalid-handle", "different-owner", "different-turn"],
+)
+async def test_cancelling_parent_uses_only_its_retained_child_checkpoint(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    """Worker-writable child references cannot select a checkpoint for cleanup."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    team = scenario == "advanced-team"
+    entity = "team" if team else "leader"
+    owner = replace(_leader_identity(), transport_agent_name="team") if team else _leader_identity()
+    root_owner = replace(owner, agent_name=entity)
+    advanced = scenario in {"advanced", "advanced-team"}
+    child = lifecycle.prepare_child_turn(
+        "leader",
+        "code",
+        "Write report",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    child.status = "paused"
+    latest = replace(child, run_id="latest-attempt")
+    scope = HistoryScope(kind="team" if team else "agent", scope_id=entity)
+    storage = create_scope_session_storage(
+        scope=scope,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=root_owner,
+    )
+    session = new_scope_session(session_id="parent", scope=scope)
+    unrelated = {"session_id": "unrelated-session", "run_id": "unrelated-run", "agent_id": "code"}
+    live = {"session_id": latest.session_id, "run_id": latest.run_id, "agent_id": "code"}
+    stale = {**live, "run_id": child.run_id}
+    saved = child
+    if advanced:
+        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+        await update_subagent_turn(latest, paths)
+    elif scenario == "different-owner":
+        # Even knowing both exact IDs cannot authorize an unrelated caller's retained turn.
+        saved = replace(latest, caller_agent_name="code")
+        await reserve_subagent_turn(saved, owner=replace(owner, agent_name="code"), runtime_paths=paths)
+    elif scenario == "different-turn":
+        await reserve_subagent_turn(replace(latest, delegation_id="b" * 32), owner=owner, runtime_paths=paths)
+    else:
+        saved = replace(child, session_id=unrelated["session_id"], run_id=unrelated["run_id"])
+        if scenario == "invalid-handle":
+            saved = replace(saved, subagent_id="invalid")
+    for checkpoint in (unrelated, stale, live):
+        save_toolkit_run_state(paths, **checkpoint, states={})
+    metadata = {DELEGATION_STATE_KEY: DelegationState(children=[saved], pending_child_id=saved.delegation_id).to_dict()}
+    record = (
+        TeamRunRecord(
+            run_id="parent-run",
+            session_id=session.session_id,
+            team_id=entity,
+            status=RunStatus.paused,
+            metadata=metadata,
+        )
+        if team
+        else RunRecord(
+            run_id="parent-run",
+            session_id=session.session_id,
+            agent_id=entity,
+            status=RunStatus.paused,
+            metadata=metadata,
+        )
+    )
+    storage.save_run(session, record, record_usage=False)
+
+    await cancel_approval_delegations(
+        approval_continuation(
+            run_id="parent-run",
+            session_id=session.session_id,
+            entity_kind=scope.kind,
+            entity_name=entity,
+            history_scope=scope,
+            team_member_names=("leader",) if team else (),
+            room_id=owner.room_id,
+            thread_id=owner.thread_id,
+            requester_id=REQUESTER,
+            execution_identity=root_owner,
+            state="failing",
+        ),
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped",
+    )
+
+    assert load_toolkit_run_state(paths, **unrelated) == {}
+    assert load_toolkit_run_state(paths, **stale) == {}
+    assert load_toolkit_run_state(paths, **live) == (None if advanced else {})
+    if advanced:
+        retained = await load_retained_subagent_turn(child, paths, owner=owner)
+        assert retained is not None
+        assert (retained.status, retained.run_id) == ("cancelled", latest.run_id)
 
 
 @pytest.mark.asyncio

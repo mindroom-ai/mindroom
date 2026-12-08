@@ -1239,12 +1239,15 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             output_request = prepared_output
     if isinstance(authorization, str):
         if retained is not None:
-            await interrupt_child(
+            settled = await interrupt_child(
                 retained,
                 config=config,
                 runtime_paths=runtime_paths,
                 reason=authorization,
+                owner=caller_identity,
             )
+            if settled is not None:
+                state.children[state.children.index(retained)] = settled
             if waited_child is not None and on_event is not None:
                 _settle_pending_child_tools(previous.pending_tools, on_event, reason=authorization)
         result = resolve_result(authorization, failed=True)
@@ -1387,13 +1390,17 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             except Exception as error:
                 # The cause reaches the parent model and the child's record, so credentials in it are redacted.
                 reason = redact_sensitive_text(failure_text(error))
-                await interrupt_child(
+                settled = await interrupt_child(
                     child,
                     config=config,
                     runtime_paths=runtime_paths,
                     reason=reason,
                     status="failed",
+                    owner=None if fresh else caller_identity,
                 )
+                if settled is None:
+                    raise
+                state.children[state.children.index(child)] = child = settled
                 if child_calls is not None and on_event is not None:
                     _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
             await persist(state)

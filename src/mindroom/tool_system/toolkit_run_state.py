@@ -7,10 +7,12 @@ import os
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Any
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.tool_system.authoring import Toolkit
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "InitialToolkitState",
+    "RunToolkitCheckpoint",
     "ToolkitRunState",
     "delete_toolkit_run_state",
     "load_toolkit_run_state",
@@ -48,6 +51,59 @@ class ToolkitRunState:
     key: str | None
     snapshot: Callable[[], Mapping[str, Any] | None]
     restore: Callable[[Mapping[str, Any] | None], None]
+
+
+@dataclass(frozen=True, slots=True)
+class RunToolkitCheckpoint:
+    """Bind the primary-only checkpoint to this run, independently of the persisted record's metadata."""
+
+    runtime_paths: RuntimePaths | None
+    session_id: str
+    run_id: str
+    agent_id: str | None
+    toolkits: tuple[ToolkitRunState, ...]
+
+    async def restore(self, *, resuming: bool) -> None:
+        """Restore a paused run before connecting any toolkit."""
+        if resuming and self.toolkits:
+            states = await run_blocking_until_complete(
+                partial(
+                    load_toolkit_run_state,
+                    self.runtime_paths,
+                    session_id=self.session_id,
+                    run_id=self.run_id,
+                    agent_id=self.agent_id,
+                ),
+            )
+            restore_toolkit_states(self.toolkits, states)
+
+    async def finish(self, *, paused: bool, resuming: bool) -> None:
+        """Save state before publishing a pause, or discard it for a terminal run."""
+        if paused and self.toolkits:
+            await run_blocking_until_complete(
+                partial(
+                    save_toolkit_run_state,
+                    self.runtime_paths,
+                    session_id=self.session_id,
+                    run_id=self.run_id,
+                    agent_id=self.agent_id,
+                    states=snapshot_toolkit_states(self.toolkits),
+                ),
+            )
+        elif not paused and (self.toolkits or resuming):
+            await self.discard()
+
+    async def discard(self, preserve: Callable[[], bool] | None = None) -> None:
+        """Remove terminal state unless a pending approval owns the checkpoint."""
+        if self.runtime_paths is not None and not (preserve and preserve()):
+            await run_blocking_until_complete(
+                partial(
+                    delete_toolkit_run_state,
+                    self.runtime_paths,
+                    session_id=self.session_id,
+                    run_id=self.run_id,
+                ),
+            )
 
 
 def run_state_checkpoint(

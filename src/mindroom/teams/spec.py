@@ -94,6 +94,7 @@ class TeamMember:
             return built
         async with self._building:
             resumed = await run_blocking_until_complete(self.build)
+        # The per-run hooks hold no toolkit references.
         return replace(resumed, _hooks_by_run=built._hooks_by_run)
 
 

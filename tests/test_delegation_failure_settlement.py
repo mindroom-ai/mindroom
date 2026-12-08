@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from mindroom.approval.recovery import ApprovalRecovery
+from mindroom.config.main import Config
+from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.approval_calls import ApprovalCall, CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
@@ -23,6 +25,7 @@ from tests.approval_continuation_helpers import admit_approval_source, approval_
 from tests.reply_span_helpers import paused_for_approval
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
@@ -78,8 +81,6 @@ async def test_source_failure_cancels_children_before_finishing(tmp_path: Path) 
     continuation = _continuation()
     order: list[str] = []
 
-    checkpoint = {"session_id": continuation.session_id, "run_id": continuation.run_id, "agent_id": "leader"}
-
     async def cancel(*_args: object, **_kwargs: object) -> None:
         order.append("children")
 
@@ -88,10 +89,7 @@ async def test_source_failure_cancels_children_before_finishing(tmp_path: Path) 
         return True
 
     with _settling(tmp_path, continuation, finish=finish, cancel=cancel) as (approvals, cancel_children):
-        paths = approvals.deps.runtime_paths
-        save_toolkit_run_state(paths, **checkpoint, states={})
         assert await approvals._settle(continuation, ApprovalFailure(ApprovalFailureKind.USER_STOP))
-        assert load_toolkit_run_state(paths, **checkpoint) is None
         cancel_children.assert_awaited_once_with(
             continuation,
             config=approvals.deps.runtime.config,
@@ -209,15 +207,21 @@ async def test_failure_reply_is_marked_interrupted(tmp_path: Path, failure: Appr
 
 
 @pytest.mark.asyncio
-async def test_unavailable_owner_cancels_children_before_discarding() -> None:
-    """Startup cleanup must settle descendants even when their owning bot cannot start."""
+async def test_unavailable_owner_cancels_children_before_discarding(tmp_path: Path) -> None:
+    """Startup discard clears the root checkpoint even when the removed agent has no current store."""
     continuation = _continuation()
     order: list[str] = []
+    paths = test_runtime_paths(tmp_path)
+    checkpoint = {"session_id": continuation.session_id, "run_id": continuation.run_id, "agent_id": "leader"}
+    save_toolkit_run_state(paths, **checkpoint, states={})
+    config = Config(agents={})
 
-    async def cancel(_continuation: ApprovalContinuation, _reason: str) -> None:
+    async def cancel(current: ApprovalContinuation, reason: str) -> None:
+        await cancel_approval_delegations(current, config=config, runtime_paths=paths, reason=reason)
         order.append("children")
 
     async def discard(*_args: object, **_kwargs: object) -> tuple[object, ...]:
+        assert load_toolkit_run_state(paths, **checkpoint) is None
         order.append("source")
         return ()
 
@@ -232,10 +236,10 @@ async def test_unavailable_owner_cancels_children_before_discarding() -> None:
     recovery = ApprovalRecovery(
         deliver_unavailable_notice=AsyncMock(return_value=notice_store),
         journal_provider=lambda: journal,
+        entity_configured=lambda name: name in config.agents,
+        cancel_delegations=cancel,
     )
-    recovery.cancel_delegations = AsyncMock(side_effect=cancel)
     with patch("mindroom.approval.recovery.prepare_approval_failure", new=AsyncMock(return_value=continuation)):
         assert await recovery._discard_unavailable("leader@test", continuation, "owner removed")
 
     assert order == ["children", "source"]
-    recovery.cancel_delegations.assert_awaited_once_with(continuation, "owner removed")

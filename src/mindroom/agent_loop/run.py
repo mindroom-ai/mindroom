@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, ModelCallBudget, run_model_loop
 from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
-from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_context_gauge_message, is_own_model_message
@@ -34,25 +34,17 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context, turn_disallows_tools
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
-from mindroom.tool_system.toolkit_run_state import (
-    delete_toolkit_run_state,
-    load_toolkit_run_state,
-    restore_toolkit_states,
-    save_toolkit_run_state,
-    snapshot_toolkit_states,
-)
+from mindroom.tool_system.toolkit_run_state import RunToolkitCheckpoint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import AgentSpec, RunContext
-    from mindroom.constants import RuntimePaths
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.tool_system.tool_function import ToolFunction, ToolkitClose, ToolRunBind
-    from mindroom.tool_system.toolkit_run_state import ToolkitRunState
 
 logger = get_logger(__name__)
 
@@ -342,61 +334,6 @@ def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHo
     return hooks
 
 
-@dataclass(frozen=True, slots=True)
-class _RunToolkitCheckpoint:
-    """Bind the primary-only checkpoint to this run, independently of the persisted record's metadata."""
-
-    runtime_paths: RuntimePaths | None
-    run: RunContext
-    agent_id: str | None
-    toolkits: tuple[ToolkitRunState, ...]
-
-    @classmethod
-    def for_run(cls, spec: AgentSpec, run: RunContext, record: AnyRunRecord) -> _RunToolkitCheckpoint:
-        runtime = get_tool_runtime_context()
-        paths = run.runtime_paths or (runtime.runtime_paths if runtime is not None else None)
-        return cls(paths, run, spec.id if isinstance(record, RunRecord) else None, spec.toolkit_checkpoints)
-
-    async def restore(self, *, resuming: bool) -> None:
-        if resuming and self.toolkits:
-            states = await run_blocking_until_complete(
-                partial(
-                    load_toolkit_run_state,
-                    self.runtime_paths,
-                    session_id=self.run.session_id,
-                    run_id=self.run.run_id,
-                    agent_id=self.agent_id,
-                ),
-            )
-            restore_toolkit_states(self.toolkits, states)
-
-    async def finish(self, *, paused: bool, resuming: bool) -> None:
-        if paused and self.toolkits:
-            await run_blocking_until_complete(
-                partial(
-                    save_toolkit_run_state,
-                    self.runtime_paths,
-                    session_id=self.run.session_id,
-                    run_id=self.run.run_id,
-                    agent_id=self.agent_id,
-                    states=snapshot_toolkit_states(self.toolkits),
-                ),
-            )
-        elif not paused and (self.toolkits or resuming):
-            await self.discard()
-
-    async def discard(self, preserve: Callable[[], bool] | None = None) -> None:
-        if self.runtime_paths is not None and not (preserve and preserve()):
-            await run_blocking_until_complete(
-                partial(
-                    delete_toolkit_run_state,
-                    self.runtime_paths,
-                    session_id=self.run.session_id,
-                    run_id=self.run.run_id,
-                ),
-            )
-
-
 async def drive_run[R: AnyRunRecord](
     spec: AgentSpec,
     record: R,
@@ -426,7 +363,14 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
-    toolkit_checkpoint = _RunToolkitCheckpoint.for_run(spec, ctx, record)
+    runtime = get_tool_runtime_context()
+    toolkit_checkpoint = RunToolkitCheckpoint(
+        runtime_paths=ctx.runtime_paths or (runtime.runtime_paths if runtime is not None else None),
+        session_id=ctx.session_id,
+        run_id=ctx.run_id,
+        agent_id=spec.id if isinstance(record, RunRecord) else None,
+        toolkits=spec.toolkit_checkpoints,
+    )
     # Only a team resume supplies entry; it can have no leader calls to resume.
     resuming = resumed is not None or entry is not None
     try:

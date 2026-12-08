@@ -53,7 +53,7 @@ from mindroom.approval.response import (
 )
 from mindroom.attachments.storage import load_attachment, parent_attachment_refs_in_history
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
-from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.constants import (
     COMPACTIONS_CONTENT_KEY,
@@ -143,7 +143,6 @@ from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.toolkit_run_state import delete_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -1875,14 +1874,6 @@ class ApprovalContinuationRunner:
         )
         if current is None:
             return None
-        await run_blocking_until_complete(
-            partial(
-                delete_toolkit_run_state,
-                self.deps.runtime_paths,
-                session_id=current.session_id,
-                run_id=current.run_id,
-            ),
-        )
         await cancel_approval_delegations(
             current,
             config=self.deps.runtime.config,
