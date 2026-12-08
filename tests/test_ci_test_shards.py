@@ -325,7 +325,10 @@ def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) ->
     _map(tia_map, _git(ROOT, "rev-parse", "HEAD"), files)
     cached = pytest_plan._read_map(tia_map)["files"]
     reverse = pytest_plan._reverse(cached, set(cached), "executed")
-    matched = pytest_plan._python_tests(ROOT, {team, constants, sandbox_runner}, set(cached), reverse)
+    changed = {team, constants, sandbox_runner}
+    # Exercise the real dependency chains without compiling the entire checkout in one test.
+    _write_sources(tmp_path, {path: (ROOT / path).read_text(encoding="utf-8") for path in changed | reverse.keys()})
+    matched = pytest_plan._python_tests(tmp_path, changed, set(cached), reverse)
     assert headless in matched[team]
     assert emoji in matched[constants]
     assert api in matched[sandbox_runner]
@@ -496,14 +499,15 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
     assert "Global invalidator" in _plan(repo, output, "push", *flags, "--before", parent)["reason"]
 
 
-def test_malformed_python_fixture_falls_back_to_full_plan(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["def invalid(:\n", "return\n"], ids=["parse-error", "compile-error"])
+def test_malformed_python_fixture_falls_back_to_full_plan(tmp_path: Path, source: str) -> None:
     """An invalid Python fixture must not prevent the plan from handing control to pytest."""
     repo = _init_repo(tmp_path)
     test = "tests/test_fixture.py"
     base = _commit(repo, {test: "def test_ok(): pass\n"})
     _git(repo, "switch", "-qc", "pr")
     invalid = "tests/fixtures/invalid_plugin.py"
-    _merge_into_main(repo, _commit(repo, {invalid: "def invalid(:\n"}))
+    _merge_into_main(repo, _commit(repo, {invalid: source}))
     tia_map = tmp_path / "tia.json.gz"
     _map(tia_map, base, {test: _row()})
     outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
@@ -658,7 +662,11 @@ def _probe_serial(root: Path, *args: str) -> dict:
     return json.loads((output / "master.json").read_text())
 
 
-def test_warm_dotted_patch_target_selects_autouse_fixture_consumers(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "reference",
+    [pytest.param('"pkg.target.LIMIT"', id="literal"), pytest.param('"pkg." "target.LIMIT"', id="adjacent-literals")],
+)
+def test_warm_dotted_patch_target_selects_autouse_fixture_consumers(tmp_path: Path, reference: str) -> None:
     """A fixture can patch an already loaded module without executing code from it."""
     target, conftest = "src/pkg/target.py", "tests/sub/conftest.py"
     warmer, consumer = "tests/sub/test_warmer.py", "tests/sub/test_consumer.py"
@@ -667,12 +675,12 @@ def test_warm_dotted_patch_target_selects_autouse_fixture_consumers(tmp_path: Pa
         {
             "pytest.ini": "[pytest]\npythonpath = src\n",
             target: "LIMIT = 5\n",
-            conftest: """
+            conftest: f"""
                 import pytest
 
                 @pytest.fixture(autouse=True)
                 def patch_limit(monkeypatch):
-                    monkeypatch.setattr("pkg.target.LIMIT", 10)
+                    monkeypatch.setattr({reference}, 10)
             """,
             warmer: "from pkg import target\ndef test_limit(): assert target.LIMIT == 10\n",
             consumer: "def test_no_direct_import(): pass\n",

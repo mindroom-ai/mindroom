@@ -10,11 +10,13 @@ import math
 import os
 import re
 import subprocess
+import warnings
 import zlib
 from collections import defaultdict
 from fnmatch import fnmatchcase
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
+from types import CodeType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -188,15 +190,22 @@ def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iter
 
 
 _ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
-_STRING_MODULE_REF = re.compile(rb"""['"]([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?::[^'"]*)?['"]""")
+_DOTTED_REF = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 
-def _string_module_refs(source: bytes, modules: dict[str, str], roots: set[bytes], exclude: str) -> Iterator[str]:
-    """Find quoted dotted targets without another AST walk."""
-    for match in _STRING_MODULE_REF.finditer(source):
-        raw = match[1]
-        if raw.partition(b".")[0] in roots:
-            yield from (path for _, path in _module_prefixes(raw.decode("ascii"), modules, exclude=exclude))
+def _string_module_refs(code: CodeType, modules: dict[str, str], roots: set[str], exclude: str) -> Iterator[str]:
+    """Find dotted targets as folded by Python, without executing repository code."""
+    pending: list[object] = [code]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, CodeType):
+            pending.extend(item.co_consts)
+        elif isinstance(item, (tuple, frozenset)):
+            pending.extend(item)
+        elif isinstance(item, str) and "." in item and item.partition(".")[0] in roots:
+            target = item.partition(":")[0]
+            if _DOTTED_REF.fullmatch(target):
+                yield from (path for _, path in _module_prefixes(target, modules, exclude=exclude))
 
 
 def _attribute_chain(expr: ast.expr) -> tuple[ast.expr, list[str]]:
@@ -407,18 +416,22 @@ def _propagate_module_readers(
                 pending.add(dependency)
 
 
-def _parse_python(source: bytes, path: str) -> ast.Module:
+def _parse_python(source: bytes, path: str) -> tuple[ast.Module, CodeType]:
     try:
-        return ast.parse(source, filename=path)
+        tree = ast.parse(source, filename=path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            code = compile(tree, path, "exec", dont_inherit=True)
     except (SyntaxError, ValueError) as exc:
         msg = f"Cannot parse Python file {path!r}"
         raise ValueError(msg) from exc
+    return tree, code
 
 
 def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
     existing = _files(root, "src", "*.py") | _files(root, "tests", "*.py")
     modules = {_module(path): path for path in (*sorted(paths), *sorted(existing))}
-    top_packages = {name.partition(".")[0].encode() for name in modules}
+    top_packages = {name.partition(".")[0] for name in modules}
     requested: dict[str, set[str]] = defaultdict(set)
     runtime: dict[str, set[str]] = defaultdict(set)
     top_callers: dict[str, set[str]] = defaultdict(set)
@@ -429,10 +442,9 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
         module = _module(path)
         package = path.endswith("/__init__.py")
         parent = module if package else module.rpartition(".")[0]
-        source = (root / path).read_bytes()
-        tree = _parse_python(source, path)
+        tree, code = _parse_python((root / path).read_bytes(), path)
         imports, used, opaque, callees = _imports(tree, parent, modules, requested)
-        for dependency in _string_module_refs(source, modules, top_packages, path):
+        for dependency in _string_module_refs(code, modules, top_packages, path):
             runtime[dependency].add(path)
         for dependency in callees - {path}:
             top_callers[dependency].add(path)
