@@ -11,10 +11,15 @@ import stat
 import sys
 from pathlib import Path
 
-from mindroom.path_confinement import open_directory_within_root, resolve_path_within_root
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_regular_file_within_root,
+    resolve_path_within_root,
+)
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from mindroom.script_runs.launch_contract import (
     ENTRY_ENV,
+    FRESH_ATTEMPT_FILE_NAME,
     MAX_SOURCE_BYTES,
     MAX_TOKEN_BYTES,
     SNAPSHOT_ROOT_ENV,
@@ -59,6 +64,16 @@ def _validate_source_digest(source_path: Path) -> None:
     if not expected_digest or not secrets.compare_digest(actual_digest, expected_digest):
         msg = "Script source digest does not match the launch receipt."
         raise ValueError(msg)
+
+
+def _has_fresh_attempt_marker(snapshot_root: Path, source_path: Path) -> bool:
+    try:
+        marker = source_path.with_name(FRESH_ATTEMPT_FILE_NAME).relative_to(snapshot_root)
+        with open_regular_file_within_root(snapshot_root, marker):
+            return True
+    except (OSError, ValueError):
+        # An absent or inaccessible hint keeps the ordinary reconnect budget.
+        return False
 
 
 def _handle_sigterm(_signum: int, _frame: object) -> None:
@@ -124,7 +139,7 @@ def _main(argv: list[str]) -> int:
         # The script takes no arguments; keep the shim's own source and capability paths out of its argv.
         sys.argv = [str(source_path)]
         if os.environ.get(ENTRY_ENV) == "workflow":
-            run_workflow(str(source_path))
+            run_workflow(str(source_path), fresh_attempt=_has_fresh_attempt_marker(snapshot_root, source_path))
         else:
             runpy.run_path(str(source_path), run_name="__main__")
     finally:

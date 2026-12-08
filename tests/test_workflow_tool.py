@@ -1662,6 +1662,29 @@ async def test_a_launch_that_is_refused_fails_the_run_and_its_job_with_the_reaso
 
 
 @pytest.mark.asyncio
+async def test_resume_after_a_refused_first_launch_is_not_fresh(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manual resume uses the reconnect handshake budget even if no attempt ever started."""
+    launch = AsyncMock(wraps=stack.scripts.run)
+    monkeypatch.setattr(stack.scripts, "run", launch)
+    stack.scripts.refuse_launch = ScriptRunManagerError("The worker backend refused the script.")
+
+    handle = json.loads(await stack.call("workflow_write", action="start", source=SCRIPT))
+    await _ended_job(stack, handle["job_id"])
+    run_id = handle["run_id"]
+    failed = stack.store.get_run(run_id)
+    assert (failed.state, failed.attempt) == (WorkflowRunState.FAILED, 0)
+
+    stack.scripts.refuse_launch = None
+    await stack.call("workflow_write", action="resume", run_id=run_id)
+    await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
+
+    assert [call.kwargs["fresh_attempt"] for call in launch.await_args_list] == [True, False]
+
+
+@pytest.mark.asyncio
 async def test_ninth_top_level_run_is_refused_and_nested_runs_do_not_count(stack: WorkflowStack) -> None:
     """Eight live top-level runs of one requester and agent are the limit; a run inside another is not one of them."""
     for _ in range(7):

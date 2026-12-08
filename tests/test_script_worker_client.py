@@ -115,6 +115,12 @@ class _WorkerBeforeWorkflows(BaseModel):
     config_snapshot: dict[str, Any] | None = None
 
 
+class _WorkerBeforeInitialHandshake(_WorkerBeforeWorkflows):
+    """A workflow-capable worker with no startup hint on the strict protocol-2 wire."""
+
+    entry: Literal["script", "workflow"] = "script"
+
+
 def _old_worker(request: httpx.Request) -> httpx.Response:
     """Answer a launch as that worker's route does: 422 with the validation errors, else a launch receipt."""
     try:
@@ -146,6 +152,7 @@ async def test_workflow_entry_crosses_the_worker_wire() -> None:
     await _launch(_client(handler))
 
     assert [payload.get("entry") for payload in payloads] == ["workflow", None]
+    assert _WorkerBeforeInitialHandshake.model_validate(payloads[0]).entry == "workflow"
     assert SandboxScriptRunRequest.model_validate(payloads[1]).entry == "script"
 
 

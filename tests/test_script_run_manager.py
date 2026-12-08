@@ -1014,8 +1014,9 @@ async def test_worker_launch_requires_primary_visible_state_before_snapshot(
         *,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptSnapshot:
-        del source, token
+        del source, token, fresh_attempt
         snapshot_writes.append(run_id)
         message = "snapshot creation must not be reached"
         raise AssertionError(message)
@@ -2190,8 +2191,9 @@ async def test_worker_launch_rechecks_durable_intent_immediately_before_spawn(
         *,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptSnapshot:
-        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token)
+        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token, fresh_attempt=fresh_attempt)
         manager.store.request_cancel(run_id, reason=interruption_reason)
         return snapshot
 
@@ -2926,8 +2928,9 @@ async def test_local_launch_rechecks_durable_intent_immediately_before_spawn(
         *,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptSnapshot:
-        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token)
+        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token, fresh_attempt=fresh_attempt)
         manager.store.request_cancel(run_id, reason="cancelled during snapshot")
         return snapshot
 
