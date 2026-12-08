@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
-from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
+    budget_for_child_admission,
     child_budget_result,
     delegation_cost_limit,
     prepare_child_turn,
@@ -468,7 +468,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         arguments: Mapping[str, object],
     ) -> tuple[DelegationChild, Config, str | None] | str:
         """Resolve and authorize one call's child and prepare its turn: the child, its live config, and parent run."""
-        if (budget := current_run_cost_budget()) is not None and budget.children_exhausted:
+        if (budget := budget_for_child_admission(self._config)) is not None and budget.children_exhausted:
             return budget.child_refusal()
         try:
             max_cost_usd = delegation_cost_limit(arguments.get("max_cost_usd"))

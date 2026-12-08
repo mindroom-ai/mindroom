@@ -1576,6 +1576,35 @@ async def test_inline_workflow_budget_crosses_rpc_without_changing_validated_out
 
 
 @pytest.mark.asyncio
+async def test_workflow_delegate_tool_preserves_explicit_child_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delegate tool call converted to an agent node wraps up at its own cap, below the shared pool."""
+    source = """\
+from mindroom.workflow import tool
+
+def main(args):
+    return tool("delegate", "run_subagent", task="Find a count", model="worker", max_cost_usd=0.1)
+"""
+    config = _config("workflow", "shell", delegate_to=["coder"])
+    config["models"]["worker"] = {"provider": "openai", "id": "worker", "pricing": {"input": 1, "output": 1}}
+    lead = ScriptedModel([calls(tool_call("workflow_write", "start", action="start", source=source)), answer("Done")])
+    worker = ScriptedModel(
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(110_000, 0)), answer("Two")],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    await run_turn(config, agent="coder", prompt="Run workflow", storage=tmp_path, max_cost_usd=1)
+
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert (report["status"], report["report"]) == ("completed", "Two"), report
+    assert len(worker.requests) == 2
+    assert not worker.requests[-1].tools
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+
+
+@pytest.mark.asyncio
 async def test_standalone_workflow_leaves_ambient_budget_outside_active_calls(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

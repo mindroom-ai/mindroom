@@ -52,8 +52,8 @@ class RunCostBudget:
             msg = "RunCostBudget requires max_cost_usd."
             raise ValueError(msg)
         validate_child_budget_fraction(child_budget_fraction)
-        self.max_cost_usd = limit
-        self.child_pool_usd = limit * child_budget_fraction
+        self.max_cost_usd = limit if _session is None else min(limit, _session.max_cost_usd)
+        self.child_pool_usd = self.max_cost_usd * child_budget_fraction
         self._session = _session
         self._lock = Lock()
         self._spend: dict[str, float] = {}
@@ -64,9 +64,13 @@ class RunCostBudget:
         self._stopped_workflows: set[str] = set()
         self._unknown = False
 
-    def for_send(self, max_cost_usd: float, child_budget_fraction: float) -> RunCostBudget:
+    def for_send(self, max_cost_usd: float | None, child_budget_fraction: float) -> RunCostBudget:
         """Apply additional limits to a send without losing session-level charges or headroom."""
-        return RunCostBudget(max_cost_usd, child_budget_fraction, _session=self)
+        return RunCostBudget(
+            self.max_cost_usd if max_cost_usd is None else max_cost_usd,
+            child_budget_fraction,
+            _session=self,
+        )
 
     def record_spend(self, key: str, cost_usd: float | None, *, is_child: bool, unknown: bool = False) -> None:
         """Record a cumulative own-cost observation without charging it twice or going backwards."""

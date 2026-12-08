@@ -24,6 +24,7 @@ from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     authorize_delegation,
+    delegation_cost_limit,
     prepare_child_turn,
     reload_stopped_child_result,
 )
@@ -137,6 +138,7 @@ _OPTIONS = frozenset(_RENAMED) | {
     "sandbox",
     "mount_dir",
     "mount_read_only",
+    "max_cost_usd",
 }
 _NARROWING = frozenset({"tools", "skills", "knowledge"})
 _STOPPED_JOB_STATUSES = frozenset({"cancel_requested", "cancelled", "denied"})
@@ -317,6 +319,14 @@ def _node_persona_cap(run: WorkflowRun, owner: ToolExecutionIdentity) -> Subagen
     return cap
 
 
+def _node_delegation_arguments(source: dict[str, object]) -> tuple[dict[str, object], float | None]:
+    arguments = {_RENAMED.get(name, name): value for name, value in source.items() if name in _OPTIONS}
+    try:
+        return arguments, delegation_cost_limit(arguments.get("max_cost_usd"))
+    except ValueError as exc:
+        raise AgentNodeError(str(exc)) from exc
+
+
 def _prepare_turn_spec(
     context: ToolExecutionContext,
     run: WorkflowRun,
@@ -334,7 +344,7 @@ def _prepare_turn_spec(
     """Resolve a fresh or continued child target, authorize it under `workflow`, and build its job spec."""
     config, paths, caller = context.current_config, context.runtime_paths, run.agent_name
     source = session.request if session is not None else node.request
-    arguments = {_RENAMED.get(name, name): value for name, value in source.items() if name in _OPTIONS}
+    arguments, max_cost_usd = _node_delegation_arguments(source)
     if session is not None:
         arguments["task"] = prompt
     if correction is None and follow_up is not None:
@@ -409,6 +419,7 @@ def _prepare_turn_spec(
         dedicated_worker=target.dedicated_worker,
         worker_resource_profile=target.resource_profile,
         worker_sandbox=target.sandbox,
+        max_cost_usd=max_cost_usd,
     )
     child.workflow_run_id, child.workflow_node_key, child.workflow_generation = run.run_id, node.key, node.generation
     orchestrator = context.orchestrator if isinstance(context, ToolRuntimeContext) else None

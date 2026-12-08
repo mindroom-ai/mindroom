@@ -753,7 +753,7 @@ class _AgentOptions(_RuntimeOptions, total=False):
 
 class _SendOptions(TypedDict, total=False):
     max_cost_usd: float | None
-    child_budget_fraction: float
+    child_budget_fraction: float | None
     goal: bool | None
     max_model_calls: int | None
     request_headers: RequestHeadersSpec | None
@@ -837,6 +837,7 @@ class HeadlessSession:
         self._request_headers = request_headers
         self._max_model_calls = max_model_calls
         validate_child_budget_fraction(child_budget_fraction)
+        self._child_budget_fraction = child_budget_fraction
         self._cost_budget = None if max_cost_usd is None else RunCostBudget(max_cost_usd, child_budget_fraction)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._entering = False
@@ -998,7 +999,7 @@ class HeadlessSession:
         goal: bool | None = None,
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
-        child_budget_fraction: float = 0.75,
+        child_budget_fraction: float | None = None,
         request_headers: RequestHeadersSpec | None = None,
         on_event: EventHandler | None = None,
         include_reasoning: bool = False,
@@ -1009,6 +1010,7 @@ class HeadlessSession:
         The observer runs in stream order and may be sync or async. Its errors abort the turn and propagate.
         Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
         A send's cost limit counts only this send and never overrides a tighter session limit.
+        The child fraction defaults to the session's fraction and can tighten its reserve for this send.
         """
         _validate_goal(goal, allow_none=True)
         opened = self._require_open()
@@ -1016,14 +1018,13 @@ class HeadlessSession:
             msg = "HeadlessSession already has an active send"
             raise RuntimeError(msg)
         structured = _StructuredOutput.prepare(schema, prompt)
-        validate_child_budget_fraction(child_budget_fraction)
+        fraction = self._child_budget_fraction if child_budget_fraction is None else child_budget_fraction
+        validate_child_budget_fraction(fraction)
         cost_budget = self._cost_budget
-        if max_cost_usd is not None:
-            cost_budget = (
-                RunCostBudget(max_cost_usd, child_budget_fraction)
-                if cost_budget is None
-                else cost_budget.for_send(max_cost_usd, child_budget_fraction)
-            )
+        if cost_budget is not None and (max_cost_usd is not None or child_budget_fraction is not None):
+            cost_budget = cost_budget.for_send(max_cost_usd, fraction)
+        elif max_cost_usd is not None:
+            cost_budget = RunCostBudget(max_cost_usd, fraction)
         return await self._send(
             opened,
             prompt,

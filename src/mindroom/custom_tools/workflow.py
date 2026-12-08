@@ -16,7 +16,7 @@ from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools._model_catalog import format_model_catalog
-from mindroom.delegation.lifecycle import running_child_id, running_child_run
+from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.workers import resource_profiles_available
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -633,7 +633,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         reopened = await engine.reopen(
             child.run_id,
             context,
-            max_cost_usd=await _resume_cost_limit(engine, child, validate_max_cost_usd(arguments.get("max_cost_usd"))),
+            max_cost_usd=await _resume_cost_limit(
+                engine,
+                child,
+                validate_max_cost_usd(arguments.get("max_cost_usd")),
+                context.config,
+            ),
             limits=self.limits,
             owner=origin,
             epoch=child.epoch,
@@ -659,8 +664,13 @@ async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun) -> str:
     )
 
 
-async def _resume_cost_limit(engine: WorkflowEngine, run: WorkflowRun, requested: float | None) -> float | None:
-    budget = current_run_cost_budget()
+async def _resume_cost_limit(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    requested: float | None,
+    config: Config,
+) -> float | None:
+    budget = budget_for_child_admission(config)
     if budget is None and run.parent_run_id is not None:
         budget = lookup_workflow_budget(run.parent_run_id)
     if budget is None:
@@ -734,7 +744,7 @@ async def _resumption(
     run = _owned(engine.store, context, str(arguments.get("run_id")))
     if accepted is not None or owner in (run.owner, *run.claims):
         return run, accepted or {}
-    max_cost = await _resume_cost_limit(engine, run, max_cost)
+    max_cost = await _resume_cost_limit(engine, run, max_cost, context.config)
     engine.resumable(run.run_id, context, rerun, limits, max_cost_usd=max_cost)
     delivered = ("absent", "stopped", "ended")
     if run.job_id is not None and workflow_job_standing(context.runtime_paths, run.job_id) not in delivered:

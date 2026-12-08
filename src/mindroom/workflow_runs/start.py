@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
-from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget
+from mindroom.budgets.run_budget import lookup_workflow_budget
 from mindroom.config.resolution import authored_tool_entries
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
 from mindroom.delegation.workers import resource_profiles_available
 from mindroom.script_runs.manager import workflow_placement
@@ -152,9 +152,9 @@ async def reserve_workflow(
     ):
         msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
         raise WorkflowRunStoreError(msg)
-    budget = (
-        current_run_cost_budget() if outer is None else lookup_workflow_budget(outer[0]) or current_run_cost_budget()
-    )
+    budget = budget_for_child_admission(context.config)
+    if outer is not None:
+        budget = lookup_workflow_budget(outer[0]) or budget
     if budget is not None:
         remaining = budget.remaining_child_usd
         if remaining <= 0:

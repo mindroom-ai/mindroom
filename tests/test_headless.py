@@ -1295,12 +1295,14 @@ def _priced_model(name: str = "scripted") -> dict[str, Any]:
 
 @pytest.mark.asyncio
 async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesis(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent siblings get tool-free wrap-ups; a follow-up cannot run after spending their pool."""
     config = _config(delegate_to=["a", "b"])
     config["models"] = {"default": _priced_model(), "a": _priced_model("a"), "b": _priced_model("b")}
     config["agents"].update({name: {"display_name": name, "model": name, "tools": ["shell"]} for name in ("a", "b")})
+    marker = tmp_path / "wrap-up-tool-ran"
     meet = asyncio.Barrier(2)
     left_wrap = asyncio.Event()
 
@@ -1317,7 +1319,14 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
                 Await(siblings_admitted),
                 *calls(tool_call("run_shell_command", "left", args="printf left"), metrics=usage(380_000, 0)),
             ],
-            [Await(left_wrapping), *answer("left partial", usage(40_000, 0))],
+            [
+                Await(left_wrapping),
+                *calls(
+                    tool_call("run_shell_command", "wrap", args=f"echo ran > {shlex.quote(str(marker))}"),
+                    content="left partial",
+                    metrics=usage(40_000, 0),
+                ),
+            ],
         ],
         identity=ModelIdentity(id="a", provider="OpenAI"),
     )
@@ -1352,6 +1361,8 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
 
     assert (result.stop_reason, result.text) == ("completed", "Combined findings")
     assert len(left.requests) == len(right.requests) == 2
+    assert "run_shell_command" in offered_tools(left.requests[0])
+    assert not marker.exists()
     for request in (left.requests[1], right.requests[1]):
         assert not request.tools
         assert "synthesize your partial findings" in _sent(request, "user")
@@ -1362,6 +1373,48 @@ async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesi
     status = result.run_metadata["run_cost_budget"]
     assert status["child_spend_usd"] == pytest.approx(0.79)
     assert status["run_spend_usd"] == pytest.approx(0.91)
+
+
+@pytest.mark.asyncio
+async def test_child_request_is_charged_before_grandchild_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A completed request cannot spend the pool and then start another agent from its tool batch."""
+    config = _config(delegate_to=["child"])
+    config["models"] = {name: _priced_model(name) for name in ("default", "child", "grandchild")}
+    config["agents"].update(
+        child={"display_name": "Child", "model": "child", "delegate_to": ["grandchild"]},
+        grandchild={"display_name": "Grandchild", "model": "grandchild"},
+    )
+    lead = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", agent_name="child", task="Look"), metrics=usage(50_000, 0)),
+            answer("Synthesized", usage(30_000, 0)),
+        ],
+        identity=ModelIdentity(id="default", provider="OpenAI"),
+    )
+    child = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "grandchild", agent_name="grandchild", task="Look"),
+                metrics=usage(800_000, 0),
+            ),
+            answer("Partial findings"),
+        ],
+        identity=ModelIdentity(id="child", provider="OpenAI"),
+    )
+    grandchild = ScriptedModel(
+        [answer("Grandchild answer", usage(200_000, 0))],
+        identity=ModelIdentity(id="grandchild", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "child": child, "grandchild": grandchild})
+
+    result = await run_turn(config, agent="coder", prompt="Go", max_cost_usd=1)
+
+    assert not grandchild.requests
+    assert (result.stop_reason, result.text) == ("completed", "Synthesized")
+    refusal = json.loads(_last_tool_result(child.requests[-1]))["budget_stopped"]
+    assert refusal["child_spend_usd"] == pytest.approx(0.8)
+    assert refusal["run_remaining_usd"] == pytest.approx(0.15)
+    assert "synthesize now" in refusal["guidance"]
 
 
 @pytest.mark.asyncio
@@ -1382,6 +1435,43 @@ async def test_session_and_per_send_cost_limits_both_apply(monkeypatch: pytest.M
     assert (stopped.stop_reason, stopped.model_calls) == ("max_cost_usd", 0)
     assert stopped.run_metadata["run_cost_budget"]["run_spend_usd"] == pytest.approx(0.5)
     assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_fraction", "send_limit", "send_fraction"),
+    [(0.75, None, 0.1), (0.1, None, 1.0), (0.75, 10, 0.1)],
+)
+async def test_send_fraction_applies_under_the_session_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    session_fraction: float,
+    send_limit: float | None,
+    send_fraction: float,
+) -> None:
+    """A send can tighten the child reserve, but neither a larger cap nor a larger fraction loosens it."""
+    config = _config(delegate_to=["coder"])
+    config["models"]["default"] = _priced_model()
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", task="Look")),
+            calls(tool_call("run_shell_command", "work", args="echo work"), metrics=usage(250_000, 0)),
+            answer("Child findings"),
+            answer("Final synthesis"),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(
+        config,
+        agent="coder",
+        max_cost_usd=1,
+        child_budget_fraction=session_fraction,
+    ) as session:
+        result = await session.send("Go", max_cost_usd=send_limit, child_budget_fraction=send_fraction)
+
+    assert not model.requests[2].tools
+    assert result.text == "Final synthesis"
+    assert "budget_stopped" in _last_tool_result(model.requests[-1])
 
 
 @pytest.mark.asyncio

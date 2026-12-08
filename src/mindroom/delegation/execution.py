@@ -19,7 +19,6 @@ from mindroom.approval.receipt_readers import add_approval_receipt_reader, appro
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
-from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
@@ -27,6 +26,7 @@ from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
+    budget_for_child_admission,
     child_budget_result,
     child_run_context,
     child_tool_runtime_context,
@@ -1167,7 +1167,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     except ValueError as error:
         return resolve_result(str(error), failed=True)
     args = application_arguments(tool.tool_args)
-    budget = current_run_cost_budget()
+    budget = budget_for_child_admission(config, record=response)
     budget_refusal = budget.child_refusal() if budget is not None and budget.children_exhausted else None
     if retained is None and budget_refusal is not None:
         return resolve_result(budget_refusal, failed=True)

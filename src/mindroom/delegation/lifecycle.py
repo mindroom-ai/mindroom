@@ -109,6 +109,7 @@ __all__ = [
     "authorize_delegation",
     "bind_child_run",
     "bot_in_room",
+    "budget_for_child_admission",
     "caller_grants_child",
     "child_budget_result",
     "child_own_usage",
@@ -513,6 +514,32 @@ def child_own_usage(
     return (input_tokens, usage.tokens.output_tokens), cost, unknown
 
 
+def _record_child_spend(
+    budget: RunCostBudget | None,
+    child: DelegationChild,
+    record: RunRecord,
+    config: Config,
+) -> float | None:
+    _, cost, unknown = child_own_usage(record, config)
+    if budget is not None:
+        budget.record_spend(child.delegation_id, cost, is_child=True, unknown=unknown)
+    return cost
+
+
+def budget_for_child_admission(config: Config, *, record: AnyRunRecord | None = None) -> RunCostBudget | None:
+    """Charge the caller's completed request before checking whether it may start more child work.
+
+    Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
+    answering; inline tools use the live record, whose usage the loop already updated before dispatch.
+    """
+    budget = current_run_cost_budget()
+    if budget is not None and (observation := running_child_run()) is not None:
+        caller = observation.running if record is None else record
+        if observation.owns(caller):
+            _record_child_spend(budget, observation.child, caller, config)
+    return budget
+
+
 def child_usage_hook(config: Config) -> BeforeRequestHook:
     """Return the loop hook that publishes what a child's turn has used so far before each request of its run.
 
@@ -532,9 +559,8 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
         budget = current_run_cost_budget()
         if budget is None and child.max_cost_usd is None:
             return SendRequest()
-        _, cost, unknown = child_own_usage(record, config)
+        cost = _record_child_spend(budget, child, record, config)
         if budget is not None:
-            budget.record_spend(child.delegation_id, cost, is_child=True, unknown=unknown)
             decision = budget.child_limit_decision(
                 child.delegation_id,
                 request_index=state.request_index,
@@ -553,6 +579,7 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
             observation.budget_hard_stop = True
             return EndRun("interrupted")
         state.no_tools = True
+        state.offered = replace(state.offered, functions={})
         state.messages.append(
             Message(
                 role="user",
@@ -817,8 +844,7 @@ def _finish_budget_attempt(budget: RunCostBudget | None, observation: ChildRunOb
     try:
         record = observation.current_record() or observation.running
         if observation.owns(record):
-            _, cost, unknown = child_own_usage(record, config)
-            budget.record_spend(key, cost, is_child=True, unknown=unknown)
+            _record_child_spend(budget, observation.child, record, config)
     finally:
         budget.unregister_child(key)
 
