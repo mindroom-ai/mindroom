@@ -1206,8 +1206,11 @@ class MCPServerManager:
                         call_task.cancel()
                         await asyncio.gather(call_task, return_exceptions=True)
                 if cancel_call:
+                    owner_error = owner_task.exception() if not owner_task.cancelled() else None
                     msg = f"MCP server '{state.server_id}' session owner exited during tool call"
-                    raise MCPConnectionError(state.server_id, msg)  # noqa: TRY301 - normalize SDK errors at one boundary
+                    if owner_error is not None:
+                        msg = f"{msg}: {self._runtime_exception_message(owner_error)}"
+                    raise MCPConnectionError(state.server_id, msg) from owner_error  # noqa: TRY301 - normalize SDK errors at one boundary
             result = await call_task
         except SdkMCPError as exc:
             # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
@@ -1766,8 +1769,14 @@ class MCPServerManager:
         if owner_task is None:
             return
         if owner_task.done():
-            if not owner_task.cancelled():
-                owner_task.result()
+            # A finished owner has already unwound its transport; its old error is not a teardown failure.
+            if not owner_task.cancelled() and (owner_error := owner_task.exception()) is not None:
+                logger.warning(
+                    "MCP session owner failed before disconnect",
+                    server_id=state.server_id,
+                    transport=state.config.transport,
+                    error_type=type(owner_error).__name__,
+                )
             return
 
         loop = asyncio.get_running_loop()
