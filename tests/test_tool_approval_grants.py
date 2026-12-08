@@ -1371,6 +1371,58 @@ def test_consolidation_preserves_the_remaining_approval_conditions(tmp_path: Pat
     validate_config_with_runtime(data, test_runtime_paths(tmp_path))
 
 
+@pytest.mark.parametrize(
+    ("first_thread", "reject"),
+    [pytest.param("$target", False, id="shadowed"), pytest.param("$other", True, id="unshadowed")],
+)
+def test_consolidation_respects_first_matching_approval_rule(tmp_path: Path, first_thread: str, reject: bool) -> None:
+    """An approval rule for a different thread cannot shadow the projected rule."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "*snooze*", "arguments": {"thread_id": first_thread}, "action": "require_approval"},
+                {
+                    "match": "*snooze*",
+                    "arguments": {"thread_id": "$target", "action": "unsnooze"},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"thread_snooze.*unsnooze_thread"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(("pattern", "reject"), [("slack_*", True), ("slack_read", False)])
+def test_slack_read_approval_only_shape_change(tmp_path: Path, pattern: str, reject: bool) -> None:
+    """An action filter can start matching even when the function name was kept."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": [{"slack": {"include_tools": ["slack_read"]}}]}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [{"match": pattern, "arguments": {"action": "read"}, "action": "auto_approve"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"slack_read now takes action='read'"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
 def test_retired_consolidated_approval_rules_fail_closed_across_agents_sharing_name(tmp_path: Path) -> None:
     """Shared names like `search_web` (serper) or `add_memory` (mem0/memory) still fail closed until each replacement has a rule."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415

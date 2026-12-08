@@ -13348,6 +13348,7 @@ depends_on = []
 [[interfaces]]
 from = ["mindroom.config.retired_tool_renames"]
 expose = [
+    "CONSOLIDATED_APPROVAL_ONLY_ACTIONS",
     "RETIRED_CONSOLIDATED_ACTIONS",
     "RETIRED_CONSOLIDATED_FUNCTIONS",
     "RETIRED_SPLIT_FUNCTIONS",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 __all__ = [
+    "CONSOLIDATED_APPROVAL_ONLY_ACTIONS",
     "RETIRED_CONSOLIDATED_ACTIONS",
     "RETIRED_CONSOLIDATED_FUNCTIONS",
     "RETIRED_SPLIT_FUNCTIONS",
@@ -1120,6 +1121,14 @@ RETIRED_CONSOLIDATED_ACTIONS: dict[tuple[str, str], str] = {
     ("list_tables", "google_bigquery_inspect"): "list_tables",
     ("describe_table", "google_bigquery_inspect"): "describe_table",
 }
+
+# LEGACY_COMPAT: Standalone Slack reads before action dispatch, under a name still offered today.
+# Legacy format: slack_read(target=...) without an `action` argument.
+# Last legacy release: v2026.11.665; replacement: slack_inspect(action="read") in v2026.11.666,
+#   renamed back to slack_read in v2026.11.670.
+# Handling: Compare approval predicates only. The name remains valid in tool filters.
+# Coverage: tests/test_tool_approval_grants.py::test_slack_read_approval_only_shape_change.
+CONSOLIDATED_APPROVAL_ONLY_ACTIONS: dict[str, dict[str, str]] = {"slack": {"slack_read": "read"}}
 
 # LEGACY_COMPAT: Mega-tools split 1-to-N into separate read and write/control functions.
 # Legacy format: `triggers`, `desktop`, `workflow`, and `matrix_api` were previously single multi-action functions,

@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.config.retired_tool_renames import (
+    CONSOLIDATED_APPROVAL_ONLY_ACTIONS,
     RETIRED_CONSOLIDATED_ACTIONS,
     RETIRED_CONSOLIDATED_FUNCTIONS,
     RETIRED_SPLIT_FUNCTIONS,
@@ -406,6 +407,13 @@ def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] =
     return tuple(dict.fromkeys(probes))
 
 
+def _approval_filter_covers(earlier: Mapping[str, Any] | None, later: Mapping[str, Any]) -> bool:
+    # Identical matchers on a subset of keys suffice. JSON distinguishes booleans from numbers.
+    return earlier is None or all(
+        key in later and json.dumps(value) == json.dumps(later[key]) for key, value in earlier.items()
+    )
+
+
 def _agent_rule_filters(
     rules: Sequence[_ApprovalRule],
     name: str,
@@ -434,6 +442,12 @@ def _agent_rule_filters(
                 if rule.fixed_arguments_match({"action": fixed_action}) == "no":
                     continue
                 arguments = {key: value for key, value in arguments.items() if key != "action"} or None
+        if (
+            arguments is not None
+            and (action_absent or fixed_action is not None)
+            and any(_approval_filter_covers(earlier, arguments) for earlier in filters.values())
+        ):
+            continue
         filters[index] = arguments
         if arguments is None:
             break
@@ -935,6 +949,8 @@ def _collect_consolidated_approval_targets(
     split_checks: list[tuple[Mapping[str, tuple[str, ...]], bool]] = []
     split_only_checks: list[tuple[Mapping[str, Mapping[str, frozenset[str]]], bool]] = []
     for toolkit_name, renames, reject_wildcard_scripts in toolkit_checks:
+        for name, action in CONSOLIDATED_APPROVAL_ONLY_ACTIONS.get(toolkit_name, {}).items():
+            targets_by_old.setdefault(name, {})[name] = (False, action)
         toolkit_strict = (
             toolkit_name in STRICT_WILDCARD_SCRIPT_TOOLKITS
             if reject_wildcard_scripts is None
@@ -973,6 +989,7 @@ def _normalize_consolidated_toolkit_checks(
     effective_renames = RETIRED_CONSOLIDATED_FUNCTIONS.get(toolkit_or_checks) if renames is None else renames
     if (
         not effective_renames
+        and toolkit_or_checks not in CONSOLIDATED_APPROVAL_ONLY_ACTIONS
         and toolkit_or_checks not in RETIRED_SPLIT_FUNCTIONS
         and toolkit_or_checks not in SPLIT_APPROVAL_ONLY_FUNCTIONS
     ):
@@ -1032,7 +1049,7 @@ def retired_consolidated_approval_error(
     *,
     reject_wildcard_scripts: bool | None = None,
 ) -> str | None:
-    """Return a migration error when approval rules decide consolidated/split functions differently from retired names.
+    """Return a migration error when a tool consolidation or split changes approval decisions.
 
     Accepts either a single toolkit name (with optional ``renames``/``reject_wildcard_scripts`` for direct callers and
     plugins) or a sequence of ``(toolkit_name, renames, reject_wildcard_scripts)`` checks grouped across enabled
@@ -1060,6 +1077,13 @@ def retired_consolidated_approval_error(
                     introduced_action=introduced_action,
                 )
                 if failure is not None:
+                    if old == new and introduced_action is not None:
+                        index = failure[1]
+                        return (
+                            f"tool_approval.rules[{index}].match {rules[index].match!r}: {new} now takes "
+                            f"action={introduced_action!r}, which changes its approval decision; "
+                            f"rewrite the rules for {new}."
+                        )
                     if first_failure is None:
                         first_failure = failure
                     failing_news.append(new)
