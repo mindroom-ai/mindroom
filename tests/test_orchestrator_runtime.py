@@ -6512,6 +6512,195 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
     assert events == ["schedule_chroma", "set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
 
 
+def _install_service_ready_hook(orchestrator: _MultiAgentOrchestrator) -> tuple[list[tuple[str, ...]], asyncio.Event]:
+    """Record the joined rooms the service hook receives and signal its emission."""
+    joined: list[tuple[str, ...]] = []
+    emitted = asyncio.Event()
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(ctx: AgentLifecycleContext) -> None:
+        joined.append(ctx.joined_room_ids)
+        emitted.set()
+
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test-plugin", [on_ready])])
+    return joined, emitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True], ids=["sync-completes", "shutdown-interrupts"])
+async def test_service_ready_waits_for_first_sync_without_delaying_runtime_ready(
+    tmp_path: Path,
+    *,
+    shutdown: bool,
+) -> None:
+    """Without room-based grants, readiness and recovery precede sync, but service hooks see synced room IDs."""
+    config = _runtime_bound_config(
+        Config(router=RouterConfig(access=ResponderAccessConfig(current_room_members=False))),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    bot = _startable_bot("general", synced=False)
+    bot.client.rooms = {}
+    install_bots(orchestrator, {"general": bot})
+    assert not orchestrator.agent_reply_memberships.needs_refresh(config)
+    joined, emitted = _install_service_ready_hook(orchestrator)
+    room_id = "!synced:localhost"
+    with (
+        _matrix_free_startup(orchestrator),
+        patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=60),
+        patch.object(orchestrator.turn_recovery, "schedule", wraps=orchestrator.turn_recovery.schedule) as recovery,
+    ):
+        runtime = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            assert get_runtime_state().phase == "ready"
+            recovery.assert_called()
+            assert not bot.first_sync_complete
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(emitted.wait(), timeout=0.1)
+
+            if shutdown:
+                assert orchestrator._runtime_shutdown_event is not None
+                orchestrator._runtime_shutdown_event.set()
+                await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+                assert not bot.first_sync_complete
+                assert joined == []
+            else:
+                bot.client.rooms = {room_id: nio.MatrixRoom(room_id, "@mindroom_general:localhost")}
+                bot.first_sync_complete = True
+                await asyncio.wait_for(emitted.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert joined == [(room_id,)]
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True], ids=["no-grant-refresh", "grant-refresh"])
+async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: Path, refresh: bool) -> None:
+    """A reload can end the original wait, but service readiness still needs the live fleet's room list."""
+    orchestrator, _config, original = _startup_waiting_for_first_sync(tmp_path)
+    original.client.rooms = {}
+    replacement = _startable_bot("general", synced=False)
+    replacement.client.rooms = {}
+    waits: asyncio.Queue[tuple[list[AgentBot], float | None]] = asyncio.Queue()
+    joined, emitted = _install_service_ready_hook(orchestrator)
+    wait_for_sync = orchestrator._wait_for_bots_first_sync
+
+    async def track_wait(bots: list[AgentBot], deadline: float | None = None) -> None:
+        waits.put_nowait((bots, deadline))
+        await wait_for_sync(bots, deadline)
+
+    async def replace_bot() -> None:
+        original.running = False
+        swap_fleet_bot(orchestrator, "general", replacement)
+
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=refresh),
+        patch.object(orchestrator, "_wait_for_bots_first_sync", side_effect=track_wait),
+    ):
+        runtime = asyncio.create_task(orchestrator.start())
+        try:
+            bots, deadline = await asyncio.wait_for(waits.get(), SETTLE_TIMEOUT_SECONDS)
+            assert bots == [original]
+            await orchestrator.config_reload.apply_with_response_admission(
+                replace_bot,
+                operation_name="test config reload",
+                request_is_current=lambda: True,
+            )
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            assert await asyncio.wait_for(waits.get(), SETTLE_TIMEOUT_SECONDS) == ([replacement], deadline)
+            assert not emitted.is_set()
+
+            room_id = "!replacement:localhost"
+            replacement.client.rooms = {room_id: nio.MatrixRoom(room_id, "@mindroom_general:localhost")}
+            replacement.first_sync_complete = True
+            await asyncio.wait_for(emitted.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert joined == [(room_id,)]
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_interrupts_service_ready_capture_blocked_on_apply_lock(tmp_path: Path) -> None:
+    """Shutdown cancels the deferred capture even if a reload still holds the apply lock."""
+    orchestrator, _config, _bot = _startup_waiting_for_first_sync(tmp_path)
+    apply_lock, shutdown, waiting_for_lock = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+    acquire = apply_lock.acquire
+
+    async def track_acquire() -> bool:
+        waiting_for_lock.set()
+        return await acquire()
+
+    async with apply_lock:
+        with patch.object(apply_lock, "acquire", side_effect=track_acquire):
+            capture = asyncio.create_task(
+                orchestrator._capture_service_bot_ready_after_first_syncs(
+                    shutdown,
+                    apply_lock,
+                    deadline=orchestrator._first_sync_deadline(),
+                ),
+            )
+            try:
+                await asyncio.wait_for(waiting_for_lock.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert not capture.done()
+                shutdown.set()
+                assert await asyncio.wait_for(capture, SETTLE_TIMEOUT_SECONDS) is None
+                assert apply_lock.locked()
+            finally:
+                capture.cancel()
+                await asyncio.gather(capture, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline", [float("-inf"), float("nan")], ids=["expired", "nan"])
+async def test_service_ready_capture_logs_unsynced_bots_at_the_deadline(tmp_path: Path, deadline: float) -> None:
+    """Expiration emits a warning and still permits the service hook to run."""
+    orchestrator, _config, _bot = _startup_waiting_for_first_sync(tmp_path)
+    _, emitted = _install_service_ready_hook(orchestrator)
+    with capture_logs() as logs:
+        emit = await orchestrator._capture_service_bot_ready_after_first_syncs(
+            asyncio.Event(),
+            asyncio.Lock(),
+            deadline=deadline,
+        )
+    assert emit is not None
+    await emit()
+    assert emitted.is_set()
+    assert logs == [
+        {
+            "event": "service_bot_ready_first_sync_timeout",
+            "log_level": "warning",
+            "unsynced_count": 1,
+            "unsynced_bots": ["general"],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_service_ready_capture_logs_failures_before_startup_waiter_drains_them(tmp_path: Path) -> None:
+    """Snapshot failures are reported even though runtime startup continues without the hook."""
+    orchestrator, _config, bot = _startup_waiting_for_first_sync(tmp_path)
+    bot.first_sync_complete = True
+    _, emitted = _install_service_ready_hook(orchestrator)
+    with (
+        capture_logs() as logs,
+        patch("mindroom.orchestrator.service_bot_ready_emission", side_effect=RuntimeError("snapshot failed")),
+    ):
+        assert (
+            await orchestrator._capture_service_bot_ready_after_first_syncs(
+                asyncio.Event(),
+                asyncio.Lock(),
+                deadline=orchestrator._first_sync_deadline(),
+            )
+            is None
+        )
+    assert logs == [{"event": "service_bot_ready_capture_failed", "log_level": "error", "exc_info": True}]
+    assert not emitted.is_set()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replaced_during_wait", [False, True])
 async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and_maintenance(
