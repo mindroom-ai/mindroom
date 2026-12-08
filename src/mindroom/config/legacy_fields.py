@@ -407,10 +407,16 @@ def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] =
     return tuple(dict.fromkeys(probes))
 
 
+def _approval_matcher_covers(earlier: object, later: object) -> bool:
+    if isinstance(earlier, str) and isinstance(later, str) and not any(char in later for char in "*?["):
+        return fnmatchcase(later, earlier)
+    # JSON distinguishes booleans from numbers.
+    return json.dumps(earlier) == json.dumps(later)
+
+
 def _approval_filter_covers(earlier: Mapping[str, Any] | None, later: Mapping[str, Any]) -> bool:
-    # Identical matchers on a subset of keys suffice. JSON distinguishes booleans from numbers.
     return earlier is None or all(
-        key in later and json.dumps(value) == json.dumps(later[key]) for key, value in earlier.items()
+        key in later and _approval_matcher_covers(value, later[key]) for key, value in earlier.items()
     )
 
 
@@ -442,12 +448,6 @@ def _agent_rule_filters(
                 if rule.fixed_arguments_match({"action": fixed_action}) == "no":
                     continue
                 arguments = {key: value for key, value in arguments.items() if key != "action"} or None
-        if (
-            arguments is not None
-            and (action_absent or fixed_action is not None)
-            and any(_approval_filter_covers(earlier, arguments) for earlier in filters.values())
-        ):
-            continue
         filters[index] = arguments
         if arguments is None:
             break
@@ -505,8 +505,17 @@ def _effective_approval_chain(
     *,
     default: str,
     default_timeout_days: float,
-    collapse_fallback: bool = False,
+    simplify_projected: bool = False,
 ) -> tuple[tuple[str, tuple[str | None, str | None, float | None]], ...]:
+    if simplify_projected:
+        # Prune only for comparison; explicit overrides need the full projected rule order.
+        reachable: dict[int, Mapping[str, Any] | None] = {}
+        for index, arguments in filters.items():
+            if arguments is None or not any(
+                _approval_filter_covers(earlier, arguments) for earlier in reachable.values()
+            ):
+                reachable[index] = arguments
+        filters = reachable
     chain = [
         (
             json.dumps(arguments, sort_keys=True, separators=(",", ":")),
@@ -525,7 +534,7 @@ def _effective_approval_chain(
                 _effective_approval_decision(None, default=default, default_timeout_days=default_timeout_days),
             ),
         )
-    if collapse_fallback:
+    if simplify_projected:
         # A final conditional rule with the same decision as its fallback changes nothing.
         while len(chain) > 1 and chain[-2][1] == chain[-1][1]:
             del chain[-2]
@@ -750,14 +759,14 @@ def _retired_approval_pair_failure_for_agent(
         old_filters,
         default=default,
         default_timeout_days=default_timeout_days,
-        collapse_fallback=introduced_action is not None,
+        simplify_projected=introduced_action is not None,
     )
     new_chain = _effective_approval_chain(
         rules,
         new_filters,
         default=default,
         default_timeout_days=default_timeout_days,
-        collapse_fallback=introduced_action is not None,
+        simplify_projected=introduced_action is not None,
     )
     if old_chain == new_chain:
         return None

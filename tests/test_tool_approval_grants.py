@@ -1371,9 +1371,34 @@ def test_consolidation_preserves_the_remaining_approval_conditions(tmp_path: Pat
     validate_config_with_runtime(data, test_runtime_paths(tmp_path))
 
 
+def test_consolidation_allows_explicit_override_that_shadows_a_shared_rule(tmp_path: Path) -> None:
+    """Only replacement calls can match the explicit rule; other calls still reach the shared rule."""
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["thread_snooze"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {
+                    "match": "thread_snooze",
+                    "arguments": {"action": "unsnooze", "thread_id": "$target"},
+                    "action": "require_approval",
+                },
+                {"match": "*snooze*", "arguments": {"thread_id": "$target"}, "action": "auto_approve"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
 @pytest.mark.parametrize(
     ("first_thread", "reject"),
-    [pytest.param("$target", False, id="shadowed"), pytest.param("$other", True, id="unshadowed")],
+    [
+        pytest.param("$target", False, id="shadowed"),
+        pytest.param("$tar*", False, id="shadowed-by-glob"),
+        pytest.param("$oth*", True, id="unshadowed-by-glob"),
+        pytest.param("$other", True, id="unshadowed"),
+    ],
 )
 def test_consolidation_respects_first_matching_approval_rule(tmp_path: Path, first_thread: str, reject: bool) -> None:
     """An approval rule for a different thread cannot shadow the projected rule."""
