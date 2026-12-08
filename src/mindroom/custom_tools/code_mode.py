@@ -486,14 +486,11 @@ class _ScriptCalls:
                 can_read_files = any(
                     binding.key.function == "read_file" for binding in await self._available_bindings("filesystem")
                 )
-                read_hint = (
-                    "Use tool('filesystem.read_file', ...) for allowed files."
-                    if can_read_files
-                    else "Inspect saved files with file or shell tools outside Code Mode, if available."
-                )
+                read_hint = "tool('filesystem.read_file', ...) within its allowed scope, or " if can_read_files else ""
                 hint = (
-                    f"Hint: Code Mode has no direct host filesystem access. {read_hint} "
-                    "For large results, call the data-producing tool inside Code Mode via tool(...) to filter its full "
+                    "Hint: Code Mode has no direct host filesystem access. "
+                    f"For saved files, use {read_hint}file or shell tools outside Code Mode, if available. "
+                    "For large results, call a read-only tool available in Code Mode via tool(...) to filter its full "
                     "result in memory without saving to disk."
                 )
         if not hint:

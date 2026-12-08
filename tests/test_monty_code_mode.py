@@ -2294,11 +2294,11 @@ print('before OS call')
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("access", ["available", "unavailable", "read-gated"])
-async def test_open_permission_error_suggests_only_available_recovery(
+async def test_open_permission_error_suggests_scoped_recovery(
     authority: DetachedRequesterContext,
     access: str,
 ) -> None:
-    """Direct host access fails; the recovery hint only names a callable file reader."""
+    """The hint keeps the external fallback and names the scoped reader only if authorized."""
     config = authority.config
     if access != "unavailable":
         config.agents["code"].tools.append(ToolConfigEntry(name="filesystem", defer="code_mode"))
@@ -2314,12 +2314,12 @@ async def test_open_permission_error_suggests_only_available_recovery(
 
     assert "PermissionError:" in error
     assert "Code Mode has no direct host filesystem access" in error
-    assert "inside Code Mode via tool(...)" in error
+    assert "file or shell tools outside Code Mode, if available" in error
+    assert "call a read-only tool available in Code Mode via tool(...)" in error
     assert "filter its full result in memory without saving to disk" in error
     if access == "available":
-        assert "tool('filesystem.read_file', ...) for allowed files" in error
+        assert "tool('filesystem.read_file', ...) within its allowed scope" in error
     else:
-        assert "file or shell tools outside Code Mode" in error
         assert "filesystem.read_file" not in error
 
 
