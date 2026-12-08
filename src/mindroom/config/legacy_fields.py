@@ -50,6 +50,7 @@ __all__ = [
     "RETIRED_MEMORY_FIELDS",
     "RETIRED_PROMPT_NAMES",
     "approval_rule_a_file_rename_escapes",
+    "approval_rule_agent_probes",
     "drop_retired_fields",
     "reject_legacy_agent_fields",
     "reject_legacy_defaults_fields",
@@ -394,17 +395,19 @@ _RETIRED_FILE_SETTINGS = {
 _UNMATCHED_AGENT_PROBE = "\x00"
 
 
-def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] = ()) -> tuple[str, ...]:
-    if not any(rule.agents is not None for rule in rules):
-        return (_UNMATCHED_AGENT_PROBE,)
-    probes = list(agent_names)
+def approval_rule_agent_probes(rules: Sequence[_ApprovalRule]) -> Iterator[str]:
+    """Yield representative agent names for the authored approval scopes."""
     for rule in rules:
         for pattern in rule.agent_patterns() or ():
             candidate = pattern.replace("*", "x").replace("?", "x")
             if fnmatchcase(candidate, pattern):
-                probes.append(candidate)
-    probes.append(_UNMATCHED_AGENT_PROBE)
-    return tuple(dict.fromkeys(probes))
+                yield candidate
+
+
+def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] = ()) -> tuple[str, ...]:
+    if not any(rule.agents is not None for rule in rules):
+        return (_UNMATCHED_AGENT_PROBE,)
+    return tuple(dict.fromkeys((*agent_names, *approval_rule_agent_probes(rules), _UNMATCHED_AGENT_PROBE)))
 
 
 def _approval_scalar_covers(earlier: object, later: object) -> bool:

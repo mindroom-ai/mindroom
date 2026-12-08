@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from functools import partial
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -23,7 +22,7 @@ from mindroom.config.personal_agents import (
     personal_agent_display_name,
     personal_agent_roster_lock_path,
     personal_agent_roster_path,
-    personal_agent_username,
+    personal_agent_usernames,
     read_personal_agent_roster,
     read_personal_agent_roster_file,
 )
@@ -222,8 +221,7 @@ def _new_roster_entry(
     """Pick the first free name, the plain slug and then the hashed one, for a user's new pending agent."""
     template_config = config.personal_agents[template]
     taken_names = _taken_agent_names(config, runtime_paths, roster)
-    slug = personal_agent_username(user_id)
-    hashed = f"{slug}_{sha256(user_id.encode()).hexdigest()[:6]}"
+    slug, hashed = personal_agent_usernames(user_id)
     # Someone on another server must not claim a local person's plain name first.
     local = user_id.partition(":")[2] == runtime_matrix_domain(runtime_paths)
     for username in (slug, hashed) if local else (hashed,):

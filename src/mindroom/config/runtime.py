@@ -17,6 +17,7 @@ from mindroom.config.legacy_access import (
 )
 from mindroom.config.legacy_fields import (
     approval_rule_a_file_rename_escapes,
+    approval_rule_agent_probes,
     retired_action_argument_approval_error,
     retired_builtin_approval_error,
     retired_consolidated_approval_error,
@@ -33,6 +34,7 @@ from mindroom.config.models import ToolConfigEntry, unsupported_level_message
 from mindroom.config.personal_agents import (
     expand_personal_agents,
     personal_agent_roster_lock_path,
+    personal_agent_usernames,
     read_personal_agent_roster_file,
 )
 from mindroom.config.resolution import agent_policy, agent_tool_facts
@@ -56,10 +58,10 @@ from mindroom.tool_system.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
-    from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentTemplateConfig
+    from mindroom.config.personal_agents import PersonalAgentInstance, PersonalAgentRoster, PersonalAgentTemplateConfig
     from mindroom.config.plugin import PluginEntryConfig
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPServerConfig
@@ -134,6 +136,7 @@ def validate_config_with_runtime_tools(
         candidate_registry,
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
         tool_registry_overlay=tool_registry_overlay,
+        personal_instances=expansion.instances,
     )
     if expansion.probe_data is not None:
         # A template or override nobody uses yet must fail now, not at a later reload that onboards someone.
@@ -144,6 +147,7 @@ def validate_config_with_runtime_tools(
                 candidate_registry,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
                 tool_registry_overlay=tool_registry_overlay,
+                personal_instances=expansion.instances | expansion.probe_instances,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             msg = f"personal_agents would generate an invalid agent for a new user: {config_validation_summary(exc)}"
@@ -186,6 +190,7 @@ def _validate_runtime_data(
     *,
     tolerate_plugin_load_errors: bool,
     tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
+    personal_instances: Mapping[str, PersonalAgentInstance] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
     config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
@@ -201,7 +206,7 @@ def _validate_runtime_data(
             raise skipped[0].error
         if tool_registry_overlay is not None:
             tools = tool_registry_overlay(config, tools)
-        _validate_tool_registry(config, tools)
+        _validate_tool_registry(config, tools, personal_instances=personal_instances)
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
     return config, tools, skipped
@@ -303,7 +308,12 @@ def validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
         raise ConfigRuntimeValidationError(str(exc)) from exc
 
 
-def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
+def _validate_tool_registry(
+    config: Config,
+    tools: ToolRegistry,
+    *,
+    personal_instances: Mapping[str, PersonalAgentInstance] | None = None,
+) -> None:
     """Validate authored tool references, overrides, and approval rules against ``tools``."""
     entries = [(f"defaults.tools[{index}]", entry) for index, entry in enumerate(config.defaults.tools)] + [
         (f"agents.{agent_name}.tools[{index}]", entry)
@@ -327,6 +337,7 @@ def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
         config,
         {entry.name for _, entry in entries},
         tools,
+        _future_personal_agent_aliases(config, personal_instances or {}),
     )
     if "filesystem" in enabled_toolkits:
         elsewhere = {
@@ -347,10 +358,40 @@ def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
     _validate_retired_consolidated_approval_rules(config, enabled_toolkits, agents_by_function, tools)
 
 
+def _future_personal_agent_aliases(
+    config: Config,
+    instances: Mapping[str, PersonalAgentInstance],
+) -> dict[str, set[str]]:
+    """Associate rule-derived future names with the resolved template variants that can use them."""
+    if not instances:
+        return {}
+    future_agents = (
+        set(approval_rule_agent_probes(config.tool_approval.rules))
+        - config.agents.keys()
+        - config.teams.keys()
+        - config.personal_agents.keys()
+    )
+    if not future_agents:
+        return {}
+    aliases: dict[str, set[str]] = {}
+    for name, instance in instances.items():
+        key = instance.template
+        template = config.personal_agents[key]
+        if instance.user_id in template.users:
+            # Only this owner can get the overrides, even if another future agent matches the same template.
+            aliases[name] = future_agents.intersection(
+                template.agent_name(key, username) for username in personal_agent_usernames(instance.user_id)
+            )
+        else:
+            aliases[name] = {candidate for candidate in future_agents if template.can_generate_name(key, candidate)}
+    return aliases
+
+
 def _approval_tool_availability(
     config: Config,
     authored_tool_names: set[str],
     tools: ToolRegistry,
+    future_aliases: Mapping[str, set[str]],
 ) -> tuple[set[str], dict[str, set[str]]]:
     """Return the legacy toolkit union and per-function agents for action projections."""
     enabled_toolkits = set(config.expand_tool_names(list(authored_tool_names)))
@@ -362,12 +403,13 @@ def _approval_tool_availability(
     # controls placement, not grants. Use resolved entries and authored filters, independent of saved credentials.
     agents_by_function: dict[str, set[str]] = {}
     for agent_name in config.agents:
+        approval_names = {agent_name, *future_aliases.get(agent_name, ())}
         for entry in resolve_agent_tools(config, agent_name, tools).candidates():
             enabled_toolkits.add(entry.name)
             if (metadata := tools.get(entry.name)) is not None:
                 functions, _ = offered_functions(metadata, entry.tool_config_overrides)
                 for function in functions or ():
-                    agents_by_function.setdefault(function, set()).add(agent_name)
+                    agents_by_function.setdefault(function, set()).update(approval_names)
     if config.defaults.desktop_pairing == "self_service" and tools.available("desktop"):
         enabled_toolkits.add("desktop")
     return enabled_toolkits, agents_by_function

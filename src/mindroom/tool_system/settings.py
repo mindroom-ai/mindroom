@@ -628,6 +628,35 @@ class _ToolSettings:
     credentials_manager: CredentialsManager | None
 
 
+# These consolidated functions can vanish when all of their constructor actions are disabled.
+_FUNCTION_ACTION_TOGGLES = {
+    "serper": {"serper": ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage")},
+    "hackernews": {"hackernews": ("enable_get_top_stories", "enable_get_user_details")},
+    "google_bigquery": {
+        "google_bigquery_inspect": ("list_tables", "describe_table"),
+        "google_bigquery_run_sql_query": ("run_sql_query",),
+    },
+}
+
+
+def _constructor_disabled_functions(metadata: ToolMetadata, values: Mapping[str, object]) -> set[str]:
+    if metadata.name == "slack" and not values.get("write", True):
+        return {"slack_send", "slack_manage"}
+    if metadata.name == "atlassian" or metadata.name.endswith("_atlassian"):
+        prefix = metadata.name.removesuffix("atlassian")
+        return {
+            f"{prefix}{product}_{operation}"
+            for product in ("jira", "confluence")
+            for operation in ("read", "write")
+            if values.get(f"{product}_spaces") == [] or (operation == "write" and not values.get("write", True))
+        }
+    return {
+        name
+        for name, toggles in _FUNCTION_ACTION_TOGGLES.get(metadata.name, {}).items()
+        if not (values.get("all") or any(values.get(toggle, True) for toggle in toggles))
+    }
+
+
 def offered_functions(
     metadata: ToolMetadata,
     settings: Mapping[str, object],
@@ -673,8 +702,8 @@ def offered_functions(
         )
     ):
         available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
-    if metadata.name == "slack" and available is not None and not values.get("write", True):
-        available = tuple(name for name in available if name not in {"slack_send", "slack_manage"})
+    if available is not None and (disabled := _constructor_disabled_functions(metadata, values)):
+        available = tuple(name for name in available if name not in disabled)
     functions = None if available is None else offered(available, validate=validate_filters)
     if metadata.name == "shell" and not runs_in_worker and values.get("local_sandbox") == "read_only":
         return functions, False

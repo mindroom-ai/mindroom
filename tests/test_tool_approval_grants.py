@@ -1397,29 +1397,96 @@ def test_consolidation_checks_only_agents_with_the_replacement_function(
         validate_config_with_runtime(data, runtime_paths)
 
 
-def test_consolidation_checks_personal_agent_probe_tools(tmp_path: Path) -> None:
-    """A personal-agent template is checked under its generated agent name, even before onboarding."""
+@pytest.mark.parametrize(
+    ("agent_scope", "match", "arguments", "reject"),
+    [
+        pytest.param("mind_*", "*snooze*", {"action": "unsnooze"}, True, id="template-probe"),
+        pytest.param("mind_alice", "unsnooze_thread", None, True, id="future-personal-agent"),
+        pytest.param("mind_a*", "unsnooze_thread", None, True, id="future-personal-agent-glob"),
+        pytest.param("notes", "unsnooze_thread", None, False, id="unrelated-agent"),
+        pytest.param("mind_notes", "unsnooze_thread", None, False, id="configured-agent-with-matching-name"),
+        pytest.param("assist_alice_dm", "unsnooze_thread", None, True, id="future-user-override"),
+        pytest.param("assist_bob_dm", "unsnooze_thread", None, False, id="other-user-override"),
+    ],
+)
+def test_consolidation_checks_personal_agent_probe_tools(
+    tmp_path: Path,
+    agent_scope: str,
+    match: str,
+    arguments: dict[str, str] | None,
+    reject: bool,
+) -> None:
+    """Check a future personal agent's tools without attributing them to an existing agent."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     data = {
         "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            name: {"display_name": "Notes", "tools": ["memory"], "include_default_tools": False}
+            for name in ("notes", "mind_notes")
+        },
         "personal_agents": {
             "mind": {"agent": {"display_name": "Mind", "tools": ["thread_snooze"], "include_default_tools": False}},
+            "staff": {
+                "name": "assist_{username}_dm",
+                "agent": {"display_name": "Staff", "include_default_tools": False},
+                "users": {"@alice:example.org": {"tools": ["thread_snooze"]}},
+            },
         },
         "tool_approval": {
-            "default": "require_approval",
             "rules": [
                 {
-                    "agents": "mind_*",
-                    "match": "*snooze*",
-                    "arguments": {"action": "unsnooze"},
-                    "action": "auto_approve",
+                    "agents": agent_scope,
+                    "match": match,
+                    "arguments": arguments,
+                    "action": "require_approval",
                 },
             ],
         },
     }
-    with pytest.raises(ConfigRuntimeValidationError, match=r"personal_agents.*thread_snooze.*unsnooze_thread"):
-        validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"personal_agents.*(unsnooze_thread|thread_snooze)"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+@pytest.mark.parametrize(
+    ("options", "reject"),
+    [
+        pytest.param({"write": False}, False, id="read-only"),
+        pytest.param({"write": True}, True, id="writable"),
+        pytest.param({"write": True, "jira_spaces": []}, False, id="jira-disabled"),
+    ],
+)
+def test_consolidation_checks_atlassian_write_functions_only_when_enabled(
+    tmp_path: Path,
+    options: dict[str, object],
+    reject: bool,
+) -> None:
+    """A wildcard action rule only changes policy if the Jira write function is offered."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "a": {
+                "display_name": "A",
+                "tools": [{"atlassian": options}],
+                "include_default_tools": False,
+            },
+        },
+        "tool_approval": {
+            "rules": [{"match": "jira_*", "arguments": {"action": "update"}, "action": "require_approval"}],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"jira_write.*jira_update_issue"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
 
 
 def test_consolidation_allows_explicit_override_before_unreachable_wildcard(tmp_path: Path) -> None:
@@ -5030,6 +5097,14 @@ def test_prefixed_atlassian_connection_grants_and_fail_closed_migrations(tmp_pat
             ),
             runtime_paths,
         )
+    validate_config_with_runtime(
+        _cfg(
+            [{"partner_atlassian": {"write": False}}],
+            [{"match": "partner_confluence_*", "arguments": {"action": "create"}, "action": "auto_approve"}],
+            default="require_approval",
+        ),
+        runtime_paths,
+    )
     validate_config_with_runtime(
         _cfg(["partner_atlassian"], [{"match": "partner_jira_search_issues", "action": "require_approval"}]),
         runtime_paths,

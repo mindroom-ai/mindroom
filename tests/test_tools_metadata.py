@@ -63,6 +63,7 @@ from mindroom.tool_system.settings import (
     ToolConfigOverrideError,
     deserialize_tool_validation_snapshot,
     export_tools_metadata,
+    offered_functions,
     serialize_tool_validation_snapshot,
     validate_authored_tool_entry_overrides,
 )
@@ -1547,6 +1548,26 @@ def test_validate_authored_overrides_rejects_an_empty_required_list(config_path_
             config_path_prefix=config_path_prefix,
             tool_metadata=_BUILTINS.entries,
         )
+
+
+@pytest.mark.parametrize(
+    ("toolkit", "toggles", "expected"),
+    [
+        ("serper", ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage"), set()),
+        ("hackernews", ("enable_get_top_stories", "enable_get_user_details"), set()),
+        ("google_bigquery", ("list_tables", "describe_table"), {"google_bigquery_run_sql_query"}),
+    ],
+)
+def test_offered_functions_omit_dispatchers_with_no_enabled_actions(
+    toolkit: str,
+    toggles: tuple[str, ...],
+    expected: set[str],
+) -> None:
+    """A consolidated function with no enabled actions is not registered by its constructor."""
+    metadata = builtin_tool_registry().entries[toolkit]
+    settings = dict.fromkeys(toggles, False)
+    assert offered_functions(metadata, settings)[0] == expected
+    assert offered_functions(metadata, {**settings, "all": True})[0] == set(metadata.function_names)
 
 
 def test_searxng_include_tools_override_filters_registered_functions(tmp_path: Path) -> None:
