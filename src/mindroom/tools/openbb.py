@@ -263,7 +263,10 @@ class _OpenBBTools(Toolkit):
             type="password",
             required=False,
             default=None,
-            description="OpenBB PAT for premium data providers. Optional - works without it using yfinance.",
+            description=(
+                "Ignored by the installed OpenBB Core 2 runner (no account.login), "
+                "so it cannot enable credentialed providers. The default yfinance provider works without a token."
+            ),
         ),
         ConfigField(
             name="provider",

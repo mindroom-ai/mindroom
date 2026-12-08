@@ -363,7 +363,7 @@ The installed OpenBB SDK cannot sign in with a personal access token, and MindRo
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `provider` | `text` | `yfinance` | One of `yfinance`, `benzinga`, `fmp`, `intrinio`, `polygon`, `tiingo`, or `tmx`. |
-| `openbb_pat` | `password` | `null` | OpenBB personal access token for premium providers. |
+| `openbb_pat` | `password` | `null` | Ignored by the installed OpenBB Core 2 runner (no `account.login`), so neither this option nor `OPENBB_PAT` can enable credentialed providers. The default `yfinance` provider works without a token. |
 | `enable_get_stock_price` | `boolean` | `true` | Enable the `stock_price` action. |
 | `enable_search_company_symbol` | `boolean` | `false` | Enable the `search_symbol` action. |
 | `enable_get_company_news` | `boolean` | `false` | Enable the `company_news` action. |
