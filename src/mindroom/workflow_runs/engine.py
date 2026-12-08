@@ -89,7 +89,7 @@ logger = get_logger(__name__)
 # How many failed calls the first line of a report names; `workflow_read(action="get", ...)` lists them all.
 _MAX_FAILED_NAMED = 10
 _ABANDONED = "The call that waited was cancelled."
-_TAKEN = "Run {} was resumed by another call."
+_TAKEN = "Run {run_id} was resumed by another call."
 _IDLE = 'Stopped resuming after {attempts} attempts that finished nothing. Fix the script and call workflow_write(action="resume", run_id=...).'
 # How many attempts in a row an interrupted run is given on its own while none of them finishes a call.
 _MAX_IDLE_RESUMES = 5
@@ -1190,13 +1190,16 @@ class WorkflowEngine:
         limits: WorkflowLimits | None = None,
         *,
         max_cost_usd: float | None = None,
+        epoch: int | None = None,
     ) -> tuple[frozenset[str], float]:
         """Check a resume, returning the rerun keys and the spend already counted against its cost limit.
 
-        A live run is refused, an ID that names no call of the run is refused by name, a run that already reached its
-        cost limit requires a higher `max_cost_usd`, and a resume that `admit` gives no attempt now is refused.
+        A run that moved on from *epoch* or is still live is refused. An ID that names no call is refused by name,
+        a run that reached its cost limit requires a higher `max_cost_usd`, and `admit` must allow a new attempt.
         """
         run = await run_blocking_until_complete(self.store.get_run, run_id)
+        if epoch is not None and run.epoch != epoch:
+            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
         if run.state not in TERMINAL_RUN_STATES:
             msg = f"Run {run_id} is still running. Cancel it first."
             raise WorkflowRunStoreError(msg)
@@ -1251,15 +1254,25 @@ class WorkflowEngine:
         run = await run_blocking_until_complete(self.store.get_run, run_id)
         if owner is not None and run.owner == owner:
             return run
+        if epoch is not None and run.epoch != epoch:
+            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
+        expected_epoch = run.epoch if epoch is None else epoch
         limits = limits or self.owner_limits(context, run.agent_name)
         while job_id is not None and self.admit(run, context, limits) is None:  # noqa: ASYNC110 - access has no event
             await asyncio.sleep(RECHECK_SECONDS)
         text = run.source if source is None else source
-        rerun_keys, prior_spend_usd = await self.resumable(run_id, context, rerun, limits, max_cost_usd=max_cost_usd)
+        rerun_keys, prior_spend_usd = await self.resumable(
+            run_id,
+            context,
+            rerun,
+            limits,
+            max_cost_usd=max_cost_usd,
+            epoch=expected_epoch,
+        )
         take = partial(
             self.store.update_run,
             run_id,
-            run.epoch if epoch is None else epoch,
+            expected_epoch,
             when=TERMINAL_RUN_STATES,
             rerun=rerun_keys,
             max_active=limits.max_concurrent_runs,
@@ -1287,7 +1300,7 @@ class WorkflowEngine:
                 self.bind_run_budget(reopened, current_run_cost_budget(), prior_spend_usd=prior_spend_usd)
                 return reopened
         except SupersededAttemptError:
-            raise WorkflowRunStoreError(_TAKEN.format(run_id)) from None
+            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None
 
     async def wait(
         self,
@@ -1308,7 +1321,7 @@ class WorkflowEngine:
                 while True:
                     run = await run_blocking_until_complete(self.store.get_run, run_id)
                     if owner not in (None, run.owner):
-                        raise WorkflowRunStoreError(_TAKEN.format(run_id))
+                        raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
                     if run.state in TERMINAL_RUN_STATES or (launch and run.state is WorkflowRunState.STARTING):
                         break
                     # The saved run decides: a wake only shortens the wait, since a writer cancelled at its commit
