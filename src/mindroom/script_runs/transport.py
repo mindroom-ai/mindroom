@@ -40,8 +40,13 @@ _GATEWAY_RETRY_LOG_INTERVAL_SECONDS = 60.0
 class GatewayRetryBudget:
     """Bound one consecutive failure streak, including time spent on the first attempt."""
 
-    def __init__(self, *, initial_delay_seconds: float = _GATEWAY_RETRY_INITIAL_DELAY_SECONDS) -> None:
-        self._deadline = time.monotonic() + _GATEWAY_RETRY_GRACE_SECONDS
+    def __init__(
+        self,
+        *,
+        initial_delay_seconds: float = _GATEWAY_RETRY_INITIAL_DELAY_SECONDS,
+        grace_seconds: float = _GATEWAY_RETRY_GRACE_SECONDS,
+    ) -> None:
+        self._deadline = time.monotonic() + grace_seconds
         self._delay = min(initial_delay_seconds, _GATEWAY_RETRY_MAX_DELAY_SECONDS)
 
     @property

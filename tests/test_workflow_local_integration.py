@@ -22,9 +22,11 @@ from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.launch_contract import FRESH_ATTEMPT_FILE_NAME
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
+from mindroom.script_runs.supervised import launch_supervised_script
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.engine import WorkflowEngine
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
+    from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
 
 pytestmark = pytest.mark.skipif(
@@ -140,6 +143,19 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
             for run in stack.store.list_runs(include_finished=False):
                 await stack.engine.cancel(run.run_id, reason="The test ended.")
             await stack.close()
+
+
+@pytest.fixture
+def fresh_markers(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Observe launch snapshots before their processes can exit and have them cleaned up."""
+    markers: list[bool] = []
+
+    async def record(*args: object, snapshot: ScriptSnapshot, **kwargs: object) -> str | None:
+        markers.append(snapshot.source.with_name(FRESH_ATTEMPT_FILE_NAME).is_file())
+        return await launch_supervised_script(*args, snapshot=snapshot, **kwargs)
+
+    monkeypatch.setattr(manager_module, "launch_supervised_script", record)
+    return markers
 
 
 @pytest.mark.asyncio
@@ -260,6 +276,7 @@ else:
 @pytest.mark.asyncio
 async def test_real_script_fans_out_in_parallel_and_a_resume_runs_only_what_it_names_and_what_follows(
     local_stack: LocalWorkflowStack,
+    fresh_markers: list[bool],
 ) -> None:
     """A real `foreach` and `parallel`: every item's call is saved in its own lane, and the named one alone runs again."""
     lines = ["a", "bad", "b", "c"]
@@ -299,6 +316,7 @@ async def test_real_script_fans_out_in_parallel_and_a_resume_runs_only_what_it_n
     assert sorted(local_stack.counting_tool.lines) == ["a", "b", "c", "x", "x", "y", "y"]
     _, nodes = local_stack.status(run.run_id)
     assert sorted(node.generation for node in nodes if node.kind == "tool") == [1, 1, 1, 2, 2, 2]
+    assert fresh_markers == [True, False, False]  # Manual resume clears the script run ID, not the attempt number.
 
 
 @pytest.mark.asyncio
@@ -365,6 +383,7 @@ async def test_real_run_killed_after_the_receipt_resumes_writes_once_and_reports
     local_stack: LocalWorkflowStack,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fresh_markers: list[bool],
 ) -> None:
     """The acceptance test with a real script process, receipt saved: one write, the node reused, one report."""
     handle, first = await _kill_at(local_stack, tmp_path, "before_settle", monkeypatch)
@@ -384,6 +403,7 @@ async def test_real_run_killed_after_the_receipt_resumes_writes_once_and_reports
     [follow_up] = await local_stack.follow_ups()
     assert (job.job_id, await local_stack.follow_ups()) == (handle["job_id"], [follow_up])
     assert len(local_stack.script_store.list_runs()) == 2
+    assert fresh_markers == [True, False]
 
 
 @pytest.mark.asyncio
