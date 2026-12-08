@@ -431,14 +431,14 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
             assert delegation_child(stack.node_job("@0")).cost_usd == pytest.approx(0.002)
             stopped = await stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0)
             assert stopped.status == "cancel_requested"
-            assert not stack.store.tree_usage_entries(run_id)
+            assert not stack.tree_usage_entries(run_id)
         finally:
             finish_write.set()
         # kill snapshots the saved request and child outcome before any live cleanup resumes.
         await stack.kill()
     await wait_for_status(stack.jobs, job_id, "cancelled")
     assert stack.store.get_run(run_id).state is WorkflowRunState.RUNNING
-    assert not stack.store.tree_usage_entries(run_id)
+    assert not stack.tree_usage_entries(run_id)
 
     _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
     payload = await _reply(stack, "collected-before-recovery")

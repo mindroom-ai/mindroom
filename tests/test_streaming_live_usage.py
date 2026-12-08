@@ -46,7 +46,7 @@ from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.reply_ai_run_progress import ReplyAiRunProgress, build_provisional_ai_run_content
+from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import SpanHandle, pause_decision
@@ -100,7 +100,7 @@ def echo_tool() -> Iterator[None]:
 
 
 def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
-    """Provisional helpers omit terminal keys/floats, fall back to prepared context, and track subagent cost."""
+    """Live progress uses measured context and exposes spend while omitting terminal details."""
     config = streaming_metadata_config(tmp_path, priced=True)
     prepared = PreparedHistoryState(prepared_context_tokens=12_345, native_history=None)
     metrics = RunMetrics(duration=4.5, time_to_first_token=0.25)
@@ -118,19 +118,28 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
         ),
     ]
 
-    # Live messages win over prepared_history; zero tool_count is omitted; subagents_usd is explicit.
-    built = build_provisional_ai_run_content(
-        config=config,
-        model_name="default",
+    record = RunRecord(
+        run_id="r1",
+        session_id="s1",
         model="gpt-primary",
         model_provider="OpenAI",
+        model_name="default",
         metrics=metrics,
+        tools=[ToolExecution(tool_call_id="c1", tool_name="echo")],
+    )
+
+    # Live messages win over prepared_history; zero tool_count is omitted; subagents_usd is explicit.
+    priced = ReplyAiRunProgress()
+    priced.bind_subagent_cost(SubagentCost({"child-1": 0.0125}))
+    priced.update_from_run(
+        config,
+        model_name="default",
+        record=record,
         messages=live_messages,
         prepared_history=prepared,
-        tool_count=0,
-        subagents_usd=0.0125,
-    )[AI_RUN_METADATA_KEY]
-    assert_provisional_contract(built)
+        tool_count_override=0,
+    )
+    built = assert_provisional_contract(priced.payload())
     assert built["usage"] == {
         "input_tokens": 1_000,
         "output_tokens": 50,
@@ -142,19 +151,6 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     assert "cost_unknown" not in built
     assert built["context"] == {"input_tokens": 1_500, "window_tokens": 100_000}
     assert "tools" not in built
-
-    # Unpriced model omits cost rather than fabricating "0".
-    unpriced = streaming_metadata_config(tmp_path / "unpriced")
-    unpriced_payload = build_provisional_ai_run_content(
-        config=unpriced,
-        model_name="default",
-        model="gpt-primary",
-        model_provider="OpenAI",
-        metrics=metrics,
-        tool_count=2,
-    )[AI_RUN_METADATA_KEY]
-    assert "cost" not in unpriced_payload
-    assert unpriced_payload["tools"] == {"count": 2}
 
     # ReplyAiRunProgress tracks prepared fallback, request updates, model switches, and subagent receipts.
     progress = ReplyAiRunProgress()
@@ -168,15 +164,6 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     assert (progress.payload() or {})["context"] == {"input_tokens": 12_345, "window_tokens": 100_000}
     v_prepared = progress.snapshot_version()
 
-    record = RunRecord(
-        run_id="r1",
-        session_id="s1",
-        model="gpt-primary",
-        model_provider="OpenAI",
-        model_name="default",
-        metrics=metrics,
-        tools=[ToolExecution(tool_call_id="c1", tool_name="echo")],
-    )
     progress.update_from_run(
         config,
         model_name="default",
@@ -214,6 +201,24 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
     assert "context" not in switched
     assert "tools" not in switched
     assert switched["usage"]["total_tokens"] == 1_050
+
+
+def test_unpriced_model_progress_keeps_tools_without_cost(tmp_path: Path) -> None:
+    """An unpriced model publishes its usage and tool count without fabricating a cost."""
+    config = streaming_metadata_config(tmp_path)
+    record = RunRecord(
+        run_id="r1",
+        session_id="s1",
+        model="gpt-primary",
+        model_provider="OpenAI",
+        metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_000)),
+    )
+    progress = ReplyAiRunProgress()
+    progress.update_from_run(config, model_name="default", record=record, messages=(), tool_count_override=2)
+    payload = assert_provisional_contract(progress.payload())
+    assert "cost" not in payload
+    assert "cost_unknown" not in payload
+    assert payload["tools"] == {"count": 2}
 
 
 def test_unpriced_workflow_receipt_alone_updates_streaming_progress() -> None:
@@ -318,19 +323,10 @@ def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
             tool_count=0,
             metrics=metrics,
         )[AI_RUN_METADATA_KEY]
-    built = build_provisional_ai_run_content(
-        config=config,
-        model_name="default",
-        model=record.model if unpriced_model else None,
-        model_provider=record.model_provider if unpriced_model else None,
-        metrics=metrics,
-        subagents_usd=receipts.subagents_usd,
-        workflows_usd=receipts.workflows_usd,
-    )[AI_RUN_METADATA_KEY]
     live = progress.payload()
     assert live is not None
     stopped = build_terminal_note_ai_run_metadata_content("cancelled", provisional=live)[AI_RUN_METADATA_KEY]
-    for payload in (built, live, stopped, terminal):
+    for payload in (live, stopped, terminal):
         assert payload.get("cost") == ({receipt_field: "0.25"} if receipt_field else None)
         assert payload.get("cost_unknown", False) is (unpriced_model and receipt_field is not None)
 

@@ -1043,6 +1043,33 @@ def test_prune_removes_only_old_finished_runs(open_store: OpenStore, tmp_path: P
     assert store.prune("2026-11-05T00:00:00Z") == 0
 
 
+def test_pruning_billed_workflow_keeps_usage_attribution_on_a_retained_child(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """The historical parent must not see a pruned unrelated owner's usage as legacy spend."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="parent", origin_job_id="parent"))
+    store.reserve_run(_run(_RUN_C, owner="unrelated", origin_job_id="unrelated"))
+    store.reserve_run(_run(_RUN_B, owner=f"nested-caller:{_RUN_C}:resume", parent_run_id=_RUN_A))
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    assert store.invocation_cost(_RUN_C, "unrelated") == InvocationCost(0.25, False)
+
+    finished_at = "2026-11-01T00:00:00Z"
+    cutoff = "2026-11-05T00:00:00Z"
+    set_run(store, _RUN_C, state=WorkflowRunState.COMPLETED, finished_at=finished_at)
+    assert store.prune(cutoff) == 1
+    assert store.usage_summary(_RUN_B).totals["cost_usd"] == 0.25
+    assert store.invocation_usage_entries(_RUN_A, "parent") == ([], False)
+    assert store.invocation_usage_entries(_RUN_C, "unrelated") == ([], True)
+
+    for run_id in (_RUN_A, _RUN_B):
+        set_run(store, run_id, state=WorkflowRunState.COMPLETED, finished_at=finished_at)
+    assert store.prune(cutoff) == 2
+    with store.read_connection() as connection:
+        assert connection.execute("SELECT 1 FROM workflow_usage_owners").fetchone() is None
+
+
 def test_prune_compares_instants_at_an_exact_second_cutoff(open_store: OpenStore, tmp_path: Path) -> None:
     """A finish later in the cutoff's own second is newer than the cutoff, however its timestamp is written."""
     store = open_store(tmp_path / "w.sqlite3")

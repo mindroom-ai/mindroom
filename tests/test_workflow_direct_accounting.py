@@ -360,7 +360,7 @@ async def test_workflow_settles_attempt_cost_once(
     stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": "draft"}) == "Done."
-    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    [entry] = stack.tree_usage_entries()
     [attempt] = entry["provider_calls"]
     cost = input_tokens / 1_000_000
     assert attempt.get("cost_usd") == (cost if input_tokens else None)
@@ -404,7 +404,7 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     label = f"Review api_key={sample}"
     key, meta = ("@0", {"name": label}) if named else (f"{label}@0", {})
     assert await stack.result(key, "agent", {"prompt": "Work."}, meta) == "Done."
-    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    [entry] = stack.tree_usage_entries()
     assert entry["cost_usd"] == pytest.approx(0.12)
     assert entry["tool_calls"] == 1
     assert entry["cost_unknown"] is True
@@ -664,7 +664,7 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     [call] = delegated.provider_calls
     assert call.workflow_run_id is None
     expected = {call.provider_attempt_id, *(item.provider_attempt_id for item in record.provider_calls)}
-    [usage_entry] = [entry for entry in stack.store.tree_usage_entries(stack.run_id) if "provider_calls" in entry]
+    [usage_entry] = [entry for entry in stack.tree_usage_entries() if "provider_calls" in entry]
     assert {item["provider_attempt_id"] for item in usage_entry["provider_calls"]} == expected
     assert usage_entry["tokens"]["input_tokens"] == 13
     report = await _finish_and_read_run(stack, task, ended)

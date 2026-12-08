@@ -29,48 +29,6 @@ def _copy_provisional_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {key: dict(value) if isinstance(value, Mapping) else value for key, value in payload.items()}
 
 
-def build_provisional_ai_run_content(
-    *,
-    config: Config,
-    model_name: str,
-    model: str | None = None,
-    model_provider: str | None = None,
-    answering_model_name: str | None = None,
-    metrics: RunMetrics | None = None,
-    prior_usage: Sequence[RunMetrics] = (),
-    messages: Sequence[Message] | None = None,
-    prepared_history: PreparedHistoryState | None = None,
-    prepared_context_tokens: int | None = None,
-    tool_count: int | None = None,
-    subagents_usd: float | None = None,
-    workflows_usd: float | None = None,
-) -> dict[str, Any]:
-    """Build provisional, status-less ``io.mindroom.ai_run`` metadata carrying live usage, cost, context, and tools.
-
-    Receipt spend is passed explicitly rather than read from ContextVars because streaming delivery and terminal
-    note writers run outside ``receiving_subagent_cost``.
-    """
-    fields, own_cost_unknown = ai_run_metrics_summary(
-        config=config,
-        model_name=model_name,
-        model=model,
-        model_provider=model_provider,
-        answering_model_name=answering_model_name,
-        prices=model_prices(config),
-        metrics=metrics,
-        prior_usage=prior_usage,
-        messages=messages,
-        prepared_history=prepared_history,
-        prepared_context_tokens=prepared_context_tokens,
-        subagents_usd=subagents_usd,
-        workflows_usd=workflows_usd,
-    )
-    payload = _provisional_payload(fields, tool_count=tool_count)
-    if own_cost_unknown and "cost" in payload:
-        payload["cost_unknown"] = True
-    return {AI_RUN_METADATA_KEY: payload}
-
-
 def _provisional_payload(fields: dict[str, Any], *, tool_count: int | None = None) -> dict[str, Any]:
     payload = {"version": AI_RUN_METADATA_VERSION, **fields}
     if tool_count is not None and tool_count > 0:
@@ -260,4 +218,4 @@ class ReplyAiRunProgress:
             self._version += 1
 
 
-__all__ = ["ReplyAiRunProgress", "build_provisional_ai_run_content"]
+__all__ = ["ReplyAiRunProgress"]

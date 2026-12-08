@@ -1108,10 +1108,7 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.reply_ai_run_progress"]
-expose = [
-    "ReplyAiRunProgress",
-    "build_provisional_ai_run_content",
-]
+expose = ["ReplyAiRunProgress"]
 
 [[modules]]
 path = "mindroom.model_usage"

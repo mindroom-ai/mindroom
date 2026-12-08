@@ -844,6 +844,16 @@ class WorkflowStack:
         """Return the run and its current nodes."""
         return self.store.get_run(run_id), self.store.nodes(run_id)
 
+    def tree_usage_entries(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Read the usage ledger of a run and all nested workflows from one snapshot."""
+        with self.store.read_connection() as connection:
+            rows = connection.execute(
+                "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+                "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
+                (self.run_id if run_id is None else run_id,),
+            )
+            return [json.loads(raw) for (raw,) in rows]
+
     def node_job(self, key: str) -> BackgroundJob:
         """Return the job of the agent node at *key*, as the job runtime holds it."""
         node = self.store.get_node(self.run_id, key)

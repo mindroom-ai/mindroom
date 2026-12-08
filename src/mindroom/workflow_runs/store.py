@@ -593,16 +593,6 @@ class WorkflowRunStore:
                 )
         return inserted.rowcount == 1
 
-    def tree_usage_entries(self, run_id: str) -> list[dict[str, Any]]:
-        """Read the usage ledger of a run and all nested workflows from one snapshot."""
-        with self.read_connection() as connection:
-            rows = connection.execute(
-                "WITH RECURSIVE runs(id) AS (SELECT ? UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
-                "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
-                (run_id,),
-            )
-            return [json.loads(raw) for (raw,) in rows]
-
     def invocation_usage_entries(self, run_id: str, owner: str) -> tuple[list[dict[str, Any]], bool]:
         """Read one invocation's usage and whether older usage cannot safely be attributed."""
         with self.read_connection() as connection, connection:
@@ -1317,7 +1307,7 @@ _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS workflow_usage_owners (
         run_id TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL, turn TEXT NOT NULL,
-        owner_run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE, owner TEXT NOT NULL,
+        owner_run_id TEXT NOT NULL, owner TEXT NOT NULL,
         PRIMARY KEY (run_id, key, generation, turn),
         FOREIGN KEY (run_id, key, generation, turn)
             REFERENCES workflow_usage(run_id, key, generation, turn) ON DELETE CASCADE

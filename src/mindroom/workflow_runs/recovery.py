@@ -49,7 +49,7 @@ _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     """Follow nested ownership, not ancestry left by a run resumed as its own job."""
     seen = {run.run_id}
-    while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
+    while run.owner and (parent := nested_owner_parent(run.owner, getattr(run, "parent_run_id", None))) is not None:
         if parent in seen:
             return None
         seen.add(parent)
