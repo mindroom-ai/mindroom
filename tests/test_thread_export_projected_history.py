@@ -46,14 +46,14 @@ from mindroom.thread_export.projected_history import (
 )
 from mindroom.thread_export.service import export_threads_to_sources
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content, tool_markers_out_of_text
-from tests.conftest import (
+from tests.journal_membership_helpers import admit_room_membership
+from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
     FakeMediaResponse,
     make_matrix_client_mock,
     runtime_paths_for,
     serve_media_download,
 )
-from tests.journal_membership_helpers import admit_room_membership
 from tests.thread_export_helpers import thread_export_config
 from tests.tool_position_helpers import _SHELL, _marked
 

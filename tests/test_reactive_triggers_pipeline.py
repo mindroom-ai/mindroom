@@ -75,8 +75,9 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTrigg
 from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
 from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError, reopen_thread_if_resolved
 from tests.access_schema_support import joined_member_state_response
-from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import loop_runs_while_blocked
 from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:

@@ -37,7 +37,7 @@ from tests.api.conftest import (
     save_edited_config,
     save_raw_config,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import BASE as GENERATED_BASE
 from tests.test_generated_agents import _created as created_entry
 from tests.test_generated_agents import _load as load_generated

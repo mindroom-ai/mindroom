@@ -30,7 +30,6 @@ from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponseP
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
-from tests.conftest import install_model_providers, make_turn_context
 from tests.delegation_helpers import approval_calls_for, approval_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
@@ -55,6 +54,7 @@ from tests.matrix_user_helpers import (
     room_event,
     text_message,
 )
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from pathlib import Path

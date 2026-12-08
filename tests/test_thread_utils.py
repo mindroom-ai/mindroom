@@ -29,14 +29,9 @@ from mindroom.thread_utils import (
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    create_mock_room,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import create_mock_room, make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path

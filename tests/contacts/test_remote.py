@@ -34,7 +34,6 @@ from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_roo
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
-from tests.conftest import test_runtime_paths
 from tests.contacts.test_accept import _account, _portal, _room_lifecycle
 from tests.contacts.test_tools import (
     BOB_ROOM,
@@ -50,6 +49,7 @@ from tests.contacts.test_tools import (
     _stored,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:

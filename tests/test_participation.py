@@ -26,8 +26,8 @@ from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import test_runtime_paths as runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence

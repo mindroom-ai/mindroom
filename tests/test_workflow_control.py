@@ -25,8 +25,8 @@ from mindroom.tool_jobs.publication import _jobs_state_content
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import Await, answer
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:

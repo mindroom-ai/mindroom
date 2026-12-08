@@ -78,8 +78,9 @@ from mindroom.tools.custom_api import custom_api_tools
 from mindroom.tools.newspaper4k import newspaper4k_tools
 from mindroom.tools.trafilatura import trafilatura_tools
 from tests.browser_egress_helpers import socks5_connect
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, preserved_builtin_tools
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import preserved_builtin_tools
 
 _BUILTINS = builtin_tool_registry()
 _CRAWL4AI_RUNTIME_PATHS = resolve_runtime_paths(config_path=Path("config.yaml"), process_env={})

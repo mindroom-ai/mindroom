@@ -121,23 +121,11 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    delivered_matrix_event,
-    delivered_matrix_side_effect,
-    install_model_providers,
-    install_runtime_journal_support,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    seed_session,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_membership_helpers import admit_room_membership
 from tests.judgment_helpers import install_judgment_post
+from tests.matrix_state_helpers import make_room_get_state_mock
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import (
     attempt_in_place,
@@ -147,7 +135,14 @@ from tests.response_runner_helpers import (
     stream_completion,
     streamed_answer,
 )
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.streaming_metadata_helpers import Homeserver, ai_run, stream_status
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin, request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_event_journal_store import admit
 from tests.test_sandbox_proxy import _FakeResponse, _static_worker_manager_lease, _StreamsFromPost
 from tests.threading_helpers import seed_thread_history
@@ -565,30 +560,9 @@ class TestAgentBot(AgentBotTestBase):
             target_room.add_member("@outsider:localhost", "Outsider", None)
         bot.client.rooms = {source_room_id: source_room, "!test:localhost": target_room}
         bot.client.room_get_state_event = AsyncMock(
-            side_effect=lambda room_id, event_type, state_key="": (
-                nio.RoomGetStateEventResponse(
-                    {"history_visibility": bot.client.rooms[room_id].history_visibility},
-                    event_type,
-                    state_key,
-                    room_id,
-                )
-                if event_type == "m.room.history_visibility" and room_id in bot.client.rooms
-                else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-            ),
+            return_value=nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND"),
         )
-        bot.client.room_get_state = AsyncMock(
-            side_effect=lambda room_id: (
-                nio.RoomGetStateResponse(
-                    room_id=room_id,
-                    events=[
-                        {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                        for user_id in bot.client.rooms[room_id].users
-                    ],
-                )
-                if room_id in bot.client.rooms
-                else nio.RoomGetStateError("forbidden")
-            ),
-        )
+        bot.client.room_get_state = make_room_get_state_mock(bot.client)
 
         await seed_thread_history(
             bot,
@@ -684,7 +658,7 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         install_direct_response_admission(bot)
-        from tests.conftest import make_matrix_client_mock  # noqa: PLC0415
+        from tests.runtime_fixture_helpers import make_matrix_client_mock  # noqa: PLC0415
 
         bot.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", mock_agent_user.user_id)

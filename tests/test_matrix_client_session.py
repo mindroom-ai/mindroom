@@ -58,7 +58,7 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
-from tests.conftest import legacy_default_store_client
+from tests.support.delivery import legacy_default_store_client
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable

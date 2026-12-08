@@ -48,20 +48,20 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.event_source_fakes import FakeEventSource
+from tests.matrix_state_helpers import save_matrix_state
+from tests.response_runner_helpers import _bot
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
-    serve_conversation_reader,
     serve_media_from_download,
     test_runtime_paths,
 )
-from tests.event_source_fakes import FakeEventSource
-from tests.matrix_state_helpers import save_matrix_state
-from tests.response_runner_helpers import _bot
 from tests.scheduling_helpers import persist_schedule_writer
+from tests.support.delivery import serve_conversation_reader
 from tests.trigger_store_helpers import (
     external_room_trigger,
     reactive_room_trigger,

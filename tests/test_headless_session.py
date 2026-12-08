@@ -24,8 +24,8 @@ from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.timing import timing_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolOutcome
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _config, _last_tool_result, _sent
 
 if TYPE_CHECKING:

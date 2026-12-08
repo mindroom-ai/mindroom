@@ -15067,8 +15067,8 @@ agents:
 `thread_move` lets an agent move a thread from the current room into another room, for example to file a conversation under the room of the project it belongs to.
 It is not in starter configs or default tool sets.
 
-Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the thread into a new thread in the target room and copies its tags.
-The original thread gets a `Moved to <link>` notice and is marked `resolved`.
+Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the messages into a new thread in the target room, without copying any tags.
+The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there. Other tags stay on the original thread.
 Without `thread_id`, it moves the active thread.
 
 The agent doing the move re-posts every message, so the agents in the thread continue the conversation in the new thread with its earlier messages as context.
@@ -15083,6 +15083,7 @@ agents:
 ```
 
 A move is refused when the requester is not joined to the target room, when the agent doing the move is not in it, when the original room is end-to-end encrypted and the target room is not, or when the thread cannot be read in full.
+The whole source thread must be readable under the requester's room history visibility, even if the agent can see more.
 Copies have new timestamps and keep only the latest edit of each message.
 Reactions, notices such as thread summaries, and replies still being written are not copied.
 Earlier tool-call results, per-thread model choices, agent modes, todos, scheduled tasks, and pending approvals stay with the original thread.
@@ -20070,6 +20071,8 @@ Events older than the current `m.room.history_visibility` state event use the co
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
+`thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
+It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
 
 ## Protecting the primary from worker code
 
@@ -20375,6 +20378,9 @@ The workspace is the agent's `HOME`, so they hide the credentials that page list
 The agent profile route `GET /api/rooms/<room_id>/agents/<agent_user_id>/profile` takes the same sessions and admits through `RoomReader.agent()` on every request, so a contact room opens none; it answers the agent's role, the model its turns in the room run, and a catalog of the toolkits its config gives its Matrix turns there, leaving out one whose authored settings switch off every function. The catalog is not what a turn for the caller would build: the route builds no toolkit and asks no MCP server, so approval rules, stored settings and construction may still hide functions. Every admitted caller sees each toolkit's registry name, display name, description and category and an MCP server's configured ID, text an operator may write for display, never a toolkit's settings, credentials or environment, or an MCP server's address or headers.
 The [secret request route](https://docs.mindroom.chat/deployment/egress-broker/#asking-in-chat) `POST /api/rooms/<room_id>/secret-requests/<request_id>` takes the same sessions through `require_room_member` and answers only the person the agent asked, for a request registered in that room, once, while it is pending; under the config the API serves when the answer arrives, it checks again that the caller may manage the agent's Agent Keys, that the agent still keeps the caller's keys in the store the card was made for, and that the service still takes a user's key and has the hosts the card showed, and it writes the key only into that store, never into a scope the agent moved to.
 The key never appears in a response, a log line, or a Matrix event.
+Secret submission and GitHub credential routes are direct HTTP only.
+The Matrix HTTP carrier dispatches decrypted Olm requests in memory after the crypto commit, without journaling the clear envelope, so dictation and call-speech audio and sidecar keys are not written to disk by MindRoom.
+The homeserver may retain encrypted audio sidecars.
 The change stream rechecks `agent()` every 15 seconds under the config served then, closing once the workspace is no longer open to the caller or its `root` moved; it registers no watch by path, but scans the workspace by opening every folder from the root without following a link, as the file routes do, and reports only what those scans saw, so a link planted or swapped in the workspace never makes the primary look at or report anything outside it.
 `require_room_messenger` makes the same check, and its `RoomMessenger` posts only as a MindRoom account, never from a person's account: `notice()` is an `m.notice` naming no requester, and `relay()` names the session's own user, never one a request names, as original sender, so each agent it wakes authorizes that user, after checking again just before sending that the session is live and the user is joined and may send `m.room.message`.
 A relay mentions only agents and teams joined to the room, and both refuse content keys under `com.mindroom.`, `io.mindroom.`, MindRoom Chat's `chat.mindroom.`, or a namespace another loaded plugin reserves and the posting plugin does not, at any depth, and Matrix's own top-level keys, such as `body`, `m.relates_to`, and `m.new_content`, so neither a route nor its client can claim a requester, hide whom a relay is for, edit another message, or forge another plugin's card through content.
@@ -20963,8 +20969,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.58 adds the optional `tool_choice` parameter to `complete_prompt`.
-It also adds `stop_reason`, the provider's normalized stop reason, and `fallback_model`, the alias of the fallback model that answered, to `HelperResult`.
+Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.
@@ -23354,6 +23359,7 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   `agents` cannot be set with this scope.
 - `"service"` runs the hook once per MindRoom process and is accepted only on `bot:ready` and `config:reloaded`.
   A service-scoped `bot:ready` hook runs once when MindRoom has started, not once per agent, and its `ctx.rooms` lists every configured room and `ctx.joined_room_ids` every room an agent, a team, or MindRoom's own account is in.
+  It waits for the bots' first sync, up to the startup sync timeout, and may run after `config:reloaded` if the config changes while bots are still syncing.
   Its `ctx.entity_name` and `ctx.entity_type` are both `"router"`.
   `agents` cannot be set with this scope.
 
@@ -23957,9 +23963,12 @@ ResponseResult(
 
 ### Sending messages
 
-**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
+**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True, requester_id=None)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
 
-- For contexts that come from a message, the original human or configured bot-account requester is carried along, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- Message, tool, schedule, reaction, approval, and compaction hooks preserve the requester already attached to their context, when present, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- A hook without an existing requester can pass the Matrix user ID of a human or configured bot account as `requester_id`, for example when resuming work for a requester it previously authenticated.
+  Passing a different requester when the context already has one raises `ValueError`.
+  Caller-supplied `ORIGINAL_SENDER_KEY` (`com.mindroom.original_sender`) is ignored both in `extra_content` and in a Matrix edit's `m.new_content`.
 - In `schedule:fired`, omitting `thread_id` posts to `ctx.thread_id`, while an explicit `thread_id=None` posts at room level.
 - A plain send triggers agents only when it would as a normal message, for example when it mentions an agent.
 - `@name` mentions of agents and teams in `text` mention them, unless `mentions` lists the Matrix user IDs of everyone the message mentions.
@@ -23977,10 +23986,15 @@ ResponseResult(
 With a `state_key`, it returns that event's content `dict`, or `None` when the event is missing or Matrix returns an error.
 Without one, it returns a `{state_key: content}` dict for every event of that type, or `None` on a Matrix error.
 
+**`await ctx.query_room_state_events(room_id, event_type)`** returns `{state_key: RoomStateEvent}` for the current events of that type, `{}` if none match, or `None` if the state could not be read.
+Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix sender reported by the homeserver, not a value from `content`, and its `event_id` and `origin_server_ts` are optional.
+
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 
-Both return `None` or `False` when no Matrix client is available.
-When the current bot gets a Matrix error, MindRoom retries the call as the MindRoom account with the highest power level in the room.
+Reads return `None` and writes return `False` when no Matrix client is available.
+Bot and service contexts can use the room steward, the MindRoom account with the highest power level in the room.
+If a bot's own client gets a Matrix error, MindRoom retries through the steward, except that a keyed `query_room_state` returns `None` on `M_NOT_FOUND` in a room the bot has joined.
+`schedule:fired` uses only its bound Matrix client and does not retry through the steward.
 Network errors raise in the hook.
 
 **`await ctx.get_latest_agent_message_snapshot(room_id, sender, *, thread_id=None)`** returns the latest visible message from `sender` in the given thread, with `content` and `origin_server_ts`.

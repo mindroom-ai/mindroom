@@ -47,9 +47,9 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.tool_job_helpers import (
     always_owned,
     lookup,

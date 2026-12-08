@@ -49,10 +49,11 @@ from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.start import authorize_direct_start
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_endings_characterization import _stop, _turn
 from tests.test_turn_rerun import _emit, _original
 from tests.test_workflow_direct_accounting import _SOURCE, _payload, _planner, _start, _wire, direct  # noqa: F401

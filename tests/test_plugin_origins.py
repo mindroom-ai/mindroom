@@ -27,7 +27,8 @@ from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.plugin_testing import load_plugin
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import dispose_plugins, prepare_plugins, refresh_plugins
-from tests.conftest import bind_runtime_paths, publish_test_plugins
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugin_routes import _api_state
 
 if TYPE_CHECKING:

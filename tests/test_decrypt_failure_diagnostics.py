@@ -18,8 +18,8 @@ from mindroom.matrix import client_delivery, decrypt_failure
 from mindroom.matrix.decrypt_failure import handle_decrypt_failure
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from tests.access_schema_support import with_responder_access
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_membership_helpers import admit_room_membership
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_decrypt_failure import _megolm_event, _mock_client, _mock_room, _runtime_paths
 from tests.test_durable_ingestion_admission import Session
 from tests.test_durable_ingestion_decryption import ROOM, SENDER, _ciphertext, _decrypted

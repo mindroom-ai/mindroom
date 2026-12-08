@@ -87,12 +87,8 @@ from tests.browser_egress_helpers import (
     socks5_connect,
 )
 from tests.browser_lifecycle_helpers import UNCOMPARED_LAUNCH_SETTINGS, LifecycleBrowser, LifecyclePage
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_client import FakeClient
 from tests.test_worker_computer_runtime import FakeDisplay
 
@@ -5551,7 +5547,7 @@ def test_browser_exclude_browser_control_alone_fails_closed(
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
     from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
-    from tests.conftest import test_runtime_paths  # noqa: PLC0415
+    from tests.runtime_fixture_helpers import test_runtime_paths  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)
     config_data: dict[str, object] = {

@@ -66,24 +66,26 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
     event_serving_client,
-    make_conversation_reader_mock,
     make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
     make_thread_reply_lookup,
-    make_visible_message,
     patch_send_file_outcome,
-    runtime_paths_for,
     serve_conversation_reader,
-    test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
+from tests.support.turn_mocks import make_visible_message
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 
@@ -1616,36 +1618,7 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     source_room.add_member(ctx.client.user_id, "General Agent", None)
     source_room.add_member("@user:localhost", "User", None)
     ctx.client.rooms[source_room_id] = source_room
-    ctx.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": ctx.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in ctx.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {
-                        "type": "m.room.member",
-                        "state_key": user_id,
-                        "origin_server_ts": 0,
-                        "content": {"membership": "join"},
-                    }
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
-            if room_id in ctx.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    ctx.client.room_get_state = make_room_get_state_mock(ctx.client)
 
     reference = {FORK_CONTENT_KEY: {"room_id": source_room_id, "thread_id": "$parent", "event_id": "$kept"}}
     threads = {
@@ -1692,15 +1665,16 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     [
         ("output_unencrypted", False),
         ("output_has_outsider", False),
+        ("output_world_readable", False),
         ("output_authorized", True),
     ],
 )
-async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and_audience(
+async def test_matrix_message_read_from_room_c_checks_output_room_policy(
     *,
     case: str,
     expect_prefix: bool,
 ) -> None:
-    """Reading Room B's fork of Room A from Room C enforces encryption and audience against Room C."""
+    """Reading Room B's fork of Room A from Room C enforces Room C's encryption, audience, and visibility."""
     tool = MatrixMessageTools()
     room_a_id = "!room-a:localhost"
     room_b_id = "!room-b:localhost"
@@ -1712,6 +1686,8 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
     room_c.add_member("@user:localhost", "User", None)
     if case == "output_has_outsider":
         room_c.add_member("@outsider:localhost", "Outsider", None)
+    if case == "output_world_readable":
+        room_c.history_visibility = "world_readable"
 
     room_a = nio.MatrixRoom(room_a_id, ctx.client.user_id)
     room_a.members_synced = True
@@ -1727,36 +1703,7 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
 
     ctx.client.rooms[room_a_id] = room_a
     ctx.client.rooms[room_b_id] = room_b
-    ctx.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": ctx.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in ctx.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {
-                        "type": "m.room.member",
-                        "state_key": user_id,
-                        "origin_server_ts": 0,
-                        "content": {"membership": "join"},
-                    }
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
-            if room_id in ctx.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    ctx.client.room_get_state = make_room_get_state_mock(ctx.client)
 
     reference = {FORK_CONTENT_KEY: {"room_id": room_a_id, "thread_id": "$parent-a", "event_id": "$kept-a"}}
     threads = {

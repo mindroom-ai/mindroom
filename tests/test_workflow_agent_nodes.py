@@ -24,8 +24,9 @@ import pytest_asyncio
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
-from mindroom.delegation.background import delegation_child
+from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.state import SPENT_RUNS_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.live_frames import subagents as subagent_frames
@@ -49,7 +50,7 @@ from mindroom.workflow_runs.agent_nodes import works as agent_nodes_works
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import DispatchHandle, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
+from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.delegation_helpers import offered_tools
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -61,6 +62,8 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
 )
 from tests.providers.golden_support import pipeline_provider
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -69,6 +72,11 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Literal
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.recovery import ChildToolEvidence
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobGrant
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -320,12 +328,33 @@ async def test_agent_node_updates_why_it_is_waiting_for_a_person(stack: Workflow
 
 
 @pytest.mark.asyncio
-async def test_failed_node_reruns_on_resume_as_a_new_job(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("before_run", [False, True], ids=["provider-failure", "startup-failure"])
+async def test_failed_node_reruns_on_resume_as_a_new_job(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    before_run: bool,
+) -> None:
     """A turn that failed is asked again by the next attempt, as the node's next generation with a job of its own."""
-    stack.child_script([raising(ProviderError("The provider is down.", provider="Synthetic"))])
-    with pytest.raises(NodeFailed, match="The provider is down") as failed:
-        await stack.result("@0", "agent", _PROMPT)
+
+    async def fail_start(*_args: object, **_kwargs: object) -> None:
+        msg = "Could not start the child turn."
+        raise OSError(msg)
+
+    model = stack.child_script([raising(ProviderError("The provider is down.", provider="Synthetic"))])
+    with monkeypatch.context() as startup:
+        if before_run:
+            startup.setattr("mindroom.delegation.execution.start_child_turn", fail_start)
+        diagnostic = "Could not start the child turn" if before_run else "The provider is down"
+        with pytest.raises(NodeFailed, match=diagnostic) as failed:
+            await stack.result("@0", "agent", _PROMPT)
     first = stack.node_job("@0")
+    record = await read_child_run(delegation_child(first), stack.context.config, stack.context.runtime_paths)
+    assert (record is None) == before_run
+    if before_run:
+        assert not model.requests
+        assert DELEGATION_VETOED_KEY not in first.adapter
+        assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": None, "cost_unknown": True}]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))
@@ -613,6 +642,63 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     again = await stack.submit("@0", "agent", _PROMPT)
     assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
     assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid", [False, True], ids=["schema-exhausted", "valid-answer"])
+async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    valid: bool,
+) -> None:
+    """Only a valid answer settles a continued node whose earlier turn's effects cannot be read."""
+    stack.continues = lambda job: job.kind == "delegation"
+    request = _PROMPT | {"schema": {"type": "boolean"}}
+    first = stack.child_script(
+        calls(tool_call("append", "c1", line="a")),
+        [Await(asyncio.Event().wait), *answer("never")],
+    )
+    await stack.submit("@0", "agent", request)
+    await stack.until(lambda: len(first.requests) == 2)
+    before = stack.node_job("@0")
+    spent = delegation_child(before).run_id
+    await stack.restart()
+    continued = stack.child_script(*(answer("true" if valid else "no JSON") for _ in range(SCHEMA_TURNS)))
+
+    async def read(
+        turn: DelegationChild,
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        tool_evidence: ChildToolEvidence | None = None,
+    ) -> RunRecord | None:
+        return None if turn.run_id == spent else await read_child_run(turn, config, paths, tool_evidence=tool_evidence)
+
+    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    await stack.continue_agents()
+    (job,) = _node_jobs(stack)
+    assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
+    assert await stack.recover() == [stack.run_id]
+    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}
+    if valid:
+        assert await stack.result("@0", "agent", request) is True
+        assert _node(stack).state is WorkflowNodeState.COMPLETED
+        assert unknown_spent in stack.store.tree_usage_entries(stack.run_id)
+        return
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", request)
+    assert (failed.value.kind, _node(stack).state, len(continued.requests)) == (
+        "indeterminate",
+        WorkflowNodeState.INDETERMINATE,
+        SCHEMA_TURNS,
+    )
+    assert unknown_spent in stack.store.tree_usage_entries(stack.run_id)
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    again = await stack.submit("@0", "agent", request)
+    assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
 
 
 @pytest.mark.asyncio

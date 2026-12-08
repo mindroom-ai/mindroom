@@ -43,11 +43,11 @@ from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval, build_matrix_run_metadata
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
-from tests.conftest import seed_session
 from tests.delegation_helpers import replay_run_metadata
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.scripted_agent_helpers import ProcessCrash, crash_after_first_terminal_store
+from tests.support.sessions import seed_session
 from tests.team_turn_helpers import (
     EVENT_ID,
     PROBE_TOOL,

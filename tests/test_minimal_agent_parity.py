@@ -64,12 +64,6 @@ from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    install_model_providers,
-    make_matrix_client_mock,
-    publish_test_plugins,
-)
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer
 from tests.fakes.summary_model import summary_model
@@ -85,6 +79,10 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import publish_test_plugins
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 
 if TYPE_CHECKING:

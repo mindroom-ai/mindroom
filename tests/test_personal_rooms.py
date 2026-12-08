@@ -53,11 +53,13 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import agent_state_root_path
 from mindroom.turn_record import TurnRecord
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, install_runtime_journal_support, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_room_member_hooks import _dispatch_member, _room_member_event

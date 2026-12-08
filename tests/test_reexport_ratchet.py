@@ -32,8 +32,8 @@ MINDROOM_SOURCE = REPO_ROOT / "src" / "mindroom"
 SDK_FACADES = ("mindroom.headless", "mindroom.plugin_api", "mindroom.plugin_http")
 
 
-def test_hooks_facade_exposes_only_fleet_plugin_compat_symbols() -> None:
-    """Pin the legacy public names independently of Privata's re-export policy."""
+def test_hooks_facade_exposes_only_supported_symbols() -> None:
+    """Pin the public names independently of Privata's re-export policy."""
     source = MINDROOM_SOURCE / "hooks" / "__init__.py"
     assert literal_exports(ast.parse(source.read_bytes(), filename=str(source))) == {
         "AfterResponseContext",

@@ -16,8 +16,8 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import install_runtime_journal_support, replace_turn_deps, wrap_extracted_collaborators
 from tests.identity_helpers import entity_ids
+from tests.support.turn_deps import install_runtime_journal_support, replace_turn_deps, wrap_extracted_collaborators
 
 if TYPE_CHECKING:
     from pathlib import Path

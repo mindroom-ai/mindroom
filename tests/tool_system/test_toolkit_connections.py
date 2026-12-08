@@ -41,18 +41,17 @@ from mindroom.tool_system.toolkit_connections import (
     toolkit_call_lifetime,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
-from tests.identity_helpers import persist_entity_accounts
 from tests.scripted_agent_helpers import raising, registered_toolkit, streamed_text
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

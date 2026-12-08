@@ -96,15 +96,6 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelectionsDeps,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    prepare_history_for_run_for_test,
-    seed_session,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -118,6 +109,15 @@ from tests.providers.anthropic_family_support import claude_message, native_sett
 from tests.providers.golden_support import Wire
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _plain_request
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
@@ -1426,7 +1426,6 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
             runtime_paths=case.paths,
             agent_name="agent",
             resolver=cast("Any", Mock()),
-            normalizer=cast("Any", Mock()),
             ingress=cast("Any", Mock()),
             response_runner=runner,
             delivery_gateway=cast("Any", Mock()),

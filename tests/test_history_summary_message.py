@@ -38,10 +38,10 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import _completed_team_run, _team_session, replay_settings, seed_summary
 from tests.session_storage.layout_4 import upgrade_from_layout_4
+from tests.support.sessions import seed_session
 from tests.team_turn_helpers import (
     EVENT_ID,
     SESSION_ID,

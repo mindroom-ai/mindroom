@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 import mindroom.cli.main as cli_main
 from mindroom.cli import help_format
 from mindroom.cli.main import app
-from tests.conftest import normalize_console_output
+from tests.support.common import normalize_console_output
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

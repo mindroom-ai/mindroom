@@ -34,11 +34,12 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.conftest import install_model_providers, seed_session
 from tests.delegation_helpers import default_delegation_executor, direct_failure_text
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import persist_entity_accounts
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 

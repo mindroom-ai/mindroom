@@ -46,7 +46,6 @@ from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.store import WorkflowRunStore
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
@@ -60,6 +59,8 @@ from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
 from tests.streaming_metadata_helpers import ai_run, assert_no_json_floats
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_endings_characterization import _ECHO_TOOL, _turn, echo_tool  # noqa: F401 - pytest fixture
 from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_workflow_nested import _nested, _report

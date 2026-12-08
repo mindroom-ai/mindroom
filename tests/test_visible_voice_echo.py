@@ -24,7 +24,7 @@ from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormal
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan, ResponseAction
 from mindroom.voice import visible_voice_echo
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.test_turns_focused import (
     _SENDER,
     _THREAD_ROOT,

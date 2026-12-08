@@ -13,7 +13,7 @@ import pytest_asyncio
 
 from mindroom.terminal import session as session_module
 from mindroom.terminal.session import TerminalError, TerminalLaunch, TerminalManager
-from tests.conftest import requires_linux
+from tests.support.common import requires_linux
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

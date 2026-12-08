@@ -544,6 +544,11 @@ Matrix sync callback
 | `credentials/policy.py` | Each credential service's placement per worker scope, and whether workers may receive it by grant or lease |
 | `credentials/environment.py` | Credentials the environment declares (provider keys, bootstrap values, seeds), read by the primary under its saved ones |
 | `matrix/` | Matrix protocol integration (client, users, rooms, presence, provisioning, message formatting) |
+| `matrix/authenticated_user.py` | Olm-authenticated Matrix identity carried in the internal ASGI scope |
+| `matrix/http_protocol.py` | HTTP-over-Matrix discovery and request/reply envelopes, validation, and wire limits |
+| `matrix/http_asgi.py` | In-process dispatch to the client API with a fresh ASGI scope and bounded response collection |
+| `matrix/http_media.py` | Bounded upload and download of encrypted MXC sidecars for HTTP bodies |
+| `matrix/http_receiver.py` | Olm peer discovery, request admission, byte budgeting, and encrypted replies |
 | `matrix/room_history_reads.py` | Bounded Matrix history scans for delivery recovery; re-exports the room thread readers |
 | `matrix/room_thread_pages.py` | Wire-preserving Matrix page reads and classification of reply-less roots |
 | `matrix/room_thread_reads.py` | Bounded thread-root enumeration, merged pagination, and recent replies |
@@ -651,6 +656,7 @@ Matrix sync callback
 | `media_inputs.py` | Shared media-input container passed across bot, teams, and AI layers |
 | `http_validation.py` | Shared 422 handler for the dashboard API, sandbox runner, and plugin routes that returns FastAPI's validation error detail without the rejected request values |
 | `api/` | FastAPI REST API (dashboard, credentials, OpenAI-compatible endpoint) |
+| `api/client_api.py` | Built-in client routes shared with direct HTTP and the isolated HTTP-only app for Matrix |
 | `api/app_state.py` | One API app's state: what it owns itself, and the one `EmbeddedRuntime` value `mindroom run` lends it while it serves |
 | `api/auth_user.py` | The typed login of one API request and the one rule for which Matrix user it acts as |
 | `api/open_access.py` | Host allow-list and browser-origin guard for requests served without a credential (open dashboard auth, unauthenticated `/v1`) |
@@ -772,7 +778,7 @@ Matrix sync callback
 | `custom_tools/stop_reply.py` | Agent tool that stops another agent's reply with a 🛑 reaction relaying the caller's requester |
 | `custom_tools/shared_directories.py` | Agent tool that creates shared directories, invites agents at once on behalf of a user who may use them or as pending invitations otherwise, and accepts or declines invitations through the invited agent |
 | `shared_directories/` | The primary-only membership ledger and storage of shared directories, the paths agents see, and the share roots `filesystem` accepts |
-| `custom_tools/thread_move.py` | Copies a thread into another room as a new thread: per-entity re-posts, mention-guarded attributed copies, tag copy, and the moved notice in the source thread |
+| `custom_tools/thread_move.py` | Copies a thread the requester can read into another room with mention-guarded attribution; tags stay in the source room, where the tool posts a move notice and resolves the original |
 | `custom_tools/computer_announcement.py` | Tool hook that shows a chat_ui agent's worker computer in MindRoom Chat on its first worker browser call in a conversation |
 | `tools/react.py` | Tool-catalog registration for the reaction-only tool |
 | `tools/chat_ui.py` | Tool-catalog registration and discovery metadata for Chat UI actions |

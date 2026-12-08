@@ -16,7 +16,12 @@ from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed, retained_destination
+from mindroom.ai_policy import (
+    refresh_active_ai_policy_scope,
+    require_embedder_allowed,
+    require_tags_allowed,
+    retained_destination,
+)
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
@@ -425,7 +430,13 @@ class GraphitiStore:
         def check_embedder() -> None:
             live = self._config_provider()
             retained = retained_destination(config.memory.embedder, live.memory.embedder)
-            require_tags_allowed(live.ai_policy, purpose="embedding", destination="memory.embedder", tags=retained.tags)
+            with refresh_active_ai_policy_scope(live):
+                require_tags_allowed(
+                    live.ai_policy,
+                    purpose="embedding",
+                    destination="memory.embedder",
+                    tags=retained.tags,
+                )
 
         # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
         async def load_embedder() -> Embedder:

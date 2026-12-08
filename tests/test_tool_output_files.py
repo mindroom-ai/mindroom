@@ -995,7 +995,9 @@ def test_large_text_result_auto_saved_without_output_path(tmp_path: Path) -> Non
     assert marker in str(receipt["preview"])
     hint = str(receipt["hint"])
     assert "Do not read this whole file into the conversation." in hint
+    assert "If you have file or shell tools" in hint
     assert "inspect only the lines or fields you need" in hint
+    assert "sandboxed code execution cannot open host files directly" in hint
     assert all(name not in hint for name in ("read_file", "grep", "sed", "read_tool_output"))
     assert raw_output not in str(result.result)
     saved_path = tmp_path / cast("str", receipt["path"])

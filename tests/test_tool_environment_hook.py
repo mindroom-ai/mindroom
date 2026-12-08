@@ -61,7 +61,8 @@ from mindroom.workers.protocol import CallEnvironment
 from tests.agent_tool_helpers import detached_policy
 from tests.api.sandbox_runner_support import execute_call
 from tests.api.test_sandbox_runner_api import SANDBOX_TOKEN, _write_general_agent_config
-from tests.conftest import publish_test_plugins, runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bind_runtime_paths
 from tests.test_sandbox_proxy import (
     _MIND_EXECUTION_IDENTITY,

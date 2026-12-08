@@ -31,8 +31,8 @@ from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from tests.conftest import install_bots, make_conversation_reader_mock, make_matrix_client_mock
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
     run_cron_task,
     run_once_task,
@@ -44,6 +44,7 @@ from tests.scheduling_helpers import (
     serve_full_room_state,
     serve_task_state_events,
 )
+from tests.support.config_reload import install_bots
 from tests.tool_approval_helpers import scheduled_call_approvals
 
 if TYPE_CHECKING:

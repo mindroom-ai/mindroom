@@ -35,8 +35,8 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
 from mindroom.turn_record import RevisionReplay, TurnRecord
 from scripts.testing import fuzz_live_matrix as live_fuzz
-from tests.conftest import make_ingress_facts
 from tests.journal_helpers import admit_room_event
+from tests.support.turn_inputs import make_ingress_facts
 from tests.test_live_matrix_fuzz import _write_ledger
 from tests.test_turn_store import _redact
 

@@ -18,7 +18,7 @@ from tests.api.test_usage_service_auth import (
     _service_assertion,
     usage_service_auth,  # noqa: F401
 )
-from tests.conftest import delete_runs, persist_runs
+from tests.support.sessions import delete_runs, persist_runs
 from tests.test_request_usage import _run
 
 if TYPE_CHECKING:

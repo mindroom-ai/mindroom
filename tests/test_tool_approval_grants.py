@@ -46,14 +46,14 @@ from tests.approval_card_helpers import (
     wait_for_pending_card,
 )
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
+from tests.journal_membership_helpers import admit_room_membership
+from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import (
     approval_manager_for_test,
     approval_transport_for_test,
     handle_card_response_for_test,
-    test_runtime_paths,
 )
-from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import paused_for_approval
 
 if TYPE_CHECKING:
     from collections.abc import Callable

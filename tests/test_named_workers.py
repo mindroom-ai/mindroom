@@ -54,8 +54,9 @@ from mindroom.workers.named import (
 )
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_conversation_reader_mock, make_relation_lookup
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend
 from tests.test_response_turn import _collect_turn, _ctx
 from tests.test_sandbox_proxy import (
@@ -1121,8 +1122,8 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR
     from mindroom.agent_cli.session import CliTurnOwner  # noqa: PLC0415
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
-    from tests.conftest import live_turn_tools_for_test  # noqa: PLC0415
     from tests.minimal_agent_fixtures import settled_receipt  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog, _toolkit  # noqa: PLC0415
 
     worker_paths = resolve_primary_runtime_paths(
@@ -1234,8 +1235,8 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
     from mindroom.tool_system.tool_access import ToolKey  # noqa: PLC0415
-    from tests.conftest import live_turn_tools_for_test  # noqa: PLC0415
     from tests.minimal_agent_fixtures import settled_receipt  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
 
     config = Config(agents={"code": AgentConfig(display_name="Code", named_workers=named_workers, worker_scope=scope)})

@@ -22,7 +22,8 @@ from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
 from mindroom.storage_format import StorageFormatError, check_storage_format
-from tests.conftest import make_config_reload_lifecycle, normalize_console_output
+from tests.support.common import normalize_console_output
+from tests.support.config_reload import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable

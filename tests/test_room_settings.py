@@ -34,8 +34,8 @@ from mindroom.room_settings import (
     seed_room_settings,
     write_room_setting,
 )
-from tests.conftest import test_runtime_paths
 from tests.room_settings_helpers import RoomStateHomeserver
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from aioresponses import aioresponses

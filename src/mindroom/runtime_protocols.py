@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.hooks.registry import HookRegistryState
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
+    from mindroom.matrix.http_receiver import MatrixHttpTarget
     from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
@@ -53,6 +54,9 @@ class SupportsRunningState(Protocol):
 
 class OrchestratorRuntime(SupportsRunningState, Protocol):
     """Narrow orchestrator surface used by extracted runtime collaborators."""
+
+    @property
+    def matrix_http_target(self) -> MatrixHttpTarget | None: ...  # noqa: D102
 
     @property
     def config(self) -> Config: ...  # noqa: D102
@@ -130,6 +134,10 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
 
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""
+        ...
+
+    def http_room_steward(self, room_id: str) -> AgentBot | None:
+        """Return the room's Matrix HTTP discovery peer."""
         ...
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:

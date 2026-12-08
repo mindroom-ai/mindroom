@@ -39,19 +39,16 @@ from mindroom.voice.handler import prepare_voice_message
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import isolated_membership_index
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, serve_media_from_download
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.turn_deps import (
     install_runtime_journal_support,
-    install_send_response_mock,
-    orchestrator_runtime_paths,
     replace_turn_deps,
-    runtime_paths_for,
-    serve_media_from_download,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock
 
 if TYPE_CHECKING:
     from pathlib import Path

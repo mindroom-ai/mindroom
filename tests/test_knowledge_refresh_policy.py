@@ -48,8 +48,8 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_resolution import resolve_agent_storage, resolve_knowledge_binding
 from mindroom.tool_system.worker_routing import build_requester_execution_identity, build_tool_execution_identity
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.knowledge_test_support import patch_vector_store, run_refresh_child_in_process  # noqa: F401
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from typing import Literal

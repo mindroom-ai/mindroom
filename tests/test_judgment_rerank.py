@@ -31,8 +31,8 @@ from mindroom.judgment.state import (
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.redaction import REDACTION_FAILED
-from tests.conftest import test_runtime_paths
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence

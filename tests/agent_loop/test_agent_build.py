@@ -36,7 +36,8 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, build_tool_execution_identity
-from tests.conftest import bind_runtime_paths, publish_test_plugins, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.tool_approval_helpers import judge_test_tool_function_as_shell
 from tests.turn_model_helpers import turn_model
 

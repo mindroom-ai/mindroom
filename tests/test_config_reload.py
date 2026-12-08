@@ -65,23 +65,19 @@ from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHU
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    cached_plugin_module,
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import (
     initialize_from_config_file,
     install_bots,
-    install_send_response_mock,
     orchestrator_runtime_paths,
     published_config_load,
-    replace_response_runner_deps,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    write_hook_plugin,
 )
-from tests.runtime_fakes import ready_runtime
+from tests.support.plugins import cached_plugin_module, write_hook_plugin
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_send_response_mock
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_plugins import _write_import_task_plugin

@@ -16,7 +16,7 @@ from mindroom.matrix.projected_thread_membership import resolve_thread_root_even
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.message_target import MessageTarget
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.test_conversation_hydration import ALICE, ROOM, FakeClient, admit_all, hydrator, raw
 
 if TYPE_CHECKING:

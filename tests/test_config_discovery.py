@@ -17,8 +17,9 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_identifiers import managed_space_alias_localpart
-from tests.conftest import TEST_PASSWORD, load_config_yaml
 from tests.matrix_state_helpers import save_matrix_state
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import load_config_yaml
 
 _RUNTIME_GLOBAL_NAMES = {
     "MATRIX_HOMESERVER",

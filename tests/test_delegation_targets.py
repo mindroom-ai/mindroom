@@ -20,8 +20,8 @@ from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import CONTINUE_SUBAGENT, DelegationExecutor, SubagentPersona
 from mindroom.delegation.targets import lookup_follow_up_target, resolve_follow_up_target, resolve_fresh_target
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import publish_test_plugins, write_demo_tool_plugin
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
+from tests.support.plugins import publish_test_plugins, write_demo_tool_plugin
 from tests.test_delegation_direct_audit import _identity
 
 if TYPE_CHECKING:

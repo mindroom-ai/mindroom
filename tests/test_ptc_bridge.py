@@ -45,10 +45,10 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
-from tests.conftest import live_turn_tools_for_test
 from tests.delegation_helpers import ScriptedAgents
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _helper_runtime, _tool_output

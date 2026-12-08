@@ -45,11 +45,12 @@ from mindroom.providers.openai.responses_wire import _responses_input, _response
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
-from tests.conftest import request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import _completed_run, _make_config, _session, record_native_checkpoint
 from tests.providers.golden_support import pipeline_provider
 from tests.providers.openai_family_support import responses_adapter
+from tests.support.sessions import seed_session
+from tests.support.turn_preparation import request_frame
 
 if TYPE_CHECKING:
     from pathlib import Path

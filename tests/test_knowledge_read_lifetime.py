@@ -27,8 +27,8 @@ from mindroom.knowledge.index_metadata import (
     write_json_atomic,
 )
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
-from tests.conftest import runtime_paths_for
 from tests.knowledge_test_support import _config, _FakeEmbedder, publish, seed_collection
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

@@ -25,9 +25,9 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.agent_nodes import _turn_job_id
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import Await, answer, usage
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, WorkflowStack, completed, sdk_env, workflow_stack
 
 if TYPE_CHECKING:

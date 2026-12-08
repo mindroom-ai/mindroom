@@ -11,8 +11,8 @@ import pytest
 from mindroom import interactive
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.message_builder import markdown_to_html
-from tests.conftest import make_matrix_client_mock
 from tests.cpu_budget_helpers import cpu_budget
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 
 def test_hide_unfinished_interactive_handles_long_whitespace() -> None:

@@ -72,7 +72,6 @@ from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, spec, toolkit
 from tests.agent_tool_helpers import offered_function
 from tests.approval_card_helpers import wait_for_pending_card
-from tests.conftest import approval_manager_for_test, handle_card_response_for_test
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -83,6 +82,7 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_TEST_TIMEOUT,

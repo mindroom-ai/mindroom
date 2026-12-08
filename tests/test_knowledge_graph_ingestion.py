@@ -32,9 +32,10 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import delete_runs, seed_session, test_runtime_paths
 from tests.contacts.test_store import _record as _contact_record
 from tests.history_helpers import unreadable_conversations
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import delete_runs, seed_session
 from tests.test_generated_agents import CO_OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:

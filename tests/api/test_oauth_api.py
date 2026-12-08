@@ -86,9 +86,9 @@ from tests.api.conftest import (
     trusted_upstream_env,
     trusted_upstream_headers,
 )
-from tests.conftest import publish_test_plugins
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.plugins import publish_test_plugins
 
 
 @pytest.fixture(autouse=True)

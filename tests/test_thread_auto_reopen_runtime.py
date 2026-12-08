@@ -56,15 +56,15 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_model_context,
 )
 from mindroom.turn_restrictions import TurnRestrictions, is_draft_reopen_tombstone
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

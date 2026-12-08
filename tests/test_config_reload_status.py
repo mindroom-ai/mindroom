@@ -17,7 +17,7 @@ from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.constants import resolve_runtime_paths
 from tests.api.conftest import api_snapshot, make_api_app
-from tests.conftest import make_config_reload_lifecycle
+from tests.support.config_reload import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
     from pathlib import Path

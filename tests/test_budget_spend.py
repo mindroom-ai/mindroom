@@ -39,7 +39,8 @@ from mindroom.usage.stats_storage import (
     UsageStorageSource,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
-from tests.conftest import persist_runs, persist_session, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import persist_runs, persist_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping

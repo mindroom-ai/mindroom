@@ -94,6 +94,7 @@ __all__ = [
     "emit_tool_result_transform",
     "emit_transform",
     "emit_turn_plan",
+    "has_service_bot_ready_hooks",
     "judgment_observation",
     "service_bot_ready_emission",
 ]
@@ -241,7 +242,8 @@ def _bind_hook_context(
     context: HookContext,
 ) -> HookContext:
     """Return the copy of ``context`` one hook receives, under that hook's plugin name, settings, and logger."""
-    replacement_kwargs: dict[str, object] = {
+    # The additional replacement fields depend on the concrete context type.
+    replacement_kwargs: dict[str, Any] = {
         "plugin_name": hook.plugin_name,
         "settings": deepcopy(hook.settings),
         "logger": _context_logger(hook),
@@ -534,13 +536,18 @@ def bot_judgment_observation(
     )
 
 
+def has_service_bot_ready_hooks(registry: HookRegistry) -> bool:
+    """Return whether startup has a service-scoped ready hook to notify."""
+    return any(hook.scope == "service" for hook in registry.hooks_for(EVENT_BOT_READY))
+
+
 def service_bot_ready_emission(orchestrator: OrchestratorRuntime) -> Callable[[], Awaitable[None]] | None:
     """Capture the runtime's one ``bot:ready`` for service-scoped hooks: the router entity, with the rooms bots joined.
 
     The hooks, config and joined rooms are this call's, so a replacement that begins before the result is called
     changes nothing the hooks see. None when no hook listens.
     """
-    if not orchestrator.hook_registry_state.registry.has_hooks(EVENT_BOT_READY):
+    if not has_service_bot_ready_hooks(orchestrator.hook_registry_state.registry):
         return None
     bindings = orchestrator.service_hook_bindings()
     joined = (room_id for bot in orchestrator.agent_bots.values() if bot.client for room_id in bot.client.rooms)

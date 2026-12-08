@@ -75,11 +75,16 @@ async def _membership_cutoffs(
     context: ToolRuntimeContext,
     room_id: str,
     state: RoomHistoryState,
+    *,
+    for_requester: bool = False,
 ) -> tuple[int | None, int | None]:
     config, paths = context.current_config, context.runtime_paths
-    human = is_human_requester_id(context.requester_id, config, paths)
-    if human:
-        members = state.joined_members.keys() & equivalent_requester_ids(context.requester_id, config, paths)
+    requester = context.requester_id
+    requester_scoped = for_requester or is_human_requester_id(requester, config, paths)
+    if requester_scoped:
+        members = (
+            state.joined_members.keys() & equivalent_requester_ids(requester, config, paths) if requester else set()
+        )
     else:
         members = {
             user_id
@@ -95,7 +100,7 @@ async def _membership_cutoffs(
         try:
             history = await state.history_for(context.client, room_id, user_id)
         except Exception:
-            if not human:
+            if not requester_scoped:
                 return None, None  # Every joined human must be able to read an automation's inputs.
             continue  # Another joined equivalent ID can independently prove access.
         assert history is not None
@@ -103,7 +108,7 @@ async def _membership_cutoffs(
             joined.append(since)
         if (since := history.since("invited")) is not None:
             invited.append(since)
-    combine = min if human else max
+    combine = min if requester_scoped else max
     return (combine(joined), combine(invited)) if joined and invited else (None, None)
 
 
@@ -114,13 +119,18 @@ class RoomReadHistoryWindow:
     _context: ToolRuntimeContext
     _room_id: str
     _state: RoomHistoryState | None
-    _visibility_ts: int | None
+    _for_requester: bool = field(default=False, kw_only=True)
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
     _readable_event_infos: dict[str, EventInfo | None] = field(default_factory=dict)
     _replacement_originals: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
+
+    @property
+    def policy_loaded(self) -> bool:
+        """Whether room state establishes an explicit policy or the default shared policy."""
+        return self._state is not None and self._state.has_visibility_policy
 
     @property
     def is_unrestricted(self) -> bool:
@@ -139,14 +149,20 @@ class RoomReadHistoryWindow:
         if self._state is None or not is_valid_history_timestamp(timestamp):
             return False
         visibility = self._state.visibility
-        if self._visibility_ts is not None and timestamp < self._visibility_ts:
-            visibility = "joined"  # A later relaxation must not expose earlier history.
+        policy = self._state.visibility_event
+        if policy is not None and timestamp <= policy["origin_server_ts"]:
+            visibility = "joined"  # A tie does not prove the event came after a relaxation.
         if visibility in _FULL_HISTORY:
             # This also preserves reads by owners who are only invited to their shared-history contact room.
             return True
         async with self._lock:
             if self._cutoffs is None:
-                self._cutoffs = await _membership_cutoffs(self._context, self._room_id, self._state)
+                self._cutoffs = await _membership_cutoffs(
+                    self._context,
+                    self._room_id,
+                    self._state,
+                    for_requester=self._for_requester,
+                )
         joined, invited = self._cutoffs
         since = invited if visibility == "invited" else joined
         return since is not None and since <= timestamp
@@ -332,15 +348,23 @@ class RoomReadHistoryWindow:
                 del visible[key]
         return visible
 
-    async def allows_thread(self, thread_id: str, messages: Sequence[ResolvedVisibleMessage]) -> bool:
-        """Verify a complete thread before reading or replacing an aggregate summary."""
-        return await self._allows_thread(thread_id, messages, frozenset())
+    async def allows_thread(
+        self,
+        thread_id: str,
+        messages: Sequence[ResolvedVisibleMessage],
+        *,
+        allow_redacted_root: bool = False,
+    ) -> bool:
+        """Verify a complete thread, optionally accepting a visible redacted root for moves."""
+        return await self._allows_thread(thread_id, messages, frozenset(), allow_redacted_root=allow_redacted_root)
 
     async def _allows_thread(
         self,
         thread_id: str,
         messages: Sequence[ResolvedVisibleMessage],
         seen: frozenset[str],
+        *,
+        allow_redacted_root: bool = False,
     ) -> bool:
         if self.is_unrestricted:
             return True
@@ -349,7 +373,7 @@ class RoomReadHistoryWindow:
                 return False
         root = next((message for message in messages if message.event_id == thread_id), None)
         if root is None:
-            return False
+            return allow_redacted_root and await self._allows_redacted_root(thread_id)
         contents = [root.content]
         if root.edited_timestamp is not None:
             original = await self._original_root_content(thread_id)
@@ -367,6 +391,16 @@ class RoomReadHistoryWindow:
                 return False
         return True
 
+    async def _allows_redacted_root(self, thread_id: str) -> bool:
+        """Verify the root omitted by the projection without trying to recover its content."""
+        response = await self._fetch_event(thread_id)
+        return (
+            response is not None
+            and isinstance(response.event, nio.RedactedEvent)
+            and response.event.event_id == thread_id
+            and await self.allows_raw_event(response.event.source)
+        )
+
     async def _original_root_content(self, thread_id: str) -> dict[str, Any] | None:
         """An edit can omit the fork marker; only readable original content can prove it was absent."""
         source = await self._read_replacement_original(thread_id)
@@ -381,14 +415,15 @@ class RoomReadHistoryWindow:
         *,
         allow_redacted: bool = False,
     ) -> dict[str, Any] | None:
-        client = self._context.client
+        response = await self._fetch_event(event_id)
+        return None if response is None else self._readable_event_source(response, allow_redacted=allow_redacted)
+
+    async def _fetch_event(self, event_id: str) -> nio.RoomGetEventResponse | None:
         try:
-            response = await client.room_get_event(self._room_id, event_id)
+            response = await self._context.client.room_get_event(self._room_id, event_id)
         except Exception:
             return None
-        if not isinstance(response, nio.RoomGetEventResponse):
-            return None
-        return self._readable_event_source(response, allow_redacted=allow_redacted)
+        return response if isinstance(response, nio.RoomGetEventResponse) else None
 
     def _readable_event_source(
         self,
@@ -407,6 +442,16 @@ class RoomReadHistoryWindow:
             return None
         source = clear.source
         return source if isinstance(source, dict) and source.get("room_id", self._room_id) == self._room_id else None
+
+    async def filter_messages(self, history: ThreadHistoryResult) -> list[ResolvedVisibleMessage]:
+        """Check projected messages concurrently with bounded lookups and keep their original order."""
+        messages = {message.event_id: message for message in history}
+
+        async def allows(event_id: str) -> bool:
+            return await self.allows_message(messages[event_id], thread_history=history)
+
+        allowed = await filter_event_ids(messages, allows)
+        return [message for event_id, message in messages.items() if event_id in allowed]
 
     async def allows_message(
         self,
@@ -469,8 +514,9 @@ async def read_room_history_window(
     *,
     state_events: Sequence[Mapping[str, Any]] | None = None,
     state_response: nio.RoomGetStateResponse | None = None,
+    for_requester: bool = False,
 ) -> RoomReadHistoryWindow:
-    """Load history policy (reusing state if available); unreadable policy allows no history."""
+    """Load history policy, optionally using only the requester's own memberships for cutoffs."""
     try:
         if state_response is not None:
             state = RoomHistoryState.from_response(state_response)
@@ -479,17 +525,12 @@ async def read_room_history_window(
         else:
             response = await context.client.room_get_state(room_id)
             if not isinstance(response, nio.RoomGetStateResponse):
-                return RoomReadHistoryWindow(context, room_id, None, None)
+                return RoomReadHistoryWindow(context, room_id, None)
             state = RoomHistoryState.from_response(response)
-        if state.visibility_event is None:
-            return RoomReadHistoryWindow(context, room_id, state, None)
-        timestamp = state.visibility_event.get("origin_server_ts")
-        if not is_valid_history_timestamp(timestamp):
-            return RoomReadHistoryWindow(context, room_id, None, None)
     except Exception:
         logger.warning("Failed to resolve room read history window", room_id=room_id, exc_info=True)
-        return RoomReadHistoryWindow(context, room_id, None, None)
-    return RoomReadHistoryWindow(context, room_id, state, timestamp)
+        return RoomReadHistoryWindow(context, room_id, None)
+    return RoomReadHistoryWindow(context, room_id, state, _for_requester=for_requester)
 
 
 async def read_history_scoped_state_content(

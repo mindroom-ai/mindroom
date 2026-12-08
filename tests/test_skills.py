@@ -24,8 +24,8 @@ from mindroom.tool_system.skill_usage import record_skill_use
 from mindroom.tool_system.skills import RefusedWorkspaceSkill, Skill, SkillsToolkit, build_skills_toolkit
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.cpu_budget_helpers import cpu_budget
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

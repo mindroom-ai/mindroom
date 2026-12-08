@@ -16,10 +16,8 @@ from tests.bot_helpers import (
     _FailingStubIndex,
     _StubIndex,
 )
-from tests.conftest import (
-    runtime_paths_for,
-)
 from tests.fakes.knowledge import published_index_lookup
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -66,7 +66,7 @@ from mindroom.tool_jobs.runtime import (
     parent_channel,
     register_background_runtime,
 )
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
@@ -302,13 +302,25 @@ class ToolJobRuntimeCoordinator:
     _follow_up_known: dict[ConversationKey, tuple[int, frozenset[str]]] = field(default_factory=dict, init=False)
     _follow_up_known_runtime: ToolJobRuntime | None = field(default=None, init=False)
 
+    def publish_authorizer(self) -> ToolJobInstance:
+        """Publish live execution checks before starting jobs or opening their journal."""
+        if (instance := self._instance) is None:
+            self._instance = instance = pin_background_tool_jobs(self.config_provider(), self.runtime_paths)
+        instance.authorize_execution = self._authorize_execution
+        return instance
+
+    def release_instance(self) -> None:
+        """Withdraw the published instance even if orderly shutdown cannot finish."""
+        if self._instance is not None:
+            release_background_tool_jobs(self.runtime_paths, self._instance)
+            self._instance = None
+
     async def initialize(self) -> None:
-        """Pin execution mode, then build the job runtime when the instance runs jobs, before dispatch can start."""
+        """Build the job runtime when the instance runs jobs, before dispatch can start."""
         if self._initialized:
             return
-        config = self.config_provider()
+        instance = self.publish_authorizer()
         self._journal = journal = self.journal_provider()
-        self._instance = instance = pin_background_tool_jobs(config, self.runtime_paths)
         # With background jobs off, saved jobs wait untouched for the next enabled start, which reports them.
         if instance.settings.enabled:
             store = journal.tool_jobs(uuid4().hex)
@@ -455,6 +467,26 @@ class ToolJobRuntimeCoordinator:
             return  # Every action checks its exact stored owner through the runtime.
 
         config = self.config_provider()
+        if tool.sandboxed and get_tool_runtime_context() is None and (detached := get_detached_requester_context()):
+            if (
+                detached.runtime_paths != self.runtime_paths
+                or detached.requester_id != owner.requester_id
+                or (live := detached.config_provider()) is None
+            ):
+                _refuse_execution(owner, tool, constructed_toolkit=None, reason="detached_authority_unavailable")
+            # The API can publish a save before the coordinator applies it. Neither snapshot may override a denial.
+            if live is not config:
+                self._authorize_execution_for_config(live, owner, tool, arguments)
+        self._authorize_execution_for_config(config, owner, tool, arguments)
+
+    def _authorize_execution_for_config(
+        self,
+        config: Config,
+        owner: ToolExecutionIdentity,
+        tool: JobTool,
+        arguments: Mapping[str, Any] | None,
+    ) -> None:
+        """Check the retained function against one source of live authority."""
         edges = active_delegation_edges(owner)
         construction = tool.authority.get("construction")
         constructed_name = (
@@ -462,6 +494,11 @@ class ToolJobRuntimeCoordinator:
             if isinstance(construction, dict) and isinstance(construction.get("name"), str)
             else None
         )
+        if tool.sandboxed and edges:
+            # The immediate caller granted this sandbox, not necessarily the transport or root agent.
+            caller = config.agents.get(edges[-1][0])
+            if caller is None or not caller.dedicated_subagent_workers:
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
 
         # Evaluate caller, transport, delegation, and requester access before inspecting tool availability.
         root = edges[0][0] if edges else owner.agent_name
@@ -514,6 +551,7 @@ class ToolJobRuntimeCoordinator:
             depth=len(edges),
             authority=dict(tool.authority),
             runtime_paths=self.runtime_paths,
+            require_worker=tool.sandboxed,
         )
         if not check_local(tools=live_plugins.tools):
             diagnostic = (
@@ -578,9 +616,8 @@ class ToolJobRuntimeCoordinator:
                 if self._runtime is not None:
                     await self._runtime.shutdown()
         finally:
-            if self._instance is not None:
-                release_background_tool_jobs(self.runtime_paths, self._instance)
-            self._instance = self._runtime = self._journal = None
+            self.release_instance()
+            self._runtime = self._journal = None
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None

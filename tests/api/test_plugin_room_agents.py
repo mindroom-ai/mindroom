@@ -38,9 +38,10 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.worker_routing import build_tool_execution_identity, normal_worker_key
 from tests.access_schema_support import joined_members_response
-from tests.conftest import bind_runtime_paths, publish_test_plugins, test_runtime_paths
 from tests.identity_helpers import entity_ids
 from tests.runtime_fakes import RecordingRouter, ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.test_generated_agents import _load, _personal, _with_template
 
 if TYPE_CHECKING:

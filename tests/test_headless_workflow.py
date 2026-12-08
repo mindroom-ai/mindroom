@@ -60,10 +60,11 @@ from mindroom.workflow_runs.peers import NodeRef, peek_unread
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import install_model_providers, publish_hook_plugin
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
 from tests.test_headless_mcp_minimal import (  # noqa: F401
     _assert_process_gone,
