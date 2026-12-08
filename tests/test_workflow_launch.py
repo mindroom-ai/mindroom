@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import signal
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -432,7 +433,7 @@ def test_shim_only_passes_the_fresh_attempt_hint_for_a_regular_marker(
     monkeypatch.delenv(CONTROL_STATE_PATH_ENV, raising=False)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(sys, "argv", sys.argv.copy())
-    monkeypatch.setattr(shim.signal, "signal", Mock())
+    monkeypatch.setattr(signal, "signal", Mock())
     run_workflow = Mock()
     monkeypatch.setattr(shim, "run_workflow", run_workflow)
 

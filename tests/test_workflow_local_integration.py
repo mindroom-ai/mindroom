@@ -26,6 +26,7 @@ from mindroom.script_runs.launch_contract import FRESH_ATTEMPT_FILE_NAME
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
+from mindroom.script_runs.supervised import launch_supervised_script
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.engine import WorkflowEngine
@@ -147,12 +148,11 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
 @pytest.fixture
 def fresh_markers(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Observe launch snapshots before their processes can exit and have them cleaned up."""
-    launch = manager_module.launch_supervised_script
     markers: list[bool] = []
 
     async def record(*args: object, snapshot: ScriptSnapshot, **kwargs: object) -> str | None:
         markers.append(snapshot.source.with_name(FRESH_ATTEMPT_FILE_NAME).is_file())
-        return await launch(*args, snapshot=snapshot, **kwargs)
+        return await launch_supervised_script(*args, snapshot=snapshot, **kwargs)
 
     monkeypatch.setattr(manager_module, "launch_supervised_script", record)
     return markers
