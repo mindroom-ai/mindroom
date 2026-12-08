@@ -15,6 +15,10 @@ from collections import defaultdict
 from fnmatch import fnmatchcase
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _GLOBAL = {
     "pyproject.toml",
@@ -54,24 +58,20 @@ _PATH_RULES = {
         tests/test_agent_system_prompt.py
     """,
 }
-_FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
-
-
-def _tree(path: Path) -> ast.Module:
-    return ast.parse(path.read_bytes(), filename=str(path))
+_NON_TEST_MODULES = frozenset({"tests/test_helpers.py"})
+_TESTS_314 = {
+    "tests/test_tool_job_execution.py",
+    "tests/test_tool_job_background_after.py",
+    "tests/test_tool_hooks.py",
+    "tests/test_tool_output_files.py",
+}
 
 
 def discover_tests(root: Path) -> set[str]:
-    """Find test modules statically, including parametrized defs but excluding helper-only modules."""
+    """Match pytest's testpaths and python_files, except for known helper-only files."""
     return {
-        path.relative_to(root).as_posix()
-        for path in (root / "tests").rglob("test_*.py")
-        if any(
-            (isinstance(node, _FUNC) and (node.name.startswith("test_") or node.name == "pytest_generate_tests"))
-            or (isinstance(node, ast.ClassDef) and node.name.startswith("Test"))
-            for node in _tree(path).body
-        )
-    }
+        path.relative_to(root).as_posix() for path in (root / "tests").rglob("test_*.py") if path.is_file()
+    } - _NON_TEST_MODULES
 
 
 def _read_map(path: Path) -> dict:
@@ -146,44 +146,101 @@ def _module(path: str) -> str:
     return path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
 
 
-def _imports(node: ast.AST, package: str) -> list[str]:
-    if isinstance(node, ast.Import):
-        return [alias.name for alias in node.names]
-    if isinstance(node, ast.ImportFrom):
-        try:
-            base = resolve_name("." * node.level + (node.module or ""), package)
-        except ImportError:
-            return []
-        return [base, *(f"{base}.{alias.name}" for alias in node.names)]
-    return []
+def _runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
+    pending = [(tree, True)]
+    while pending:
+        node, top = pending.pop()
+        match node:
+            case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"), orelse=orelse):
+                pending.extend((child, top) for child in orelse)
+            case ast.FunctionDef() | ast.AsyncFunctionDef() if top:
+                # Signatures and decorators execute outside the function; its body does not.
+                pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
+            case _:
+                yield node, top
+                # Inside a function, only statements and their containers can hold imports.
+                pending.extend(
+                    (child, top)
+                    for child in ast.iter_child_nodes(node)
+                    if top or isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case))
+                )
+
+
+def _imports(file: Path, package: str, requested: dict[str, set[str]]) -> tuple[list[tuple[str, str, bool]], set[str]]:
+    imports = []
+    used = set()
+    for node, top in _runtime_nodes(ast.parse(file.read_bytes(), filename=str(file))):
+        match node:
+            case ast.Import(names=names):
+                imports.extend((a.name, a.asname or a.name.partition(".")[0], top) for a in names)
+            case ast.ImportFrom(module=module, level=level, names=names):
+                try:
+                    base = resolve_name("." * level + (module or ""), package)
+                except ImportError:
+                    continue
+                requested[base].update(a.name for a in names)
+                imports.extend((f"{base}.{a.name}", a.asname or a.name, top) for a in names)
+            case ast.Name(id=name, ctx=ast.Load()) if top:
+                used.add(name)
+            case (
+                ast.Assign(targets=[ast.Name(id="__all__")], value=value)
+                | ast.AugAssign(target=ast.Name(id="__all__"), value=value)
+                | ast.AnnAssign(target=ast.Name(id="__all__"), value=value)
+            ) if top and value is not None:
+                used.update(
+                    n.value for n in ast.walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                )
+    return imports, used
+
+
+def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    existing = {
+        p.relative_to(root).as_posix()
+        for folder in ("src", "tests")
+        for p in (root / folder).rglob("*.py")
+        if p.is_file()
+    }
+    modules = {_module(path): path for path in existing | paths}
+    requested: dict[str, set[str]] = defaultdict(set)
+    runtime: dict[str, set[str]] = defaultdict(set)
+    exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
+    for path in existing:
+        module = _module(path)
+        package = path.endswith("/__init__.py")
+        imports, used = _imports(root / path, module if package else module.rpartition(".")[0], requested)
+        for imported, local, top in imports:
+            target = imported
+            while target:  # Importing a submodule also imports its parent packages.
+                if (dependency := modules.get(target)) is not None and dependency != path:
+                    runtime[dependency].add(path)
+                    if top:
+                        # Defer implicit re-exports until all import requests are known.
+                        exposed[dependency].add((path, local, package or local == "*" or local in used))
+                target = target.rpartition(".")[0]
+    module_level = {
+        target: {
+            path for path, name, explicit in edges if explicit or not requested[_module(path)].isdisjoint((name, "*"))
+        }
+        for target, edges in exposed.items()
+    }
+    return runtime, module_level
 
 
 def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[str, set[str]]) -> dict[str, set[str]]:
-    modules = {_module(path): path for path in paths}
-    one_hop = {
-        path
-        for path in paths
-        if not reverse.get(path)
-        or ((root / path).is_file() and not any(isinstance(node, _FUNC) for node in ast.walk(_tree(root / path))))
-    }
-    matched = {path: set(reverse.get(path, ())) for path in paths}
-    for folder in ("src", "tests"):
-        for file in (root / folder).rglob("*.py"):
-            path = file.relative_to(root).as_posix()
-            if path not in tests and path not in reverse:
-                continue
-            module = _module(path)
-            package = module if file.name == "__init__.py" else module.rpartition(".")[0]
-            for node in ast.walk(_tree(file)):
-                for imported in _imports(node, package):
-                    name = imported
-                    while name:  # Importing a submodule also imports the parent packages.
-                        if (target := modules.get(name)) is not None:
-                            if path in tests:
-                                matched[target].add(path)
-                            if target in one_hop:
-                                matched[target].update(reverse.get(path, ()))
-                        name = name.rpartition(".")[0]
+    """Propagate exposed values transitively, then expand runtime consumers by one hop."""
+    runtime, module_level = _importers(root, paths)
+    matched = {}
+    for path in paths:
+        pending, seen, consumers = [path], {path}, set()
+        while pending:
+            module = pending.pop()
+            consumers.update(reverse.get(module, ()))
+            importers = runtime.get(module, set())
+            consumers.update(importers & tests, *(reverse.get(p, ()) for p in importers))
+            new = module_level.get(module, set()) - seen
+            seen.update(new)
+            pending.extend(new)
+        matched[path] = consumers
     return matched
 
 
@@ -307,9 +364,10 @@ def main() -> None:
         parser.error("Pytest shard matrix exceeds the 500,000 UTF-16 byte budget")
     shards = matrix["include"]
     run = "true" if selected else "false"
+    run_314 = "true" if mode == "full" or selected & _TESTS_314 else "false"
     publish = "true" if mode == "full" and args.event == "push" else "false"
     output = (
-        f"mode={mode}\nreason={reason}\nrun_313={run}\nrun_314={run}\npublish_map={publish}\n"
+        f"mode={mode}\nreason={reason}\nrun_313={run}\nrun_314={run_314}\npublish_map={publish}\n"
         f"shard_total={len(shards)}\nmatrix={encoded}\n"
     )
     if args.output_github:

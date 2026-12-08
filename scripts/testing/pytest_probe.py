@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 _DIRECTORY_EVENTS = {"os.scandir", "pathlib.Path.glob", "pathlib.Path.rglob"}
-_SPAWN_EVENTS = {"subprocess.Popen", "os.posix_spawn", "os.fork", "os.forkpty", "os.system"}
+_SPAWN_EVENTS = {"subprocess.Popen", "os.posix_spawn", "os.fork", "os.forkpty", "os.system", "os.exec"}
 _IGNORED_DIRS = {".venv", ".git", ".pytest_cache", ".mindroom-ci", "__pycache__"}
 
 
@@ -44,6 +44,27 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
     }
 
 
+_ACTIVE_PROBE: _Probe | None = None
+_AUDIT_INSTALLED = False
+
+
+def _dispatch_audit(event: str, args: tuple) -> None:
+    if (probe := _ACTIVE_PROBE) is not None:
+        probe._on_audit(event, args)
+
+
+def _claim_tool() -> int:
+    for tool in (4, 3, 2, 1, 0, 5):
+        if sys.monitoring.get_tool(tool) is None:
+            try:
+                sys.monitoring.use_tool_id(tool, "mindroom-tia")
+            except ValueError:  # Another tool acquired this slot first.
+                continue
+            return tool
+    msg = "No sys.monitoring tool ID available for mindroom-tia"
+    raise RuntimeError(msg)
+
+
 class _Probe:
     def __init__(self, root: Path, output: Path) -> None:
         self.root, self.output = root, output
@@ -51,17 +72,28 @@ class _Probe:
         self.current = ""
         self.active: _Entry | None = None
         self.prefix = f"{root}/"
-        sys.addaudithook(self._on_audit)
+        prefix = self.prefix
+        self.relative = cache(lambda filename: filename.removeprefix(prefix))
         self.monitor = sys.monitoring
-        self.tool = self.monitor.COVERAGE_ID
-        self.monitor.use_tool_id(self.tool, "mindroom-tia")
-        self.monitor.register_callback(self.tool, self.monitor.events.PY_START, self._start)
-
-        self.relative = cache(lambda filename: filename.removeprefix(self.prefix))
+        tool = _claim_tool()
+        self.tool: int | None = tool
+        global _AUDIT_INSTALLED, _ACTIVE_PROBE
+        try:
+            self.monitor.register_callback(tool, self.monitor.events.PY_START, self._start)
+            if not _AUDIT_INSTALLED:
+                sys.addaudithook(_dispatch_audit)
+                _AUDIT_INSTALLED = True
+        except BaseException:
+            self.close()
+            raise
+        _ACTIVE_PROBE = self
 
     def _start(self, code: CodeType, _offset: int) -> object:
         if (row := self.active) is None:
             return None  # Do not disable a location that may first run between tests.
+        if code.co_name == "spawnv_passfds" and code.co_filename.replace("\\", "/").endswith("multiprocessing/util.py"):
+            row["spawns_subprocess"] = True
+            return None  # multiprocessing spawn bypasses the subprocess audit events.
         path = self.relative(code.co_filename)
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
             row["executed"].add(path)
@@ -91,7 +123,7 @@ class _Probe:
 
     def pytest_runtest_logstart(self, nodeid: str) -> None:
         path = nodeid.split("::", 1)[0]
-        if not self.current:
+        if not self.current and self.tool is not None:
             self.monitor.set_events(self.tool, self.monitor.events.PY_START)
         if path != self.current:
             self.current = path
@@ -106,11 +138,19 @@ class _Probe:
         row["duration_s"] += max(0.0, call.stop - call.start)
         row["test_count"] += call.when == "call"
 
+    def close(self) -> None:
+        self.active = None
+        global _ACTIVE_PROBE
+        if _ACTIVE_PROBE is self:
+            _ACTIVE_PROBE = None  # The audit dispatcher lives until process exit.
+        if (tool := self.tool) is not None:
+            self.monitor.set_events(tool, 0)
+            self.monitor.register_callback(tool, self.monitor.events.PY_START, None)
+            self.monitor.free_tool_id(tool)
+            self.tool = None
+
     def pytest_sessionfinish(self) -> None:
-        self.active = None  # Audit hooks live until process exit.
-        self.monitor.set_events(self.tool, 0)
-        self.monitor.register_callback(self.tool, self.monitor.events.PY_START, None)
-        self.monitor.free_tool_id(self.tool)
+        self.close()
         self.output.parent.mkdir(parents=True, exist_ok=True)
         temp = self.output.with_suffix(".tmp")
         temp.write_text(json.dumps(_serializable(self.files), separators=(",", ":")), encoding="utf-8")
@@ -139,7 +179,9 @@ def pytest_configure(config: pytest.Config) -> None:
                 finally:
                     self.active = prev
 
-        config.pluginmanager.register(Probe(config.rootpath.resolve(), target))
+        probe = Probe(config.rootpath.resolve(), target)
+        config.add_cleanup(probe.close)
+        config.pluginmanager.register(probe)
 
 
 def _under(path: str, dirs: set[str]) -> bool:

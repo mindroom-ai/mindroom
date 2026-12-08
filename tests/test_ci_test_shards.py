@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 from fnmatch import filter as matching_files
@@ -100,6 +101,7 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
     inventory = pytest_plan.discover_tests(ROOT)
     selected = _selected(outputs)
     assert outputs["mode"] == "full"
+    assert outputs["run_314"] == "true"
     assert outputs["shard_total"] == "6"
     assert len(selected) == len(inventory) > 1_000
     assert set(selected) == inventory
@@ -109,15 +111,113 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
         assert all(matching_files(inventory, pattern) for pattern in targets.split())
 
 
+def test_discovery_keeps_unittest_and_reexported_pytest_classes(tmp_path: Path) -> None:
+    """A full plan must include tests collected without a local top-level test definition."""
+    parser, facade = "tests/test_parser.py", "tests/test_facade.py"
+    _write(
+        tmp_path,
+        parser,
+        """
+        import unittest
+
+        class ParserTests(unittest.TestCase):
+            def test_empty(self): pass
+    """,
+    )
+    _write(tmp_path, "tests/cases.py", "class TestExported:\n    def test_exported(self): pass\n")
+    _write(tmp_path, facade, "from cases import TestExported\n")
+    _write(tmp_path, "tests/test_helpers.py", "def helper(): pass\n")
+    assert pytest_plan.discover_tests(tmp_path) == {parser, facade}
+    helper = subprocess.run(
+        [sys.executable, "-m", "pytest", "-n", "0", "--collect-only", "--noconftest", "tests/test_helpers.py"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert helper.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, helper.stdout + helper.stderr
+
+
+def test_mixed_constant_and_function_imports_reach_runtime_consumers(tmp_path: Path) -> None:
+    """Execution of b.helper() in one test does not account for every use of b.TIMEOUT."""
+    a, b = "src/pkg/a.py", "src/pkg/b.py"
+    _write(tmp_path, a, "from .b import TIMEOUT\ndef go(): return TIMEOUT\n")
+    _write(tmp_path, b, "TIMEOUT = 5\ndef helper(): pass\n")
+    files = {"tests/test_a.py": _row(a), "tests/test_b.py": _row(b), "tests/test_other.py": _row()}
+    selected, _ = pytest_plan._select(tmp_path, {b}, set(files), files)
+    assert selected == {"tests/test_a.py", "tests/test_b.py"}
+
+
+def test_module_values_propagate_through_reexports_but_not_typing_edges(tmp_path: Path) -> None:
+    """Follow package, implicit and explicit exports through module-level values, not typing-only uses."""
+    impl = "src/pkg/_impl.py"
+    sources = {
+        impl: "def get(): return 5\n",
+        "src/pkg/__init__.py": "from ._impl import get as getter\n",
+        "src/facade.py": "from pkg import getter as provide\n",  # implicit re-export
+        "src/relay.py": "from facade import *\n",  # star re-export
+        "src/public.py": "from relay import provide as get_timeout\n__all__ = ['get_timeout']\n",
+        "src/consumer.py": """
+            import typing
+            from public import get_timeout
+            if typing.TYPE_CHECKING:
+                from missing import NeverUsed
+            else:
+                class Settings:
+                    TIMEOUT = get_timeout()
+            def go(timeout=Settings.TIMEOUT): return timeout
+        """,
+        "src/forward.py": "from consumer import Settings\ndef go(): return Settings.TIMEOUT\n",
+        "src/typing_only.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg._impl import get\n",
+        "src/runtime_only.py": """
+            import typing
+            def go():
+                if not typing.TYPE_CHECKING:
+                    from pkg._impl import get
+                return get()
+        """,
+        "tests/test_consumer.py": "from forward import go\n",
+    }
+    for path, source in sources.items():
+        _write(tmp_path, path, source)
+    files = {
+        "tests/test_consumer.py": _row("src/forward.py"),
+        "tests/test_typing.py": _row("src/typing_only.py"),
+        "tests/test_runtime.py": _row("src/runtime_only.py"),
+    }
+    assert pytest_plan._select(tmp_path, {impl}, set(files), files)[0] == set(files) - {"tests/test_typing.py"}
+
+
+def test_runtime_imports_only_propagate_one_hop(tmp_path: Path) -> None:
+    """Function bodies alone are not module-level uses; do not grow the full reverse closure."""
+    changed = "src/changed.py"
+    _write(tmp_path, changed, "def get(): return 5\n")
+    _write(tmp_path, "src/middle.py", "from changed import get\ndef work(): return get()\n")
+    _write(tmp_path, "src/leaf.py", "from middle import work\ndef run(): return work()\n")
+    reverse = {"src/middle.py": {"tests/test_middle.py"}, "src/leaf.py": {"tests/test_leaf.py"}}
+    assert pytest_plan._python_tests(tmp_path, {changed}, set().union(*reverse.values()), reverse) == {
+        changed: {"tests/test_middle.py"},
+    }
+
+
 def test_cached_map_follows_imports_in_real_python_313_source(tmp_path: Path) -> None:
-    """A change to a headless dependency reaches its consumer by parsing the PEP 696 importer."""
-    consumer = "tests/test_headless.py"
-    files = {consumer: _row("src/mindroom/headless.py"), "tests/test_ci_test_shards.py": _row()}
+    """Parse PEP 696 source and match real modules with both constants and functions."""
+    headless = "tests/test_headless.py"
+    emoji = "tests/test_command_with_emoji.py"
+    constants = "src/mindroom/constants.py"
+    team = "src/mindroom/_headless_team.py"
+    files = {
+        headless: _row("src/mindroom/headless.py"),
+        emoji: _row("src/mindroom/commands/parsing.py"),
+        "tests/test_ci_test_shards.py": _row(constants),
+    }
     tia_map = tmp_path / "tia.json.gz"
     _map(tia_map, _git(ROOT, "rev-parse", "HEAD"), files)
-    cached = pytest_plan._read_map(tia_map)
-    selected, _ = pytest_plan._select(ROOT, {"src/mindroom/_headless_team.py"}, set(files), cached["files"])
-    assert selected == {consumer}
+    cached = pytest_plan._read_map(tia_map)["files"]
+    reverse = pytest_plan._reverse(cached, set(cached), "executed")
+    matched = pytest_plan._python_tests(ROOT, {team, constants}, set(cached), reverse)
+    assert headless in matched[team]
+    assert emoji in matched[constants]
 
 
 def test_changed_runnable_tests_also_select_their_consumers(tmp_path: Path) -> None:
@@ -212,6 +312,7 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
     _map(tia_map, base, files)
     outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
     assert outputs["mode"] == "tia"
+    assert outputs["run_314"] == "false"
     assert outputs["publish_map"] == "false"
     assert set(_selected(outputs)) == {
         f"tests/test_{name}.py"
@@ -233,7 +334,7 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
         base,
         head,
     )
-    # Isolate the pure-data rule from the zero-hit fallback, so each edge is required independently.
+    # Both module-scope imports reach the runtime consumer independently.
     for name in ("data", "zero"):
         selected, _ = pytest_plan._select(repo, {f"src/pkg/{name}.py"}, pytest_plan.discover_tests(repo), files)
         assert "tests/test_via_importer.py" in selected
@@ -287,6 +388,30 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
     parent = _git(repo, "rev-parse", "HEAD")
     _commit(repo, {"uv.lock": "changed\n"})
     assert "Global invalidator" in _plan(repo, output, "push", *flags, "--before", parent)["reason"]
+
+
+def test_314_runs_for_a_targeted_tool_test(tmp_path: Path) -> None:
+    """The plan and the workflow agree about which selected tests require a 3.14 run."""
+    workflow = (ROOT / ".github/workflows/pytest.yml").read_text()
+    command = next(line for line in workflow.splitlines() if "uv run pytest tests/" in line)
+    assert set(re.findall(r"tests/\S+\.py", command)) == pytest_plan._TESTS_314
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-qb", "main")
+    tool = min(pytest_plan._TESTS_314)
+    runnable = "def test_ok(): pass\n"
+    base = _commit(repo, {tool: runnable, "tests/test_other.py": runnable})
+    _git(repo, "switch", "-qc", "pr")
+    head = _commit(repo, {tool: runnable + "# changed\n"})
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", head)
+    tia_map = tmp_path / "tia.json.gz"
+    _map(tia_map, base, {path: _row() for path in pytest_plan.discover_tests(repo)})
+    outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
+    assert outputs["mode"] == "tia"
+    assert _selected(outputs) == [tool]
+    assert outputs["run_314"] == "true"
 
 
 @pytest.mark.parametrize(
@@ -441,7 +566,8 @@ def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path:
     for spawner in (providers, workflow):
         assert files[spawner]["spawns_subprocess"] is True
         assert shim not in files[spawner]["executed"]
-    selected, _ = pytest_plan._select(ROOT, {shim}, set(files), files)
+    # Use only the observed edges, not the real repo's static graph, to prove the map suffices.
+    selected, _ = pytest_plan._select(tmp_path, {shim}, set(files), files)
     assert selected == set(files) - {agents}
 
     new, new_test = "src/mindroom/new_module.py", "tests/test_new.py"
@@ -546,6 +672,91 @@ def test_probe_recognizes_warm_unix_daemon_clients(tmp_path: Path) -> None:
         "tests/test_first.py": True,
         "tests/test_warm.py": True,
         "tests/test_tcp.py": False,
+    }
+
+
+def test_probe_releases_monitoring_and_records_twice_for_multiprocessing_spawn(tmp_path: Path) -> None:
+    """Configure-only runs leave no state, and a coverage tool can coexist with the real probe."""
+    _write(tmp_path, "pytest.ini", "[pytest]\n")
+    for name in ("test_first_spawn", "test_second_spawn"):
+        _write(
+            tmp_path,
+            f"tests/{name}.py",
+            """
+            import multiprocessing
+
+            def test_spawn():
+                process = multiprocessing.get_context("spawn").Process(target=int)
+                process.start()
+                try:
+                    process.join(5)
+                    assert process.exitcode == 0
+                finally:
+                    if process.is_alive():
+                        process.kill()
+                        process.join()
+                    process.close()
+        """,
+        )
+    out = tmp_path / "report"
+    script = dedent("""
+        import gc
+        import os
+        import sys
+        import weakref
+        from pathlib import Path
+
+        import pytest
+        from scripts.testing import pytest_probe
+
+        monitor = sys.monitoring
+        monitor.use_tool_id(monitor.COVERAGE_ID, "coverage stand-in")
+        reports = Path(os.environ["MINDROOM_TIA_OUT"])
+        args = ["-p", "xdist.plugin", "-n", "0", "-o", "addopts=", "-p", "scripts.testing.pytest_probe"]
+        tool_ids = []
+
+        class Observe:
+            @pytest.hookimpl(trylast=True)
+            def pytest_configure(self):
+                probe = pytest_probe._ACTIVE_PROBE
+                assert probe is not None
+                assert probe.tool != monitor.COVERAGE_ID
+                assert monitor.get_tool(probe.tool) == "mindroom-tia"
+                tool_ids.append(probe.tool)
+
+        for extra in (["--help"], ["--help"], ["tests"]):
+            assert not reports.exists()
+            assert pytest.main([*args, *extra], plugins=[Observe()]) == 0
+            assert all(monitor.get_tool(i) != "mindroom-tia" for i in range(6))
+            assert monitor.get_tool(monitor.COVERAGE_ID) == "coverage stand-in"
+            assert pytest_probe._ACTIVE_PROBE is None
+        assert len(tool_ids) == 3
+
+        # Test retention independently of pytest's own references to configured plugins.
+        probe = pytest_probe._Probe(Path.cwd(), reports / "not-written.json")
+        ref = weakref.ref(probe)
+        probe.close()
+        del probe
+        gc.collect()
+        assert ref() is None
+    """)
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+        env={
+            **os.environ,
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "PYTHONPATH": str(ROOT),
+            "MINDROOM_TIA_OUT": str(out),
+        },
+    )
+    report = json.loads((out / "master.json").read_text())
+    assert {name: row["spawns_subprocess"] for name, row in report.items()} == {
+        "tests/test_first_spawn.py": True,
+        "tests/test_second_spawn.py": True,
     }
 
 
