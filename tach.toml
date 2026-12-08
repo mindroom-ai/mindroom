@@ -622,6 +622,7 @@ expose = [
 [[modules]]
 path = "mindroom.event_journal"
 depends_on = [
+    "mindroom.postgres_utils",
     "mindroom.dispatch_source",
     "mindroom.constants",
     "mindroom.event_journal.history_recovery",
@@ -5769,6 +5770,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.config_lifecycle"
 depends_on = [
+    "mindroom.database_runtime",
     "mindroom.api.config_lifecycle",
     "mindroom.api.main",
     "mindroom.config.load_attempt",
@@ -5951,6 +5953,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.database_runtime",
     "mindroom.http_pool",
     "mindroom.storage_format",
     "mindroom.event_journal.legacy_ledger",
@@ -6604,6 +6607,7 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
+    "mindroom.config.database",
     "mindroom.config.ai_policy",
     "mindroom.config.judgment",
     "mindroom.agent_policy",
@@ -9106,6 +9110,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.commands.config_commands"
 depends_on = [
+    "mindroom.database_runtime",
     "mindroom.api.config_lifecycle",
     "mindroom.config.commit",
     "mindroom.config.main",
@@ -19838,6 +19843,10 @@ path = "mindroom.config.legacy_fields"
 depends_on = ["mindroom.config.retired_tool_renames"]
 
 [[modules]]
+path = "mindroom.config.database"
+depends_on = ["mindroom.postgres_utils", "mindroom.runtime_env_policy"]
+
+[[modules]]
 path = "mindroom.config.matrix"
 depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.runtime_env_policy"]
 
@@ -20691,8 +20700,42 @@ path = "mindroom.startup_maintenance"
 depends_on = ["mindroom.logging_config", "mindroom.orchestration.runtime"]
 
 [[modules]]
+path = "mindroom.postgres_utils"
+depends_on = []
+
+[[interfaces]]
+from = ["mindroom.postgres_utils"]
+expose = [
+    "CLIENT_KEEPALIVES",
+    "PostgresPoolRegistry",
+    "PostgresPoolSettings",
+    "acquire_postgres_pool",
+    "advisory_lock_key",
+    "close_all_postgres_pools",
+    "describe_postgres_connection",
+    "qualify_identifier",
+    "release_postgres_pool",
+    "run_with_retry",
+    "validate_postgres_schema_name",
+]
+
+[[modules]]
+path = "mindroom.database_runtime"
+depends_on = ["mindroom.config.database"]
+
+[[interfaces]]
+from = ["mindroom.database_runtime"]
+expose = [
+    "PinnedDatabaseSettings",
+    "clear_pinned_database_settings",
+    "get_pinned_database_settings",
+    "pending_database_restart",
+    "pin_database_settings",
+]
+
+[[modules]]
 path = "mindroom.startup_pinned_settings"
-depends_on = ["mindroom.event_journal.opening", "mindroom.tool_jobs.settings"]
+depends_on = ["mindroom.database_runtime", "mindroom.event_journal.opening", "mindroom.tool_jobs.settings"]
 visibility = ["mindroom.api.config_lifecycle", "mindroom.orchestration.config_lifecycle"]
 
 [[modules]]

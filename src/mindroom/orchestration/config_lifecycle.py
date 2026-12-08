@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.yaml_includes import source_files_fingerprint
+from mindroom.database_runtime import pending_database_restart
 from mindroom.event_journal.opening import describe_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.config_updates import build_config_update_plan, plugin_change_paths
@@ -181,6 +182,21 @@ class ConfigReloadLifecycle:
             fingerprint=config.source_fingerprint,
         )
 
+    def _warn_pending_store_restarts(self, config: Config) -> None:
+        # Saved store edits are adopted for display, but cannot move the running stores.
+        if pending_event_journal_restart(config, self.runtime_paths):
+            logger.warning(
+                "config_reload_event_journal_pending_restart",
+                reason="the event journal in force was opened at startup and cannot change until restart",
+                requested=describe_event_journal(config.event_journal, self.runtime_paths),
+            )
+
+        if pending_database_restart(config, self.runtime_paths):
+            logger.warning(
+                "config_reload_database_pending_restart",
+                reason="session storage and workflow run database settings are pinned until restart",
+            )
+
     def request_reload(self) -> None:
         """Queue a debounced config reload; startup applies a request made before the runtime runs once it publishes."""
         self._requested_at = asyncio.get_running_loop().time()
@@ -264,16 +280,7 @@ class ConfigReloadLifecycle:
                 self._fully_applied_config = runtime_config
             current_config = self._fully_applied_config
 
-            if pending_event_journal_restart(new_config, self.runtime_paths):
-                # Adopted, not refused: the store was opened once at startup and
-                # every bot borrows that one, so no reload can move it and the
-                # planner has no journal case to act on. The reload is inert in
-                # exactly this one field, and the operator hears so here.
-                logger.warning(
-                    "config_reload_event_journal_pending_restart",
-                    reason="the event journal in force was opened at startup and cannot change until restart",
-                    requested=describe_event_journal(new_config.event_journal, self.runtime_paths),
-                )
+            self._warn_pending_store_restarts(new_config)
 
             current_effective_config = _effective_config_state(current_config)
             new_effective_config = _effective_config_state(new_config)

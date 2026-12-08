@@ -38,6 +38,7 @@ from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile
+from mindroom.config.database import DatabaseDefaultsConfig, StoreDatabaseConfig
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.config.email_invites import EmailInvitesConfig
 from mindroom.config.judgment import DEFAULT_JUDGMENT, DISABLED_JUDGMENT, JudgmentConfig, LLMJudgmentConfig
@@ -465,6 +466,18 @@ class Config(BaseModel):
     event_journal: EventJournalConfig = Field(
         default_factory=EventJournalConfig,
         description="Durable Matrix event-journal store",
+    )
+    database: DatabaseDefaultsConfig = Field(
+        default_factory=DatabaseDefaultsConfig,
+        description="Shared PostgreSQL defaults for session storage and workflow runs (not the event journal)",
+    )
+    session_storage: StoreDatabaseConfig = Field(
+        default_factory=StoreDatabaseConfig,
+        description="Session storage database settings, pinned at startup",
+    )
+    workflow_runs: StoreDatabaseConfig = Field(
+        default_factory=StoreDatabaseConfig,
+        description="Workflow run database settings, pinned at startup",
     )
     matrix_sync: MatrixSyncConfig = Field(
         default_factory=MatrixSyncConfig,

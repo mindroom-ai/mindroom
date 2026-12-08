@@ -1,0 +1,228 @@
+"""Shared PostgreSQL helpers and real pool behavior on Postgres 16."""
+
+from __future__ import annotations
+
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, LiteralString, cast
+
+import pytest
+
+from mindroom.postgres_utils import (
+    PostgresPoolRegistry,
+    PostgresPoolSettings,
+    acquire_postgres_pool,
+    advisory_lock_key,
+    close_all_postgres_pools,
+    describe_postgres_connection,
+    qualify_identifier,
+    release_postgres_pool,
+    run_with_retry,
+    validate_postgres_schema_name,
+)
+from tests.conftest import postgres_schema_target
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://fake-userinfo:fake-password@db.test:5433/sessions?sslpassword=fake-token&options=fake-parameter",
+        "host=db.test port=5433 dbname=sessions user=fake-userinfo password='fake-password' sslpassword=fake-token",
+    ],
+)
+def test_describe_connection_exposes_only_endpoint_fields(dsn: str) -> None:
+    """Installed libpq parses both URL and keyword DSNs but logs only endpoint fields."""
+    pytest.importorskip("psycopg")
+    assert describe_postgres_connection(dsn) == "postgres host=db.test port=5433 dbname=sessions"
+
+
+def test_describe_connection_stays_safe_for_unparseable_or_nested_dsns() -> None:
+    """Neither the parse error nor a nested connection string belongs in a description."""
+    pytest.importorskip("psycopg")
+    assert describe_postgres_connection("postgresql://db.test/sessions?token=fake-token") == (
+        "postgres (a connection URL that could not be parsed)"
+    )
+    assert describe_postgres_connection("host=db.test dbname='host=other password=fake-password'") == (
+        "postgres host=db.test"
+    )
+
+
+def test_without_postgres_extra_describe_url_safely_and_refuse_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lightweight helpers still work when neither optional PostgreSQL package is installed."""
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    monkeypatch.setitem(sys.modules, "psycopg_pool", None)
+    dsn = "postgresql://fake-user:fake-password@[::1]:5433/sessions?token=fake-token"
+    assert describe_postgres_connection(dsn) == "postgres host=::1 port=5433 dbname=sessions"
+    assert describe_postgres_connection("postgresql://fake-user:fake-password@db.test:oops/x") == (
+        "postgres (a connection URL that could not be parsed)"
+    )
+    with pytest.raises(RuntimeError, match=r"mindroom\[postgres\]"):
+        PostgresPoolRegistry().acquire(dsn, PostgresPoolSettings())
+
+
+@pytest.mark.parametrize("schema", ["", "pg_cache", "information_schema", "A", "1schema", 'a"b', "a" * 64])
+def test_unsafe_schemas_are_not_qualified(schema: str) -> None:
+    """Reject names that PostgreSQL reserves, folds, truncates or parses as more than one identifier."""
+    with pytest.raises(ValueError, match="postgres_schema"):
+        validate_postgres_schema_name(schema)
+    with pytest.raises(ValueError, match="postgres_schema"):
+        qualify_identifier(schema, "runs")
+
+
+def test_qualify_identifier_quotes_both_components() -> None:
+    """Quote valid names, including keywords, with no reliance on a session search path."""
+    schema = "_" + "a" * 62
+    assert validate_postgres_schema_name(schema) == schema
+    assert qualify_identifier(schema, "select") == f'"{schema}"."select"'
+    assert qualify_identifier(None, "runs") == '"runs"'
+    with pytest.raises(ValueError, match="identifier"):
+        qualify_identifier("runs", 'items"."other_schema')
+
+
+def test_advisory_key_preserves_part_boundaries() -> None:
+    """Equal sequences produce stable signed bigints; concatenation is not the key format."""
+    inputs = [("n", "a", "bc"), ("n", "ab", "c"), ("na", "b", "c"), ("n", "abc"), ("n", "abc", ""), ("n", "é")]
+    keys = [advisory_lock_key(*parts) for parts in inputs]
+    assert keys == [advisory_lock_key(*parts) for parts in inputs]
+    assert len(set(keys)) == len(keys)
+    assert all(-(2**63) <= key < 2**63 for key in keys)
+
+
+@pytest.mark.parametrize("sqlstate", ["40P01", "40001"])
+def test_retry_replays_only_the_whole_failed_callable(sqlstate: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow transient transaction failures to succeed on a fresh attempt, with bounded jitter."""
+    psycopg = pytest.importorskip("psycopg")
+    error = psycopg.errors.lookup(sqlstate)("retry")
+    sleeps: list[float] = []
+    monkeypatch.setattr("mindroom.postgres_utils.time.sleep", sleeps.append)
+    attempts = 0
+
+    def transaction() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            raise error
+        return "committed"
+
+    assert run_with_retry(transaction, base_delay=0.5) == "committed"
+    assert attempts == 4
+    assert len(sleeps) == 3
+    assert 0.25 <= sleeps[0] <= 0.5
+    assert all(0.5 <= delay <= 1.0 for delay in sleeps[1:])
+
+
+@pytest.mark.parametrize(("sqlstate", "attempts_expected"), [("23505", 1), ("40001", 3)])
+def test_retry_stops_at_limit_or_first_permanent_error(sqlstate: str, attempts_expected: int) -> None:
+    """Do not retry other SQLSTATEs or suppress the final failure."""
+    psycopg = pytest.importorskip("psycopg")
+    error = psycopg.errors.lookup(sqlstate)("original error")
+    attempts = 0
+
+    def transaction() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise error
+
+    with pytest.raises(type(error)) as exc:
+        run_with_retry(transaction, max_attempts=3, base_delay=0)
+    assert exc.value is error
+    assert attempts == attempts_expected
+
+
+@pytest.fixture
+def registry() -> Iterator[PostgresPoolRegistry]:
+    """Close every pool even if a test assertion fails."""
+    registry = PostgresPoolRegistry()
+    yield registry
+    registry.close()
+
+
+def test_schema_target_supports_explicit_and_dsn_qualification(postgres_journal_url: str) -> None:
+    """An explicit schema and the fixture's default-schema DSN access the same test data."""
+    psycopg = pytest.importorskip("psycopg")
+    target = postgres_schema_target(postgres_journal_url, prefix="store")
+    table = qualify_identifier(target.schema, "sample")
+    with psycopg.connect(target.database_url) as conn:
+        conn.execute(cast("LiteralString", f"CREATE TABLE {table} (value integer)"))
+        # Only a validated and quoted identifier is interpolated.
+        conn.execute(cast("LiteralString", f"INSERT INTO {table} VALUES (%s)"), (42,))  # noqa: S608
+    with psycopg.connect(target.scoped_url) as conn:
+        assert conn.execute("SELECT value FROM sample").fetchone() == (42,)
+
+
+def test_pool_configures_idle_connections_with_no_prepares(
+    postgres_journal_url: str,
+    registry: PostgresPoolRegistry,
+) -> None:
+    """The configure callback sets the timeout but hands out idle connections with no prepared statements."""
+    psycopg = pytest.importorskip("psycopg")
+    pool = registry.acquire(
+        postgres_journal_url,
+        PostgresPoolSettings(min_size=1, max_size=1, statement_timeout_ms=250, prepared_statements=False),
+    )
+    with pool.connection() as conn:
+        assert conn.info.server_version // 10_000 == 16
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        assert conn.execute("SHOW statement_timeout").fetchone() == ("250ms",)
+        assert conn.prepare_threshold is None
+        for _ in range(7):
+            assert conn.execute("SELECT %s", (1,)).fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM pg_prepared_statements").fetchone() == (0,)
+
+
+def test_pool_refcounts_concurrent_owners_by_dsn_and_settings(
+    postgres_journal_url: str,
+    registry: PostgresPoolRegistry,
+) -> None:
+    """Concurrent acquisitions share one pool; only its final release closes it."""
+    settings = PostgresPoolSettings()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        one, two = workers.map(lambda _: registry.acquire(postgres_journal_url, settings), range(2))
+    assert one is two
+    assert registry.acquire(postgres_journal_url, PostgresPoolSettings(max_size=1)) is not one
+    target = postgres_schema_target(postgres_journal_url, prefix="pool")
+    assert registry.acquire(target.scoped_url, settings) is not one
+    registry.release(one)
+    with two.connection() as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+    registry.release(two)
+    assert one.closed
+    replacement = registry.acquire(postgres_journal_url, settings)
+    assert replacement is not one
+    registry.close()
+    assert replacement.closed
+
+
+def test_pool_replaces_terminated_idle_connection(postgres_journal_url: str, registry: PostgresPoolRegistry) -> None:
+    """A backend killed while idle is not handed out to the next borrower."""
+    psycopg = pytest.importorskip("psycopg")
+    pool = registry.acquire(postgres_journal_url, PostgresPoolSettings(max_size=1))
+    with pool.connection() as conn:
+        pid = conn.info.backend_pid
+    with psycopg.connect(postgres_journal_url, autocommit=True) as admin:
+        assert admin.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,)).fetchone() == (True,)
+    with pool.connection() as conn:
+        assert conn.info.backend_pid != pid
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_default_registry_closes_and_ignores_stale_releases(postgres_journal_url: str) -> None:
+    """Process-wide shutdown is idempotent and a stale handle cannot release a replacement pool."""
+    psycopg_pool = pytest.importorskip("psycopg_pool")
+    settings = PostgresPoolSettings()
+    first = acquire_postgres_pool(postgres_journal_url, settings)
+    try:
+        assert acquire_postgres_pool(postgres_journal_url, settings) is first
+        close_all_postgres_pools()
+        with pytest.raises(psycopg_pool.PoolClosed), first.connection():
+            pytest.fail("closed pool unexpectedly lent a connection")
+        new = acquire_postgres_pool(postgres_journal_url, settings)
+        release_postgres_pool(first)
+        assert not new.closed
+        release_postgres_pool(new)
+        assert new.closed
+    finally:
+        close_all_postgres_pools()

@@ -119,6 +119,7 @@ from mindroom.workers.runtime import (
 
 from . import file_watcher
 from .bot import AgentBot, create_bot_for_entity
+from .database_runtime import clear_pinned_database_settings, pin_database_settings
 from .event_journal.opening import OpenEventJournal, bind_event_journal, open_event_journal
 from .logging_config import get_logger, setup_logging
 from .orchestration.accounts import prepare_managed_accounts, prepare_owner_account, validate_entity_accounts
@@ -2362,6 +2363,8 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
             # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+            pin_database_settings(startup_config, runtime_paths)
+            runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 
             logger.info("Starting orchestrator...")

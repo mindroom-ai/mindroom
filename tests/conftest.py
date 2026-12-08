@@ -33,7 +33,7 @@ from collections.abc import (
 )
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from itertools import count
 from pathlib import Path
@@ -177,6 +177,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT
 from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle
+from mindroom.postgres_utils import validate_postgres_schema_name
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import connectivity as connectivity_pipeline
 from mindroom.providers.pipeline import media as media_pipeline
@@ -1448,6 +1449,27 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
             shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
 
 
+@dataclass(frozen=True, slots=True)
+class PostgresSchemaTarget:
+    """One isolated schema, usable with explicit qualification or a scoped test DSN."""
+
+    database_url: str = field(repr=False)
+    schema: str
+    scoped_url: str = field(repr=False)
+
+
+def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaTarget:
+    """Create a fresh schema on the shared Postgres test server."""
+    import psycopg  # noqa: PLC0415
+    from psycopg import sql  # noqa: PLC0415
+
+    schema = validate_postgres_schema_name(f"{prefix}_{uuid.uuid4().hex}")
+    with psycopg.connect(database_url, autocommit=True) as db:
+        db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    separator = "&" if "?" in database_url else "?"
+    return PostgresSchemaTarget(database_url, schema, f"{database_url}{separator}options=-csearch_path%3D{schema}")
+
+
 def postgres_journal_schema_url(database_url: str) -> str:
     """Return a DSN onto one fresh, empty schema of ``database_url``.
 
@@ -1457,14 +1479,7 @@ def postgres_journal_schema_url(database_url: str) -> str:
     than with a connection, two stores opened from the same string see the
     same tables -- which is what a test about two connections racing needs.
     """
-    import psycopg  # noqa: PLC0415
-    from psycopg import sql  # noqa: PLC0415
-
-    schema = f"journal_{uuid.uuid4().hex}"
-    with psycopg.connect(database_url, autocommit=True) as db:
-        db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-    separator = "&" if "?" in database_url else "?"
-    return f"{database_url}{separator}options=-csearch_path%3D{schema}"
+    return postgres_schema_target(database_url, prefix="journal").scoped_url
 
 
 @pytest_asyncio.fixture(params=("sqlite", "postgres"), ids=("sqlite", "postgres"))

@@ -96,6 +96,14 @@ owned_by  # unused variable (src/mindroom/api/openai_compat.py)
 system_fingerprint  # OpenAI chat completion response field (src/mindroom/api/openai_compat.py, src/mindroom/api/openai_streaming_protocol.py)
 template_exists  # dashboard response field (src/mindroom/api/main.py)
 drop_retired_sweep_fields  # Pydantic model validator (src/mindroom/config/models.py)
+_.validate_pool_size  # Pydantic model validator (src/mindroom/config/database.py)
+_.prepare_threshold  # psycopg connection setting (src/mindroom/postgres_utils.py)
+# Phase 1 infrastructure consumed by the PostgreSQL stores in the next phases.
+acquire_postgres_pool
+release_postgres_pool
+qualify_identifier
+advisory_lock_key
+describe_postgres_connection
 git_enabled  # unused variable (src/mindroom/config/main.py)
 git_repo_identity  # unused variable (src/mindroom/config/main.py)
 git_credentials_service  # unused variable (src/mindroom/config/main.py)

@@ -1818,6 +1818,47 @@
       "title": "ContactsConfig",
       "type": "object"
     },
+    "DatabaseDefaultsConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL defaults for session storage and workflow runs, not the event journal.",
+      "properties": {
+        "database_url_env": {
+          "default": "MINDROOM_DATABASE_URL",
+          "description": "Name of the runtime variable containing the shared PostgreSQL connection URL.",
+          "title": "Database Url Env",
+          "type": "string"
+        },
+        "postgres_schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default explicit PostgreSQL schema; omit to use the connection's default schema.",
+          "title": "Postgres Schema"
+        },
+        "pool": {
+          "$ref": "#/$defs/PostgresPoolConfig",
+          "default": {
+            "min_size": 0,
+            "max_size": 8,
+            "connect_timeout_seconds": 10.0,
+            "acquire_timeout_seconds": 15.0,
+            "max_idle_seconds": 300.0,
+            "max_lifetime_seconds": 3600.0,
+            "statement_timeout_ms": 30000,
+            "prepared_statements": true
+          },
+          "description": "Shared connection pool defaults."
+        }
+      },
+      "title": "DatabaseDefaultsConfig",
+      "type": "object"
+    },
     "DebugConfig": {
       "additionalProperties": false,
       "description": "Debug and diagnostic settings.",
@@ -5474,6 +5515,69 @@
       "title": "PluginEntryConfig",
       "type": "object"
     },
+    "PostgresPoolConfig": {
+      "additionalProperties": false,
+      "description": "Connection pool sizing and timeouts for PostgreSQL stores.",
+      "properties": {
+        "min_size": {
+          "default": 0,
+          "description": "Minimum number of connections to keep open.",
+          "minimum": 0,
+          "title": "Min Size",
+          "type": "integer"
+        },
+        "max_size": {
+          "default": 8,
+          "description": "Maximum number of connections in the shared pool.",
+          "minimum": 1,
+          "title": "Max Size",
+          "type": "integer"
+        },
+        "connect_timeout_seconds": {
+          "default": 10.0,
+          "description": "Time limit for establishing a connection, rounded up to whole seconds.",
+          "exclusiveMinimum": 0,
+          "title": "Connect Timeout Seconds",
+          "type": "number"
+        },
+        "acquire_timeout_seconds": {
+          "default": 15.0,
+          "description": "Time limit for borrowing a connection from the pool.",
+          "exclusiveMinimum": 0,
+          "title": "Acquire Timeout Seconds",
+          "type": "number"
+        },
+        "max_idle_seconds": {
+          "default": 300.0,
+          "description": "How long surplus connections may remain idle.",
+          "exclusiveMinimum": 0,
+          "title": "Max Idle Seconds",
+          "type": "number"
+        },
+        "max_lifetime_seconds": {
+          "default": 3600.0,
+          "description": "How long a pooled connection may live before being replaced.",
+          "exclusiveMinimum": 0,
+          "title": "Max Lifetime Seconds",
+          "type": "number"
+        },
+        "statement_timeout_ms": {
+          "default": 30000,
+          "description": "Statement time limit in milliseconds; zero leaves the server default in effect.",
+          "minimum": 0,
+          "title": "Statement Timeout Ms",
+          "type": "integer"
+        },
+        "prepared_statements": {
+          "default": true,
+          "description": "Use automatic prepared statements; disable for poolers that do not support them.",
+          "title": "Prepared Statements",
+          "type": "boolean"
+        }
+      },
+      "title": "PostgresPoolConfig",
+      "type": "object"
+    },
     "PromptCurationAutomation": {
       "additionalProperties": false,
       "description": "Daily check that asks the agent to condense its always-loaded prompt files once they grow too large.",
@@ -6245,6 +6349,76 @@
         "model"
       ],
       "title": "SpeechServiceConfig",
+      "type": "object"
+    },
+    "StoreDatabaseConfig": {
+      "additionalProperties": false,
+      "description": "Backend selection and optional overrides for one store.",
+      "properties": {
+        "backend": {
+          "default": "sqlite",
+          "description": "Storage backend for this store.",
+          "enum": [
+            "sqlite",
+            "postgres"
+          ],
+          "title": "Backend",
+          "type": "string"
+        },
+        "database_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the shared runtime variable name for the PostgreSQL connection URL.",
+          "title": "Database Url Env"
+        },
+        "postgres_schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the shared PostgreSQL schema for this store.",
+          "title": "Postgres Schema"
+        },
+        "pool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostgresPoolConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Replace the shared connection pool settings for this store."
+        },
+        "expected_generation": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Expected generation UUID for this PostgreSQL store.",
+          "title": "Expected Generation"
+        }
+      },
+      "title": "StoreDatabaseConfig",
       "type": "object"
     },
     "StreamingConfig": {
@@ -7753,6 +7927,46 @@
         "database_url_env": "MINDROOM_EVENT_CACHE_DATABASE_URL"
       },
       "description": "Durable Matrix event-journal store"
+    },
+    "database": {
+      "$ref": "#/$defs/DatabaseDefaultsConfig",
+      "default": {
+        "database_url_env": "MINDROOM_DATABASE_URL",
+        "postgres_schema": null,
+        "pool": {
+          "acquire_timeout_seconds": 15.0,
+          "connect_timeout_seconds": 10.0,
+          "max_idle_seconds": 300.0,
+          "max_lifetime_seconds": 3600.0,
+          "max_size": 8,
+          "min_size": 0,
+          "prepared_statements": true,
+          "statement_timeout_ms": 30000
+        }
+      },
+      "description": "Shared PostgreSQL defaults for session storage and workflow runs (not the event journal)"
+    },
+    "session_storage": {
+      "$ref": "#/$defs/StoreDatabaseConfig",
+      "default": {
+        "backend": "sqlite",
+        "database_url_env": null,
+        "postgres_schema": null,
+        "pool": null,
+        "expected_generation": null
+      },
+      "description": "Session storage database settings, pinned at startup"
+    },
+    "workflow_runs": {
+      "$ref": "#/$defs/StoreDatabaseConfig",
+      "default": {
+        "backend": "sqlite",
+        "database_url_env": null,
+        "postgres_schema": null,
+        "pool": null,
+        "expected_generation": null
+      },
+      "description": "Workflow run database settings, pinned at startup"
     },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",
