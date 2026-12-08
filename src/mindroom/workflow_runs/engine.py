@@ -25,6 +25,7 @@ from mindroom.background_tasks import (
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
     lookup_workflow_budget_binding,
+    mark_workflow_budget_stopped,
     register_workflow_budget,
     unregister_workflow_budget,
 )
@@ -1048,6 +1049,8 @@ class WorkflowEngine:
 
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
+                        if budget_stop:
+                            mark_workflow_budget_stopped(run.run_id)
                         self.launched.pop(attempt, None)
                         self._wake_run_nodes(run.run_id)
                         if (

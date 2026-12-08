@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget, run_cost_budget_scope
+from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.lifecycle import (
     budget_for_child_admission,
@@ -217,6 +217,38 @@ async def test_call_after_clean_over_budget_drain_is_refused(
     assert len(model.requests) == 1
     assert stack.counting_tool.lines == []
     assert _questions(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_inline_workflow_reports_budget_stop_between_nodes(stack: WorkflowStack) -> None:
+    """A durable refusal from the script's next call reports a stop across the budget binding."""
+    model = stack.child_script(_turn(0.10))
+    budget = RunCostBudget(1)
+    async with asyncio.TaskGroup() as tasks:
+        with run_cost_budget_scope(budget):
+            tool_result = tasks.create_task(
+                stack.call(
+                    "workflow_write",
+                    depth=1,
+                    action="start",
+                    source="def main(args): return 1",
+                    max_cost_usd=0.10,
+                ),
+            )
+        await stack.until(
+            lambda: tool_result.done() or any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()),
+        )
+        (run,) = stack.store.list_runs()
+        assert run.job_id is None
+        stack.run_id = run.run_id
+        assert await stack.result("@0", "agent", {"prompt": "First"}) == "done"
+        await stack.submit("@1", "agent", {"prompt": "Second"})
+
+    report = json.loads(tool_result.result())
+    assert len(model.requests) == 1
+    assert report["status"] == "interrupted"
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
+    assert "synthesize now" in report["budget_stopped"]["guidance"]
 
 
 @pytest.mark.parametrize(
@@ -1269,14 +1301,15 @@ async def test_resume_clamps_cumulative_workflow_cap_to_already_spent_plus_child
         await stack.call("workflow_write", action="resume", run_id=run_id, max_cost_usd=10, call_id="resume-clamped")
     await stack.until(lambda: stack.store.get_run(run_id).attempt == 2)
     assert stack.store.get_run(run_id).max_cost_usd == pytest.approx(2.3)
-    assert lookup_workflow_budget(run_id) is budget
+    assert (binding := lookup_workflow_budget_binding(run_id)) is not None
+    assert binding.budget is budget
     assert (await stack.submit("@0", "agent", {"prompt": "Look into part 0."})).cached is True
     assert len(stack.models["watcher"].requests) == 2
     await stack.finish_attempt(result="Replayed")
     await stack.until(
         lambda: stack.store.get_run(run_id).state in (WorkflowRunState.COMPLETED, WorkflowRunState.INTERRUPTED),
     )
-    assert lookup_workflow_budget(run_id) is None
+    assert lookup_workflow_budget_binding(run_id) is None
 
 
 @pytest.mark.asyncio

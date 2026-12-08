@@ -4221,6 +4221,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.limits"
 depends_on = [
+    "mindroom.delegation.cost",
     "mindroom.delegation.state",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
@@ -4236,6 +4237,7 @@ expose = [
     "duration_seconds",
     "fits_ceiling",
     "limit_reached",
+    "receive_workflow_attempt_cost",
     "remaining_cost_usd",
     "run_usage",
     "run_usage_with_breakdown",
@@ -4449,7 +4451,6 @@ depends_on = [
     "mindroom.config.main",
     "mindroom.constants",
     "mindroom.custom_tools._model_catalog",
-    "mindroom.delegation.cost",
     "mindroom.delegation.lifecycle",
     "mindroom.matrix.event_types",
     "mindroom.matrix.state",
@@ -15782,7 +15783,6 @@ expose = [
     "DEFAULT_CHILD_BUDGET_FRACTION",
     "RunCostBudget",
     "current_run_cost_budget",
-    "lookup_workflow_budget",
     "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
     "register_workflow_budget",
@@ -21089,6 +21089,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.engine",
+    "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.workflow_runs.start",

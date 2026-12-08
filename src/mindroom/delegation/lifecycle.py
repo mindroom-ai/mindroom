@@ -832,9 +832,11 @@ async def child_run_context(
         reason = "Delegation cancelled." if cancelled else redact_sensitive_text(failure_text(error))
         raise
     finally:
-        _finish_budget_attempt(budget, observation, config)
         try:
-            await flush_child_audit(audit)
+            try:
+                _finish_budget_attempt(budget, observation, config)
+            finally:
+                await flush_child_audit(audit)
         finally:
             try:
                 child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown

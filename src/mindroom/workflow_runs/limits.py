@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
@@ -11,6 +12,7 @@ from operator import itemgetter
 from sys import float_info
 from typing import TYPE_CHECKING, Any
 
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
@@ -30,6 +32,7 @@ __all__ = [
     "duration_seconds",
     "fits_ceiling",
     "limit_reached",
+    "receive_workflow_attempt_cost",
     "remaining_cost_usd",
     "run_usage",
     "run_usage_with_breakdown",
@@ -128,6 +131,14 @@ def run_usage(
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
     return _run_usage(store, run, summary, _child_usage(store, run_id))
+
+
+async def receive_workflow_attempt_cost(store: WorkflowRunStore, run: WorkflowRun) -> None:
+    """Give an inline caller the latest attempt's spend, apart from nested work already in its usage tree."""
+    if run.parent_run_id is None and run.script_run_id is not None:
+        usage = await asyncio.to_thread(run_usage, store, run.run_id)
+        if usage["attempt_cost_usd"] or usage["cost_unknown"]:
+            receive_subagent_cost(run.budget_scope_key, usage["attempt_cost_usd"], usage["cost_unknown"])
 
 
 def _child_usage(store: WorkflowRunStore, run_id: str) -> Iterator[_ChildUsage]:

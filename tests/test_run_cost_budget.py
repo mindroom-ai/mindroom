@@ -10,7 +10,7 @@ import pytest
 from mindroom.budgets.run_budget import (
     RunCostBudget,
     current_run_cost_budget,
-    lookup_workflow_budget,
+    lookup_workflow_budget_binding,
     register_workflow_budget,
     run_cost_budget_scope,
     unregister_workflow_budget,
@@ -163,7 +163,8 @@ async def test_scopes_and_registry_do_not_replace_other_executions() -> None:
     new = register_workflow_budget("wf", second)
     try:
         unregister_workflow_budget("wf", old)
-        assert lookup_workflow_budget("wf") is second
+        assert (binding := lookup_workflow_budget_binding("wf")) is not None
+        assert binding.budget is second
     finally:
         unregister_workflow_budget("wf", new)
-    assert lookup_workflow_budget("wf") is None
+    assert lookup_workflow_budget_binding("wf") is None

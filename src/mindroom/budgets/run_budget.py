@@ -19,7 +19,6 @@ __all__ = [
     "DEFAULT_CHILD_BUDGET_FRACTION",
     "RunCostBudget",
     "current_run_cost_budget",
-    "lookup_workflow_budget",
     "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
     "register_workflow_budget",
@@ -352,12 +351,6 @@ def register_workflow_budget(
     with _WORKFLOW_LOCK:
         _WORKFLOWS[run_id] = entry
     return entry
-
-
-def lookup_workflow_budget(run_id: str) -> RunCostBudget | None:
-    """Look up the budget of a live workflow across a loopback RPC boundary."""
-    entry = lookup_workflow_budget_binding(run_id)
-    return entry.budget if entry is not None else None
 
 
 def lookup_workflow_budget_binding(run_id: str) -> _WorkflowBudgetRegistration | None:

@@ -20,7 +20,7 @@ import pytest_asyncio
 from mindroom import _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
-from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget, run_cost_budget_scope
+from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
 from mindroom.file_locks import advisory_file_lock
@@ -1571,7 +1571,7 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
         assert (report["status"], report["report"]) == ("completed", {"count": 2})
         assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
         assert "synthesize now" in report["budget_stopped"]["guidance"]
-        assert lookup_workflow_budget(run_id) is None
+        assert lookup_workflow_budget_binding(run_id) is None
         lead.turns.extend(
             [
                 calls(
@@ -1596,10 +1596,71 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     report = json.loads(_last_tool_result(lead.requests[-1]))
     assert (report["status"], report["report"]) == ("completed", {"count": 3})
     assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.04)
-    assert lookup_workflow_budget(run_id) is None
+    assert lookup_workflow_budget_binding(run_id) is None
     with closing(WorkflowRunStore(tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3")) as store:
         assert store.get_run(run_id).max_cost_usd == pytest.approx(0.15)
         assert [node.result for node in store.nodes(run_id) if node.kind == "agent"] == [{"count": 3}]
+
+
+@pytest.mark.asyncio
+async def test_standalone_child_budget_report_includes_workflow_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The uncapped lead sees its stopped child's own spend plus the workflow spend, exactly once."""
+    config = _config("workflow", delegate_to=["coder"])
+    for name in ("child", "worker"):
+        config["models"][name] = priced_model(name)
+    lead = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", task="Look", model="child", max_cost_usd=0.10)), answer("Done")],
+    )
+    source = 'from mindroom.workflow import agent\ndef main(args): return agent("Look", model="worker")'
+    child = ScriptedModel(
+        [calls(tool_call("workflow_write", "wf", action="start", source=source), metrics=usage(20_000, 0))],
+        identity=ModelIdentity(id="child", provider="OpenAI"),
+    )
+    worker = ScriptedModel(
+        [answer("Finding", usage(90_000, 0))],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "child": child, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look", storage=tmp_path)).text == "Done"
+    assert len(child.requests) == len(worker.requests) == 1
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.11)
+
+
+@pytest.mark.asyncio
+async def test_headless_workflow_reports_budget_stop_between_nodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One final answer spends the cap; the refused second node still gives the caller budget guidance."""
+    config = _config("workflow")
+    config["models"]["worker"] = priced_model("worker")
+    source = """\
+from mindroom.workflow import agent
+
+def main(args):
+    agent("First", model="worker")
+    return agent("Second", model="worker")
+"""
+    lead = ScriptedModel(
+        [calls(tool_call("workflow_write", "wf", action="start", source=source, max_cost_usd=0.10)), answer("Done")],
+    )
+    worker = ScriptedModel(
+        [answer("Finding", usage(100_000, 0))],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+
+    assert (await run_turn(config, agent="coder", prompt="Look", storage=tmp_path, max_cost_usd=1)).text == "Done"
+    assert len(worker.requests) == 1
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert report["status"] == "interrupted"
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
+    assert "synthesize now" in report["budget_stopped"]["guidance"]
 
 
 @pytest.mark.asyncio
