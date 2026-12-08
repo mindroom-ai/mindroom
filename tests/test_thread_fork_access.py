@@ -677,15 +677,24 @@ async def test_destination_requires_current_membership_and_visibility(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dropped", [False, True])
-async def test_invalid_parent_encryption_is_not_treated_as_clear(tmp_path: Path, *, dropped: bool) -> None:
-    """Reject bad encryption entries, whether surfaced in the snapshot or dropped by its decoder."""
+@pytest.mark.parametrize("room_id", [pytest.param(_SOURCE, id="parent"), pytest.param(_TARGET, id="destination")])
+@pytest.mark.parametrize(
+    ("content", "dropped"),
+    [
+        pytest.param(None, False, id="not-an-object"),
+        pytest.param(None, True, id="dropped"),
+        pytest.param({}, False, id="missing-algorithm"),
+        pytest.param({"algorithm": "unknown"}, False, id="unknown-algorithm"),
+    ],
+)
+async def test_invalid_encryption_denies_fork(tmp_path: Path, room_id: str, content: object, *, dropped: bool) -> None:
+    """Reject invalid encryption state even when the cached rooms are encrypted."""
     config, paths = _setup(tmp_path)
-    client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
-    encryption = {"type": "m.room.encryption", "state_key": "", "content": None}
+    client = _client({key: _room(key, encrypted=True) for key in (_SOURCE, _TARGET)})
+    encryption = {"type": "m.room.encryption", "state_key": "", "content": content}
     events = [*_initial_state_events(), encryption]
-    response = _RoomStateResponse.from_dict(events, _SOURCE) if dropped else nio.RoomGetStateResponse(events, _SOURCE)
-    _serve_room_state(client, _SOURCE, response)
+    response = _RoomStateResponse.from_dict(events, room_id) if dropped else nio.RoomGetStateResponse(events, room_id)
+    _serve_room_state(client, room_id, response)
     auth = await authorize_cross_room_fork_access(
         client=client,
         config=config,
@@ -1015,20 +1024,22 @@ async def test_parent_segment_validates_every_original_and_edit_timestamp(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history_available", [True, False])
 async def test_equivalent_parent_member_can_prove_an_earlier_join(tmp_path: Path, *, history_available: bool) -> None:
-    """One shared alias-group walk can prove an earlier join; an unreadable walk cannot."""
+    """One equivalent ID can prove an earlier join when the first member lookup fails."""
     config, paths = _setup(tmp_path)
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET, joined=(_AGENT, _ALICE, _ALICE_BRIDGE))})
     _serve_explicit_parent_history(
         client,
-        _member_state_event(_ALICE, membership="join", origin_server_ts=2000),
+        _member_state_event(_ALICE, membership="join", origin_server_ts=2000, replaces_state="$alice-join"),
         _member_state_event(_ALICE_BRIDGE, membership="join", origin_server_ts=2000, replaces_state="$bridge-join"),
         visibility="joined",
     )
-    client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+    earlier_join = nio.RoomGetEventResponse.from_dict(
         {"event_id": "$bridge-join", **_member_state_event(_ALICE_BRIDGE, membership="join", origin_server_ts=1000)},
     )
-    if not history_available:
-        client.room_get_event.side_effect = OSError("membership read failed")
+    client.room_get_event.side_effect = [
+        OSError("membership read failed"),
+        earlier_join if history_available else OSError("membership read failed"),
+    ]
     auth = await authorize_cross_room_fork_access(
         client=client,
         config=config,
@@ -1044,7 +1055,7 @@ async def test_equivalent_parent_member_can_prove_an_earlier_join(tmp_path: Path
     segment = [make_visible_message(event_id="$p1", sender=_AGENT, timestamp=1500)]
     expected = CrossRoomForkDecision.ALLOWED if history_available else CrossRoomForkDecision.DENIED
     assert await auth.allow_segment(segment) is expected
-    client.room_get_event.assert_awaited_once_with(_SOURCE, "$bridge-join")
+    assert client.room_get_event.await_args_list == [call(_SOURCE, "$alice-join"), call(_SOURCE, "$bridge-join")]
 
 
 @pytest.mark.asyncio

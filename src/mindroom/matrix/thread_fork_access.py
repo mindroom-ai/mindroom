@@ -98,7 +98,8 @@ async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkR
             if not isinstance(state_key, str):
                 return None
             if state_key == "":
-                if not isinstance(event.get("content"), dict):
+                content = event.get("content")
+                if not isinstance(content, dict) or content.get("algorithm") != "m.megolm.v1.aes-sha2":
                     return None
                 encrypted = True
     return _ForkRoomState(history, frozenset(members), encrypted)
@@ -143,8 +144,8 @@ async def _allow_parent_segment_for_audience(
         for member_id in sorted(parent_ids):
             try:
                 room_history = await parent_state.history_for(client, parent_room_id, member_id)
-            except Exception:
-                return CrossRoomForkDecision.DENIED
+            except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
+                continue
             since = room_history.since("joined") if room_history is not None else None
             # A same-millisecond join does not prove it came before the original or edit.
             if since is not None and since < earliest_timestamp:

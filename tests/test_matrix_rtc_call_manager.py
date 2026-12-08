@@ -1851,6 +1851,24 @@ async def test_manager_rejects_members_denied_by_agent_access(tmp_path: Path) ->
     assert bridge.connected_grant is None
 
 
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_manager_rejects_retired_bot_call_member(tmp_path: Path) -> None:
+    """A persisted bot cannot join a call after its agent is removed, even with a reply grant."""
+    user_id = "@retired:example.org"
+    runtime_paths = test_runtime_paths(tmp_path)
+    state = MatrixState.load(runtime_paths=runtime_paths)
+    state.add_account("agent_retired", "retired", None, domain="example.org")
+    save_matrix_state(state, runtime_paths)
+    config = _config()
+    _set_helper_access(config, users=[user_id])
+    client = _client()
+    room = client.rooms[ROOM_ID] = _room()
+    room.add_member(user_id, "Retired", None)
+    manager = _manager(client, FakeBridge(), tmp_path, config)
+
+    assert not manager.is_authorized_call_member(user_id, ROOM_ID)
+
+
 @pytest.mark.asyncio
 async def test_manager_accepts_call_member_authorized_by_grant_room(tmp_path: Path) -> None:
     """Conversation membership grants should apply to the central call admission gate."""
