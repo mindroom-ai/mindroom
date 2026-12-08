@@ -192,6 +192,51 @@ def test_qualified_and_dynamic_reads_follow_only_the_relevant_reexports(
     assert matched[other] == {f"tests/test_{name}.py" for name in opaque}
 
 
+def test_reexported_modules_preserve_direct_and_transitive_consumers(tmp_path: Path) -> None:
+    """A re-exported module keeps its dependencies even when its public name is not a module path."""
+    impl, inner, other = (f"src/pkg/{name}.py" for name in ("impl", "inner_impl", "other_impl"))
+    sources = {
+        "src/pkg/__init__.py": "",
+        impl: "TIMEOUT = 5\ndef helper(): return 1\n",
+        inner: "RETRIES = 3\n",
+        other: "OTHER = 9\n",
+        "src/pkg/settings.py": "from pkg.impl import TIMEOUT\nfrom pkg import inner\n",
+        "src/pkg/inner.py": "from pkg.inner_impl import RETRIES\n",
+        "src/pkg/unused.py": "from pkg.other_impl import OTHER\n",
+        "src/pkg/api.py": "from pkg import settings, unused\n",
+        "src/pkg/public.py": "from pkg.api import settings\n",
+        "tests/test_api.py": "from pkg.api import settings\ndef test_timeout(): assert settings.TIMEOUT == 5\n",
+        "tests/test_public.py": """
+            from pkg.public import settings as config
+
+            def test_config():
+                assert config.TIMEOUT == 5
+                assert config.inner.RETRIES == 3
+        """,
+        "tests/test_impl.py": "from pkg.impl import helper\ndef test_helper(): assert helper() == 1\n",
+        "tests/test_shadowing.py": """
+            from types import SimpleNamespace
+            from pkg import settings
+
+            def attributes(settings):
+                return vars(settings)
+
+            def test_shadowed_parameter():
+                assert settings.__name__ == "pkg.settings"
+                assert attributes(SimpleNamespace(local=1)) == {"local": 1}
+        """,
+        "tests/test_other.py": "from pkg.other_impl import OTHER\ndef test_other(): assert OTHER == 9\n",
+    }
+    for path, source in sources.items():
+        _write(tmp_path, path, source)
+    tests = pytest_plan.discover_tests(tmp_path)
+    matched = pytest_plan._python_tests(tmp_path, {impl, inner, other}, tests, {impl: {"tests/test_impl.py"}})
+    public = {"tests/test_api.py", "tests/test_public.py"}
+    assert matched[impl] == public | {"tests/test_impl.py"}
+    assert matched[inner] == public
+    assert matched[other] == {"tests/test_other.py"}
+
+
 def test_module_values_propagate_through_reexports_but_not_typing_edges(tmp_path: Path) -> None:
     """Follow package, implicit and explicit exports through module-level values, not typing-only uses."""
     impl = "src/pkg/_impl.py"

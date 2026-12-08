@@ -169,9 +169,10 @@ def _runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
 _ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr", "object"}
 
 
-def _follow_modules(
+def _record_module_access(
     bindings: set[str],
     attrs: list[str],
+    member: str | None,
     modules: dict[str, str],
     requested: dict[str, set[str]],
 ) -> Iterator[str]:
@@ -184,7 +185,24 @@ def _follow_modules(
             module = f"{module}.{attr}"
         else:
             if module in modules:
-                yield module
+                if member is None:
+                    yield modules[module]
+                else:
+                    requested[module].add(member)
+
+
+def _function_bindings(
+    bindings: dict[str, set[str]],
+    args: ast.arguments,
+    local_imports: set[str],
+) -> dict[str, set[str]]:
+    # A parameter is not the imported module, unless a function can rebind it with an import.
+    shadowed = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)} - local_imports
+    return (
+        {name: targets for name, targets in bindings.items() if name not in shadowed}
+        if shadowed & bindings.keys()
+        else bindings
+    )
 
 
 def _module_reads(
@@ -192,26 +210,34 @@ def _module_reads(
     bindings: dict[str, set[str]],
     modules: dict[str, str],
     requested: dict[str, set[str]],
+    local_imports: set[str],
 ) -> set[str]:
     """Record qualified members and return modules passed around as opaque objects."""
-    pending = [tree]
+    pending = [(tree, bindings)]
     opaque = set()
     while pending:
-        node = pending.pop()
+        node, scope = pending.pop()
         member = None
         match node:
             case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"), orelse=orelse):
-                pending.extend(orelse)
+                pending.extend((child, scope) for child in orelse)
+                continue
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda():
+                body_scope = _function_bindings(scope, node.args, local_imports)
+                pending.extend(
+                    (child, body_scope if isinstance(child, ast.stmt) or child is node.body else scope)
+                    for child in ast.iter_child_nodes(node)
+                )
                 continue
             case ast.Call(
                 func=ast.Name(id=op) | ast.Attribute(attr=op),
                 args=[(ast.Name() | ast.Attribute()) as expr, ast.Constant(value=str(member)), *rest],
             ) if op in _ATTRIBUTE_CALLS:
-                pending.extend((node.func, *rest, *node.keywords))
+                pending.extend((child, scope) for child in (node.func, *rest, *node.keywords))
             case ast.Name() | ast.Attribute():
                 expr = node
             case _:
-                pending.extend(ast.iter_child_nodes(node))
+                pending.extend((child, scope) for child in ast.iter_child_nodes(node))
                 continue
 
         attrs = []
@@ -219,14 +245,9 @@ def _module_reads(
             attrs.append(expr.attr)
             expr = expr.value
         if not isinstance(expr, ast.Name):
-            pending.append(expr)
-        elif isinstance(expr.ctx, ast.Load) and (bound := bindings.get(expr.id)):
-            targets = _follow_modules(bound, attrs, modules, requested)
-            if member is None:
-                opaque.update(modules[mod] for mod in targets)
-            else:
-                for mod in targets:
-                    requested[mod].add(member)
+            pending.append((expr, scope))
+        elif isinstance(expr.ctx, ast.Load) and (bound := scope.get(expr.id)):
+            opaque.update(_record_module_access(bound, attrs, member, modules, requested))
     return opaque
 
 
@@ -259,18 +280,21 @@ def _imports(
     package: str,
     modules: dict[str, str],
     requested: dict[str, set[str]],
-) -> tuple[list[tuple[str, str, bool]], set[str], set[str]]:
+) -> tuple[list[tuple[str, str, str, bool]], set[str], set[str]]:
     imports = []
     used = set()
     bindings: dict[str, set[str]] = defaultdict(set)
+    local_imports: set[str] = set()
     tree = ast.parse(file.read_bytes(), filename=str(file))
     for node, top in _runtime_nodes(tree):
         match node:
             case ast.Import() | ast.ImportFrom():
                 for target, local, bound in _import_names(node, package, requested):
-                    imports.append((target, local, top))
+                    imports.append((target, local, bound, top))
                     if local != "*" and bound in modules:
                         bindings[local].add(bound)
+                        if not top:
+                            local_imports.add(local)
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
             case (
@@ -281,7 +305,28 @@ def _imports(
                 used.update(
                     n.value for n in ast.walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 )
-    return imports, used, _module_reads(tree, bindings, modules, requested) if bindings else set()
+    return imports, used, _module_reads(tree, bindings, modules, requested, local_imports) if bindings else set()
+
+
+def _propagate_module_readers(
+    bindings: dict[str, list[tuple[str, str, str]]],
+    requested: dict[str, set[str]],
+    dynamic: dict[str, set[str]],
+) -> None:
+    for path, exports in bindings.items():
+        module = _module(path)
+        for local, imported, dependency in exports:
+            if f"{module}.{local}" != imported and not requested[module].isdisjoint((local, "*")):
+                dynamic[dependency].add(path)  # A requested alias has no physical module to resolve.
+
+    pending = set(dynamic)
+    while pending:
+        path = pending.pop()
+        readers = dynamic[path]
+        for _, _, dependency in bindings.get(path, ()):
+            if not readers <= dynamic[dependency]:
+                dynamic[dependency].update(readers)
+                pending.add(dependency)
 
 
 def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
@@ -295,6 +340,7 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
     requested: dict[str, set[str]] = defaultdict(set)
     runtime: dict[str, set[str]] = defaultdict(set)
     dynamic: dict[str, set[str]] = defaultdict(set)
+    bindings: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
     for path in existing:
         module = _module(path)
@@ -303,7 +349,7 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
         imports, used, opaque = _imports(root / path, parent, modules, requested)
         for dependency in opaque:
             dynamic[dependency].add(path)
-        for imported, local, top in imports:
+        for imported, local, bound, top in imports:
             target = imported
             while target:  # Importing a submodule also imports its parent packages.
                 if (dependency := modules.get(target)) is not None and dependency != path:
@@ -311,7 +357,10 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
                     if top:
                         # Defer implicit re-exports until all import requests are known.
                         exposed[dependency].add((path, local, package or local == "*" or local in used))
+                        if local != "*" and target in (imported, bound):
+                            bindings[path].append((local, target, dependency))
                 target = target.rpartition(".")[0]
+    _propagate_module_readers(bindings, requested, dynamic)
     module_level = {}
     for target, edges in exposed.items():
         exported = {
