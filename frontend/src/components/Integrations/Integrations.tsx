@@ -340,7 +340,7 @@ export function Integrations() {
     integrations: [],
   });
   const [loading, setLoading] = useState(false);
-  // A split-origin flow can still check for completion after the action settles.
+  // A flow can still check for completion after the action settles.
   const connectRef = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => connectRef.current?.abort(), []);
   const loadRequestIdRef = useRef(0);

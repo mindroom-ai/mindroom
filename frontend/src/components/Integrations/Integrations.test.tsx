@@ -1622,7 +1622,7 @@ describe("Integrations", () => {
         within(driveCard).getByRole("button", { name: "Connect" }),
       ).toBeEnabled();
       expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
-      expect(vi.getTimerCount()).toBe(splitOrigin ? 1 : 0);
+      expect(vi.getTimerCount()).toBe(1);
 
       oauthStatus("google_drive", { status: "connected" });
       await act(async () => {

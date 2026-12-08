@@ -11,7 +11,7 @@ interface OAuthCompletionOptions {
   cancellationMessage: string;
   /** What a popup that answered `error` reports. */
   errorMessage?: string;
-  /** Recover a completion when the popup appears closed without answering. */
+  /** Recover a completion without a popup message when the user returns. */
   confirmConnected?: () => Promise<boolean>;
   onSettled: (error?: Error) => void;
 }
@@ -107,8 +107,11 @@ export function watchOAuthCompletion(
     stopped = true;
     window.clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);
-    window.removeEventListener("focus", onFocus);
+    window.removeEventListener("focus", onReturn);
+    window.removeEventListener("pageshow", onPageShow);
     document.removeEventListener("visibilitychange", onVisibilityChange);
+    watchers.delete(onBroadcast);
+    closeChannelIfIdle();
   };
   const finish = (
     error?: Error,
@@ -119,8 +122,6 @@ export function watchOAuthCompletion(
     finished = true;
     window.clearInterval(poll);
     window.removeEventListener("message", onMessage);
-    watchers.delete(onBroadcast);
-    closeChannelIfIdle();
     if (!keepChecking) stopChecking();
     // A page that answered closes itself or stays open so its text can be read.
     if (!popup.closed && !popupClosesItself) popup.close();
@@ -149,35 +150,31 @@ export function watchOAuthCompletion(
     if (outcome && outcome.provider === options.provider())
       settleOutcome(outcome.status);
   };
-  const reportClosedStatus = (connected: boolean | null) => {
+  const reportStatus = (connected: boolean | null) => {
     confirming = false;
     if (stopped) return;
-    if (finished) {
-      if (connected) {
-        stopChecking();
-        const provider = options.provider();
-        if (provider !== null) notifyConnected(provider);
+    if (!finished) {
+      if (connected === true) finish();
+      else if (popupClosed || popup.closed) {
+        popupClosed = true;
+        // Even a same-origin broadcast can be missed if the browser suspended this tab.
+        const keepChecking = connected === false;
+        finish(cancelled(), false, keepChecking);
       }
-      return;
+    } else if (connected === true) {
+      stopChecking();
+      const provider = options.provider();
+      if (provider !== null) notifyConnected(provider);
     }
-    const origin = options.expectedOrigin();
-    // A split-origin callback cannot broadcast here. Settle now but check again on return.
-    const keepChecking =
-      connected === false &&
-      origin !== null &&
-      origin !== window.location.origin;
-    finish(connected ? undefined : cancelled(), false, keepChecking);
   };
-  const runClosedCheck = () => {
+  const runCheck = () => {
     if (stopped || confirming) return;
     if (!confirmConnected) {
       finish(cancelled());
       return;
     }
     confirming = true;
-    void confirmConnected().then(reportClosedStatus, () =>
-      reportClosedStatus(null),
-    );
+    void confirmConnected().then(reportStatus, () => reportStatus(null));
   };
   const onBroadcast: BroadcastHandler = ({ status, provider, flowId }) => {
     const expectedFlowId = options.flowId?.() ?? null;
@@ -188,25 +185,38 @@ export function watchOAuthCompletion(
       flowId !== expectedFlowId
     )
       return false;
+    if (finished) {
+      stopChecking();
+      return false; // The subscribers still need to refresh on success.
+    }
     settleOutcome(status);
     return true;
   };
-  const checkClosedOnReturn = () => {
-    if (!popupClosed && !popup.closed) return;
-    popupClosed = true;
-    window.clearInterval(poll);
-    runClosedCheck();
+  const onReturn = () => {
+    if (popupClosed || popup.closed) {
+      popupClosed = true;
+      window.clearInterval(poll);
+      runCheck();
+    } else if (
+      !finished &&
+      confirmConnected &&
+      options.expectedOrigin() !== null
+    ) {
+      runCheck();
+    }
   };
-  const onFocus = checkClosedOnReturn;
   const onVisibilityChange = () => {
-    if (document.visibilityState === "visible") checkClosedOnReturn();
+    if (document.visibilityState === "visible") onReturn();
+  };
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) onReturn();
   };
   const poll = window.setInterval(() => {
     if (!popup.closed) return;
     // COOP can make the popup look closed while the user is still signing in.
     popupClosed = true;
     window.clearInterval(poll);
-    if (visibleAndFocused()) runClosedCheck();
+    if (visibleAndFocused()) runCheck();
   }, options.pollIntervalMs);
   const deadline = window.setTimeout(
     () =>
@@ -219,7 +229,8 @@ export function watchOAuthCompletion(
     options.timeoutMs ?? OAUTH_FLOW_TIMEOUT_MS,
   );
   window.addEventListener("message", onMessage);
-  window.addEventListener("focus", onFocus);
+  window.addEventListener("focus", onReturn);
+  window.addEventListener("pageshow", onPageShow);
   document.addEventListener("visibilitychange", onVisibilityChange);
   watchers.add(onBroadcast);
   openChannel();

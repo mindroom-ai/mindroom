@@ -46,7 +46,7 @@ function isAllowedOAuthUrl(url: URL, allowLocalHttp: boolean): boolean {
  * A `provider` of null accepts the provider the authorization names, for a
  * sign-in whose leading provider the server picks.
  * `confirmConnected`, when given, recovers connections that finish without
- * answering, including a late split-origin callback when the user returns.
+ * answering, including a late callback when the user returns.
  */
 export async function connectWithPopup(
   provider: string | null,

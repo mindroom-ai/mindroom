@@ -142,6 +142,7 @@ describe("connection popup", () => {
 
   it("shows a themed placeholder until the authorization page replaces it", async () => {
     document.documentElement.classList.add("dark");
+    const confirm = vi.fn(async () => true);
     let answer!: (value: typeof authorization) => void;
     const operation = connectWithPopup(
       "mail",
@@ -150,11 +151,14 @@ describe("connection popup", () => {
           answer = resolve;
         }),
       controller.signal,
+      confirm,
     );
     document.documentElement.classList.remove("dark");
     expect(popup.document.body.textContent).toBe("Opening sign-in…");
     expect(popup.document.documentElement.style.colorScheme).toBe("dark");
     expect(popup.location.href).toBe("about:blank");
+    window.dispatchEvent(new Event("focus"));
+    expect(confirm).not.toHaveBeenCalled();
     answer(authorization);
     await Promise.resolve();
     expect(popup.location.href).toBe(authorization.auth_url);
@@ -247,7 +251,7 @@ describe("connection popup", () => {
       expect(popup.close).toHaveBeenCalledOnce();
       expect(vi.getTimerCount()).toBe(0);
       expect(broadcast.close).toHaveBeenCalledOnce();
-      for (const type of ["message", "focus"])
+      for (const type of ["message", "focus", "pageshow"])
         expect(removeWindowListener).toHaveBeenCalledWith(
           type,
           expect.any(Function),
@@ -576,9 +580,111 @@ describe("connection popup", () => {
     });
   });
 
+  describe("returning while the popup still appears open", () => {
+    it.each(["focus", "visibilitychange", "pageshow"])(
+      "checks status on %s without cancelling an open popup",
+      async (event) => {
+        const confirm = vi
+          .fn<() => Promise<boolean>>()
+          .mockResolvedValueOnce(false)
+          .mockRejectedValueOnce(new Error("Could not load connection status."))
+          .mockResolvedValueOnce(true);
+        const { operation } = await open(confirm);
+        const settled = vi.fn();
+        void operation.then(settled, settled);
+        const returnToPage = () => {
+          if (event === "pageshow")
+            window.dispatchEvent(
+              new PageTransitionEvent(event, { persisted: true }),
+            );
+          else
+            (event === "focus" ? window : document).dispatchEvent(
+              new Event(event),
+            );
+        };
+        window.dispatchEvent(new PageTransitionEvent("pageshow"));
+        expect(confirm).not.toHaveBeenCalled();
+
+        returnToPage();
+        await Promise.resolve();
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(settled).not.toHaveBeenCalled();
+        expect(popup.close).not.toHaveBeenCalled();
+        returnToPage();
+        await Promise.resolve();
+        expect(confirm).toHaveBeenCalledTimes(2);
+        expect(settled).not.toHaveBeenCalled();
+
+        returnToPage();
+        await expect(operation).resolves.toBeUndefined();
+        expect(confirm).toHaveBeenCalledTimes(3);
+        expect(popup.close).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("settles as cancelled if the popup closes during a negative return probe", async () => {
+      let answer!: (connected: boolean) => void;
+      const confirm = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const { operation } = await open(confirm);
+
+      window.dispatchEvent(new Event("focus"));
+      expect(confirm).toHaveBeenCalledOnce();
+      popup.closed = true;
+      answer(false);
+
+      await expect(operation).rejects.toThrow(/cancelled/i);
+      expect(vi.getTimerCount()).toBe(1);
+    });
+  });
+
   describe("a same-origin callback with no opener", () => {
     beforeEach(() =>
       jsdom.reconfigure({ url: authorization.completion_origin }),
+    );
+
+    it.each(["status check", "broadcast"])(
+      "refreshes once via late %s after a negative focus check",
+      async (completion) => {
+        const confirm = vi
+          .fn<() => Promise<boolean>>()
+          .mockResolvedValueOnce(false)
+          .mockResolvedValueOnce(true);
+        const onConnected = vi.fn();
+        const unsubscribe = subscribeOAuthConnected(onConnected);
+        try {
+          const { operation } = await open(confirm);
+          popup.closed = true;
+          window.dispatchEvent(new Event("focus"));
+          await expect(operation).rejects.toThrow(/cancelled/i);
+          expect(vi.getTimerCount()).toBe(1);
+          expect(onConnected).not.toHaveBeenCalled();
+
+          if (completion === "broadcast") {
+            broadcast.send("mail", "cancelled", "other-flow");
+            expect(vi.getTimerCount()).toBe(1);
+            broadcast.send("mail", "connected", authorization.flow_id);
+          } else {
+            // No broadcast arrived while the mobile tab was suspended.
+            document.dispatchEvent(new Event("visibilitychange"));
+          }
+          await Promise.resolve();
+          expect(onConnected).toHaveBeenCalledExactlyOnceWith("mail");
+          expect(vi.getTimerCount()).toBe(0);
+          window.dispatchEvent(new Event("focus"));
+          expect(confirm).toHaveBeenCalledTimes(
+            completion === "broadcast" ? 1 : 2,
+          );
+          expect(onConnected).toHaveBeenCalledOnce();
+        } finally {
+          unsubscribe();
+        }
+      },
     );
 
     it("refreshes for another flow and accepts a correlated partial consent without checking the lead", async () => {
