@@ -8,6 +8,7 @@ const authorization = {
   provider: "mail",
   auth_url: "https://auth.example.com/start",
   completion_origin: "https://portal.example.com",
+  flow_id: "mail-flow",
 };
 const initialPageUrl = window.location.href;
 
@@ -55,10 +56,13 @@ describe("connection popup", () => {
       }),
     );
   };
-  const open = async (confirmConnected?: () => Promise<boolean>) => {
+  const open = async (
+    confirmConnected?: () => Promise<boolean>,
+    data = authorization,
+  ) => {
     const operation = connectWithPopup(
       "mail",
-      async () => authorization,
+      async () => data,
       controller.signal,
       confirmConnected,
     );
@@ -414,12 +418,12 @@ describe("connection popup", () => {
       },
     );
 
-    it("checks status once on back-to-back visibility and focus returns", async () => {
+    it("checks status once when visibility then focus return before the first poll", async () => {
       vi.mocked(document.hasFocus).mockReturnValue(false);
       const confirm = vi.fn(async () => true);
       const { operation } = await open(confirm);
       popup.closed = true;
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(499);
       expect(confirm).not.toHaveBeenCalled();
 
       document.dispatchEvent(new Event("visibilitychange"));
@@ -496,63 +500,59 @@ describe("connection popup", () => {
       jsdom.reconfigure({ url: authorization.completion_origin }),
     );
 
-    it.each([false, "rejected"])(
-      "refreshes subscribers for an unconfirmed broadcast (%s), then can settle",
-      async (first) => {
-        const onConnected = vi.fn();
-        const unsubscribe = subscribeOAuthConnected(onConnected);
-        const confirm = vi
-          .fn(async () => true)
-          .mockImplementationOnce(async () => {
-            if (first === "rejected") throw new Error("Status request failed");
-            return false;
-          });
-        try {
-          const { operation } = await open(confirm);
-          const settled = vi.fn();
-          void operation.then(settled, settled);
-          await broadcast.send("mail");
-          expect(settled).not.toHaveBeenCalled();
-          expect(onConnected).toHaveBeenCalledExactlyOnceWith("mail");
-          expect(broadcast.open).toHaveBeenCalledExactlyOnceWith(
-            "mindroom-oauth",
-          );
-
-          await broadcast.send("mail");
-          await expect(operation).resolves.toBeUndefined();
-          expect(confirm).toHaveBeenCalledTimes(2);
-          expect(popup.close).not.toHaveBeenCalled();
-          expect(onConnected).toHaveBeenCalledOnce();
-          expect(broadcast.close).not.toHaveBeenCalled();
-        } finally {
-          unsubscribe();
-        }
-        expect(broadcast.close).toHaveBeenCalledOnce();
-      },
-    );
-
-    it("honors a visibility return that arrived during an unconfirmed broadcast", async () => {
-      vi.mocked(document.hasFocus).mockReturnValue(false);
-      let answer!: (connected: boolean) => void;
-      const confirm = vi
-        .fn(async () => true)
-        .mockImplementationOnce(
-          () =>
-            new Promise((resolve) => {
-              answer = resolve;
-            }),
+    it("refreshes for another flow and accepts a correlated partial consent without checking the lead", async () => {
+      const onConnected = vi.fn();
+      const unsubscribe = subscribeOAuthConnected(onConnected);
+      const confirm = vi.fn(async () => false);
+      try {
+        const { operation } = await open(confirm);
+        const settled = vi.fn();
+        void operation.then(settled, settled);
+        broadcast.send("mail", "connected", "other-flow");
+        await Promise.resolve();
+        expect(settled).not.toHaveBeenCalled();
+        expect(onConnected).toHaveBeenCalledExactlyOnceWith("mail");
+        expect(broadcast.open).toHaveBeenCalledExactlyOnceWith(
+          "mindroom-oauth",
         );
-      const { operation } = await open(confirm);
-      const check = broadcast.send("mail");
-      popup.closed = true;
-      await vi.advanceTimersByTimeAsync(500);
-      document.dispatchEvent(new Event("visibilitychange"));
-      expect(confirm).toHaveBeenCalledOnce();
 
-      answer(false);
-      await check;
-      await expect(operation).resolves.toBeUndefined();
-      expect(confirm).toHaveBeenCalledTimes(2);
+        broadcast.send("mail", "connected", authorization.flow_id);
+        await expect(operation).resolves.toBeUndefined();
+        expect(confirm).not.toHaveBeenCalled();
+        expect(popup.close).not.toHaveBeenCalled();
+        expect(onConnected).toHaveBeenCalledOnce();
+        expect(broadcast.close).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+      }
+      expect(broadcast.close).toHaveBeenCalledOnce();
+    });
+
+    it("cancels only the popup with the matching flow ID for the same provider", async () => {
+      const first = await open();
+      const secondPopup = {
+        ...popup,
+        close: vi.fn(),
+        location: { href: "about:blank" },
+        document: document.implementation.createHTMLDocument(),
+      };
+      vi.mocked(window.open).mockReturnValueOnce(
+        secondPopup as unknown as Window,
+      );
+      const second = await open(undefined, {
+        ...authorization,
+        flow_id: "second-flow",
+      });
+      const cancelled = expect(first.operation).rejects.toThrow(/cancelled/i);
+      const settled = vi.fn();
+      void second.operation.then(settled, settled);
+
+      broadcast.send("mail", "cancelled", authorization.flow_id);
+      await cancelled;
+      expect(settled).not.toHaveBeenCalled();
+      broadcast.send("mail", "connected", "second-flow");
+      await expect(second.operation).resolves.toBeUndefined();
+      expect(broadcast.close).toHaveBeenCalledOnce();
     });
   });
 });

@@ -10,6 +10,8 @@ import {
   SiHomeassistant,
 } from "react-icons/si";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OAUTH_FLOW_TIMEOUT_MS } from "@/lib/oauthCompletion";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import { builtInProviderCards, oauthIntegrationProvider } from "./index";
 
 const fetchMock = vi.fn();
@@ -55,7 +57,10 @@ describe("Generic OAuth integration provider", () => {
     vi.clearAllMocks();
     fetchMock.mockReset();
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   it("lists the built-in provider cards in display order", () => {
     expect(builtInProviderCards).toEqual([
@@ -231,6 +236,53 @@ describe("Generic OAuth integration provider", () => {
       "/api/oauth/google_drive/status?agent_name=mind&execution_scope=user",
     );
     expect(popup.close).not.toHaveBeenCalled();
+  });
+
+  it("accepts a same-origin broadcast only for this authorization's flow ID", async () => {
+    const broadcast = mockOAuthBroadcast();
+    const popup = openPopup({
+      auth_url: "https://accounts.example.test/auth",
+      flow_id: "drive-flow",
+    });
+    const connected = drive.connect();
+    const settled = vi.fn();
+    void connected.then(settled, settled);
+    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+
+    broadcast.send("google_drive", "cancelled", "other-flow");
+    await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+    broadcast.send("google_drive", "connected", "drive-flow");
+    await expect(connected).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(popup.close).not.toHaveBeenCalled();
+    expect(broadcast.close).toHaveBeenCalledOnce();
+  });
+
+  it("times out an abandoned COOP-severed popup and releases its observers", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const windowListeners = vi.spyOn(window, "removeEventListener");
+    const documentListeners = vi.spyOn(document, "removeEventListener");
+    const broadcast = mockOAuthBroadcast();
+    const popup = openPopup();
+    const timedOut = expect(drive.connect()).rejects.toThrow(
+      /authorization timed out/i,
+    );
+    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+    popup.closed = true;
+
+    await vi.advanceTimersByTimeAsync(OAUTH_FLOW_TIMEOUT_MS);
+    await timedOut;
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(broadcast.close).toHaveBeenCalledOnce();
+    for (const type of ["message", "focus"])
+      expect(windowListeners).toHaveBeenCalledWith(type, expect.any(Function));
+    expect(documentListeners).toHaveBeenCalledWith(
+      "visibilitychange",
+      expect.any(Function),
+    );
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("ignores OAuth completion messages from other origins", async () => {

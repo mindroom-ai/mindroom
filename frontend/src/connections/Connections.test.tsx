@@ -666,6 +666,7 @@ describe("connections", () => {
             provider: "mail",
             auth_url: "https://auth.example.com/start",
             completion_origin: window.location.origin,
+            flow_id: "mail-flow",
           });
         },
       });
@@ -681,7 +682,7 @@ describe("connections", () => {
       connected = true;
       const statePath = "/api/connections/agents/personal/state";
       const stateReads = requests(statePath);
-      await act(() => broadcast.send("mail"));
+      act(() => broadcast.send("mail", "connected", "mail-flow"));
       expect(
         await screen.findByRole("button", { name: "Disconnect for Mail" }),
       ).toBeEnabled();
@@ -716,6 +717,7 @@ describe("connections", () => {
             provider: "mail",
             auth_url: "https://auth.example.com/start",
             completion_origin: window.location.origin,
+            flow_id: "mail-flow",
           }),
       });
       render(<Connections />);
@@ -743,7 +745,7 @@ describe("connections", () => {
         expect(statusReads - readsBefore).toBe(1);
         // A COOP-severed popup can still finish after the watcher reported cancellation.
         connected = true;
-        await act(() => broadcast.send("mail"));
+        act(() => broadcast.send("mail", "connected", "mail-flow"));
         expect(
           await screen.findByRole("button", { name: "Disconnect for Mail" }),
         ).toBeEnabled();

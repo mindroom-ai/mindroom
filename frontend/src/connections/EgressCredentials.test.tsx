@@ -347,6 +347,7 @@ describe("egress credentials page", () => {
           provider: "github",
           auth_url: "https://github.com/login/oauth/authorize",
           completion_origin: window.location.origin,
+          flow_id: "github-flow",
         });
       if (path.endsWith("/disconnect")) {
         connected = false;
@@ -387,7 +388,13 @@ describe("egress credentials page", () => {
       );
     }
     connected = true;
-    await act(() => broadcast.send("github"));
+    act(() =>
+      broadcast.send(
+        "github",
+        "connected",
+        local ? "github-flow" : "other-flow",
+      ),
+    );
     expect(await screen.findByText("octocat")).toBeInTheDocument();
     expect(
       vi
@@ -395,7 +402,7 @@ describe("egress credentials page", () => {
         .mock.calls.filter(
           ([input]) => String(input) === "/api/connections/egress",
         ),
-    ).toHaveLength(local ? 3 : 2); // The local watcher also checks the listing once.
+    ).toHaveLength(2);
 
     fireEvent.click(await rowAction("Disconnect for GitHub"));
     await pressInDialog("Disconnect");

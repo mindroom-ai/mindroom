@@ -1,12 +1,14 @@
-import { watchOAuthCompletion } from "@/lib/oauthCompletion";
+import {
+  OAUTH_FLOW_TIMEOUT_MS,
+  watchOAuthCompletion,
+} from "@/lib/oauthCompletion";
 
 export interface OAuthAuthorization {
   provider: string;
   auth_url: string;
   completion_origin: string;
+  flow_id?: string | null;
 }
-
-const OAUTH_FLOW_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Loopback names and addresses, or a literal private address, where MindRoom serves the portal over plain HTTP. */
 function isLocalHostname(hostname: string): boolean {
@@ -75,19 +77,23 @@ export async function connectWithPopup(
 
   return new Promise((resolve, reject) => {
     let expectedOrigin: string | null = null;
-    let expectedProvider = provider;
+    let authorization: OAuthAuthorization | undefined;
+    const expectedProvider = () => authorization?.provider ?? provider;
     const completion = watchOAuthCompletion(popup, {
-      provider: () => expectedProvider,
+      provider: expectedProvider,
       expectedOrigin: () => expectedOrigin,
+      flowId: () => authorization?.flow_id ?? null,
       pollIntervalMs: 500,
       cancellationMessage: "Authorization was cancelled.",
       errorMessage: "Could not connect. Try again.",
       confirmConnected:
         confirmConnected &&
-        (() =>
-          expectedProvider === null
+        (() => {
+          const provider = expectedProvider();
+          return provider === null
             ? Promise.resolve(false)
-            : confirmConnected(expectedProvider)),
+            : confirmConnected(provider);
+        }),
       onSettled: (error, popupClosesItself) => {
         window.clearTimeout(deadline);
         signal.removeEventListener("abort", onAbort);
@@ -120,7 +126,7 @@ export async function connectWithPopup(
         )
           throw new Error("Could not start the connection. Try again.");
         expectedOrigin = completionUrl.origin;
-        expectedProvider = data.provider;
+        authorization = data;
         popup.location.href = authUrl.href;
       })
       .catch((error) =>

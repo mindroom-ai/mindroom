@@ -2,15 +2,13 @@ interface OAuthCompletionOptions {
   /** The provider whose answer counts; none counts while it is null. */
   provider: () => string | null;
   expectedOrigin: () => string | null;
+  flowId?: () => string | null;
   pollIntervalMs: number;
   /** What a popup that was closed or answered `cancelled` reports. */
   cancellationMessage: string;
   /** What a popup that answered `error` reports. */
   errorMessage?: string;
-  /**
-   * Verify a same-origin broadcast, which may be for another connection, or
-   * recover a completion when the popup appears closed without answering.
-   */
+  /** Recover a completion when the popup appears closed without answering. */
   confirmConnected?: () => Promise<boolean>;
   /**
    * Called once. `popupClosesItself` is true when the popup's own page
@@ -21,26 +19,32 @@ interface OAuthCompletionOptions {
 }
 
 type Outcome = "connected" | "cancelled" | "error";
-type BroadcastHandler = (
-  status: Outcome,
-  provider: string,
-) => boolean | Promise<boolean>;
+type OAuthOutcome = {
+  status: Outcome;
+  provider: string;
+  flowId: string | null;
+};
+type BroadcastHandler = (outcome: OAuthOutcome) => boolean;
+
+export const OAUTH_FLOW_TIMEOUT_MS = 5 * 60 * 1000;
 
 // The pages of the OAuth popup answer `connected`, `cancelled`, or `error`.
 const OUTCOME_TYPE = "mindroom-oauth";
 const OUTCOMES: readonly unknown[] = ["connected", "cancelled", "error"];
 
-function readOutcomeData(
-  data: unknown,
-): { status: Outcome; provider: string } | null {
+function readOutcomeData(data: unknown): OAuthOutcome | null {
   if (data === null || typeof data !== "object") return null;
-  const { type, provider, status } = data as Record<string, unknown>;
+  const { type, provider, status, flow_id } = data as Record<string, unknown>;
   if (
     type === OUTCOME_TYPE &&
     typeof provider === "string" &&
     OUTCOMES.includes(status)
   )
-    return { status: status as Outcome, provider };
+    return {
+      status: status as Outcome,
+      provider,
+      flowId: typeof flow_id === "string" ? flow_id : null,
+    };
   return null;
 }
 
@@ -55,13 +59,13 @@ function openChannel() {
   } catch {
     return; // Direct popup messages and close checks still work.
   }
-  channel.onmessage = async ({ data }: MessageEvent<unknown>) => {
+  channel.onmessage = ({ data }: MessageEvent<unknown>) => {
     const outcome = readOutcomeData(data);
     if (!outcome) return;
-    const { status, provider } = outcome;
-    const handled = [...watchers].map((watch) => watch(status, provider));
-    if (status === "connected" && !(await Promise.all(handled)).some(Boolean)) {
-      for (const onConnected of connectedSubscribers) onConnected(provider);
+    const handled = [...watchers].some((watch) => watch(outcome));
+    if (outcome.status === "connected" && !handled) {
+      for (const onConnected of connectedSubscribers)
+        onConnected(outcome.provider);
     }
   };
 }
@@ -92,13 +96,12 @@ export function watchOAuthCompletion(
   popup: Window,
   options: OAuthCompletionOptions,
 ) {
-  let result: "connected" | "failed" | undefined;
+  let finished = false;
   let popupClosed = false;
   let confirming = false;
-  let closedCheckPending = false;
   const finish = (error?: Error, popupClosesItself = false) => {
-    if (result) return;
-    result = error ? "failed" : "connected";
+    if (finished) return;
+    finished = true;
     window.clearInterval(poll);
     window.removeEventListener("message", onMessage);
     window.removeEventListener("focus", onFocus);
@@ -126,12 +129,7 @@ export function watchOAuthCompletion(
       settleOutcome(outcome.status);
   };
   const runClosedCheck = () => {
-    if (result) return;
-    if (confirming) {
-      // Remember the return even if Safari didn't report focus on visibilitychange.
-      closedCheckPending = true;
-      return;
-    }
+    if (finished || confirming) return;
     confirming = true;
     const cancelled = new Error(options.cancellationMessage);
     if (!options.confirmConnected) {
@@ -143,35 +141,27 @@ export function watchOAuthCompletion(
       () => finish(cancelled),
     );
   };
-  const onBroadcast: BroadcastHandler = (status, provider) => {
+  const onBroadcast: BroadcastHandler = ({ status, provider, flowId }) => {
+    const expectedFlowId = options.flowId?.() ?? null;
     if (
       options.expectedOrigin() !== window.location.origin ||
-      provider !== options.provider()
+      provider !== options.provider() ||
+      expectedFlowId === null ||
+      flowId !== expectedFlowId
     )
       return false;
-    if (status !== "connected" || !options.confirmConnected) {
-      settleOutcome(status);
-      return true;
-    }
-    if (confirming) return true;
-    confirming = true;
-    return options
-      .confirmConnected()
-      .catch(() => false)
-      .then(async (ok) => {
-        confirming = false;
-        if (ok) settleOutcome(status);
-        else if (closedCheckPending || (popupClosed && visibleAndFocused()))
-          await runClosedCheck();
-        return result === "connected";
-      });
+    settleOutcome(status);
+    return true;
   };
-  const onFocus = () => {
-    if (popupClosed) void runClosedCheck();
+  const checkClosedOnReturn = () => {
+    if (!popupClosed && !popup.closed) return;
+    popupClosed = true;
+    window.clearInterval(poll);
+    void runClosedCheck();
   };
+  const onFocus = checkClosedOnReturn;
   const onVisibilityChange = () => {
-    if (popupClosed && document.visibilityState === "visible")
-      void runClosedCheck();
+    if (document.visibilityState === "visible") checkClosedOnReturn();
   };
   const poll = window.setInterval(() => {
     if (!popup.closed) return;
@@ -188,7 +178,7 @@ export function watchOAuthCompletion(
   return {
     finish,
     get finished() {
-      return result !== undefined;
+      return finished;
     },
   };
 }

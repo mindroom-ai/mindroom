@@ -2482,13 +2482,17 @@ def _expect_opener_notice(
     provider_id: str,
     status: str,
     opener_origin: str | None = None,
+    flow_id: str | None = None,
     auto_close: bool = True,
 ) -> None:
     """The page posts its outcome to the recorded opener origin, else its own, never `*`.
 
     On its own origin it posts only to a same-origin opener.
     """
-    message = json.dumps({"type": "mindroom-oauth", "status": status, "provider": provider_id})
+    payload = {"type": "mindroom-oauth", "status": status, "provider": provider_id}
+    if flow_id is not None:
+        payload["flow_id"] = flow_id
+    message = json.dumps(payload)
     assert f"const mindroomTarget = {json.dumps(opener_origin)} || window.location.origin;" in response.text
     assert f"const mindroomMessage = {message};" in response.text
     assert f"const mindroomRecordedOrigin = {json.dumps(opener_origin)};" in response.text
@@ -2497,16 +2501,17 @@ def _expect_opener_notice(
         "(mindroomTarget !== window.location.origin || window.opener.location.origin === window.location.origin)"
     ) in response.text
     assert (
-        'if (mindroomRecordedOrigin === window.location.origin && typeof BroadcastChannel === "function") {\n'
+        "mindroomNotified = true;\n"
+        '      } else if (mindroomRecordedOrigin === window.location.origin && typeof BroadcastChannel === "function") {\n'
         "        try {\n"
         '          const mindroomChannel = new BroadcastChannel("mindroom-oauth");\n'
         "          mindroomChannel.postMessage(mindroomMessage);\n"
-        "          mindroomChannel.close();"
+        "          mindroomChannel.close();\n"
+        "          mindroomNotified = true;"
     ) in response.text
+    close_condition = "mindroomNotified || mindroomRecordedOrigin" if status == "connected" else "mindroomNotified"
     assert (
-        "if (mindroomOpener || mindroomRecordedOrigin) {\n"
-        "        window.setTimeout(() => window.close(), 1500);\n"
-        "      }" in response.text
+        f"if ({close_condition}) {{\n        window.setTimeout(() => window.close(), 1500);\n      }}" in response.text
     ) is auto_close
     assert response.text.count("window.setTimeout(() => window.close(),") == int(auto_close)
     assert '"*"' not in response.text
@@ -2535,10 +2540,13 @@ def _split_origin_app(tmp_path: Path) -> FastAPI:
     [(_SPLIT_ORIGIN, _SPLIT_ORIGIN), ("https://evil.example", None), (None, None)],
     ids=["allowed-split-origin", "origin-outside-the-allowed-set", "no-origin"],
 )
+@pytest.mark.parametrize(("provider_error", "status"), [("access_denied", "cancelled"), ("server_error", "error")])
 def test_callback_pages_post_to_the_validated_origin_that_started_the_flow(
     tmp_path: Path,
     origin: str | None,
     recorded: str | None,
+    provider_error: str,
+    status: str,
 ) -> None:
     """A dashboard on another allowed origin hears how its popup ended; an origin outside the set is never targeted."""
     api_app = _split_origin_app(tmp_path)
@@ -2550,10 +2558,13 @@ def test_callback_pages_post_to_the_validated_origin_that_started_the_flow(
             connected = client.post(f"/api/oauth/{provider.id}/connect?agent_name=general", headers=headers)
             assert connected.status_code == 200, connected.text
             state = _state_from_auth_url(connected.json()["auth_url"])
-            cancelled = client.get(f"/api/oauth/{provider.id}/callback?error=access_denied&state={state}")
+            page = client.get(f"/api/oauth/{provider.id}/callback?error={provider_error}&state={state}")
 
-    _expect_opener_notice(cancelled, provider_id=provider.id, status="cancelled", opener_origin=recorded)
-    assert "evil.example" not in cancelled.text
+    flow_id = connected.json()["flow_id"]
+    assert flow_id
+    assert flow_id != state
+    _expect_opener_notice(page, provider_id=provider.id, status=status, opener_origin=recorded, flow_id=flow_id)
+    assert "evil.example" not in page.text
 
 
 @pytest.mark.parametrize("opener_origin", [_LOCAL_ORIGIN, _SPLIT_ORIGIN], ids=["same-origin", "split-origin"])
@@ -2569,6 +2580,7 @@ def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_pa
                 headers={"Origin": opener_origin},
             )
             assert connected.json()["completion_origin"] == _LOCAL_ORIGIN
+            flow_id = connected.json()["flow_id"]
             state = _state_from_auth_url(connected.json()["auth_url"])
             with patch(
                 "mindroom.api.oauth._complete_oauth_callback",
@@ -2580,13 +2592,25 @@ def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_pa
                 )
             location = urlparse(redirected.headers["location"])
             success = client.get(f"{location.path}?{location.query}")
-            forged = client.get(f"/api/oauth/{provider.id}/success?opener_origin=https://evil.example")
+            forged = client.get(location.path, params={"opener_origin": "https://evil.example"})
+            malformed = [
+                client.get(location.path, params={"opener_origin": opener_origin, "flow_id": invalid_id})
+                for invalid_id in ("invalid/id", "A" * 65)
+            ]
 
     assert redirected.status_code == 307
-    assert parse_qs(location.query) == {"opener_origin": [opener_origin]}
-    _expect_opener_notice(success, provider_id=provider.id, status="connected", opener_origin=opener_origin)
+    assert parse_qs(location.query) == {"opener_origin": [opener_origin], "flow_id": [flow_id]}
+    _expect_opener_notice(
+        success,
+        provider_id=provider.id,
+        status="connected",
+        opener_origin=opener_origin,
+        flow_id=flow_id,
+    )
     _expect_opener_notice(forged, provider_id=provider.id, status="connected")
     assert "evil.example" not in forged.text
+    for page in malformed:
+        _expect_opener_notice(page, provider_id=provider.id, status="connected", opener_origin=opener_origin)
 
 
 def test_cors_wildcard_never_becomes_a_message_target(tmp_path: Path) -> None:
@@ -2673,7 +2697,7 @@ def test_oauth_browser_errors_are_html(tmp_path: Path, scenario: str) -> None:
 
     with patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}):
         with TestClient(api_app) as client:
-            response = client.get(url, headers=bob, follow_redirects=False)
+            response = client.get(url, headers={**bob, "Origin": _LOCAL_ORIGIN}, follow_redirects=False)
 
     _expect_styled_oauth_page(response, status=status, message=messages[scenario])
     assert "no_such_provider" not in response.text
@@ -3771,7 +3795,7 @@ def test_callback_maps_exchange_failures_to_a_safe_error_page(
     assert response.headers["content-type"].startswith("text/html")
     assert message in response.text
     assert "provider-controlled-callback-secret" not in response.text
-    _expect_opener_notice(response, provider_id=provider.id, status="error")
+    _expect_opener_notice(response, provider_id=provider.id, status="error", flow_id=connect_response.json()["flow_id"])
 
 
 @pytest.mark.parametrize(
@@ -4761,6 +4785,7 @@ async def test_callback_saves_exchanged_credentials_before_propagating_cancellat
     monkeypatch.setattr(oauth_api, "_load_provider", lambda *_args: (provider, runtime_paths))
     monkeypatch.setattr(oauth_api, "pending_oauth_state_browser_auth_source", lambda *_args: "")
     monkeypatch.setattr(oauth_api, "pending_oauth_opener_origin", lambda *_args: None)
+    monkeypatch.setattr(oauth_api, "pending_oauth_flow_id", lambda *_args: None)
     monkeypatch.setattr(oauth_api, "consume_pending_oauth_request", lambda *_args: pending)
     monkeypatch.setattr(oauth_api, "_resolve_oauth_credentials_target", lambda *_args, **_kwargs: target)
     monkeypatch.setattr(oauth_api, "_verify_pending_target_binding", AsyncMock())
@@ -4833,6 +4858,7 @@ async def test_callback_finishes_target_verification_after_state_consumption_bef
     monkeypatch.setattr(oauth_api, "_load_provider", lambda *_args: (provider, runtime_paths))
     monkeypatch.setattr(oauth_api, "pending_oauth_state_browser_auth_source", lambda *_args: "")
     monkeypatch.setattr(oauth_api, "pending_oauth_opener_origin", lambda *_args: None)
+    monkeypatch.setattr(oauth_api, "pending_oauth_flow_id", lambda *_args: None)
     monkeypatch.setattr(oauth_api, "consume_pending_oauth_request", lambda *_args: pending)
     monkeypatch.setattr(oauth_api, "_resolve_oauth_credentials_target", lambda *_args, **_kwargs: target)
     monkeypatch.setattr(oauth_api, "_verify_pending_target_binding", verify)

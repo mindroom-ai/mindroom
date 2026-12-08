@@ -18,7 +18,10 @@ import {
   apiErrorMessageFromResponse,
   withAgentExecutionScope,
 } from "@/lib/api";
-import { watchOAuthCompletion } from "@/lib/oauthCompletion";
+import {
+  OAUTH_FLOW_TIMEOUT_MS,
+  watchOAuthCompletion,
+} from "@/lib/oauthCompletion";
 import {
   IntegrationProvider,
   IntegrationScope,
@@ -76,6 +79,7 @@ export function oauthIntegrationProvider(
   const openAuthWindow = (
     authUrl: string,
     expectedCompletionOrigin: string,
+    flowId: string | null,
     scope?: IntegrationScope,
   ): Promise<void> => {
     const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
@@ -83,14 +87,16 @@ export function oauthIntegrationProvider(
       throw new Error("OAuth popup was blocked");
     }
     return new Promise((resolve, reject) => {
-      watchOAuthCompletion(authWindow, {
+      const completion = watchOAuthCompletion(authWindow, {
         provider: () => providerId,
         expectedOrigin: () => expectedCompletionOrigin,
+        flowId: () => flowId,
         pollIntervalMs: 1000,
         cancellationMessage: `${displayName} authorization was cancelled`,
         confirmConnected: async () =>
           (await integration.loadStatus(scope)).status === "connected",
         onSettled: (error, popupClosesItself) => {
+          window.clearTimeout(deadline);
           if (!authWindow.closed && !popupClosesItself) authWindow.close();
           if (error) {
             reject(error);
@@ -99,6 +105,15 @@ export function oauthIntegrationProvider(
           resolve();
         },
       });
+      const deadline = window.setTimeout(
+        () =>
+          completion.finish(
+            new Error(
+              `${displayName} authorization timed out. Try connecting again.`,
+            ),
+          ),
+        OAUTH_FLOW_TIMEOUT_MS,
+      );
     });
   };
 
@@ -158,6 +173,7 @@ export function oauthIntegrationProvider(
       await openAuthWindow(
         data.auth_url,
         oauthCompletionOrigin(data.completion_origin),
+        typeof data.flow_id === "string" ? data.flow_id : null,
         scope,
       );
     },

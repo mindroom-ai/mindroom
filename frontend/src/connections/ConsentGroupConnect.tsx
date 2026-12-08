@@ -92,14 +92,24 @@ function ConsentGroupRow({
             "POST",
           ),
         signal,
-        // A popup that closed after connecting is a connection, not a cancel.
-        async (lead) =>
-          (
-            await requestConnection<ConnectionStatus>(
-              `${agentPath}/${encodeURIComponent(lead)}/status`,
+        // The lead may have been skipped while another member was granted.
+        async (lead) => {
+          const providers = [
+            lead,
+            ...candidates
+              .map((service) => service.provider)
+              .filter((provider) => provider !== lead),
+          ];
+          for (const provider of providers) {
+            if (signal.aborted) return false;
+            const status = await requestConnection<ConnectionStatus>(
+              `${agentPath}/${encodeURIComponent(provider)}/status`,
               signal,
-            )
-          ).connected,
+            ).catch(() => null);
+            if (status?.connected) return true;
+          }
+          return false;
+        },
       );
       if (!signal.aborted) onConnectionChange();
     } catch (cause) {

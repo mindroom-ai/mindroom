@@ -254,8 +254,8 @@ describe("Connect all", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("treats a popup that closed after connecting as a connection", async () => {
-    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  it("confirms partial consent on focus return even when the lead was skipped", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const window_ = popup();
     vi.spyOn(window, "open").mockReturnValue(window_ as unknown as Window);
     fetchMock.mockImplementation(async (input) => {
@@ -267,7 +267,9 @@ describe("Connect all", () => {
           completion_origin: window.location.origin,
         });
       if (path === "/api/connections/agents/personal/google_sheets/status")
-        return json({ ...unconnected("google_sheets"), connected: true });
+        return json(unconnected("google_sheets"));
+      if (path === "/api/connections/agents/personal/google_drive/status")
+        return json({ ...unconnected("google_drive"), connected: true });
       throw new Error(`Unexpected request: ${path}`);
     });
     const { onConnectionChange } = renderGroup(
@@ -279,8 +281,14 @@ describe("Connect all", () => {
       expect(window_.location.href).toBe("https://auth.example.com/start"),
     );
     window_.closed = true;
+    window.dispatchEvent(new Event("focus"));
     await waitFor(() => expect(onConnectionChange).toHaveBeenCalledOnce());
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+      GROUP_PATH,
+      "/api/connections/agents/personal/google_sheets/status",
+      "/api/connections/agents/personal/google_drive/status",
+    ]);
   });
 
   it("follows the service the server picks to lead the sign-in", async () => {
