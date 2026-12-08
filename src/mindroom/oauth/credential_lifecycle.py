@@ -625,6 +625,7 @@ async def exchange_and_store_oauth_credentials(
     expected_connection_generation: str,
     include_optional_scopes: bool = False,
     tool_settings: Mapping[str, object] | None = None,
+    egress_flow: bool = False,
 ) -> dict[str, Any]:
     """Exchange one code at its authorization-bound token endpoint and publish the snapshot atomically."""
     return await _run_oauth_transaction(
@@ -636,6 +637,7 @@ async def exchange_and_store_oauth_credentials(
             expected_connection_generation=expected_connection_generation,
             include_optional_scopes=include_optional_scopes,
             tool_settings=tool_settings,
+            egress_flow=egress_flow,
         ),
     )
 
@@ -649,6 +651,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
     expected_connection_generation: str,
     include_optional_scopes: bool,
     tool_settings: Mapping[str, object] | None,
+    egress_flow: bool,
 ) -> dict[str, Any]:
     async with oauth_credential_transaction(context) as transaction:
         if (await transaction.generations()).connection_generation != expected_connection_generation:
@@ -663,7 +666,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
             include_optional_scopes=include_optional_scopes,
         )
         safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
-        await _verify_callback_access(context.provider, safe_result.token_data, tool_settings)
+        await _verify_callback_access(context.provider, safe_result.token_data, tool_settings, egress_flow=egress_flow)
         published = await _publish_connection_locked(
             transaction,
             context.provider,
@@ -682,6 +685,7 @@ async def verify_oauth_access(
     tool_settings: Mapping[str, object] | None = None,
     *,
     is_callback: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthAccessVerificationResult:
     """Check destination access without letting a faulty verifier break the credential flow."""
     access_token = token_data.get("token") or token_data.get("access_token")
@@ -689,7 +693,12 @@ async def verify_oauth_access(
         return _MISSING_ACCESS_TOKEN
     if provider.access_verifier is None:
         return OAuthAccessVerificationResult("ok")
-    context = OAuthAccessVerificationContext(access_token, tool_settings, is_callback=is_callback)
+    context = OAuthAccessVerificationContext(
+        access_token,
+        tool_settings,
+        is_callback=is_callback,
+        egress_flow=egress_flow,
+    )
     try:
         with _oauth_provider_adapter_guard():
             result = await provider.access_verifier(context)
@@ -709,10 +718,12 @@ async def _verify_callback_access(
     provider: OAuthProvider,
     token_data: Mapping[str, object],
     tool_settings: Mapping[str, object] | None,
+    *,
+    egress_flow: bool = False,
 ) -> None:
     if provider.access_verifier is None:
         return
-    result = await verify_oauth_access(provider, token_data, tool_settings, is_callback=True)
+    result = await verify_oauth_access(provider, token_data, tool_settings, is_callback=True, egress_flow=egress_flow)
     if result is _MISSING_ACCESS_TOKEN:
         msg = "The provider did not return an access token. Reconnect to try again."
         raise OAuthUserFacingError(msg)

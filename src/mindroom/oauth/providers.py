@@ -674,11 +674,12 @@ OAuthConnectionIssue = Literal["temporarily_unavailable", "reauth_required", "de
 
 @dataclass(frozen=True, slots=True)
 class OAuthAccessVerificationContext:
-    """The new or refreshed access token and the destination settings of the tool that uses it."""
+    """The access token and its tool settings, or an Agent Keys flow that verifies independently of the tool."""
 
     access_token: str = field(repr=False)
     tool_settings: Mapping[str, object] | None = None
     is_callback: bool = False
+    egress_flow: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

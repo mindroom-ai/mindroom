@@ -12,10 +12,12 @@ import httpx2
 import jwt
 import pytest
 from authlib.integrations import httpx_client as authlib_httpx_client
+from fastapi import Request
 from fastapi.testclient import TestClient
 
-from mindroom.api import main
+from mindroom.api import main, oauth
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.egress_broker.oauth_source import separate_account_provider
 from mindroom.egress_broker.secrets import SecretMissing
 from mindroom.oauth import credential_store
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
@@ -32,6 +34,7 @@ from tests.api.conftest import (
 from tests.api.test_connections_api import _enable_egress_broker
 from tests.api.test_egress_credentials_api import _account_action, _allow_reuse, _broker_reads
 from tests.api.test_oauth_api import (
+    _expect_opener_notice,
     _oauth_credential_context,
     _publish_stored_oauth_credentials,
     _runtime_paths,
@@ -75,10 +78,18 @@ PARTNER = AtlassianConnectionConfig(
     client_config_service="atlassian_oauth_client",
 )
 register_atlassian_connection_tools(PARTNER)
+WORK = AtlassianConnectionConfig(
+    name="work",
+    display_name="Work Atlassian",
+    site_url="https://acme.atlassian.net",
+    requester_scoped=False,
+    client_config_service="atlassian_oauth_client",
+)
+register_atlassian_connection_tools(WORK)
 
 
 def register_oauth_providers(settings, runtime_paths):
-    return [atlassian_connection_oauth_provider(PARTNER)]
+    return [atlassian_connection_oauth_provider(connection) for connection in (PARTNER, WORK)]
 """
 
 
@@ -359,13 +370,10 @@ def test_dashboard_callback_enforces_atlassian_pin_before_tool_assignment(
     pinned_dashboard_agent: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A wrong-site grant cannot replace the prior grant even before the toolkit is assigned."""
+    """A first sign-in to the wrong site leaves the actionable refusal visible, even before tool assignment."""
     portal = pinned_dashboard_agent
     provider, paths = portal["providers"]["atlassian"], portal["paths"]
     portal["gateway"].sites_by_token["wrong-access"] = [site()]
-    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
-    prior = _stored_oauth_credentials(provider, paths, agent_name="personal")
-    assert prior is not None
     _mock_token_endpoint(monkeypatch, provider, issued="wrong-access")
 
     connect = portal["client"].post(
@@ -377,9 +385,17 @@ def test_dashboard_callback_enforces_atlassian_pin_before_tool_assignment(
     callback = _callback(portal, provider.id, connect.json()["auth_url"])
 
     assert callback.status_code == 400, callback.text
+    assert "<title>Account connection failed</title>" in callback.text
     assert "cannot access the configured destination" in callback.text
-    assert f'"flow_id": "{connect.json()["flow_id"]}"' in callback.text
-    assert _stored_oauth_credentials(provider, paths, agent_name="personal") == prior
+    _expect_opener_notice(
+        callback,
+        provider_id=provider.id,
+        status="error",
+        opener_origin="https://chat.example.com",
+        flow_id=connect.json()["flow_id"],
+        auto_close=False,
+    )
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") is None
 
 
 @pytest.mark.parametrize(
@@ -455,13 +471,19 @@ def test_atlassian_forbidden_callback_preserves_prior_grant(
 
 
 @pytest.mark.parametrize(
-    ("tool_enabled", "dashboard_egress"),
-    [(False, False), (True, False), (True, True)],
-    ids=["without-toolkit", "with-toolkit", "dashboard-egress"],
+    ("provider_id", "tool_enabled", "dashboard_egress"),
+    [
+        ("atlassian", False, False),
+        ("atlassian", True, False),
+        ("atlassian", True, True),
+        ("partner_atlassian", True, False),
+    ],
+    ids=["without-toolkit", "with-toolkit", "dashboard-egress", "named-toolkit"],
 )
 def test_agent_keys_ignores_unused_atlassian_tool_pin(
     atlassian_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
+    provider_id: str,
     *,
     tool_enabled: bool,
     dashboard_egress: bool,
@@ -472,31 +494,32 @@ def test_agent_keys_ignores_unused_atlassian_tool_pin(
     if dashboard_egress:
         portal["payload"]["administrators"].append(ALICE)
         del agent["private"]  # The Dashboard egress panel cannot manage private scopes.
-    agent["tools"] = ["shell", "egress_credentials"] + (["atlassian"] if tool_enabled else [])
+    agent["tools"] = ["shell", "egress_credentials"] + ([provider_id] if tool_enabled else [])
     portal["payload"]["egress_broker"] = {
         "services": {
-            "jira": {
-                "oauth_provider": "atlassian",
+            "atlassian_cloud": {
+                "oauth_provider": provider_id,
                 "oauth_on_shared_workers": True,
                 "rules": [{"host": "api.atlassian.com", "auth": {"type": "bearer"}}],
             },
         },
     }
     _enable_egress_broker(portal)
-    provider = portal["providers"]["atlassian"]
+    provider = portal["providers"][provider_id]
     paths = portal["paths"]
     manager = get_runtime_credentials_manager(paths)
     if not dashboard_egress:
         manager = manager.for_primary_runtime_scope(ALICE, "personal")
     manager.save_credentials("atlassian", {"site_url": OTHER_SITE_URL})
-    portal["gateway"].sites_by_token["broker-access"] = [site(scopes=JIRA_SCOPES)]
+    scopes = JIRA_SCOPES if provider_id == "atlassian" else CONFLUENCE_SCOPES
+    portal["gateway"].sites_by_token["broker-access"] = [site(scopes=scopes)]
     _mock_token_endpoint(monkeypatch, provider, issued="broker-access")
 
     client, headers = portal["client"], portal["headers"]["alice"]
     url = (
-        "/api/egress-broker/services/jira/connect?agent_name=personal"
+        "/api/egress-broker/services/atlassian_cloud/connect?agent_name=personal"
         if dashboard_egress
-        else "/api/connections/egress/agents/personal/jira/connect"
+        else "/api/connections/egress/agents/personal/atlassian_cloud/connect"
     )
     connect = client.post(url, headers=headers, json={})
     assert connect.status_code == 200, connect.text
@@ -506,6 +529,27 @@ def test_agent_keys_ignores_unused_atlassian_tool_pin(
     assert len(portal["gateway"].requests) == 1
     stored = _stored_oauth_credentials(provider, paths, agent_name="personal")
     assert stored is not None
+
+
+@pytest.mark.asyncio
+async def test_live_status_ignores_tool_pin_for_a_separate_atlassian_account(atlassian_portal: dict[str, Any]) -> None:
+    """An Agent Keys account under an overridden service can refresh and verify independently of the toolkit."""
+    portal = atlassian_portal
+    provider = separate_account_provider(portal["providers"]["work_atlassian"], "atlassian_cloud")
+    paths = portal["paths"]
+    _publish_stored_oauth_credentials(provider, paths, grant("broker-access", provider), agent_name="personal")
+    sites = portal["gateway"].sites_by_token
+    sites["broker-access"] = [site(scopes=JIRA_SCOPES)]
+    request = Request({"type": "http", "app": main.app, "scheme": "https", "headers": [(b"host", b"chat.example.com")]})
+    context = _oauth_credential_context(provider, paths, agent_name="personal")
+
+    status = await oauth.connection_status(request, context, agent_name="personal")
+
+    assert status.connected is True
+    assert status.issue is None
+    sites["broker-access"].append(site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=JIRA_SCOPES))
+    assert (await oauth.connection_status(request, context, agent_name="personal")).connected is True
+    assert len(portal["gateway"].requests) == 2
 
 
 def test_broker_link_ignores_the_atlassian_pin_that_toolkit_links_enforce(
@@ -659,6 +703,41 @@ def test_atlassian_verifies_only_products_with_offered_functions(
     status = _status(portal, provider.id)
     assert status["connected"] is True
     assert status["issue"] is None
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"confluence_spaces": []},
+        {"include_tools": ["work_jira_read"]},
+        {"write": False, "exclude_tools": ["work_confluence_read"]},
+    ],
+)
+def test_named_atlassian_verifies_only_products_with_offered_functions(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, object],
+) -> None:
+    """A Confluence-only grant at the correct site cannot replace a named connection offering only Jira."""
+    portal = atlassian_portal
+    provider, paths = portal["providers"]["work_atlassian"], portal["paths"]
+    portal["payload"]["agents"]["personal"]["tools"] = [{provider.id: settings}]
+    publish_api_payload(main.app, portal["payload"])
+    _mock_token_endpoint(monkeypatch, provider, issued="confluence-access")
+    _publish_stored_oauth_credentials(provider, paths, grant("jira-access", provider), agent_name="personal")
+    prior = _stored_oauth_credentials(provider, paths, agent_name="personal")
+    jira_site = site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=JIRA_SCOPES)
+    confluence_site = site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=CONFLUENCE_SCOPES)
+    sites = portal["gateway"].sites_by_token
+    sites.update({"jira-access": [jira_site], "confluence-access": [confluence_site]})
+    assert _status(portal, provider.id)["connected"] is True
+
+    rejected = _connect(portal, provider.id)
+
+    assert rejected.status_code == 400, rejected.text
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") == prior
+    sites["jira-access"] = [confluence_site]
+    assert _status(portal, provider.id)["issue"] == "destination_mismatch"
 
 
 @pytest.mark.parametrize("include_tools", [["confluence_write"], True])

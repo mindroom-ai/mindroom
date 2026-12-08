@@ -106,6 +106,7 @@ def atlassian_connection_oauth_provider(connection: AtlassianConnectionConfig) -
         access_verifier=make_atlassian_access_verifier(
             products=connection.products,
             pin=AtlassianSitePin(site_url=connection.site_url, cloud_id=connection.cloud_id),
+            function_prefix=f"{connection.name}_",
         ),
     )
 

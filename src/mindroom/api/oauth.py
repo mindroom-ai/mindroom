@@ -108,6 +108,7 @@ from mindroom.oauth.service import (
 )
 from mindroom.origins import dashboard_origin
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
     ToolConfigOverrideError,
@@ -896,6 +897,7 @@ def _oauth_browser_error_response(
     title: str | None = None,
     notice: _OpenerNotice | None = None,
     outcome: Literal["cancelled", "error"] = "error",
+    auto_close: bool = True,
 ) -> HTMLResponse:
     """Render a browser-readable OAuth error without exposing a raw API payload.
 
@@ -904,7 +906,7 @@ def _oauth_browser_error_response(
     """
     if title is None:
         title = "OAuth connection changed" if status_code == 409 else "OAuth reset unavailable"
-    script = "" if notice is None else _opener_notice_script(notice, outcome)
+    script = "" if notice is None else _opener_notice_script(notice, outcome, auto_close=auto_close)
     return _oauth_browser_page(title, message, tone="error", status_code=status_code, script=script)
 
 
@@ -1420,10 +1422,11 @@ async def _store_callback_credentials(
     async def verify_and_store() -> dict[str, object]:
         if not conversation_flow:
             await _verify_pending_target_binding(pending.payload, context)
+        egress_flow = pending.egress_flow or pending.credential_service is not None
         try:
             tool_settings = (
                 None
-                if pending.egress_flow
+                if egress_flow
                 else await _atlassian_verification_tool_settings(request, context, pending.agent_name)
             )
         except (ToolConfigOverrideError, ToolInitOverrideError) as exc:
@@ -1436,6 +1439,7 @@ async def _store_callback_credentials(
             expected_connection_generation=_pending_connection_generation(pending.payload),
             include_optional_scopes=pending.include_optional_scopes,
             tool_settings=tool_settings,
+            egress_flow=egress_flow,
         )
 
     published = await run_coroutine_until_complete(verify_and_store())
@@ -1491,9 +1495,9 @@ async def _complete_oauth_callback(
         if exc.status_code == 409:
             raise OAuthCredentialConflictError(str(exc.detail)) from exc
         raise
-    except OAuthCredentialConflictError:
+    except (OAuthCredentialConflictError, OAuthUserFacingError):
         raise
-    except (OAuthClaimValidationError, OAuthUserFacingError) as exc:
+    except OAuthClaimValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OAuthProviderError as exc:
         logger.warning(
@@ -1525,6 +1529,14 @@ async def callback(provider_id: str, request: Request) -> Response:
         return _oauth_provider_error_response(error, notice=notice)
     try:
         return await _handle_callback(provider_id, request, notice)
+    except OAuthUserFacingError as exc:
+        return _oauth_browser_error_response(
+            str(exc),
+            status_code=400,
+            title="Account connection failed",
+            notice=notice,
+            auto_close=False,
+        )
     except HTTPException as exc:
         return _oauth_flow_error_response(exc, notice=notice)
 
@@ -1609,34 +1621,37 @@ async def _atlassian_verification_tool_settings(
     context: OAuthCredentialContext,
     agent_name: str | None,
 ) -> Mapping[str, object] | None:
-    """Resolve the built-in tool's settings in its actual execution scope, not the OAuth token's scope."""
+    """Resolve built-in and named Atlassian tools' settings in their actual execution scope, not the token's scope."""
     provider = context.provider
-    # A separate Agent Keys account is not used by the toolkit.
+    tool_name = provider.id
     if (
-        provider.id != "atlassian"
-        or provider.credential_service != "atlassian_oauth"
-        or provider.access_verifier is None
+        provider.access_verifier is None
+        or provider.tool_config_service != tool_name
+        or not (tool_name == "atlassian" or tool_name.endswith("_atlassian"))
     ):
         return None
     config = config_lifecycle.last_good_runtime_config(request)
+    tools = config_plugins(config, context.runtime_paths).tools if config is not None else builtin_tool_registry()
+    metadata = tools.entries.get(tool_name)
+    if metadata is None:
+        return None
     worker_target = None
     overrides = None
     shared_services = None
     if agent_name is not None:
         if config is None or agent_name not in config.agents:
             return None
-        entry = next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == "atlassian"), None)
-        # The token follows the requester across agents. Only its identity is relevant to tool settings.
+        entry = next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == tool_name), None)
+        # Requester-scoped tokens can span agents. Resolve settings for this agent using the requester's identity.
         identity = context.worker_target.execution_identity if context.worker_target is not None else None
         worker_target = resolve_agent_execution(agent_name, config, context.runtime_paths, identity).worker_target
         # Dashboard Tools can save settings before the toolkit has an authored entry.
         overrides = entry.tool_config_overrides if entry is not None else None
         if worker_target.worker_scope is not None:
             shared_services = config.get_worker_grantable_credentials()
-    tools = builtin_tool_registry()
     settings = await asyncio.to_thread(
         resolve_tool_settings,
-        "atlassian",
+        tool_name,
         context.runtime_paths,
         tools=tools,
         worker_target=worker_target,
@@ -1644,9 +1659,9 @@ async def _atlassian_verification_tool_settings(
         allowed_shared_services=shared_services,
         tool_config_overrides=overrides,
     )
-    # The built-in toolkit's declared functions, write flag, and space limits predict its constructor's surface.
+    # The toolkit's declared functions, write flag, and space limits predict its constructor's surface.
     try:
-        functions, _ = offered_functions(tools.entries["atlassian"], settings.values, validate_filters=True)
+        functions, _ = offered_functions(metadata, settings.values, validate_filters=True)
     except (TypeError, ValueError) as exc:
         raise ToolConfigOverrideError(str(exc)) from exc
     return {
@@ -1725,6 +1740,26 @@ async def _refresh_connection_status(
     return OAuthCredentialsStatus(credentials, reset_required=False), OAuthAccessVerificationResult("ok")
 
 
+async def _verify_connection_access(
+    request: Request,
+    context: OAuthCredentialContext,
+    credentials: Mapping[str, object],
+    agent_name: str | None,
+) -> OAuthAccessVerificationResult:
+    """Verify live access, ignoring toolkit settings for separately stored Agent Keys accounts."""
+    provider = context.provider
+    snapshot = config_lifecycle.bind_current_request_snapshot(request)
+    default_provider = snapshot_oauth_providers(snapshot).get(provider.id)
+    egress_flow = default_provider is not None and provider.credential_service != default_provider.credential_service
+    try:
+        tool_settings = (
+            None if egress_flow else await _atlassian_verification_tool_settings(request, context, agent_name)
+        )
+    except (ToolConfigOverrideError, ToolInitOverrideError):
+        return OAuthAccessVerificationResult("destination_mismatch", _INVALID_ATLASSIAN_TOOL_SETTINGS)
+    return await verify_oauth_access(provider, credentials, tool_settings, egress_flow=egress_flow)
+
+
 async def connection_status(
     request: Request,
     context: OAuthCredentialContext,
@@ -1769,12 +1804,7 @@ async def connection_status(
         credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
         if verification.status == "ok" and credentials_usable and provider.access_verifier is not None:
             # Refresh has committed and released the write lock; verification cannot roll back token rotation.
-            try:
-                tool_settings = await _atlassian_verification_tool_settings(request, context, agent_name)
-            except (ToolConfigOverrideError, ToolInitOverrideError):
-                verification = OAuthAccessVerificationResult("destination_mismatch", _INVALID_ATLASSIAN_TOOL_SETTINGS)
-            else:
-                verification = await verify_oauth_access(provider, credentials, tool_settings)
+            verification = await _verify_connection_access(request, context, credentials, agent_name)
     connected = has_service_account_config or (
         not credential_status.reset_required and verification.status == "ok" and credentials_usable
     )

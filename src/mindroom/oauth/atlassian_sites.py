@@ -367,20 +367,25 @@ async def _verify_atlassian_site_access(
     *,
     products: Sequence[AtlassianProduct],
     pin: AtlassianSitePin | None,
+    function_prefix: str,
 ) -> OAuthAccessVerificationResult:
-    """Check the grant against the same destination and product scopes as the toolkit, without exposing sites."""
-    if pin is None:
-        settings = context.tool_settings or {}
-        offered = settings.get("offered_functions")
-        products = tuple(
-            product
-            for product in products
-            if not isinstance(offered, frozenset) or not offered.isdisjoint(atlassian_function_names((product,)))
+    """Check site access; only toolkit flows require the selected destination and offered products."""
+    settings = {} if context.egress_flow else context.tool_settings or {}
+    offered = settings.get("offered_functions")
+    products = tuple(
+        product
+        for product in products
+        if not isinstance(offered, frozenset)
+        or not offered.isdisjoint(atlassian_function_names((product,), prefix=function_prefix))
+    )
+    try:
+        pin = (
+            AtlassianSitePin()
+            if context.egress_flow
+            else pin or AtlassianSitePin.from_settings(settings.get("site_url"), settings.get("cloud_id"))
         )
-        try:
-            pin = AtlassianSitePin.from_settings(settings.get("site_url"), settings.get("cloud_id"))
-        except (TypeError, ValueError):
-            return OAuthAccessVerificationResult("destination_mismatch", "The Atlassian site settings are invalid.")
+    except (TypeError, ValueError):
+        return OAuthAccessVerificationResult("destination_mismatch", "The Atlassian site settings are invalid.")
     try:
         sites = await accessible_sites(context.access_token, timeout_seconds=_ACCESS_CHECK_DEADLINE_SECONDS)
     except AtlassianAccessRejectedError:
@@ -400,7 +405,7 @@ async def _verify_atlassian_site_access(
             saw_ambiguous = saw_ambiguous or exc.code == "site_selection_required"
         else:
             saw_ok = True
-    if saw_ambiguous and not context.is_callback:
+    if saw_ambiguous and not (context.is_callback or context.egress_flow):
         return OAuthAccessVerificationResult(
             "destination_mismatch",
             "This account can access several Atlassian sites. Configure a site URL or cloud ID.",
@@ -431,6 +436,7 @@ def make_atlassian_access_verifier(
     *,
     products: Sequence[AtlassianProduct] = ATLASSIAN_PRODUCTS,
     pin: AtlassianSitePin | None = None,
+    function_prefix: str = "",
 ) -> Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]]:
     """Bind Atlassian access checks to a configured plugin destination or the built-in tool's settings."""
-    return partial(_verify_atlassian_site_access, products=tuple(products), pin=pin)
+    return partial(_verify_atlassian_site_access, products=tuple(products), pin=pin, function_prefix=function_prefix)

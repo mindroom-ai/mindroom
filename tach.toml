@@ -3371,6 +3371,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.config.resolution",
     "mindroom.credentials.manager",
+    "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
     "mindroom.tool_system.settings",
     "mindroom.oauth.discovery",
