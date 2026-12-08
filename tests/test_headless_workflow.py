@@ -1604,6 +1604,23 @@ def test_postgres_owner_marker_must_be_durable_before_admission(
 
 
 @pytest.mark.asyncio
+async def test_postgres_headless_invalid_source_leaves_no_owner_marker(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject invalid Python before admitting a run, without leaving a marker behind."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_invalid_source")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+
+    with pytest.raises(HeadlessConfigError, match="SyntaxError"):
+        await run_workflow(config, agent="coder", storage=tmp_path, source="def main(")
+
+    assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").glob("*.lock"))
+
+
+@pytest.mark.asyncio
 async def test_postgres_headless_failure_after_reservation_keeps_owner_marker(
     tmp_path: Path,
     postgres_journal_url: str,
@@ -1612,7 +1629,7 @@ async def test_postgres_headless_failure_after_reservation_keeps_owner_marker(
     """A committed run that fails before launch still has a marker for the next invocation to recover it."""
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_failed_admit")
     monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
-    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+    config = _config_with_one_workflow() | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
 
     async def fail_to_launch(*_args: object) -> None:
         msg = "lost workflow launcher"
@@ -1627,6 +1644,12 @@ async def test_postgres_headless_failure_after_reservation_keeps_owner_marker(
         (run,) = store.list_runs(include_finished=False)
     assert run.state is WorkflowRunState.STARTING
     assert (directory / "locks" / f"{run.owner}.lock").is_file()
+
+    # A second pod cannot recover the first one's run, so its admission is refused at the shared quota.
+    other = tmp_path / "other"
+    with pytest.raises(HeadlessConfigError, match="1 workflow runs in progress"):
+        await run_workflow(config, agent="coder", storage=other, source="def main(args): return 42")
+    assert not list((other / "control_state" / "workflow_runs" / "locks").glob("*.lock"))
 
 
 @pytest.mark.asyncio

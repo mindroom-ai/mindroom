@@ -9,6 +9,7 @@ import re
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -22,12 +23,20 @@ from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import (
+    run_blocking_or_compensate,
+    run_blocking_until_complete,
+    run_coroutine_until_complete,
+)
 from mindroom.delegation.lifecycle import bind_child_run, running_child_run
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.mcp.toolkit import mcp_server_manager_scope
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
+from mindroom.path_confinement import (
+    open_directory_within_root,
+    open_durable_directory_within_root,
+    open_regular_file_at,
+)
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker, drain_script_tool_cleanup
 from mindroom.script_runs.manager import ScriptRunManager, workflow_placement
 from mindroom.script_runs.store import ScriptRunStore
@@ -184,7 +193,14 @@ _ACTIVE_OWNERS: set[str] = set()
 
 
 @contextmanager
-def _owner_lock(directory: int, owner_id: str, *, create: bool = False, allow_missing: bool = True) -> Iterator[bool]:
+def _owner_lock(
+    directory: int,
+    owner_id: str,
+    *,
+    create: bool = False,
+    allow_missing: bool = True,
+    keep_on_error: Callable[[], bool] | None = None,
+) -> Iterator[bool]:
     """Hold an invocation's non-inherited lock, or claim a stale owner that predates locks."""
     name = f"{owner_id}.lock"
     try:
@@ -201,24 +217,46 @@ def _owner_lock(directory: int, owner_id: str, *, create: bool = False, allow_mi
             yield False
             return
         _ACTIVE_OWNERS.add(owner_id)
-        remove = allow_missing or create
+        completed = False
         try:
             if fd is not None and create and not allow_missing:
                 # PostgreSQL recovery needs this filename even after a host crash.
                 os.fsync(fd)
                 os.fsync(directory)
-                remove = False  # From here on, a failed admission may have committed a run.
             yield True
-            remove = True
+            completed = True
         finally:
             _ACTIVE_OWNERS.discard(owner_id)
-            # A failed PG recovery must leave evidence for a future recovery on this pod.
+            # Keep PG evidence after a failed recovery or an admission that reached commit.
+            remove = completed or allow_missing or (create and not (keep_on_error and keep_on_error()))
             if fd is not None and remove:
                 with suppress(FileNotFoundError):
                     os.unlink(name, dir_fd=directory)
     finally:
         if fd is not None:
             os.close(fd)
+
+
+@contextmanager
+def _admission_lock(directory: int, owner_id: str, store: WorkflowRunStore) -> Iterator[None]:
+    may_have_committed = False
+
+    def reaching_commit() -> None:
+        nonlocal may_have_committed
+        may_have_committed = True
+
+    with _owner_lock(
+        directory,
+        owner_id,
+        create=True,
+        allow_missing=not store.is_postgres,
+        keep_on_error=lambda: may_have_committed,
+    ) as acquired:
+        if not acquired:
+            msg = "Could not acquire the new headless workflow owner's lock."
+            raise WorkflowRunStoreError(msg)
+        store.before_admission_commit = reaching_commit
+        yield
 
 
 async def _recover_abandoned(engine: WorkflowEngine, locks: int, runs: Iterable[WorkflowRun]) -> None:
@@ -260,8 +298,12 @@ def _local_locks(paths: RuntimePaths, *, durable: bool = False) -> Iterator[int]
     assert root is not None
     root.mkdir(parents=True, exist_ok=True)
     # Also persist the control-root entry when admitting a PostgreSQL run on a fresh volume.
-    base, relative = (root.parent, f"{root.name}/workflow_runs/locks") if durable else (root, "workflow_runs/locks")
-    with open_directory_within_root(base, relative, create=True, mode=0o700, durable=durable) as locks:
+    directory = (
+        open_durable_directory_within_root(root.parent, f"{root.name}/workflow_runs/locks", mode=0o700)
+        if durable
+        else open_directory_within_root(root, "workflow_runs/locks", create=True, mode=0o700)
+    )
+    with directory as locks:
         yield locks
 
 
@@ -281,14 +323,16 @@ async def recover_tool_workflows(
             await _recover_abandoned(engine, locks, active)
         finally:
             await run_coroutine_until_complete(engine.close())
-    return [store.get_run(run.run_id) if run.state not in TERMINAL_RUN_STATES else run for run in owned]
+    return await run_blocking_until_complete(
+        lambda: [store.get_run(run.run_id) if run.state not in TERMINAL_RUN_STATES else run for run in owned],
+    )
 
 
 async def _reconcile(engine: WorkflowEngine, owned: WorkflowRun) -> WorkflowRun:
     run_id = owned.run_id
     condition = engine.condition(run_id)
     while True:
-        run = engine.store.get_run(run_id)
+        run = await run_blocking_until_complete(engine.store.get_run, run_id)
         if owned.owner != run.owner:
             msg = f"Run {run_id} was resumed by another call."
             raise WorkflowRunStoreError(msg)
@@ -296,11 +340,12 @@ async def _reconcile(engine: WorkflowEngine, owned: WorkflowRun) -> WorkflowRun:
             return run
         if run.script_run_id is not None:
             await engine.scripts.reconcile_durable(run_id=run.script_run_id)
-            current = engine.store.get_run(run_id)
+            current = await run_blocking_until_complete(engine.store.get_run, run_id)
             if current.epoch == run.epoch and current.state not in TERMINAL_RUN_STATES:
                 await engine.settle(current)
         async with condition:
-            if engine.store.get_run(run_id).state not in TERMINAL_RUN_STATES:
+            current = await run_blocking_until_complete(engine.store.get_run, run_id)
+            if current.state not in TERMINAL_RUN_STATES:
                 await engine.wait_for_change(condition)
 
 
@@ -342,14 +387,17 @@ async def execute_workflow(
     context = replace(context, authority=replace(authority, workflow_host=None))
     context = with_derived_turn_restrictions(context, None)
     limits = limits or workflow_limits(context, context.agent_name)
-    store = open_workflow_run_store(paths, config=context.config)
+    store = await run_blocking_or_compensate(
+        partial(open_workflow_run_store, paths, config=context.config),
+        lambda opened: opened.close(),
+    )
     stack = AsyncExitStack()
-    stack.callback(store.close)
+    stack.push_async_callback(asyncio.to_thread, store.close)
     settled = False
     try:
         owner = _Owner(context, store)
         if resume is not None:
-            previous = store.get_run(str(arguments["run_id"]))
+            previous = await run_blocking_until_complete(store.get_run, str(arguments["run_id"]))
             if not matches_detached_owner(previous, identity):
                 raise WorkflowRunNotFoundError(previous.run_id)
             owner.run_id = previous.run_id
@@ -358,19 +406,21 @@ async def execute_workflow(
         engine.owner_limits = lambda _context, _agent: limits
         locks = stack.enter_context(_local_locks(paths, durable=store.is_postgres))
         # Standalone calls sweep storage. For tool calls, the quota spans this agent and requester's conversations.
-        active = store.list_runs(
+        list_active = partial(
+            store.list_runs,
             agent_name=None if recover_storage else identity.agent_name,
             owner_user_id=None if recover_storage else identity.requester_id,
             include_finished=False,
         )
+        active = await run_blocking_until_complete(list_active)
         await _recover_abandoned(engine, locks, active)
-        if owner.run_id is not None and store.get_run(owner.run_id).state not in TERMINAL_RUN_STATES:
-            msg = f"Run {owner.run_id} is still running in its original call."
-            raise WorkflowRunStoreError(msg)
+        if owner.run_id is not None:
+            previous = await run_blocking_until_complete(store.get_run, owner.run_id)
+            if previous.state not in TERMINAL_RUN_STATES:
+                msg = f"Run {owner.run_id} is still running in its original call."
+                raise WorkflowRunStoreError(msg)
         owner_id = f"inline:{uuid4().hex}"
-        if not stack.enter_context(_owner_lock(locks, owner_id, create=True, allow_missing=not store.is_postgres)):
-            msg = "Could not acquire the new headless workflow owner's lock."
-            raise WorkflowRunStoreError(msg)
+        stack.enter_context(_admission_lock(locks, owner_id, store))
         bind = await _open_gateway(stack, engine, context, workdir=workdir, mcp=mcp, headers=headers)
         if resume is None:
             run = await reserve_workflow(limits, engine, context, owner_id, arguments)
@@ -381,7 +431,8 @@ async def execute_workflow(
             except asyncio.CancelledError:
                 # Reopen drains its database write before unwinding. The call may have taken the run but not launched it.
                 assert owner.run_id is not None
-                if store.get_run(owner.run_id).owner == owner_id:
+                previous = await run_blocking_until_complete(store.get_run, owner.run_id)
+                if previous.owner == owner_id:
                     await run_coroutine_until_complete(
                         engine.cancel(owner.run_id, owner=owner_id, reason="Headless workflow caller stopped."),
                     )

@@ -14,6 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
@@ -234,8 +235,8 @@ def _attempt_run_id(attempt: ScriptRunRecord) -> str:
     return attempt.workflow_run_id
 
 
-def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
-    run = engine.store.get_run(run_id)
+async def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
+    run = await run_blocking_until_complete(engine.store.get_run, run_id)
     if run.epoch != engine.launched.get(attempt.run_id):
         msg = f"Attempt {attempt.run_id} is no longer the attempt of {run_id}."
         raise SupersededAttemptError(msg)
@@ -246,7 +247,7 @@ async def _current_run(engine: WorkflowEngine, attempt: ScriptRunRecord) -> Work
     """Return the run *attempt* is the current attempt of."""
     run_id = _attempt_run_id(attempt)
     async with engine.condition(run_id):
-        return _served_run(engine, attempt, run_id)
+        return await _served_run(engine, attempt, run_id)
 
 
 def node_by_id(engine: WorkflowEngine, run_id: str, node_id: str) -> WorkflowNode:
@@ -322,7 +323,8 @@ async def admit(
     # Held from the lookup to the dispatch: two requests with one key cannot both find it free, and the run
     # cannot end in between.
     async with (condition := engine.condition(asked_run.run_id)):
-        result = await _admit_gated(engine, engine.store.get_run(asked_run.run_id), asked_run.epoch, attempt, request)
+        current = await run_blocking_until_complete(engine.store.get_run, asked_run.run_id)
+        result = await _admit_gated(engine, current, asked_run.epoch, attempt, request)
         engine.wake_node(asked_run.run_id, result.id)
         condition.notify_all()
         return result
@@ -340,7 +342,11 @@ async def _admit_gated(
         # Before anything is kept for the attempt: one that the run left behind leaves nothing behind here.
         msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
         raise SupersededAttemptError(msg)
-    turn_ctx = _turn_context(engine, run, request.key, request.args) if request.kind == "turn" else None
+    turn_ctx = (
+        await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
+        if request.kind == "turn"
+        else None
+    )
     digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
     members = _members(request.meta) if request.kind == "group" else None
     saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members)
@@ -359,7 +365,7 @@ async def _resolve_saved(
     members: tuple[str, ...] | None,
 ) -> tuple[WorkflowNode | None, WorkflowNode | None, NodeReceipt | None]:
     """Apply the replay rules to any saved row at `request.key`; return `(saved, previous, reused_receipt)`."""
-    saved = engine.store.get_node(run.run_id, request.key)
+    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
     if saved is None:
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
@@ -373,7 +379,7 @@ async def _resolve_saved(
         if saved.kind == "agent" and saved.digest == digest:
             saved = replace(saved, label=_attempt_label(saved, request.meta))
         live, handle = await reconcile(engine, run, saved, epoch), saved.handle
-        saved = cast("WorkflowNode", engine.store.get_node(run.run_id, request.key))
+        saved = cast("WorkflowNode", await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key))
     cached = request.meta.get("cached") is not False
     action = decide(saved, digest, cached=cached)
     if action != "run":
@@ -1222,7 +1228,8 @@ async def reconcile(  # noqa: C901
     try:
         await settle_agent(engine, run, node, epoch, block=False)
         if not stop:
-            await engine.check_budget(engine.store.get_run(run.run_id), settled_key=node.key)
+            current = await run_blocking_until_complete(engine.store.get_run, run.run_id)
+            await engine.check_budget(current, settled_key=node.key)
     except ScriptRuntimeUnavailableError:
         if not stop:
             # The lock is not held while access resolves: the script's SDK asks again, and a Stop gets in.
@@ -1253,8 +1260,8 @@ async def node_receipt(
         async with engine.condition(run_id):
             # Subscribe before the read: some writers settle in a thread without the run's lock.
             event = engine.node_event(run_id, node_id)
-            run = _served_run(engine, attempt, run_id)
-            saved = node_by_id(engine, run_id, node_id)
+            run = await _served_run(engine, attempt, run_id)
+            saved = await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
             remaining = deadline - loop.time()
             if saved.kind == "sleep" and saved.state is WorkflowNodeState.WAITING and not engine.is_stopping(run_id):
                 timer = sleep_remaining(saved)
@@ -1275,7 +1282,10 @@ async def node_receipt(
 
 async def node_record(engine: WorkflowEngine, attempt: ScriptRunRecord, node_id: str) -> WorkflowNode:
     """Return one node of the attempt's run, for its whole result."""
-    return node_by_id(engine, (await _current_run(engine, attempt)).run_id, node_id)
+    run_id = _attempt_run_id(attempt)
+    async with engine.condition(run_id):
+        await _served_run(engine, attempt, run_id)
+        return await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
 
 
 async def append_log(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str) -> None:
@@ -1312,7 +1322,7 @@ async def finish(engine: WorkflowEngine, attempt: ScriptRunRecord, *, result: ob
     """
     run_id = _attempt_run_id(attempt)
     async with engine.condition(run_id):
-        run = _served_run(engine, attempt, run_id)
+        run = await _served_run(engine, attempt, run_id)
         reason = await engine.budget_stop_for_report(run)
         if reason is not None and not engine.is_stopping(run_id) and await engine.defer_budget_stop(run):
             raise ScriptRuntimeUnavailableError(_STOPPING)

@@ -152,7 +152,12 @@ def check_exploration(ctx: AutomationContext) -> Ask | None:
         msg = f"exploration cannot run the {entry.name} entry"
         raise ValueError(msg)  # noqa: TRY004 - the runner turns ValueError into a visible notice
     now = time.time()
-    storage = create_session_storage(ctx.agent_name, ctx.config, ctx.runtime_paths, ctx.execution_identity)
+    storage = create_session_storage(
+        ctx.agent_name,
+        ctx.config,
+        ctx.runtime_paths,
+        execution_identity=ctx.execution_identity,
+    )
     namespace = storage.sequence_namespace
     state_dir = ctx.state_dir if namespace is None else ctx.state_dir / namespace
     state_path = state_dir / _STATE_FILE

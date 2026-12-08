@@ -34,8 +34,7 @@ if TYPE_CHECKING:
 
 def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, postgres_journal_url: str) -> None:
     """Reject absent and wrong generations even without any write privilege; serialize initializers."""
-    import psycopg  # noqa: PLC0415 - optional dependency used only by live PostgreSQL tests
-    from psycopg import sql  # noqa: PLC0415
+    from psycopg import connect, sql  # noqa: PLC0415 - optional dependency used only by live PostgreSQL tests
     from psycopg.conninfo import make_conninfo  # noqa: PLC0415
 
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_gen")
@@ -50,7 +49,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
     with pytest.raises(WorkflowRunStoreError, match="generation is missing or does not match"):
         WorkflowRunStore.from_database(required, sqlite_path=path)
     meta = sql.Identifier(schema, "workflow_schema")
-    with psycopg.connect(target.database_url, autocommit=True) as raw:
+    with connect(target.database_url, autocommit=True) as raw:
         assert raw.execute("SELECT to_regnamespace(%s)", (schema,)).fetchone() == (None,)
 
         # More than one opener on an empty database must see the same generation.
@@ -78,12 +77,12 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
 
 def test_both_stores_can_bootstrap_the_same_absent_schema(tmp_path: Path, postgres_journal_url: str) -> None:
     """Concurrent first opens share the namespace, but each creates its own tables and metadata."""
-    import psycopg  # noqa: PLC0415 - optional postgres extra
+    from psycopg import connect  # noqa: PLC0415 - optional postgres extra
 
     target = postgres_schema_target(postgres_journal_url, prefix="store_bootstrap")
     schema = f"{target.schema}_new"
     settings = replace(target.store_database(), postgres_schema=schema)
-    with psycopg.connect(target.database_url) as raw:
+    with connect(target.database_url) as raw:
         assert raw.execute("SELECT to_regnamespace(%s)", (schema,)).fetchone() == (None,)
     barrier = Barrier(2, timeout=10)
 

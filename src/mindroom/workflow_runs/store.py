@@ -172,6 +172,8 @@ class WorkflowRunStore:
         self._is_postgres = postgres is not None
         # Told the run of each write that changed what the run shows, after the write is saved, on the writer's thread.
         self.on_change: Callable[[str], None] | None = None
+        # On the writer's thread, just before committing a new reservation or change of owner.
+        self.before_admission_commit: Callable[[], None] | None = None
         self._local = _ThreadConnection()
         self._connections: set[sqlite3.Connection] = set()
         self._connection_use = Condition()
@@ -281,7 +283,7 @@ class WorkflowRunStore:
                     raise WorkflowRunConflictError(msg)
             except sqlite3.IntegrityError as exc:
                 raise WorkflowRunConflictError(msg) from exc
-            return run, True
+            return self._committing_admission((run, True))
 
         return self.write(reserve)
 
@@ -393,9 +395,16 @@ class WorkflowRunStore:
                         [(run_id, key) for key in rerun_keys],
                     )
             moves = "state" in edits and not {run.state, edits["state"]} <= SERVED_RUN_STATES
-            return _write_run(connection, run, edits | ({"epoch": epoch + 1} if moves else {}))
+            updated = _write_run(connection, run, edits | ({"epoch": epoch + 1} if moves else {}))
+            return self._committing_admission(updated, changed_owner=taker is not None)
 
         return self.write(update, changed=run_id)
+
+    def _committing_admission[T](self, result: T, *, changed_owner: bool = True) -> T:
+        """Notify the owner before the transaction commits, not on a definite pre-commit refusal."""
+        if changed_owner and self.before_admission_commit is not None:
+            self.before_admission_commit()
+        return result
 
     def list_runs(
         self,

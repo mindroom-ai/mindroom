@@ -285,8 +285,7 @@ def pg_database(postgres_journal_url: str) -> ResolvedStoreDatabase:
 
 
 def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedStoreDatabase) -> None:
-    import psycopg  # noqa: PLC0415
-    from psycopg import sql  # noqa: PLC0415
+    from psycopg import connect, sql  # noqa: PLC0415
     from psycopg.conninfo import make_conninfo  # noqa: PLC0415
 
     assert pg_database.postgres_schema is not None
@@ -302,7 +301,7 @@ def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedS
         expected_generation=uuid4(),
         database_url=make_conninfo(db.database_url, options="-c default_transaction_read_only=on"),
     )
-    with psycopg.connect(db.database_url, autocommit=True) as raw:
+    with connect(db.database_url, autocommit=True) as raw:
         with pytest.raises(ValueError, match="generation is missing or does not match"):
             _store(tmp_path, pinned, explicit=True)
         assert raw.execute("SELECT to_regnamespace(%s)", (schema,)).fetchone() == (None,)

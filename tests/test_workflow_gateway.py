@@ -10,6 +10,7 @@ import json
 import socket
 from contextlib import closing
 from dataclasses import replace
+from threading import get_ident
 from typing import TYPE_CHECKING
 
 import httpx
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from starlette.types import Message, Receive, Scope, Send
 
     from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.workflow_runs.models import WorkflowRun
 
 
 _MEBIBYTE = 1024 * 1024
@@ -95,6 +97,30 @@ async def test_script_reads_its_run_submits_a_node_logs_and_finishes(
     saved = stack.store.get_node(stack.run_id, "@0")
     assert saved is not None
     assert saved.label == "First"
+
+
+@pytest.mark.asyncio
+async def test_gateway_run_read_does_not_block_unrelated_coroutines(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow store read leaves the loop free to run unrelated work."""
+    loop, loop_thread = asyncio.get_running_loop(), get_ident()
+    read = stack.store.get_run
+
+    async def unrelated() -> None:
+        await asyncio.sleep(0)
+
+    def slow_read(run_id: str) -> WorkflowRun:
+        assert get_ident() != loop_thread, "Workflow store read blocked the event loop"
+        asyncio.run_coroutine_threadsafe(unrelated(), loop).result(timeout=SETTLE_TIMEOUT_SECONDS)
+        return read(run_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.store, "get_run", slow_read)
+        response = await client.get("run")
+    assert response.json()["run_id"] == stack.run_id
 
 
 @pytest.mark.asyncio

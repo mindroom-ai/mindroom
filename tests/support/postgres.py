@@ -490,13 +490,12 @@ class PostgresSchemaTarget:
 
 def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaTarget:
     """Create a fresh schema on the shared Postgres test server."""
-    import psycopg  # noqa: PLC0415
-    from psycopg import sql  # noqa: PLC0415
+    from psycopg import connect, sql  # noqa: PLC0415
 
     from mindroom.postgres_utils import validate_postgres_schema_name  # noqa: PLC0415
 
     schema = validate_postgres_schema_name(f"{prefix}_{uuid.uuid4().hex}")
-    with psycopg.connect(database_url, autocommit=True) as db:
+    with connect(database_url, autocommit=True) as db:
         db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
     separator = "&" if "?" in database_url else "?"
     return PostgresSchemaTarget(database_url, schema, f"{database_url}{separator}options=-csearch_path%3D{schema}")

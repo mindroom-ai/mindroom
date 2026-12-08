@@ -244,11 +244,10 @@ def _stores(
             conversation = create_state_storage("bench", root, _OWNER)
             workflow = stack.enter_context(closing(WorkflowRunStore(root / "workflow.sqlite3")))
         else:
-            import psycopg  # noqa: PLC0415 - optional postgres extra
-            from psycopg import sql  # noqa: PLC0415
+            from psycopg import connect, sql  # noqa: PLC0415 - optional postgres extra
 
             schema = f"storage_bench_{uuid4().hex}"
-            admin = stack.enter_context(psycopg.connect(dsn, autocommit=True))
+            admin = stack.enter_context(connect(dsn, autocommit=True))
             stack.callback(admin.execute, sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
             size = 1 if calibration else 8
             settings = ResolvedStoreDatabase(
