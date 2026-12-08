@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["GraphScope", "graph_name_for_state_root", "graph_scope", "graph_scope_for_instance", "graph_scopes"]
+__all__ = ["GraphScope", "graph_name_for_state_root", "graph_scope", "graph_scopes"]
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ def graph_scope(
     )
 
 
-def graph_scope_for_instance(
+def _graph_scope_for_instance(
     agent_name: str,
     requester_id: str | None,
     config: Config,
@@ -106,6 +106,6 @@ def graph_scope_for_instance(
 def graph_scopes(config: Config, runtime_paths: RuntimePaths) -> list[GraphScope]:
     """Return every graph to maintain: each graph-enabled shared agent, and each private instance of a private one."""
     return [
-        graph_scope_for_instance(agent_name, requester_id, config, runtime_paths)
+        _graph_scope_for_instance(agent_name, requester_id, config, runtime_paths)
         for agent_name, requester_id in agent_instances(config, runtime_paths, config.knowledge_graph_agents())
     ]

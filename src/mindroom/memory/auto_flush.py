@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import LoggedRun
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["FlushConversationState", "FlushScope", "MemoryAutoFlushService", "migrate_legacy_auto_flush_state"]
+__all__ = ["FlushConversationState", "MemoryAutoFlushService", "migrate_legacy_auto_flush_state"]
 
 logger = get_logger(__name__)
 
@@ -85,7 +85,7 @@ type _Target = tuple[str, str | None]
 
 
 @dataclass(frozen=True)
-class FlushScope:
+class _FlushScope:
     """One file-memory agent, or one requester's private instance of it, and its key in the progress file."""
 
     agent_name: str
@@ -112,7 +112,7 @@ class _FlushState(TypedDict):
 
 def _scope_progress(
     state: _FlushState,
-    scope: FlushScope,
+    scope: _FlushScope,
     namespace: str | None,
 ) -> dict[str, FlushConversationState]:
     key = scope.key if namespace is None else f"{namespace}/{scope.key}"
@@ -125,7 +125,7 @@ class _ScopeMemoryCache:
 
     _load: asyncio.Task[list[MemoryResult]] | None = None
 
-    async def get(self, scope: FlushScope, config: Config, runtime_paths: RuntimePaths) -> list[MemoryResult]:
+    async def get(self, scope: _FlushScope, config: Config, runtime_paths: RuntimePaths) -> list[MemoryResult]:
         """Load the scope's memories on first use and share the list with later conversations."""
         if self._load is None:
             read = list_all_agent_memories(
@@ -146,7 +146,7 @@ def _flush_scope(
     target: _Target,
     *,
     strict: bool = False,
-) -> FlushScope | None:
+) -> _FlushScope | None:
     agent_name, requester_id = target
     identity = (
         None
@@ -164,7 +164,7 @@ def _flush_scope(
     ):
         return None
     # The state root is unique per agent and per private instance, and stable across restarts.
-    return FlushScope(agent_name, identity, resolved.state_root.relative_to(storage_root).as_posix())
+    return _FlushScope(agent_name, identity, resolved.state_root.relative_to(storage_root).as_posix())
 
 
 def _new_conversation() -> FlushConversationState:
@@ -643,7 +643,7 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         now: float,
         limit: int,
-    ) -> tuple[FlushScope, list[DueConversation], bool, float | None, str | None] | None:
+    ) -> tuple[_FlushScope, list[DueConversation], bool, float | None, str | None] | None:
         """Resolve the scope and list its quiet conversations, progress changes, its deadline, and its log namespace."""
         _, requester = target
         if requester is not None and not is_private_instance_requester_id(requester, config, self.runtime_paths):
@@ -696,7 +696,7 @@ class _MemoryAutoFlushWorker:
     async def _flush(  # noqa: C901, PLR0911, PLR0912
         self,
         plan: _FlushPlan,
-        scope: FlushScope,
+        scope: _FlushScope,
         state: _FlushState,
         conversation: DueConversation,
         *,
@@ -779,7 +779,7 @@ class _MemoryAutoFlushWorker:
     async def _write_note(
         self,
         plan: _FlushPlan,
-        scope: FlushScope,
+        scope: _FlushScope,
         session_id: str,
         last_turn: LoggedRun,
         lines: list[str],

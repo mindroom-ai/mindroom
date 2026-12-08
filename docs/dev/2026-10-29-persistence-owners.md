@@ -37,7 +37,7 @@ Legacy summary rows from before v2026.9.315 are not consulted; the agent's next 
 
 Configured startup translates a released entry against its verified conversation log, using the same first-sight rule a new conversation uses with the old marker as the floor.
 Workers leave untranslated history cursors untouched and continue processing fresh and current conversations.
-If ownership or database access cannot be verified, repair the storage and restart to convert the pending cursors and allow the v1 format stamp.
+If ownership or database access cannot be verified, or if hot-reloading rolls back to an older pre-v1 knowledge-graph generation, repair storage if needed and restart to convert the pending cursors and allow the v1 format stamp.
 No turn the old reader had not read is lost.
 A turn the old reader read is read once more when an unread turn precedes it in `seq` (after an approval, or between turns created in the same second, whose creation order follows random run ids while `seq` follows writes); a split run ingested part-way is rendered again from its start.
 A turn the old bug already skipped is not guaranteed to be recovered, because the old marker cannot tell it from one read normally.
