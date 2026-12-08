@@ -31,7 +31,7 @@ from mindroom.budgets.run_budget import (
     register_workflow_budget,
     unregister_workflow_budget,
 )
-from mindroom.cancellation import current_task_is_process_shutdown
+from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
 from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
@@ -620,12 +620,13 @@ class WorkflowEngine:
         places.budget_recheck = bool(places.working or places.waking or await self._has_in_flight_work(run.run_id))
         return places.budget_recheck
 
-    def _live_handles(self, run_id: str) -> list[DispatchHandle]:
-        return [
-            node.handle
+    def _live_work(self, run_id: str) -> tuple[list[str], list[tuple[str, str]]]:
+        jobs = [
+            node.handle.ref
             for node in self.store.nodes(run_id, include_stale=True, light=True)
-            if node.state in LIVE_NODE_STATES and node.handle is not None
+            if node.state in LIVE_NODE_STATES and node.handle is not None and node.handle.kind == "job"
         ]
+        return jobs, self.store.live_owned_runs(run_id)
 
     def _is_current_epoch(self, run_id: str, epoch: int) -> bool:
         """Check whether a slot pool still belongs to the current attempt."""
@@ -639,10 +640,11 @@ class WorkflowEngine:
         seen = {run_id}
         pending = [run_id]
         while pending:
-            for handle in await asyncio.to_thread(self._live_handles, pending.pop()):
-                if handle.kind == "job" and runtime is not None and works(runtime, handle.ref):
-                    return True
-                if handle.kind != "run" or (child_id := handle.ref) in seen:
+            jobs, children = await asyncio.to_thread(self._live_work, pending.pop())
+            if any(works(runtime, job) for job in jobs):
+                return True
+            for child_id, _ in children:
+                if child_id in seen:
                     continue
                 seen.add(child_id)
                 if (
@@ -852,16 +854,23 @@ class WorkflowEngine:
         The engine owns a launch once it began: a caller that goes away leaves no process its run does not name, and
         only the engine's stop ends a launch, which leaves the run starting for the next primary. The run also stays
         as it is, for whoever launches it to try again, while `admit` cannot answer, when the script runtime refuses
-        a replay, or when the script runtime is not ready and a job or the recovery pass can retry the launch.
+        a replay, or when the script runtime is not ready and a job or recovery can retry the launch, including
+        when an inline launch was handed off.
         """
         if self.closed:
             return await run_blocking_until_complete(self.store.get_run, run_id)
-        task = self.spawn(None, self._launch(run_id, caller, limits, owner, epoch, recovering=recovering))
+        launcher = asyncio.current_task()
+
+        def retry_not_ready() -> bool:
+            return recovering or task_is_process_shutdown(launcher)
+
+        task = self.spawn(None, self._launch(run_id, caller, limits, owner, epoch, retry_not_ready))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if not task.cancelled() or (current is not None and current.cancelling()):
+            # The shielded launch can outlive the caller and its shutdown tag.
+            recovering = retry_not_ready()
+            if not task.cancelled() or (launcher is not None and launcher.cancelling()):
                 raise
             # The stopping engine ended the launch; the run stays as it is, for the next primary to start.
             return await run_blocking_until_complete(self.store.get_run, run_id)
@@ -873,8 +882,7 @@ class WorkflowEngine:
         limits: WorkflowLimits | None,
         owner: str | None,
         epoch: int | None,
-        *,
-        recovering: bool,
+        retry_not_ready: Callable[[], bool],
     ) -> WorkflowRun:
         # Held until the run names the attempt: the new process's first request waits instead of being refused, and
         # a stop finds either no attempt or the one it has to end.
@@ -911,7 +919,7 @@ class WorkflowEngine:
                         logger.warning("workflow_launch_refused", run_id=run_id, error=str(exc))
                     run_state.refused = True
                     if replay or (
-                        (recovering or run.job_id is not None) and isinstance(exc, ScriptRuntimeNotReadyError)
+                        isinstance(exc, ScriptRuntimeNotReadyError) and (run.job_id is not None or retry_not_ready())
                     ):
                         if needs_binding:
                             self.unbind_run_budget(run_id)
@@ -1025,12 +1033,13 @@ class WorkflowEngine:
             # Before any call of the run is stopped: the place it gives up starts no call that waited for one.
             state.stopping, state.places = True, None
             cond.notify_all()
-            handles = await asyncio.to_thread(self._live_handles, run.run_id)
+            jobs, children = await asyncio.to_thread(self._live_work, run.run_id)
         deadline = asyncio.get_running_loop().time() + _STOP_SECONDS
         runtime = self.agents()
-        jobs = [handle.ref for handle in handles if handle.kind == "job" and runtime is not None]
-        inside = [self.cancel(handle.ref, reason=RUN_ENDED) for handle in handles if handle.kind == "run"]
-        await asyncio.gather(*inside, *(cast("AgentRuntime", runtime).jobs.request_cancel(job) for job in jobs))
+        await asyncio.gather(
+            *(self.cancel(child_id, owner=owner, reason=RUN_ENDED) for child_id, owner in children),
+            *(runtime.jobs.request_cancel(job) for job in jobs if runtime is not None),
+        )
         with suppress(TimeoutError):
             async with asyncio.timeout_at(deadline):
                 while any(works(runtime, job) for job in jobs):  # noqa: ASYNC110 - no event for job end
@@ -1410,7 +1419,7 @@ class WorkflowEngine:
     async def nest(self, child: WorkflowRun) -> None:
         """Show the nested run *child* in the run it is in, as a group under the call that started it.
 
-        The group names the run, so the end of the outer run ends it, and it is part of the attempt it began in.
+        The group belongs to the attempt that started it. The run itself is stopped by its current owner's end.
         """
         outer = await asyncio.to_thread(self.store.get_run, str(child.parent_run_id))
         key = f"{child.parent_node_key}/{child.run_id}"

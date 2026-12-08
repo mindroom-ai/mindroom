@@ -64,7 +64,7 @@ async def recover_runs(  # noqa: C901
                 reclaimable = await reply_open(*args) if reply_open and reply_id and delivery_id else False
                 in_tree = run.parent_run_id is not None and (run.owner or "").startswith("nested:")
                 if not reclaimable and in_tree and owner_run.state in LIVE_RUN_STATES:
-                    # The root stops its descendants, but not unrelated runs its script resumed.
+                    # Leave ordinary nested starts to the root's cleanup.
                     continue
                 # For an open delivery, only its reply replay starts the next attempt.
                 settled = await engine.settle(run, replay=reclaimable)

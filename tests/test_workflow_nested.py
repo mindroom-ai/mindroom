@@ -882,24 +882,45 @@ async def test_attempt_revocation_of_a_script_waiting_inline(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("in_flight", [False, True], ids=["recovery-launch", "inline-launch"])
 async def test_recovery_waits_for_reload_before_starting_a_nested_run(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    in_flight: bool,
 ) -> None:
     """A child handed off before its first attempt can start once reload reopens launch admission."""
     parent = await stack.start(_SOURCE)
+    launch_entered: asyncio.Future[asyncio.Task[WorkflowRun]] = asyncio.get_running_loop().create_future()
+    release_launch = asyncio.Event()
+    ensure_budget = stack.engine.ensure_run_budget
+
+    async def pause_child_launch(run: WorkflowRun) -> None:
+        if run.parent_run_id is not None:
+            task = asyncio.current_task()
+            assert task is not None
+            launch_entered.set_result(task)
+            await release_launch.wait()
+        await ensure_budget(run)
+
     with monkeypatch.context() as patch:
-        access = stack.engine.owner_access
-        patch.setattr(stack.engine, "owner_access", lambda run: "pending" if run.parent_run_id else access(run))
+        if in_flight:
+            patch.setattr(stack.engine, "ensure_run_budget", pause_child_launch)
+        else:
+            access = stack.engine.owner_access
+            patch.setattr(stack.engine, "owner_access", lambda run: "pending" if run.parent_run_id else access(run))
         await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
         child = await _nested(stack, parent.run_id, WorkflowRunState.STARTING)
+        launch = await launch_entered if in_flight else None
         # The script manager fences launches until the reload publishes its config.
         stack.scripts.refuse_launch = ScriptRuntimeNotReadyError(
             "Background script runtime reconciliation is in progress.",
         )
         await _retire_attempts(stack, parent, reason=PLUGIN_TOOLS_CHANGED)
+        assert not stack.engine.attended(child.owner)
+        if launch is not None:
+            release_launch.set()
+            await launch
 
-    assert not stack.engine.attended(child.owner)
     assert await stack.maintain() == []
     waiting = stack.store.get_run(child.run_id)
     assert (waiting.state, waiting.attempt, waiting.error) == (WorkflowRunState.STARTING, 0, None)
@@ -908,6 +929,51 @@ async def test_recovery_waits_for_reload_before_starting_a_nested_run(
     assert set(await stack.maintain()) == {parent.run_id, child.run_id}
     started = stack.store.get_run(child.run_id)
     assert (started.state, started.attempt) == (WorkflowRunState.RUNNING, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["nested", "standalone", "taken-again"])
+async def test_stopping_a_recovered_parent_follows_the_current_resume_owner(stack: WorkflowStack, history: str) -> None:
+    """The parent stops the resume it owns, not a later independent resume of its former child."""
+    if history == "standalone":
+        child = await stack.start(_SOURCE)
+        await stack.finish_attempt("Original report")
+        parent = await stack.start(_SOURCE)
+    else:
+        parent = await stack.start(_SOURCE)
+        start = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
+        call = await stack.submit("@0", "tool", start)
+        child = await _nested(stack, parent.run_id)
+        await _report(stack, child.run_id, "Original report")
+        assert (await stack.settled(call)).state == "completed"
+        assert _group(stack, child).state is _COMPLETED
+
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id)
+    await stack.submit("@1", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    resumed = stack.store.get_run(child.run_id)
+    assert resumed.attempt == 2
+    assert stack.engine.attended(resumed.owner)
+    await _retire_attempts(stack, resumed, parent, reason=PLUGIN_TOOLS_CHANGED)
+    assert set(await stack.maintain()) == {parent.run_id, child.run_id}
+    assert not stack.engine.attended(resumed.owner)
+
+    if history == "standalone":
+        # The resumed script cannot stop its current parent and wait for itself to end.
+        stack.run_id = child.run_id
+        cancel = tool_args("workflow", "workflow_write", action="cancel", run_id=parent.run_id)
+        with pytest.raises(NodeFailed, match="A call of a run cannot cancel"):
+            await stack.result("@0", "tool", cancel)
+
+    if history == "taken-again":
+        await _report(stack, child.run_id, "Recovered report")
+        await stack.call("workflow_write", action="resume", run_id=child.run_id)
+        await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+
+    assert (await stack.engine.cancel(parent.run_id, reason="Stopped.")).state is WorkflowRunState.CANCELLED
+    assert await stack.maintain() == []
+    expected = WorkflowRunState.RUNNING if history == "taken-again" else WorkflowRunState.CANCELLED
+    assert stack.store.get_run(child.run_id).state is expected
 
 
 @pytest.mark.asyncio

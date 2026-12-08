@@ -531,7 +531,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         while inside is not None:
             if inside == run.run_id:
                 raise WorkflowRunStoreError(_OWN_RUN)
-            inside = (await asyncio.to_thread(engine.store.get_run, inside)).parent_run_id
+            enclosing = await asyncio.to_thread(engine.store.get_run, inside)
+            inside = nested_owner_parent(enclosing.owner, enclosing.parent_run_id)
         ended = await engine.cancel(run.run_id, reason="Cancelled by the agent.")
         return json.dumps({"run_id": ended.run_id, "status": ended.state.value})
 
