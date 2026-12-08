@@ -5498,18 +5498,11 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
-expose = ["AmbiguousConversationDatabaseError", "open_prepared_conversation_store"]
+expose = ["AmbiguousConversationDatabaseError", "open_prepared_conversation_store", "require_unambiguous_conversation_database"]
 visibility = [
+    "mindroom.history.session_runs",
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",
-]
-
-[[interfaces]]
-from = ["mindroom.session_storage.store"]
-expose = ["require_unambiguous_conversation_database"]
-visibility = [
-    "mindroom.knowledge_graph.ingestion",
-    "mindroom.memory.auto_flush",
 ]
 
 [[modules]]
@@ -6854,7 +6847,6 @@ depends_on = [
     "mindroom.history.session_runs",
     "mindroom.llm",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.store",
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_auto_flush",
@@ -16738,7 +16730,6 @@ depends_on = [
     "mindroom.knowledge_graph.store",
     "mindroom.knowledge_graph.usage",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.store",
     "mindroom.durable_write",
     "mindroom.logging_config",
 ]

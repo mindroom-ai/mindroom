@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.session_storage.store import logged_runs
+from mindroom.session_storage.store import (
+    AmbiguousConversationDatabaseError,
+    logged_runs,
+    require_unambiguous_conversation_database,
+)
 from mindroom.session_storage.summary_rows import read_redaction_basis
 
 if TYPE_CHECKING:
@@ -93,6 +97,7 @@ class _DueScan:
     # ``(session_id, updated_at)`` of due conversations without Matrix turns, which the reader records as caught up.
     empty: list[tuple[str, int]] = field(default_factory=list)
     unreadable: list[_UnreadableConversation] = field(default_factory=list)
+    legacy_ambiguity: AmbiguousConversationDatabaseError | None = None
 
 
 def updated_sessions(storage: ConversationStore, *, since: int) -> list[tuple[str, int]]:
@@ -162,6 +167,7 @@ def due_conversations(
     now: float,
     idle_seconds: float,
     limit: int,
+    needs_legacy_history: Callable[[Mapping[str, object]], bool] = lambda _entry: False,
     skip: Callable[[str], bool] = lambda _session_id: False,
 ) -> _DueScan:
     """Return up to ``limit`` conversations updated after ``since`` and quiet for ``idle_seconds`` that have news.
@@ -169,8 +175,19 @@ def due_conversations(
     A conversation has news when it was updated after its cursor caught up and its cursor waits for no retry.
     Conversations ``skip`` names are left out, and ones without Matrix turns, such as conversations through the
     OpenAI-compatible API, take no place among the ``limit``.
+    When a sibling database could own a legacy cursor, leave those conversations out without touching their progress.
     """
     scan = _DueScan()
+    blocked = {
+        session_id for session_id, entry in cursors.items() if isinstance(entry, dict) and needs_legacy_history(entry)
+    }
+    if blocked:
+        try:
+            require_unambiguous_conversation_database(storage.path)
+        except AmbiguousConversationDatabaseError as exc:
+            scan.legacy_ambiguity = exc
+        else:
+            blocked.clear()
     # At least a second, so a conversation updated after a pass always carries a later update time than it had then.
     idle_seconds = max(idle_seconds, 1)
     for session_id, updated_at in updated_sessions(storage, since=since):
@@ -178,7 +195,8 @@ def due_conversations(
             break
         cursor = cursors.get(session_id)
         if (
-            skip(session_id)
+            session_id in blocked
+            or skip(session_id)
             or now - updated_at < idle_seconds
             or (cursor is not None and (cursor["retry_at"] > now or updated_at <= cursor["updated_at"]))
         ):

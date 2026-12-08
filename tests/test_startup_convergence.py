@@ -1022,7 +1022,7 @@ async def test_live_graph_cursor_blocks_on_ambiguous_db_without_auto_flush_progr
 
 
 async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts(tmp_path: Path) -> None:
-    """A runtime pass must not make the next boot stamp v1 while a sibling database is still present."""
+    """A runtime pass can advance a fresh cursor but must not make the next boot stamp v1."""
     paths = _paths(tmp_path)
     config = Config(
         agents={
@@ -1048,7 +1048,9 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
     graph_state["sessions"]["history"].update(cursor, bad_outputs=0, failing_piece=[])
     _write(flush, flush_state)
     _write(graph, graph_state)
-    before = (flush.read_bytes(), graph.read_bytes())
+    # Compare the serialized legacy entries, not the files the fresh session should update.
+    legacy_flush = json.dumps({"history": flush_state["scopes"]["agents/demo"]["history"]})[1:-1].encode()
+    legacy_graph = json.dumps({"history": graph_state["sessions"]["history"]})[1:-1].encode()
 
     async def assert_blocked_boot() -> None:
         assert not await prepare_runtime_storage(paths)
@@ -1059,20 +1061,29 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
             f"knowledge_graph: could not read the session database for {graph.stem}",
         )
         assert not volume.stamp_path.exists()
-        assert (flush.read_bytes(), graph.read_bytes()) == before
+        assert legacy_flush in flush.read_bytes()
+        assert legacy_graph in graph.read_bytes()
 
     await assert_blocked_boot()
-    [(_, updated_at)] = active.list_updated_sessions(since=0)
-    now = updated_at + 300
+    _seed_turns(active, "fresh", "fresh-turn")
+    [fresh] = matrix_turns(active, "fresh")
+    now = max(updated_at for _, updated_at in active.list_updated_sessions(since=0)) + 300
     redacted = AsyncMock(return_value=frozenset())
     flush_worker = _MemoryAutoFlushWorker(paths, lambda: config, redacted, clock=lambda: now)
-    graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
-    await flush_worker._run_cycle(config)
+    graph_store = Mock(spec=GraphStore)
+    graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, graph_store, redacted)
+    with patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract:
+        await flush_worker._run_cycle(config)
     with patch("mindroom.knowledge_graph.ingestion.record_knowledge_graph_failure") as graph_failure:
-        await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
+        ingested = await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
     await assert_blocked_boot()
+    extract.assert_awaited_once()
+    assert ingested
+    graph_store.add_episode.assert_awaited_once()
+    assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["fresh"]["seq"] == fresh.seq
+    assert json.loads(graph.read_bytes())["sessions"]["fresh"]["markers"]["conversation"] == [fresh.seq, RUN_DONE]
     graph_failure.assert_called_once_with(
-        "Knowledge graph ingestion failed for an agent: AmbiguousConversationDatabaseError",
+        "Knowledge graph ingestion could not read a conversation: AmbiguousConversationDatabaseError",
     )
 
 

@@ -467,8 +467,8 @@ def _save_released_state(
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_shared_workspace_holds_graph_ingestion_progress(tmp_path: Path) -> None:
-    """Ingestion does not guess which agent's DB the legacy graph cursor came from."""
+async def test_ambiguous_shared_workspace_ingests_only_the_fresh_session(tmp_path: Path) -> None:
+    """A legacy cursor and stale null entry do not stop ingestion for a fresh session in the same graph."""
     config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
     config.agents = {
         "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=False),
@@ -484,15 +484,25 @@ async def test_ambiguous_shared_workspace_holds_graph_ingestion_progress(tmp_pat
     _seed(config, paths, session, [f"old-{i}" for i in range(12)], agent="agent_a")
     _save_released_state(config, paths, session, {"conversation": [T0 + 11, "old-11", RUN_DONE]}, agent="agent_a")
     progress = _state_path(config, paths, agent="agent_a")
+    state = json.loads(progress.read_bytes())
+    original = {"stale": None, **state["sessions"]}
+    state["sessions"] = original
+    progress.write_text(json.dumps(state), encoding="utf-8")
     before = progress.read_bytes()
     assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
     assert progress.read_bytes() == before
 
     _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
-    assert not await _pass(worker, config, now=T0 + 100)
+    fresh = "!room:x:$fresh"
+    _seed(config, paths, fresh, ["fresh_b"], at=T0 + 51, agent="agent_b")
+    assert await _pass(worker, config, now=T0 + 100)
 
-    assert not store.episodes
-    assert progress.read_bytes() == before
+    assert store.sessions() == [fresh]
+    actual = json.loads(progress.read_bytes())["sessions"]
+    assert actual[session] == original[session]
+    assert actual["stale"] is None
+    assert len(actual[fresh]["markers"]["conversation"]) == 2
+    assert "AmbiguousConversationDatabaseError" in (knowledge_graph_failure() or "")
 
 
 @pytest.mark.asyncio

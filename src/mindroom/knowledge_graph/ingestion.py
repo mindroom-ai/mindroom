@@ -48,7 +48,6 @@ from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.store import require_unambiguous_conversation_database
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -301,7 +300,7 @@ class KnowledgeGraphIngestionWorker:
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
             state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
-            due, changed, unreadable = await asyncio.to_thread(
+            due, changed, read_errors = await asyncio.to_thread(
                 self._due_sessions,
                 config,
                 scope,
@@ -309,7 +308,7 @@ class KnowledgeGraphIngestionWorker:
                 now,
                 budget,
             )
-            for exc in unreadable:
+            for exc in read_errors:
                 self._hold_failure(scope, "Knowledge graph ingestion could not read a conversation", exc)
             if changed:
                 await self._persist(scope.graph_name, state)
@@ -324,9 +323,10 @@ class KnowledgeGraphIngestionWorker:
             # failed, is looked at again later and is not counted.
             progressed = [result for result in results if result is not None]
             outcomes.extend(progressed)
-            # A conversation's failure is saved with it, so health stays failing until it succeeds, even across
-            # passes in which it is not due.
-            if any(entry["failures"] for entry in state["sessions"].values()):
+            # A successful conversation must not clear another's read error or pending retry from health.
+            if read_errors or any(
+                isinstance(entry, dict) and entry.get("failures") for entry in state["sessions"].values()
+            ):
                 outcomes.append(False)
         except Exception as exc:
             self._hold_failure(scope, "Knowledge graph ingestion failed for an agent", exc)
@@ -363,8 +363,6 @@ class KnowledgeGraphIngestionWorker:
             execution_identity=scope.execution_identity,
         )
         sessions = state["sessions"]
-        if any(has_legacy_ingestion_markers(entry.get("markers")) for entry in sessions.values()):
-            require_unambiguous_conversation_database(storage.path)
         scan = due_conversations(
             storage,
             sessions,
@@ -373,17 +371,17 @@ class KnowledgeGraphIngestionWorker:
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
+            needs_legacy_history=lambda entry: has_legacy_ingestion_markers(entry.get("markers")),
             skip=contact_session_check(config, self.runtime_paths, scope.agent_name),
         )
         for session_id, updated_at in scan.empty:
             _finish(sessions.setdefault(session_id, _new_session_state()), updated_at)
         for unreadable in scan.unreadable:
             _back_off(sessions.setdefault(unreadable.session_id, _new_session_state()), now)
-        return (
-            scan.due,
-            bool(scan.empty or scan.unreadable),
-            [unreadable.error for unreadable in scan.unreadable],
-        )
+        read_errors = [unreadable.error for unreadable in scan.unreadable]
+        if scan.legacy_ambiguity is not None:
+            read_errors.append(scan.legacy_ambiguity)
+        return scan.due, bool(scan.empty or scan.unreadable), read_errors
 
     async def _ingest(
         self,

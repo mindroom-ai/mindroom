@@ -54,7 +54,6 @@ from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.store import require_unambiguous_conversation_database
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -503,8 +502,6 @@ class _MemoryAutoFlushWorker:
             execution_identity=scope.execution_identity,
         )
         conversations = state["scopes"].setdefault(scope.key, {})
-        if any(map(needs_legacy_flush_history, conversations.values())):
-            require_unambiguous_conversation_database(storage.path)
         in_contact_room = contact_session_check(config, self.runtime_paths, scope.agent_name)
         scan = due_conversations(
             storage,
@@ -515,9 +512,16 @@ class _MemoryAutoFlushWorker:
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
+            needs_legacy_history=needs_legacy_flush_history,
             # A delegated task's prompt comes from another agent, so it is not the delegate's conversation.
             skip=lambda session_id: session_id.startswith(DELEGATION_SESSION_PREFIX) or in_contact_room(session_id),
         )
+        if scan.legacy_ambiguity is not None:
+            logger.warning(
+                "Memory auto-flush skipped ambiguous legacy conversations",
+                agent=scope.agent_name,
+                error=str(scan.legacy_ambiguity),
+            )
         for session_id, updated_at in scan.empty:
             caught_up(conversations.setdefault(session_id, _new_conversation()), updated_at)
         for unreadable in scan.unreadable:

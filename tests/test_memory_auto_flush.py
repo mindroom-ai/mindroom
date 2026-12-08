@@ -663,11 +663,11 @@ def _save_released_entry(
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_shared_workspace_holds_auto_flush_progress(
+async def test_ambiguous_shared_workspace_flushes_only_the_fresh_session(
     tmp_path: Path,
     extractor: _Extractor,
 ) -> None:
-    """A peer's first reply in a shared workspace cannot establish which DB the legacy cursor names."""
+    """A legacy cursor and stale null entry do not stop a fresh session in the same scope."""
     config = _config(
         tmp_path,
         agents={
@@ -684,6 +684,10 @@ async def test_ambiguous_shared_workspace_holds_auto_flush_progress(
     _seed(config, session, [_run(f"old-{i}", session, T0 + i + 1) for i in range(12)], agent="agent_a")
     _save_released_entry(tmp_path, config, session, [T0 + 12, "old-11"], agent="agent_a")
     progress = paths.storage_root / "tracking" / "memory_auto_flush.json"
+    state = json.loads(progress.read_bytes())
+    original = {"stale": None, **state["scopes"]["agents/agent_a"]}
+    state["scopes"]["agents/agent_a"] = original
+    progress.write_text(json.dumps(state), encoding="utf-8")
     before = progress.read_bytes()
     blockers: list[str] = []
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
@@ -693,10 +697,15 @@ async def test_ambiguous_shared_workspace_holds_auto_flush_progress(
     assert progress.read_bytes() == before
 
     _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
+    fresh = _thread("fresh")
+    _seed(config, fresh, [_run("fresh_b", fresh, T0 + 51)], agent="agent_b")
     await worker._run_cycle(config)
 
-    assert not extractor.calls
-    assert progress.read_bytes() == before
+    assert extractor.lines() == [_lines("fresh_b")]
+    actual = json.loads(progress.read_bytes())["scopes"]["agents/agent_a"]
+    assert actual[session] == original[session]
+    assert actual["stale"] is None
+    assert "seq" in actual[fresh]
 
     blockers.clear()
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
