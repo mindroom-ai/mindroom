@@ -1376,10 +1376,16 @@ async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuat
     await conversation.open(held, answer("Continued"), answer("Manual turn ran"))
     reserve, reserving, release = reserve_child_turn, asyncio.Event(), asyncio.Event()
 
-    async def reserve_late(*args: object, **kwargs: object) -> None:
+    async def reserve_late(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+        parent_run_id: str | None,
+    ) -> None:
         reserving.set()
         await release.wait()
-        await reserve(*args, **kwargs)
+        await reserve(child, owner=owner, runtime_paths=runtime_paths, parent_run_id=parent_run_id)
 
     try:
         record = await conversation.reply(_delegate("first", background_after=0), answer("Parent free"))
@@ -1947,9 +1953,15 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
                 await both_resolved.wait()
         return target
 
-    async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
+    async def reserve_new(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+        parent_run_id: str | None,
+    ) -> None:
         try:
-            await reserve(child, owner=owner, runtime_paths=runtime_paths)
+            await reserve(child, owner=owner, runtime_paths=runtime_paths, parent_run_id=parent_run_id)
         except SubagentSessionError:
             release.set()
             raise

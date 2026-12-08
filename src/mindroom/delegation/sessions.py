@@ -22,11 +22,12 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
-from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Collection, Iterator
     from pathlib import Path
+    from typing import Any
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -37,9 +38,11 @@ __all__ = [
     "SUBAGENT_PREFIX_PATTERN",
     "PausedChildTools",
     "SubagentSessionError",
+    "load_owned_subagent_turn",
     "load_paused_child_tools",
     "load_retained_subagent_turn",
     "load_subagent",
+    "matches_subagent_owner",
     "reserve_subagent_turn",
     "resolve_subagent_id",
     "subagent_liveness",
@@ -94,13 +97,33 @@ def _owner(identity: ToolExecutionIdentity) -> dict[str, object]:
     return serialize_tool_execution_identity(replace(identity, thread_id=identity.resolved_thread_id))
 
 
-def _read(path: Path, owner: ToolExecutionIdentity) -> DelegationChild:
+def matches_subagent_owner(payload: object, owners: Collection[ToolExecutionIdentity]) -> bool:
+    """Check a saved hook's identity against its caller's canonical ownership scope."""
+    try:
+        identity = parse_tool_execution_identity_payload(payload)
+    except TypeError:
+        return False
+    canonical = _owner(identity)
+    return any(
+        owner.session_id
+        and canonical == _owner(owner)
+        # Hook delivery falls back to the raw thread if no resolved thread was available.
+        and (identity.resolved_thread_id or identity.thread_id) == (owner.resolved_thread_id or owner.thread_id)
+        for owner in owners
+    )
+
+
+def _read_owned_payload(path: Path, owner: ToolExecutionIdentity) -> dict[str, Any]:
     if not owner.session_id or not path.exists():
         raise SubagentSessionError(_UNAVAILABLE)
     payload = json.loads(path.read_text())
-    if payload["owner"] != _owner(owner):
+    if not isinstance(payload, dict) or payload.get("owner") != _owner(owner):
         raise SubagentSessionError(_UNAVAILABLE)
-    return DelegationChild.from_dict(payload["child"])
+    return payload
+
+
+def _read(path: Path, owner: ToolExecutionIdentity) -> DelegationChild:
+    return DelegationChild.from_dict(_read_owned_payload(path, owner)["child"])
 
 
 def _matches_scope(child: DelegationChild, subagent_id: str, owner: ToolExecutionIdentity, depth: int) -> bool:
@@ -227,6 +250,44 @@ async def load_retained_subagent_turn(child: DelegationChild, runtime_paths: Run
     return await asyncio.to_thread(read)
 
 
+async def load_owned_subagent_turn(
+    child: DelegationChild,
+    *,
+    owners: Collection[ToolExecutionIdentity],
+    parent_run_id: str,
+    runtime_paths: RuntimePaths,
+    parent_requirement_id: str | None = None,
+) -> DelegationChild | None:
+    """Resolve a worker-stored reference only through its exact primary-owned parent and requirement."""
+    expected_owners = [_owner(owner) for owner in owners if owner.session_id]
+    if not isinstance(parent_run_id, str) or not parent_run_id or not expected_owners:
+        return None
+
+    def read() -> DelegationChild | None:
+        try:
+            payload = json.loads(_path(child.subagent_id, runtime_paths).read_text())
+            if (
+                not isinstance(payload, dict)
+                or payload.get("owner") not in expected_owners
+                or payload.get("parent_run_id") != parent_run_id
+            ):
+                return None
+            retained = DelegationChild.from_dict(payload["child"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if (
+            retained.subagent_id == child.subagent_id
+            and retained.delegation_id == child.delegation_id
+            and retained.parent_requirement_id
+            and retained.parent_requirement_id == child.parent_requirement_id
+            and (parent_requirement_id is None or retained.parent_requirement_id == parent_requirement_id)
+        ):
+            return retained
+        return None
+
+    return await asyncio.to_thread(read)
+
+
 async def load_paused_child_tools(child: DelegationChild, runtime_paths: RuntimePaths) -> PausedChildTools:
     """Read tool state after reserving the caller's exact turn, never from agent run metadata."""
     path = _path(child.subagent_id, runtime_paths)
@@ -280,20 +341,25 @@ async def subagent_liveness(child: DelegationChild, runtime_paths: RuntimePaths)
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-async def reserve_subagent_turn(
+async def reserve_subagent_turn(  # noqa: C901
     child: DelegationChild,
     *,
     owner: ToolExecutionIdentity,
     runtime_paths: RuntimePaths,
+    parent_run_id: str | None = None,
+    expect_existing: bool = False,
 ) -> DelegationChild | None:
     """Reserve a fresh turn or return the retained snapshot for exact-owner reentry."""
     path = _path(child.subagent_id, runtime_paths)
+    if expect_existing and (not isinstance(parent_run_id, str) or not parent_run_id or not path.exists()):
+        raise SubagentSessionError(_UNAVAILABLE)
 
     def reserve() -> DelegationChild | None:
         create_directory_durable(path.parent, mode=0o700)
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
-                previous = _read(path, owner)
+                payload = _read_owned_payload(path, owner)
+                previous = DelegationChild.from_dict(payload["child"])
                 expected_worker = (
                     previous.dedicated_worker,
                     previous.worker_resource_profile,
@@ -304,22 +370,31 @@ async def reserve_subagent_turn(
                     child.worker_resource_profile,
                     child.worker_sandbox,
                 )
-                if previous.delegation_id == child.delegation_id:
-                    if actual_worker != expected_worker:
-                        msg = "Delegation worker placement no longer matches its retained session"
-                        raise RuntimeError(msg)
-                    return previous
-                if previous.status not in TERMINAL_CHILD_STATUSES:
+                reentry = previous.delegation_id == child.delegation_id
+                if reentry:
+                    if (
+                        parent_run_id is not None and payload.get("parent_run_id") != parent_run_id
+                    ) or previous.parent_requirement_id != child.parent_requirement_id:
+                        raise SubagentSessionError(_UNAVAILABLE)
+                elif expect_existing:
+                    raise SubagentSessionError(_UNAVAILABLE)
+                elif previous.status not in TERMINAL_CHILD_STATUSES:
                     raise SubagentSessionError(SUBAGENT_BUSY)
-                if child.previous_delegation_id != previous.delegation_id:
+                elif child.previous_delegation_id != previous.delegation_id:
                     msg = "Subagent changed since this follow-up was prepared; retry the follow-up."
                     raise SubagentSessionError(msg)
                 if actual_worker != expected_worker:
                     msg = "Delegation worker placement no longer matches its retained session"
                     raise RuntimeError(msg)
-            elif child.previous_delegation_id is not None:
+                if reentry:
+                    return previous
+            elif expect_existing or child.previous_delegation_id is not None:
                 raise SubagentSessionError(_UNAVAILABLE)
-            write_json_file_durable(path, {"owner": _owner(owner), "child": asdict(child)}, strict_atomic_replace=True)
+            write_json_file_durable(
+                path,
+                {"owner": _owner(owner), "parent_run_id": parent_run_id, "child": asdict(child)},
+                strict_atomic_replace=True,
+            )
         return None
 
     return await run_blocking_until_complete(reserve)
@@ -346,7 +421,12 @@ def update_subagent_turn_sync(
         if not path.exists():
             return
         payload = json.loads(path.read_text())
-        if payload["child"]["delegation_id"] != child.delegation_id:
+        retained = payload["child"]
+        if (
+            retained.get("subagent_id") != child.subagent_id
+            or retained.get("delegation_id") != child.delegation_id
+            or retained.get("parent_requirement_id", "") != child.parent_requirement_id
+        ):
             return
         payload["child"] = asdict(child)
         if paused_tools is not None:

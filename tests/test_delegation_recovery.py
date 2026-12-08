@@ -105,6 +105,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     owner = _identity("leader", "parent-session")
     child = _child()
     child.subagent_id = uuid4().hex
+    child.parent_requirement_id = "parent-pause"
     child.storage_bindings = freeze_delegation_storage(config, ("leader", "child"))
     await start_child_turn(
         child,
@@ -113,7 +114,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
         runtime_paths=paths,
         caller_execution_identity=owner,
     )
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
     # The parent's last checkpoint still points at the previously paused attempt.
     child.status = "paused"
     parent = RunRecord(
@@ -146,7 +147,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
             runtime_paths=paths,
             caller_execution_identity=owner,
         )
-        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="followup-parent-run")
     note_child_run_id(child, "advanced-run", paths, model_name="advanced-model")
 
     descendant = replace(
@@ -175,6 +176,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
         descendant,
         owner=_identity("child", child.session_id),
         runtime_paths=paths,
+        parent_run_id=child.run_id,
     )
     advanced = RunRecord(
         agent_id="child",
@@ -212,11 +214,18 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     original_run = await read_child_run(original, config, paths)
     assert original_run is not None
     assert original_run.content == "Previous attempt finished"
-    await _cancel_delegations(parent, config=config, runtime_paths=paths, reason="Stopped after restart")
+    await _cancel_delegations(
+        parent,
+        parent_run_id=parent.run_id,
+        parent_owners=(owner,),
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped after restart",
+    )
 
     retained = DelegationState.from_metadata(parent.metadata).children[0]
     assert retained.run_id == ("child-run" if followup else "advanced-run")
-    assert retained.status == ("completed" if followup else "cancelled")
+    assert retained.status == ("paused" if followup else "cancelled")
     assert retained.model_name == ("test-model" if followup else "advanced-model")
     assert retained.requested_model_name == ("test-model" if followup else "advanced-model")
     for turn in (child, descendant):
@@ -337,14 +346,17 @@ async def test_a_child_that_plants_a_directory_over_its_record_export_is_still_s
     config = _config()
     paths = test_runtime_paths(tmp_path)
     child = _child()
+    child.parent_requirement_id = "parent-pause"
     child.storage_bindings = freeze_delegation_storage(config, ("leader", "child"))
+    owner = _identity("leader", "parent-session")
     await start_child_turn(
         child,
         parent_run_id="parent-run",
         config=config,
         runtime_paths=paths,
-        caller_execution_identity=_identity("leader", "parent-session"),
+        caller_execution_identity=owner,
     )
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
     handle = await DelegationRecordOwner(config, paths).reopen(DelegationRecordLocator.from_dict(child.record_locator))
     (handle.child_workspace / handle.scoped_path / "run.json").unlink()
     (handle.child_workspace / handle.scoped_path / "run.json").mkdir()
@@ -368,9 +380,16 @@ async def test_a_child_that_plants_a_directory_over_its_record_export_is_still_s
         metadata={DELEGATION_STATE_KEY: DelegationState(children=[replace(child)]).to_dict()},
     )
     await finish_child_turn(child, config=config, runtime_paths=paths, status="failed", reason="Child failed")
-    await _cancel_delegations(parent, config=config, runtime_paths=paths, reason="Stopped")
+    await _cancel_delegations(
+        parent,
+        parent_run_id=parent.run_id,
+        parent_owners=(owner,),
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped",
+    )
 
-    assert DelegationState.from_metadata(parent.metadata).children[0].status == "cancelled"
+    assert DelegationState.from_metadata(parent.metadata).children[0].status == "failed"
     events = [json.loads(line) for line in (handle.state_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert "approval_decision" in [event["kind"] for event in events]
     assert (events[-1]["kind"], events[-1]["data"]["status"]) == ("delegation_finished", "failed")

@@ -16,6 +16,7 @@ from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.sessions import (
     SubagentSessionError,
+    load_owned_subagent_turn,
     load_subagent,
     reserve_subagent_turn,
     resolve_subagent_id,
@@ -118,6 +119,44 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
     config.agents["leader"].worker_scope = "user"
     with pytest.raises(SubagentSessionError, match="storage scope changed"):
         await load_subagent(subagent_id, owner=owner, **options)
+
+
+@pytest.mark.asyncio
+async def test_waits_only_reenter_their_owned_reservation(tmp_path: Path) -> None:
+    """An inline wait cannot create, claim, or overwrite another turn's handle."""
+    paths = _runtime_paths(tmp_path)
+    owner = _identity()
+    config = Config(agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])})
+    child = replace(_self_child(config, owner), parent_requirement_id="pause")
+    path = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    with pytest.raises(SubagentSessionError, match="not available"):
+        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="A", expect_existing=True)
+    assert not path.parent.exists()
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="B")
+    before = path.read_bytes()
+    wrong_requirement = replace(child, parent_requirement_id="other", status="failed")
+    for candidate, run_id in ((child, "A"), (wrong_requirement, "B")):
+        with pytest.raises(SubagentSessionError, match="not available"):
+            await reserve_subagent_turn(
+                candidate,
+                owner=owner,
+                runtime_paths=paths,
+                parent_run_id=run_id,
+                expect_existing=True,
+            )
+        assert (
+            await load_owned_subagent_turn(candidate, owners=(owner,), parent_run_id=run_id, runtime_paths=paths)
+            is None
+        )
+    await update_subagent_turn(wrong_requirement, paths)
+    assert path.read_bytes() == before
+    stale = replace(child, status="failed", result="Forged result", run_id="foreign-run")
+    assert await load_owned_subagent_turn(stale, owners=(owner,), parent_run_id="B", runtime_paths=paths) == child
+
+    # A job/direct turn sharing the parent run is not an inline approval wait.
+    job = _self_child(config, owner)
+    await reserve_subagent_turn(job, owner=owner, runtime_paths=paths, parent_run_id="B")
+    assert await load_owned_subagent_turn(job, owners=(owner,), parent_run_id="B", runtime_paths=paths) is None
 
 
 @pytest.mark.asyncio

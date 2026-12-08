@@ -130,9 +130,9 @@ async def test_a_delegated_child_s_calls_tell_their_hooks_the_chat_does_not_show
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",
-    ["blocked", "approved", "cancel", "recovery_cancel", "live_cancel", "cancelled_output", "revoke"],
+    ["blocked", "approved", "cancel", "recovery_cancel", "foreign_hook", "live_cancel", "cancelled_output", "revoke"],
 )
-async def test_native_subagent_preserves_plugin_call_lifecycle(  # noqa: C901, PLR0915
+async def test_native_subagent_preserves_plugin_call_lifecycle(  # noqa: C901, PLR0912, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
@@ -160,7 +160,7 @@ async def test_native_subagent_preserves_plugin_call_lifecycle(  # noqa: C901, P
     config = _leader_and_child(tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]})
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
-    identity = _identity()
+    identity = replace(_identity(), transport_agent_name="leader")
     parent = ScriptedModel(
         [
             calls(tool_call("run_subagent", "delegate", agent_name="child", task="Do original task")),
@@ -191,24 +191,39 @@ async def test_native_subagent_preserves_plugin_call_lifecycle(  # noqa: C901, P
             await respond("leader", "Delegate", **options, run_id="parent-run")
     else:
         paused = await respond("leader", "Delegate", **options, run_id="parent-run")
-    if outcome in {"approved", "cancel", "recovery_cancel", "revoke"}:
+    if outcome in {"approved", "cancel", "recovery_cancel", "foreign_hook", "revoke"}:
         assert isinstance(paused, PausedAttempt)
         assert hook_calls == [("before", "leader", identity.session_id)]
         stored = stored_run("leader", "parent-run", config=config, runtime_paths=paths, identity=identity)
         assert stored.status is RunStatus.paused
         state = DelegationState.from_metadata(stored.metadata)
         assert state.children[0].task == "Do original task"
-        if outcome in {"cancel", "recovery_cancel"}:
+        if outcome in {"cancel", "recovery_cancel", "foreign_hook"}:
             if outcome == "recovery_cancel":
                 monkeypatch.setattr(ConfigPlugins, "hooks", property(lambda _plugins: registry))
+            if outcome == "foreign_hook":
+                [saved_hook] = state.hooks.values()
+                saved_hook.execution_identity["requester_id"] = "@other:example.org"
+                stored.metadata = {**(stored.metadata or {}), DELEGATION_STATE_KEY: state.to_dict()}
             context = (
                 None
                 if outcome == "recovery_cancel"
                 else _delegate_runtime_context(config, paths, execution_identity=identity, hook_registry=registry)
             )
             with tool_runtime_context(context):
-                await _cancel_delegations(stored, config=config, runtime_paths=paths, reason="Delegation cancelled.")
-                await _cancel_delegations(stored, config=config, runtime_paths=paths, reason="Delegation cancelled.")
+                for _ in range(2):
+                    await _cancel_delegations(
+                        stored,
+                        parent_run_id=stored.run_id,
+                        parent_owners=(identity,),
+                        config=config,
+                        runtime_paths=paths,
+                        reason="Delegation cancelled.",
+                    )
+            if outcome == "foreign_hook":
+                assert hook_calls == [("before", "leader", identity.session_id)]
+                assert _only_run(tmp_path)["status"] == "cancelled"
+                return
         else:
             if outcome == "revoke":
                 config.agents["leader"].delegate_to = []

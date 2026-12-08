@@ -13545,6 +13545,7 @@ visibility = ["mindroom.orchestrator"]
 path = "mindroom.delegation.execution"
 depends_on = [
     "mindroom.agent_loop",
+    "mindroom.background_tasks",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
     "mindroom.tool_jobs.runtime",

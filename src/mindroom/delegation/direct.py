@@ -58,7 +58,7 @@ async def run_direct_child_turn(
     """
     async with subagent_liveness(child, runtime_paths):
         try:
-            await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
+            await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths, parent_run_id=parent_run_id)
         except asyncio.CancelledError:
             await _settle_cancelled(child, config=config, runtime_paths=runtime_paths)
             raise

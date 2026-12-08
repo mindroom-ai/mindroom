@@ -31,7 +31,7 @@ from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
+from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
@@ -39,7 +39,7 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import SUBAGENT_BUSY, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
@@ -288,6 +288,86 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
     assert "Delegated run's session is no longer available" in result_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cancel", "cancel-other-owner", "resume-terminal", "resume-refused"])
+async def test_a_foreign_parent_cannot_settle_a_paused_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A child remains paused when another parent names it in its saved delegation state."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    owner = replace(_leader_identity(), transport_agent_name="leader")
+    delegate = calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report"))
+    ScriptedAgents(
+        {
+            "leader": ScriptedModel([delegate, delegate, answer("Parent done")]),
+            "code": ScriptedModel([calls(tool_call("write_report", "report")), delegate]),
+        },
+    ).install(monkeypatch)
+    with registered_report_tool():
+        paused = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=owner, run_id="B")
+    assert isinstance(paused, PausedAttempt)
+    [child] = DelegationState.from_metadata(_parent_record(config, paths, owner, "B").metadata).children
+    handle = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    [audit] = tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/run.json")
+    files = (handle, audit)
+    snapshots = [path.read_bytes() for path in files]
+    child_run = _child_record(child, config, paths)
+    assert child_run.status is RunStatus.paused
+    assert child_run.requirements
+
+    cross_owner = action == "cancel-other-owner"
+    caller = replace(owner, agent_name="code", transport_agent_name="code") if cross_owner else owner
+    # The same run ID can exist in both agents' stores; isolate the owner check in that case.
+    run_id = "B" if cross_owner else "A"
+    parent = await pause_parent(
+        caller.agent_name,
+        "Delegate",
+        config=config,
+        runtime_paths=paths,
+        identity=caller,
+        run_id=run_id,
+    )
+    [requirement] = parent.record.requirements
+    requirement.tool_execution.pause_id = child.parent_requirement_id
+    candidate = replace(child, status="cancelled", result="Forged result") if action == "resume-terminal" else child
+    parent.record.metadata = {DELEGATION_STATE_KEY: DelegationState(children=[candidate]).to_dict()}
+    if action.startswith("cancel"):
+        parent.store.save_run(parent.session, parent.record, record_usage=False)
+        await cancel_approval_delegations(
+            approval_continuation(
+                run_id=run_id,
+                session_id=caller.session_id,
+                entity_name=caller.agent_name,
+                execution_identity=caller,
+            ),
+            config=config,
+            runtime_paths=paths,
+            reason="Parent failed",
+        )
+    else:
+        if action == "resume-refused":
+            config.agents["leader"].delegate_to = []
+        with (
+            tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=caller)),
+            pytest.raises(RuntimeError, match="Saved delegation child no longer matches its retained session"),
+        ):
+            await execution._drive_delegations(
+                parent.record,
+                continue_parent=parent.runner,
+                agent_name="leader",
+                run_child=run_delegated_child_response,
+                config=config,
+                runtime_paths=paths,
+                execution_identity=caller,
+            )
+
+    assert _child_record(child, config, paths) == child_run
+    assert [path.read_bytes() for path in files] == snapshots
 
 
 @pytest.mark.asyncio
@@ -1250,28 +1330,48 @@ async def test_a_child_that_fails_continuing_after_its_own_child_hands_its_paren
 
 
 @pytest.mark.asyncio
-async def test_failed_nested_resume_settles_descendants_and_visible_tools(
+@pytest.mark.parametrize("foreign_wait", [False, True])
+async def test_failed_nested_resume_settles_descendants_and_visible_tools(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    foreign_wait: bool,
 ) -> None:
     """A failed reconstruction leaves no descendant approval or visible tool pending."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     identity = _leader_identity()
-    leader = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")),
-            answer("parent result"),
-        ],
-    )
-    code = ScriptedModel(_child_script(nested=True, retry=False, siblings=1))
+    delegate = calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report"))
+    leader = ScriptedModel([*([delegate] if foreign_wait else []), delegate, answer("parent result")])
+    script = _child_script(nested=True, retry=False, siblings=1)
+    code = ScriptedModel([*(script[:2] if foreign_wait else []), *script])
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
 
     async def failed_resume(*_args: object, **_kwargs: object) -> RunRecord:
         message = "resume failed"
         raise RuntimeError(message)
 
+    foreign_files: dict[Path, bytes] = {}
     with registered_report_tool() as report:
+        if foreign_wait:
+            other = await respond(
+                "leader",
+                "delegate",
+                config=config,
+                runtime_paths=paths,
+                identity=identity,
+                run_id="other-parent",
+            )
+            assert isinstance(other, PausedAttempt)
+            [other_child] = DelegationState.from_metadata(
+                _parent_record(config, paths, identity, "other-parent").metadata,
+            ).children
+            [foreign_grandchild] = DelegationState.from_metadata(
+                _child_record(other_child, config, paths).metadata,
+            ).children
+            foreign_run = _child_record(foreign_grandchild, config, paths)
+            foreign_files = {path: path.read_bytes() for path in tmp_path.glob("**/run.json")}
+            handle = subagent_sessions_dir(paths) / f"{foreign_grandchild.subagent_id}.json"
+            foreign_files[handle] = handle.read_bytes()
         paused = await respond(
             "leader",
             "delegate",
@@ -1281,6 +1381,18 @@ async def test_failed_nested_resume_settles_descendants_and_visible_tools(
             run_id="parent-run",
         )
         assert isinstance(paused, PausedAttempt)
+        if foreign_wait:
+            [child] = DelegationState.from_metadata(
+                _parent_record(config, paths, identity, "parent-run").metadata,
+            ).children
+            child_run = _child_record(child, config, paths)
+            state = DelegationState.from_metadata(child_run.metadata)
+            state.children.append(foreign_grandchild)
+            create_session_storage("code", config, paths, _child_identity(child)).patch_run_metadata(
+                child.session_id,
+                child.run_id,
+                {DELEGATION_STATE_KEY: state.to_dict()},
+            )
         monkeypatch.setattr(execution, "_continue_child", failed_resume)
         result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
 
@@ -1293,15 +1405,22 @@ async def test_failed_nested_resume_settles_descendants_and_visible_tools(
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
     assert "resume failed" in result_message
-    assert sorted(record["status"] for record in _record_files(tmp_path)) == ["cancelled", "failed"]
+    assert sorted(record["status"] for record in _record_files(tmp_path)) == [
+        "cancelled",
+        "failed",
+        *(["paused", "paused"] if foreign_wait else []),
+    ]
     [child] = DelegationState.from_metadata(resumed.metadata).children
     stored = _child_record(child, config, paths)
     assert stored.status is RunStatus.error
     assert not stored.requirements
-    [grandchild] = DelegationState.from_metadata(stored.metadata).children
+    grandchild = DelegationState.from_metadata(stored.metadata).children[0]
     nested = _child_record(grandchild, config, paths)
     assert nested.status is RunStatus.cancelled
     assert not nested.requirements
+    if foreign_wait:
+        assert _child_record(foreign_grandchild, config, paths) == foreign_run
+        assert {path: path.read_bytes() for path in foreign_files} == foreign_files
 
 
 def test_native_delegate_pauses_for_its_driver() -> None:
@@ -1420,9 +1539,11 @@ async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["bound", "legacy", "busy"])
 async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    prior: str,
 ) -> None:
     """A prefix continue_subagent call exposes the resolved full subagent_id to approval policy and binds it on resume."""
     paths, identity = _runtime_paths(tmp_path), _leader_identity()
@@ -1447,8 +1568,13 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
         status="completed",
         result="First",
     )
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="earlier-run")
     full_id = child.subagent_id
+    handle = subagent_sessions_dir(paths) / f"{full_id}.json"
+    if prior == "legacy":
+        legacy = json.loads(handle.read_text())
+        del legacy["parent_run_id"]
+        handle.write_text(json.dumps(legacy))
 
     script = paths.config_path.parent / "check_subagent_id.py"
     script.write_text(
@@ -1492,6 +1618,19 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
         await evaluate_tool_approval(gated_config, paths, "continue_subagent", dict(projected_args), "leader", None)
     )[0]
 
+    competing_snapshot = None
+    if prior == "busy":
+        reserve = lifecycle.reserve_child_turn
+
+        async def reserve_after_other_parent(pending: DelegationChild, **options: Any) -> None:  # noqa: ANN401
+            nonlocal competing_snapshot
+            active = replace(pending, delegation_id="competing-turn", run_id="competing-attempt")
+            await reserve(active, **{**options, "parent_run_id": "competing-parent"})
+            competing_snapshot = handle.read_bytes()
+            await reserve(pending, **options)
+
+        monkeypatch.setattr(execution, "reserve_child_turn", reserve_after_other_parent)
+
     result = await resume(
         approval_executor(gated_config, paths),
         paused,
@@ -1506,7 +1645,15 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
     resumed = _parent_record(gated_config, paths, identity, "continue-run")
     assert resumed.status is RunStatus.completed
     assert DelegationState.from_metadata(resumed.metadata).children[0].subagent_id == full_id
-    assert "Follow-up done" in str(next(m.content for m in resumed.messages if m.tool_call_id == "continue-gated"))
+    tool_answer = next(m for m in resumed.messages if m.tool_call_id == "continue-gated")
+    if prior == "busy":
+        assert SUBAGENT_BUSY in str(tool_answer.content)
+        assert tool_answer.tool_call_error
+        assert handle.read_bytes() == competing_snapshot
+        assert _record_files(tmp_path) == []
+    else:
+        assert "Follow-up done" in str(tool_answer.content)
+        assert json.loads(handle.read_text())["parent_run_id"] == "continue-run"
 
 
 @pytest.mark.asyncio
@@ -1693,25 +1840,32 @@ async def test_a_child_paused_for_approval_waits_when_its_parent_is_driven_witho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+@pytest.mark.parametrize(("approved", "foreign_source"), [(True, False), (False, False), (True, True)])
 async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with_the_same_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     approved: bool,
+    foreign_source: bool,
 ) -> None:
     """The parent receives the decided confirmation's outcome, not the ungated call's result."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths, child_tools=("report", "calculator"))
     identity = _leader_identity()
+    turns = 2 if foreign_source else 1
     leader = ScriptedModel(
-        [calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report")), answer("Parent done")],
+        [
+            calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report")),
+            answer("Parent done"),
+        ]
+        * turns,
     )
     code = ScriptedModel(
         [
             calls(tool_call("write_report", "same-id")),
             calls(tool_call("calculate", "same-id", action="add", a=2, b=3)),
             answer("Child done"),
-        ],
+        ]
+        * turns,
     )
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
     parent = await pause_parent("leader", "delegate", config=config, runtime_paths=paths, identity=identity)
@@ -1741,6 +1895,31 @@ async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with
             ),
             on_event=events.append,
         )
+        if foreign_source:
+            other = await pause_parent(
+                "leader",
+                "delegate",
+                config=config,
+                runtime_paths=paths,
+                identity=identity,
+                run_id="other",
+            )
+            other_paused = await drive(other.record, continue_parent=other.runner)
+            tampered = DelegationState.from_metadata(other_paused.metadata)
+            [other_card] = _saved_approval_calls(tampered)
+            tampered.pending_tool_sources[other_card.tool_call_id] = state.pending_tool_sources[card.tool_call_id]
+            other_paused.metadata = {**(other_paused.metadata or {}), DELEGATION_STATE_KEY: tampered.to_dict()}
+            other_completed = await drive(
+                other_paused,
+                continue_parent=other.runner,
+                approval_calls=decided_calls((other_card,), {other_card.tool_call_id: True}),
+                on_event=events.append,
+            )
+            assert other_completed.status is RunStatus.completed
+            assert not any(
+                isinstance(event, ToolCompleted) and event.call.tool_call_id == other_card.tool_call_id
+                for event in events
+            )
 
     assert completed.status is RunStatus.completed
     [child] = state.children

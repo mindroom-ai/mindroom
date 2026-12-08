@@ -29,10 +29,11 @@ from mindroom.delegation.cost import (
     receiving_subagent_cost,
     stored_receipts,
 )
-from mindroom.delegation.recovery import interrupt_child, read_child_run
+from mindroom.delegation.recovery import cancel_approval_delegations, interrupt_child, read_child_run
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.providers.identity import model_identity
@@ -47,6 +48,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
 from tests.ai_user_id_helpers import team_orchestrator
+from tests.approval_continuation_helpers import approval_continuation
 from tests.delegation_helpers import (
     ScriptedAgents,
     _deferred_call,
@@ -719,15 +721,18 @@ async def test_a_child_cancelled_in_its_parent_s_turn_keeps_its_own_subagent_cos
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("pause", "mid_usd"), [("own_tool", _CHILD_USD), ("child_tool", 2 * _CHILD_USD)])
+@pytest.mark.parametrize(
+    ("pause", "mid_usd"),
+    [("own_tool", _CHILD_USD), ("child_tool", 2 * _CHILD_USD), ("cancel", 0)],
+)
 async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subagent_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    pause: Literal["own_tool", "child_tool"],
+    pause: Literal["own_tool", "child_tool", "cancel"],
     mid_usd: float,
 ) -> None:
     """A team reply that waited for an approval reports its member's subagent's cost, received before or after it."""
-    config = _approval_config(pause)
+    config = _approval_config("child_tool" if pause == "cancel" else pause)
     config.teams = {"squad": TeamConfig(display_name="Squad", role="Delegates.", agents=["leader"], mode="coordinate")}
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
@@ -755,7 +760,7 @@ async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subag
                                 metrics=_CHILD_REQUEST,
                             ),
                         ]
-                        * (pause == "child_tool")
+                        * (pause != "own_tool")
                     ),
                     answer("Mid answer", _CHILD_REQUEST),
                 ],
@@ -775,6 +780,26 @@ async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subag
 
     paused = await respond_team("squad", "Delegate", **options, run_id="paused")
     assert isinstance(paused, PausedAttempt), paused
+    if pause == "cancel":
+        await cancel_approval_delegations(
+            approval_continuation(
+                run_id=paused.run_id,
+                session_id=paused.session_id,
+                entity_name="squad",
+                entity_kind="team",
+                team_member_names=("leader",),
+                execution_identity=replace(identity, transport_agent_name="squad"),
+                history_scope=HistoryScope(kind="team", scope_id="squad"),
+                delegation_storage_bindings=paused.delegation_storage_bindings,
+            ),
+            config=config,
+            runtime_paths=paths,
+            reason="Team run failed",
+        )
+        [handle] = subagent_sessions_dir(paths).glob("*.json")
+        child = DelegationChild.from_dict(json.loads(handle.read_text())["child"])
+        assert (child.status, child.result) == ("cancelled", "Team run failed")
+        return
     approvals = approval_calls_for(
         paused,
         default_agent="mid" if pause == "child_tool" else "leader",
