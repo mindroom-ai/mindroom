@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
+import httpx
 import pytest
 from structlog.testing import capture_logs
 
@@ -26,6 +27,8 @@ from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
+    STREAM_STALLED,
+    AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
@@ -76,7 +79,8 @@ from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import Await, scripted_body
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
-from tests.providers.golden_support import pipeline_provider
+from tests.providers.family_support import FAMILIES, chat_chunk
+from tests.providers.golden_support import PacedBytes, Wire, pipeline_provider, sse_response
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -400,6 +404,96 @@ async def test_silent_stream_is_retried_once_then_fails_as_stalled() -> None:
         await drain(provider, ModelRequest(messages=[_user()]))
 
     assert (info.value.status_code, info.value.code, len(inner.requests)) == (504, "stream_stalled", 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "chat_delta", "keeps_alive"),
+    [
+        ("openai_responses", None, False),
+        ("openai_chat", {}, False),
+        ("openai_chat", {"reasoning_content": ""}, False),
+        ("openai_chat", {"function_call": {"arguments": "x"}}, True),
+        ("openai_responses", None, True),
+    ],
+    ids=[
+        "named-sse-keepalive",
+        "empty-chat-chunk",
+        "empty-chat-reasoning",
+        "legacy-function-call",
+        "hosted-tool-progress",
+    ],
+)
+async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
+    tmp_path: Path,
+    family: str,
+    chat_delta: dict[str, str | dict[str, str]] | None,
+    keeps_alive: bool,
+) -> None:
+    """A periodic frame outlasts the limit only if the wire treats it as model activity."""
+    spec = FAMILIES[family]
+    if chat_delta is not None:
+        frame = sse_response([chat_chunk(chat_delta)]).content
+    elif keeps_alive:
+        progress = {
+            "type": "response.web_search_call.searching",
+            "item_id": "ws_1",
+            "output_index": 0,
+            "sequence_number": 1,
+        }
+        frame = sse_response([progress], named=True).content
+    else:
+        frame = b'event: keepalive\ndata: {"type":"keepalive"}\n\n'
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        # The train outlasts the idle limit, with no single pause close to it. No EOF is needed to detect a stall.
+        body = PacedBytes([frame] * 24 + [spec.reply().content], pause_seconds=0.04)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+
+    wire = Wire(respond)
+    provider = pipeline_provider(spec.adapter(tmp_path, wire), idle_timeout_seconds=0.5)
+    request = ModelRequest(messages=[_user()])
+
+    if keeps_alive:
+        turn = await complete(provider, request)
+        assert (turn.content, len(wire.requests)) == ("ok", 1)
+    else:
+        with pytest.raises(ProviderUnavailable) as raised:
+            await complete(provider, request)
+        assert (raised.value.status_code, raised.value.code, len(wire.requests)) == (504, STREAM_STALLED, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "retries"),
+    [
+        ({"message": "Upstream idle timeout exceeded", "code": "upstream_error"}, True),
+        ({"code": "upstream_error"}, True),
+        ({"message": "Invalid API key", "code": "upstream_error"}, False),
+    ],
+)
+async def test_statusless_openrouter_sse_error_only_retries_transient_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: dict[str, str],
+    retries: bool,
+) -> None:
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    spec = replace(
+        FAMILIES["openai_responses"],
+        config={"provider": "openrouter", "id": "openai/gpt-6-astra", "api": "responses", "api_key": "test-key"},
+    )
+    wire = Wire(sse_response([{"error": error}]), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+
+    request = ModelRequest(messages=[_user()])
+    if retries:
+        turn = await complete(provider, request)
+        assert (turn.content, len(wire.requests)) == ("ok", 2)
+    else:
+        with pytest.raises(AuthenticationFailed, match="Invalid API key"):
+            await complete(provider, request)
+        assert len(wire.requests) == 1
 
 
 @pytest.mark.asyncio

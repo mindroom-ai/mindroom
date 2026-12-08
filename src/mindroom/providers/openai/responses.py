@@ -45,6 +45,7 @@ from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
     ResponsesWire,
     conversation_digest,
+    is_heartbeat_event,
     replays_encrypted_state,
     request_replay,
     request_store,
@@ -425,6 +426,8 @@ class ResponsesAdapter:
                     record_codex_headers(normalize_codex_scope_key(self.settings.codex_home), headers)
         try:
             async for event in sdk_stream:
+                if is_heartbeat_event(event):
+                    continue
                 if (
                     timer.first_decode_at is not None
                     and event.type == "response.output_item.added"
@@ -505,6 +508,7 @@ class ResponsesAdapter:
                 native_compaction=request.native_compaction,
                 compact_on_demand=request.compact_on_demand,
                 conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
+                sent_messages=replay.history[replay.sent_from :],
                 encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
                 encrypted_owner=encrypted_owner,
             )
@@ -537,7 +541,7 @@ class ResponsesAdapter:
                 )
             raise failure from (None if self.settings.auth_scope == "user" else error)
         except ProviderError as failure:
-            # A response that failed in its stream raises its own error (``ResponsesStream.add``).
+            # ResponsesStream has already normalized the failure and identified any rejected media.
             self._marked(failure)
             raise
         if not accumulator.ended:

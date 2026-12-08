@@ -69,6 +69,7 @@ __all__ = [
     "deepseek_request_thinks",
     "folds_chat_tool_context_gauge",
     "function_definition",
+    "is_empty_keepalive_chunk",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -664,12 +665,16 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
 
 
+def _groq_chunk_usage(chunk: ChatCompletionChunk) -> Mapping[str, Any] | None:
+    groq = _extra(chunk).get("x_groq")
+    usage = groq.get("usage") if isinstance(groq, Mapping) else None
+    return usage if isinstance(usage, Mapping) else None
+
+
 def _chunk_usage(chunk: ChatCompletionChunk, wire: ChatWire) -> Mapping[str, Any] | None:
     """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
     if wire.route == "groq":
-        groq = _extra(chunk).get("x_groq")
-        usage = groq.get("usage") if isinstance(groq, Mapping) else None
-        return usage if isinstance(usage, Mapping) else None
+        return _groq_chunk_usage(chunk)
     return None if chunk.usage is None else chunk.usage.model_dump()
 
 
@@ -722,6 +727,30 @@ def _reasoning_field(fields: Mapping[str, Any]) -> object:
     """Return the reasoning text servers send as ``reasoning_content`` (DeepSeek, Kimi) or ``reasoning``."""
     reasoning = fields.get("reasoning_content")
     return fields.get("reasoning") if reasoning is None else reasoning
+
+
+def is_empty_keepalive_chunk(chunk: ChatCompletionChunk) -> bool:
+    """Return whether the chunk has no usage, stop reason, or semantic delta on any choice."""
+    if chunk.usage or _groq_chunk_usage(chunk) is not None:
+        return False
+    for choice in chunk.choices or ():
+        if choice.finish_reason is not None or _extra(choice).get("native_finish_reason"):
+            return False
+        if (delta := choice.delta) is None:
+            continue
+        fields = _extra(delta)
+        legacy_call = getattr(delta, "function_call", None)
+        if (
+            delta.content
+            or delta.refusal
+            or delta.tool_calls
+            or (legacy_call is not None and (legacy_call.name or legacy_call.arguments))
+            or _reasoning_field(fields)
+            or fields.get("reasoning_details")
+            or fields.get("executed_tools")
+        ):
+            return False
+    return True
 
 
 def _thinking_text(thinking: object) -> str:
@@ -788,14 +817,15 @@ class ChatStream:
         if content is None:
             return []
         self.parts.provider_data.update(_reply_metadata(chunk))
+        if not content:
+            # OpenRouter's reasoning chunks carry empty content, which is no output.
+            return []
         if isinstance(content, list):
             # Mistral's GLM models send content as typed parts: ``text`` and ``thinking`` (whose text is a part list).
             return [event for part in content for event in self._add_content_part(part)]
-        if content:
-            # OpenRouter's reasoning chunks carry an empty content, which is no output.
-            self._output_at = time.monotonic()
+        self._output_at = time.monotonic()
         events = self._add_text(self._think.add(content))
-        return events or ([StreamProgress(produced_work=True)] if content else [])
+        return events or [StreamProgress(produced_work=True)]
 
     def _add_content_part(self, part: object) -> list[StreamEvent]:
         """Fold one typed content part: a ``text`` part is reply text, a ``thinking`` part is reasoning."""
@@ -820,7 +850,8 @@ class ChatStream:
         reasoning = _reasoning_field(fields)
         if not isinstance(reasoning, str):
             return []
-        self._reasoning.append(reasoning)
+        if reasoning or not self._reasoning:
+            self._reasoning.append(reasoning)
         started_at = self._output_at if self.wire.route == "openrouter" else None
         return [ReasoningDelta(reasoning, started_at=started_at)] if reasoning else []
 

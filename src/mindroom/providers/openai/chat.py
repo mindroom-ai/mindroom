@@ -41,9 +41,10 @@ from mindroom.providers.openai.chat_wire import (
     chat_stop_reason,
     chat_turn_error,
     folds_chat_tool_context_gauge,
+    is_empty_keepalive_chunk,
     wraps_openrouter_gemini_tool_results,
 )
-from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import provider_error, rejected_download_media, rejected_media, sdk_failures
 from mindroom.providers.openai.openrouter_cache import (
     openrouter_prompt_cache_control,
     request_kwargs_with_prompt_cache,
@@ -318,7 +319,11 @@ class ChatAdapter:
             sdk_stream.response.stream = body
             try:
                 async for chunk in sdk_stream:
-                    for event in timer.chunk(accumulator.add(chunk)):
+                    # A chunk can update replay metadata without showing model progress.
+                    events = accumulator.add(chunk)
+                    if not events and is_empty_keepalive_chunk(chunk):
+                        continue
+                    for event in timer.chunk(events):
                         yield event
             finally:
                 await sdk_stream.close()
@@ -327,8 +332,10 @@ class ChatAdapter:
                 return
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
-            # OpenRouter's rejections index the body its upstream received, which it rewrote, so they name nothing here.
-            if self.wire.route != "openrouter":
+            # OpenRouter's upstream paths refer to its rewritten request; a download code or type can still name a kind.
+            if self.wire.route == "openrouter":
+                failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
+            else:
                 failure.rejected_media = rejected_media(
                     error,
                     kwargs,

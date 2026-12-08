@@ -7,10 +7,10 @@ hosted tool that acts or costs, which a retry would run again. A stall is decide
 their results stay in the conversation; only the
 failed request repeats.
 
-The idle limit ends attempts whose provider sends no event for too long. Adapters report provider data
+The idle limit ends attempts with no provider activity for too long. Adapters report semantic provider data
 without output as ``StreamProgress``, so long tool-call arguments or hosted-tool work keep an attempt alive.
-HTTP read timeouts cannot catch a stall: proxies such as OpenRouter send SSE keepalive comments while an
-upstream hangs, and the SDK drops those comments before they become events.
+HTTP read timeouts cannot catch a stall when a proxy sends keepalives while an upstream hangs. SDKs may drop
+SSE comments but decode named heartbeat frames (such as ``event: keepalive``), which the wire adapters filter.
 """
 
 from __future__ import annotations
