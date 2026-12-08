@@ -325,6 +325,8 @@ async def admit(
     async with (condition := engine.condition(asked_run.run_id)):
         current = await run_blocking_until_complete(engine.store.get_run, asked_run.run_id)
         result = await _admit_gated(engine, current, asked_run.epoch, attempt, request)
+        if result.state not in LIVE_NODE_STATES and current.state is WorkflowRunState.WAITING:
+            await engine.restate(asked_run.run_id)
         engine.wake_node(asked_run.run_id, result.id)
         condition.notify_all()
         return result
@@ -355,7 +357,7 @@ async def _admit_gated(
     return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
 
 
-async def _resolve_saved(  # noqa: C901 - keep the ordered replay checks together
+async def _resolve_saved(
     engine: WorkflowEngine,
     run: WorkflowRun,
     epoch: int,
@@ -369,8 +371,6 @@ async def _resolve_saved(  # noqa: C901 - keep the ordered replay checks togethe
     if saved is None:
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
-        if saved.state not in LIVE_NODE_STATES and run.state is WorkflowRunState.WAITING:
-            await engine.restate(run.run_id)
         return saved, None, receipt(await asked(engine, run, saved, epoch))
     if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
         # This wait never started. Replay must pass admission again, not attach to a question or timer.
