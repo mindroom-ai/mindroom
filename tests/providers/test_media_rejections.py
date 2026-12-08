@@ -645,8 +645,10 @@ async def test_openrouter_responses_upstream_webp_rejection_transcodes_on_respon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["map.webp", "auth/map.webp"])
 async def test_openrouter_webp_url_download_timeout_beside_local_webp_does_not_transcode(
     tmp_path: Path,
+    path: str,
 ) -> None:
     """A ``.webp`` URL download timeout on OpenRouter does not transcode a local WebP or learn WebP unsupported."""
     spec = replace(
@@ -654,12 +656,13 @@ async def test_openrouter_webp_url_download_timeout_beside_local_webp_does_not_t
         config={"provider": "openrouter", "id": "x-ai/grok-4", "api_key": "test-key"},
     )
     webp = _webp_photo()
-    fetched = Image(id="att_map", url="https://media.test/map.webp")
+    url = f"https://media.test/{path}"
+    fetched = Image(id="att_map", url=url)
     rejection = _rejected(
         {
             "message": "Provider returned error",
             "code": 400,
-            "metadata": {"raw": "Timeout while downloading https://media.test/map.webp"},
+            "metadata": {"raw": f"Timeout while downloading {url}"},
         },
     )
     wire = Wire(rejection, spec.reply())
@@ -688,7 +691,12 @@ async def test_openrouter_webp_url_download_timeout_beside_local_webp_does_not_t
             QUOTA_EXHAUSTED,
         ),
         (401, {"message": "Unauthorized"}, AuthenticationFailed, None),
-        (403, {"message": "This API key is not authorized for this resource"}, AuthenticationFailed, None),
+        (
+            403,
+            {"message": "This API key is not authorized for this resource. See https://docs.test/auth/help"},
+            AuthenticationFailed,
+            None,
+        ),
     ],
 )
 async def test_billing_and_auth_rejections_neither_strip_media_nor_teach_the_route(

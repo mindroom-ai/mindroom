@@ -95,6 +95,7 @@ _REQUEST_TOO_LARGE = (
             False,
         ),
         (400, "API key not valid. Please pass a valid API key.", None, AuthenticationFailed, False),
+        (400, "Timeout downloading 'https://media.test/auth/map.webp'", "400", InvalidRequest, False),
         (503, "authentication service overloaded", None, ProviderUnavailable, True),
         (520, "origin error", None, ProviderUnavailable, True),
         (524, "A timeout occurred", None, ProviderUnavailable, True),

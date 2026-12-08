@@ -182,6 +182,8 @@ _CREDENTIAL_WORDING = re.compile(
     r"[\s_-]+(?:(?:be|been)[\s_-]+)?authori[sz]ed"
     r")(?![a-z0-9])",
 )
+# A URL quoted in an error can contain auth terms without saying anything about provider credentials.
+_ERROR_HTTP_URL = re.compile(r"""https?://[^\s<>"'`]+""")
 
 # How OpenAI words the 429 of a request larger than the account's tokens-per-minute limit, which it sends with the
 # ``rate_limit_exceeded`` code: "Request too large for gpt-4o in organization org-... on tokens per min (TPM): Limit
@@ -283,8 +285,8 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     5. A transient name, or wording that reports overload or an upstream timeout, is ``ProviderUnavailable``, unless
        the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
        names every status but 400 and 404 ``api_error``.
-    6. Credential wording on a client error or an event without a status is ``AuthenticationFailed``, except
-       that a 400 with ``invalid_image_url`` rejects the image, not the credentials.
+    6. Credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``,
+       except that a 400 with ``invalid_image_url`` rejects the image, not the credentials.
     7. An invalid-request status is ``InvalidRequest``.
     8. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
@@ -327,7 +329,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     if (
         client_side
         and not (status == _BAD_REQUEST_STATUS and "invalid_image_url" in names)
-        and _CREDENTIAL_WORDING.search(lowered)
+        and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered))
     ):
         return typed(AuthenticationFailed)
     if status in _INVALID_REQUEST_STATUSES:
