@@ -21,6 +21,7 @@ from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_turn import TurnSinks
 from mindroom.script_runs import manager
+from mindroom.tool_jobs.consumption import StagedConsumptions
 from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
@@ -455,6 +456,14 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
     assert stack.store.get_run(run_id).state is WorkflowRunState.RUNNING
     assert not stack.tree_usage_entries(run_id)
 
+    waited = await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)
+    assert waited.claim is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.engine, "cancel", AsyncMock(side_effect=WorkflowRunStoreError("Could not save Stop.")))
+        with pytest.raises(WorkflowRunStoreError, match="Could not save Stop"):
+            await StagedConsumptions().stage(stack.jobs, waited.job, waited.claim)
+
+    # A failed reconciliation released the claim so the next collection can complete the Stop.
     _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
     payload = await _reply(stack, "collected-before-recovery")
     assert payload["cost"] == {"workflows_usd": "0.002"}
@@ -508,6 +517,41 @@ async def test_uncollected_workflow_job_reads_cost_from_its_ledger(
     payload = await _reply(stack, "reads-report")
     assert payload.get("cost") == ({"workflows_usd": "0.25"} if ledger == "legacy" else None)
     assert payload.get("cost_unknown", False) is (ledger != "legacy")
+
+
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+async def test_collecting_a_workflow_report_when_the_postgres_pool_times_out(
+    stack: WorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collect the saved report from the job journal even when the workflow ledger is unreachable."""
+    from psycopg_pool import ConnectionPool  # noqa: PLC0415 - optional postgres extra
+
+    handle = await _started(stack)
+    job_id = handle["job_id"]
+    _charge(stack, 0.25)
+    await stack.finish_attempt("Saved report")
+    await wait_for_status(stack.jobs, job_id, "completed")
+
+    model = stack.child_script(calls(tool_call("job", "collect", action="collect")), answer("Read report"))
+    stack.script_agents(monkeypatch)
+    backend = stack.store._postgres
+    assert backend is not None
+    socket_dir = str(tmp_path / "absent")
+    with (
+        ConnectionPool(kwargs={"host": socket_dir}, min_size=0, max_size=1, timeout=0.05, open=True) as pool,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(stack.store, "_postgres", replace(backend, pool=pool))
+        payload = await _reply(stack, "reads-report")
+
+    assert "Saved report" in str(model.requests[-1].messages[-1].content)
+    assert "cost" not in payload
+    assert payload["cost_unknown"] is True
+    job = stack.jobs.retained_job(job_id)
+    assert job is not None
+    assert job.consumed
 
 
 async def test_fast_workflow_tool_return_includes_the_job_receipt(

@@ -69,6 +69,7 @@ __all__ = [
     "owned_run",
     "redact_json_text",
     "sum_usage",
+    "workflow_store_read_errors",
 ]
 
 _BUSY_TIMEOUT_SECONDS = 10
@@ -166,6 +167,17 @@ class WorkflowRunNotFoundError(WorkflowRunStoreError):
 
 class WorkflowRunConflictError(WorkflowRunStoreError):
     """Raised when a reserve would reuse a run ID, or hits a run of another owner, script or arguments."""
+
+
+def workflow_store_read_errors() -> tuple[type[Exception], ...]:
+    """Errors that make a best-effort workflow store read unavailable."""
+    errors = (WorkflowRunStoreError, sqlite3.Error, OSError)
+    try:
+        from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+    except ImportError:
+        return errors
+    # psycopg_pool acquisition errors (including PoolTimeout and PoolClosed) inherit from psycopg.Error.
+    return (*errors, Error)
 
 
 class SupersededAttemptError(RuntimeError):

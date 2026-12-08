@@ -4079,6 +4079,7 @@ expose = [
     "WorkflowRow",
     "is_sandboxed_workflow_request",
     "open_workflow_run_store",
+    "workflow_store_read_errors",
 ]
 
 [[modules]]
