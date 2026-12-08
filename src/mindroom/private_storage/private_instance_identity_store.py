@@ -23,7 +23,7 @@ from mindroom.tool_system.worker_routing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from pathlib import Path
 
 __all__ = [
@@ -80,6 +80,7 @@ class PrivateInstanceListing:
     instances: tuple[PrivateInstance, ...]
     directory_errors: tuple[OSError, ...] = ()
     owner_errors: tuple[PrivateInstanceIdentityError | OSError, ...] = ()
+    uncertain_scopes: frozenset[Path | None] = frozenset()  # None means the namespace could not be listed.
 
     @property
     def errors(self) -> tuple[Exception, ...]:
@@ -108,10 +109,8 @@ def scan_private_instances_for_agent(
     base_storage_path: Path,
     agent_name: str,
     worker_scope: WorkerScope,
-    *,
-    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> PrivateInstanceListing:
-    """Keep verified siblings and report I/O errors by candidate state root, or None for a namespace failure."""
+    """Scan the private namespace, keeping healthy siblings when individual entries cannot be read."""
     try:
         trusted_base_path = shared_storage_root(base_storage_path)
         instances_root = private_instances_root_path(trusted_base_path)
@@ -122,47 +121,34 @@ def scan_private_instances_for_agent(
     except (FileNotFoundError, NotADirectoryError):
         return PrivateInstanceListing(())
     except OSError as exc:
-        _notify_scope_error(on_scope_error, None, exc)
-        return PrivateInstanceListing((), directory_errors=(exc,))
+        return PrivateInstanceListing((), directory_errors=(exc,), uncertain_scopes=frozenset({None}))
 
     instances: list[PrivateInstance] = []
     directory_errors: list[OSError] = []
     owner_errors: list[PrivateInstanceIdentityError | OSError] = []
+    uncertain_scopes: set[Path | None] = set()
     for scope_root in scope_roots:
         if scope_root.name in OS_NOISE_ENTRY_NAMES:
             continue
         for state_root in _instance_state_roots(scope_root, names):
             if isinstance(state_root, OSError):
                 directory_errors.append(state_root)
-                _notify_scope_error(on_scope_error, scope_root / agent_name, state_root)
+                uncertain_scopes.add(scope_root)
                 continue
             try:
                 requester_id = _instance_requester(trusted_base_path, scope_root, worker_scope)
             except (PrivateInstanceIdentityError, OSError) as exc:
                 if _is_record_io_error(exc):
                     owner_errors.append(exc)
-                    _notify_scope_error(on_scope_error, scope_root / agent_name, exc)
+                    uncertain_scopes.add(scope_root)
                 requester_id = None
             instances.append(PrivateInstance(state_root, requester_id))
     return PrivateInstanceListing(
         tuple(sorted(instances, key=lambda instance: instance.state_root)),
         directory_errors=tuple(directory_errors),
         owner_errors=tuple(owner_errors),
+        uncertain_scopes=frozenset(uncertain_scopes),
     )
-
-
-def _notify_scope_error(
-    callback: Callable[[Path | None, OSError], None] | None,
-    state_root: Path | None,
-    error: PrivateInstanceIdentityError | OSError,
-) -> None:
-    cause = error.__cause__ if isinstance(error, PrivateInstanceIdentityError) else error
-    if (
-        callback is not None
-        and isinstance(cause, OSError)
-        and not isinstance(cause, FileNotFoundError | NotADirectoryError)
-    ):
-        callback(state_root, cause)
 
 
 def _instance_state_roots(scope_root: Path, names: set[str]) -> Iterator[Path | OSError]:

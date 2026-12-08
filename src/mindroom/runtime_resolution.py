@@ -16,12 +16,18 @@ from mindroom.constants import (
     resolve_config_relative_path_preserving_leaf,
     resolve_session_state_root,
 )
-from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstanceIdentityError,
+    ensure_private_instance_identity,
+    is_recorded_private_instance,
+)
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
+    build_requester_execution_identity,
     private_instance_scope_root_path,
     resolve_agent_state_storage_path,
+    resolve_worker_key,
     shared_storage_root,
     written_by_other_workers,
 )
@@ -310,6 +316,35 @@ def resolve_agent_storage(
     )
 
 
+def resolve_recorded_private_storage(
+    agent_name: str,
+    requester_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[ResolvedAgentStorage | None, Path | None]:
+    """Resolve an exact recorded owner, distinguishing an inaccessible scope from an absent or invalid owner."""
+    private = config.agents[agent_name].private
+    assert private is not None
+    identity = build_requester_execution_identity(
+        agent_name=agent_name,
+        runtime_paths=runtime_paths,
+        requester_id=requester_id,
+    )
+    worker_key = resolve_worker_key(private.per, identity)
+    assert worker_key is not None
+    root = runtime_paths.storage_root
+    scope_dir = private_instance_scope_root_path(root, worker_key)
+    try:
+        if is_recorded_private_instance(root, worker_key, requester_id, strict=True):
+            resolved = resolve_agent_storage(agent_name, config, runtime_paths, identity)
+            if resolved.execution.worker_key == worker_key and resolved.state_root == scope_dir / agent_name:
+                return resolved, None
+    except (OSError, ValueError, RuntimeError) as exc:
+        if not isinstance(exc, PrivateInstanceIdentityError) or isinstance(exc.__cause__, OSError):
+            return None, scope_dir
+    return None, None
+
+
 def shared_knowledge_path(raw_path: str, runtime_paths: RuntimePaths) -> Path:
     """Resolve one shared knowledge path, following no link below storage that workers write; others follow links."""
     lexical = Path(os.path.normpath(config_relative_path(raw_path, runtime_paths)))
@@ -390,5 +425,6 @@ __all__ = [
     "resolve_agent_runtime",
     "resolve_agent_storage",
     "resolve_knowledge_binding",
+    "resolve_recorded_private_storage",
     "shared_knowledge_path",
 ]

@@ -941,7 +941,9 @@ def _save_released_entry(
     """Save the conversation's progress as the released auto-flush wrote it, behind the conversation's last update."""
     path = tmp_path / "tracking" / "memory_auto_flush.json"
     state = json.loads(path.read_text(encoding="utf-8"))
-    [scope] = auto_flush._flush_scopes(config, runtime_paths_for(config), [agent])
+    paths = runtime_paths_for(config)
+    scope = auto_flush._flush_scope(config, paths, paths.storage_root, (agent, None))
+    assert scope is not None
     released = {"updated_at": 0, "marker": marker, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
     state["scopes"].setdefault(scope.key, {})[session] = released
     path.write_text(json.dumps(state), encoding="utf-8")
@@ -1006,7 +1008,7 @@ async def test_ambiguous_shared_workspace_flushes_only_the_fresh_session(
     before = progress.read_bytes()
     blockers: list[str] = []
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
-    assert blockers == ["auto_flush: unresolved shared-workspace legacy cursors in agents/agent_a"]
+    assert blockers == ["auto_flush: cannot verify the session database owner for agents/agent_a"]
     [volume] = finalize_storage_format(paths, blockers=blockers)
     assert not volume.stamp_path.exists()
     assert progress.read_bytes() == before
@@ -1024,34 +1026,42 @@ async def test_ambiguous_shared_workspace_flushes_only_the_fresh_session(
 
     blockers.clear()
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
-    assert blockers == ["auto_flush: unresolved shared-workspace legacy cursors in agents/agent_a"]
+    assert blockers == ["auto_flush: cannot verify the session database owner for agents/agent_a"]
     assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
 
 
 @pytest.mark.asyncio
-async def test_legacy_flush_retries_a_sessions_directory_listing_error(tmp_path: Path, extractor: _Extractor) -> None:
-    """A transient listing failure leaves the scope dirty even without a new session write."""
-    config, clock = _config(tmp_path), _Clock()
+async def test_legacy_flush_retries_on_startup_after_a_sessions_directory_listing_error(
+    tmp_path: Path,
+    extractor: _Extractor,
+) -> None:
+    """A worker must not retry migration, even when the sessions directory is readable again."""
+    config = _config(tmp_path)
+    paths, clock = runtime_paths_for(config), _Clock()
     worker = await _started(config, clock)
     history, fresh = _thread("history"), _thread("fresh")
     _seed(config, history, [_run("covered", history, T0 + 10), _run("later", history, T0 + 20)])
     _save_released_entry(tmp_path, config, history, [T0 + 10, "covered"])
     original = _entry(tmp_path, history)
     _seed(config, fresh, [_run("fresh", fresh, T0 + 30)])
-    storage = create_session_storage("general", config, runtime_paths_for(config), None)
+    sessions = create_session_storage("general", config, paths, None).path.parent
 
-    try:
-        with _deny_path_operation(storage.path.parent, "iterdir", "cannot list sessions"):
-            await worker._run_cycle()
-        assert extractor.lines() == [_lines("fresh")]
-        assert _entry(tmp_path, history) == original
-        assert _entry(tmp_path, fresh)["seq"] is not None
+    blockers: list[str] = []
+    with _deny_path_operation(sessions, "iterdir", "cannot list sessions"):
+        assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
+    assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+    await worker._run_cycle()
+    worker._unsubscribe()
+    assert extractor.lines() == [_lines("fresh")]
+    assert _entry(tmp_path, history) == original
 
-        clock.now += config.memory.auto_flush.flush_interval_seconds
-        await worker._run_cycle()
-    finally:
-        worker._unsubscribe()
-
+    blockers.clear()
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+    restarted = _worker(config, clock)
+    await restarted._run_cycle()
+    restarted._unsubscribe()
     assert extractor.lines() == [_lines("fresh"), _lines("later")]
     assert _entry(tmp_path, history)["seq"] == 2
 
@@ -1064,6 +1074,7 @@ async def test_released_progress_reads_only_the_turns_after_its_marker(tmp_path:
     session = _thread("t1")
     _approved_after_a_later_turn(config, session)
     _save_released_entry(tmp_path, config, session, [T0 + 200, "R"])
+    assert await auto_flush.migrate_legacy_auto_flush_state(runtime_paths_for(config), config) == 1
 
     await worker._run_cycle()
     assert extractor.calls == []
@@ -1095,6 +1106,7 @@ async def test_a_released_note_keeps_its_turn_from_being_flushed_again(tmp_path:
         runtime_paths_for(config),
     )
     _save_released_entry(tmp_path, config, session, [T0 + 100, "P"])
+    assert await auto_flush.migrate_legacy_auto_flush_state(runtime_paths_for(config), config) == 1
 
     await worker._run_cycle()
     # Progress moves past ``P`` too, which the released note covers.
@@ -1129,6 +1141,7 @@ async def test_a_turn_completed_after_a_released_note_is_flushed_once(tmp_path: 
         runtime_paths_for(config),
     )
     _save_released_entry(tmp_path, config, session, [T0 + 100, "Z"])
+    assert await auto_flush.migrate_legacy_auto_flush_state(runtime_paths_for(config), config) == 1
     await worker._run_cycle()
     assert extractor.lines() == []
 
@@ -1151,6 +1164,7 @@ async def test_released_progress_that_never_flushed_starts_like_a_conversation_f
     session = _thread("t1")
     _seed(config, session, [_run("old", session, T0 - 50), _run("new", session, T0 + 10)])
     _save_released_entry(tmp_path, config, session, [])
+    assert await auto_flush.migrate_legacy_auto_flush_state(runtime_paths_for(config), config) == 1
 
     await worker._run_cycle()
 
@@ -2325,7 +2339,7 @@ async def test_startup_does_not_open_a_database_for_empty_flush_markers(tmp_path
     progress.write_text(json.dumps(state), encoding="utf-8")
 
     blockers: list[str] = []
-    with patch.object(legacy_auto_flush, "open_prepared_conversation_store", side_effect=AssertionError("opened DB")):
+    with patch.object(legacy_auto_flush, "open_progress_database", side_effect=AssertionError("opened DB")):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
     assert not blockers
 
@@ -2356,7 +2370,11 @@ async def test_startup_never_guesses_a_removed_agents_custom_session_path(tmp_pa
     config = Config(agents={"general": AgentConfig(display_name="General")})
     current = {"scopes": {"agents/general": {"current": {"seq": None}}}}
     progress.write_text(json.dumps(current), encoding="utf-8")
-    with patch.object(auto_flush, "_flush_scopes", side_effect=AssertionError("looked up a clean scope")):
+    with patch.object(
+        legacy_auto_flush,
+        "configured_progress_databases",
+        side_effect=AssertionError("looked up a clean scope"),
+    ):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
     assert json.loads(progress.read_bytes()) == current
     outside = tmp_path / "outside.json"

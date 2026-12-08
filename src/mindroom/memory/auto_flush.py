@@ -35,7 +35,6 @@ from mindroom.history.session_runs import (
     back_off,
     caught_up,
     due_conversations,
-    require_unambiguous_agent_progress_owner,
     start_seq,
     unredacted,
 )
@@ -46,7 +45,6 @@ from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_
 from mindroom.memory.legacy_auto_flush import (
     migrate_auto_flush_progress,
     needs_legacy_flush_history,
-    released_flush_start,
     released_note_covers,
     released_note_turns,
     remove_legacy_flush_queue,
@@ -55,7 +53,7 @@ from mindroom.memory.prompting import redact_memory_text
 from mindroom.memory.shared import daily_memory_refresh_loop
 from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.providers import registry as provider_registry
-from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
+from mindroom.requester_identity import discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage, session_database_settings
@@ -169,21 +167,6 @@ def _flush_scope(
     return FlushScope(agent_name, identity, resolved.state_root.relative_to(storage_root).as_posix())
 
 
-def _flush_scopes(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    agent_names: list[str],
-    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
-) -> list[FlushScope]:
-    """Resolve the current scope keys for legacy cursor migration."""
-    storage_root = runtime_paths.storage_root.expanduser().resolve()
-    return [
-        scope
-        for target in agent_instances(config, runtime_paths, agent_names, on_scope_error=on_scope_error)
-        if (scope := _flush_scope(config, runtime_paths, storage_root, target)) is not None
-    ]
-
-
 def _new_conversation() -> FlushConversationState:
     return {"updated_at": 0, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
 
@@ -201,7 +184,6 @@ async def migrate_legacy_auto_flush_state(
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,
-        _flush_scopes,
         _new_conversation,
     )
 
@@ -214,22 +196,10 @@ def _progress(
 ) -> tuple[FlushConversationState, int]:
     """Return the conversation's progress and the place its unflushed turns follow, fixed when it is first read."""
     entry = conversations.setdefault(session_id, _new_conversation())
-    if (seq := entry.get("seq")) is not None:
-        return entry, seq
-    seq = released_flush_start(entry, turns)
-    if seq is None:
+    if (seq := entry.get("seq")) is None:
         # A conversation first seen now starts with the turns after auto-flush started, so history is never flushed.
-        seq = start_seq(turns, older=lambda run: run.created_at < started_at)
-    # Rebuilt rather than updated, so a released entry's `marker` and `recheck_at` leave the file.
-    current: FlushConversationState = {
-        "updated_at": entry["updated_at"],
-        "seq": seq,
-        "failures": entry["failures"],
-        "failing_since": entry["failing_since"],
-        "retry_at": entry["retry_at"],
-    }
-    conversations[session_id] = current
-    return current, seq
+        entry["seq"] = seq = start_seq(turns, older=lambda run: run.created_at < started_at)
+    return entry, seq
 
 
 def _run_lines(run: AnyRunRecord) -> list[str]:
@@ -700,27 +670,14 @@ class _MemoryAutoFlushWorker:
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
-            needs_legacy_history=needs_legacy_flush_history,
-            check_legacy_owner=partial(
-                require_unambiguous_agent_progress_owner,
-                scope.agent_name,
-                config,
-                self.runtime_paths,
-                scope.execution_identity,
-            ),
             track_deadline=True,
             # A delegated task's prompt comes from another agent, so it is not the delegate's conversation.
-            skip=lambda session_id: session_id.startswith(DELEGATION_SESSION_PREFIX) or in_contact_room(session_id),
+            skip=lambda session_id: (
+                session_id.startswith(DELEGATION_SESSION_PREFIX)
+                or in_contact_room(session_id)
+                or needs_legacy_flush_history(conversations.get(session_id) or {})
+            ),
         )
-        if scan.legacy_history_error is not None:
-            logger.warning(
-                "Memory auto-flush could not verify ownership of legacy conversations",
-                agent=scope.agent_name,
-                error=str(scan.legacy_history_error),
-            )
-            if isinstance(scan.legacy_history_error, OSError):
-                # Retry on the next tick even if no conversation changes before then.
-                scan.next_due_at = 0.0
         for session_id, updated_at in scan.empty:
             caught_up(conversations.setdefault(session_id, _new_conversation()), updated_at)
         for unreadable in scan.unreadable:

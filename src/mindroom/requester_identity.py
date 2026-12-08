@@ -294,8 +294,6 @@ def agent_instances(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
-    *,
-    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
@@ -303,7 +301,7 @@ def agent_instances(
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
     """
-    return discover_agent_instances(config, runtime_paths, agent_names, on_scope_error=on_scope_error).instances
+    return discover_agent_instances(config, runtime_paths, agent_names).instances
 
 
 @dataclass(frozen=True)
@@ -312,29 +310,25 @@ class AgentInstanceListing:
 
     instances: list[tuple[str, str | None]]
     incomplete_agents: frozenset[str]
+    uncertain_scopes: frozenset[tuple[str, Path | None]]
 
 
 def discover_agent_instances(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
-    *,
-    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> AgentInstanceListing:
-    """Find verified instances even when discovery is incomplete; notify interested callers of scope I/O errors."""
+    """Find verified instances and identify which scopes discovery could not inspect."""
     instances: list[tuple[str, str | None]] = []
     incomplete_agents: set[str] = set()
+    uncertain_scopes: set[tuple[str, Path | None]] = set()
     for agent_name in agent_names:
         private = config.get_agent(agent_name).private
         if private is None:
             instances.append((agent_name, None))
             continue
-        listing = scan_private_instances_for_agent(
-            runtime_paths.storage_root,
-            agent_name,
-            private.per,
-            on_scope_error=on_scope_error,
-        )
+        listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+        uncertain_scopes.update((agent_name, scope) for scope in listing.uncertain_scopes)
         if errors := listing.errors:
             incomplete_agents.add(agent_name)
             logger.warning(
@@ -345,7 +339,7 @@ def discover_agent_instances(
             )
         requesters = _verified_requesters(listing.instances, config, runtime_paths)
         instances.extend((agent_name, requester) for requester in requesters)
-    return AgentInstanceListing(instances, frozenset(incomplete_agents))
+    return AgentInstanceListing(instances, frozenset(incomplete_agents), frozenset(uncertain_scopes))
 
 
 def _verified_requesters(records: Iterable[PrivateInstance], config: Config, runtime_paths: RuntimePaths) -> list[str]:

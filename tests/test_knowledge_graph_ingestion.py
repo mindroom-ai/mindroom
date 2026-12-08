@@ -485,6 +485,8 @@ async def test_ambiguous_shared_workspace_ingests_only_the_fresh_session(tmp_pat
     _save_released_state(config, paths, session, {"conversation": [T0 + 11, "old-11", RUN_DONE]}, agent="agent_a")
     progress = _state_path(config, paths, agent="agent_a")
     state = json.loads(progress.read_bytes())
+    state["sessions"][session]["failures"] = 3  # Frozen legacy failures are not current retries.
+    del state["sessions"][session]["retry_at"]  # Skip it before even reading cursor fields.
     original = {"stale": None, **state["sessions"]}
     state["sessions"] = original
     progress.write_text(json.dumps(state), encoding="utf-8")
@@ -495,6 +497,7 @@ async def test_ambiguous_shared_workspace_ingests_only_the_fresh_session(tmp_pat
     _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
     fresh = "!room:x:$fresh"
     _seed(config, paths, fresh, ["fresh_b"], at=T0 + 51, agent="agent_b")
+    record_knowledge_graph_failure("prior extraction failure")
     assert await _pass(worker, config, now=T0 + 100)
 
     assert store.sessions() == [fresh]
@@ -502,7 +505,7 @@ async def test_ambiguous_shared_workspace_ingests_only_the_fresh_session(tmp_pat
     assert actual[session] == original[session]
     assert actual["stale"] is None
     assert len(actual[fresh]["markers"]["conversation"]) == 2
-    assert "AmbiguousConversationDatabaseError" in (knowledge_graph_failure() or "")
+    assert knowledge_graph_failure() is None
 
 
 @pytest.mark.asyncio
@@ -514,6 +517,7 @@ async def test_released_progress_ingests_only_the_turns_after_its_markers(tmp_pa
     _seed(config, paths, session, ["P", "R", "N"])
     marker: list[object] = [T0 + 1, "R", RUN_DONE]
     _save_released_state(config, paths, session, {"conversation": marker, "tool_results": marker})
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     await _pass(_worker(config, paths, store), config, now=T0 + 10)
 
@@ -539,6 +543,7 @@ async def test_released_progress_part_way_through_a_run_renders_it_again(tmp_pat
     session = "!room:x:$t1"
     _seed(config, paths, session, ["r1", "split"], edit=_eight_results)
     _save_released_state(config, paths, session, {"tool_results": [T0 + 1, "split", 2]})
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     await _pass(_worker(config, paths, store), config, now=T0 + 10)
 
@@ -1733,7 +1738,7 @@ async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable
     before = path.stat().st_mtime_ns
     with patch.object(
         legacy_ingestion,
-        "agent_instances",
+        "configured_progress_databases",
         side_effect=AssertionError("resolved scopes for clean files"),
     ):
         assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0

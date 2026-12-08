@@ -176,10 +176,6 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
     return connection
 
 
-class AmbiguousConversationDatabaseError(ValueError):
-    """A legacy cursor names a directory with more than one possible database owner."""
-
-
 def _could_be_conversation_database(path: Path) -> bool:
     if path.suffix != ".db":
         return False
@@ -187,25 +183,22 @@ def _could_be_conversation_database(path: Path) -> bool:
         return True
     # Thumbs.db can be a real conversation DB. Only ignore it when we can rule out SQLite safely.
     magic = b"SQLite format 3\x00"
-    try:
-        return read_regular_file_within_root(path.parent, path.name, max_bytes=len(magic), truncate=True) == magic
-    except (OSError, ValueError):
-        return True
-
-
-def require_unambiguous_conversation_database(path: Path) -> None:
-    """Refuse to translate legacy progress when a sibling database could own the cursor."""
-    # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
-    if path.parent.is_dir(follow_symlinks=False) and any(
-        sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()
-    ):
-        msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
-        raise AmbiguousConversationDatabaseError(msg)
+    return read_regular_file_within_root(path.parent, path.name, max_bytes=len(magic), truncate=True) == magic
 
 
 def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
-    require_unambiguous_conversation_database(path)
+    try:
+        mode = path.parent.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(mode):
+        msg = f"Not a real sessions directory: {path.parent}"
+        raise ValueError(msg)
+    # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
+    if any(sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()):
+        msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
+        raise ValueError(msg)
     connection = connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
         return None
@@ -293,7 +286,11 @@ class ConversationStore:
             if write:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
-            connection = connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+            try:
+                connection = connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+            except ValueError as exc:
+                # A refused reopen is an access failure, not a bad session payload.
+                raise OSError(str(exc)) from exc
             if connection is None:
                 raise FileNotFoundError(self.path)
         with closing(connection), begun(connection, write=write):
@@ -1934,7 +1931,6 @@ def delete_runs_in_transaction(
 
 __all__ = [
     "BUSY_TIMEOUT_SECONDS",
-    "AmbiguousConversationDatabaseError",
     "ConversationStore",
     "LoggedRun",
     "SaveOutcome",
@@ -1951,7 +1947,6 @@ __all__ = [
     "persist_to",
     "read_run_messages",
     "report_created_row",
-    "require_unambiguous_conversation_database",
     "runs_without",
     "save_compaction_usage",
     "save_native_after_checkpoint",

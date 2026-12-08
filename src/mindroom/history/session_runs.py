@@ -12,25 +12,15 @@ from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.requester_identity import agent_execution_instances
-from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_storage.store import (
-    AmbiguousConversationDatabaseError,
-    require_unambiguous_conversation_database,
-)
-from mindroom.tool_system.worker_routing import private_instances_root_path
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from pydantic import FiniteFloat, NonNegativeInt
 
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.redaction import RedactionBasis
     from mindroom.session_storage.store import ConversationStore, LoggedRun
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "DELEGATION_SESSION_PREFIX",
@@ -41,7 +31,6 @@ __all__ = [
     "caught_up",
     "due_conversations",
     "matrix_turns",
-    "require_unambiguous_agent_progress_owner",
     "start_seq",
     "unredacted",
     "updated_sessions",
@@ -102,7 +91,6 @@ class _DueScan:
     # ``(session_id, updated_at)`` of due conversations without Matrix turns, which the reader records as caught up.
     empty: list[tuple[str, int]] = field(default_factory=list)
     unreadable: list[_UnreadableConversation] = field(default_factory=list)
-    legacy_history_error: AmbiguousConversationDatabaseError | OSError | None = None
     # Earliest deferred conversation, or 0.0 when this listing hit the limit and has more ready work.
     next_due_at: float | None = None
 
@@ -161,56 +149,6 @@ def start_seq(turns: Sequence[LoggedRun], older: Callable[[AnyRunRecord], bool])
     return turns[-1].seq if turns else 0
 
 
-def require_unambiguous_agent_progress_owner(
-    agent_name: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-) -> None:
-    """Refuse legacy progress translation when another configured agent shares its canonical state root."""
-    state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
-    # Like startup's progress scopes, use the primary state root, not the (possibly relocated) session DB path.
-    # A shared agent's state path can resolve through a link to a private root. Only the exact leaf can be its
-    # private peer: private state roots themselves reject links.
-    private_root = state_root.parent.parent == private_instances_root_path(runtime_paths.storage_root)
-    candidates = (
-        name
-        for name, agent in config.agents.items()
-        if name != agent_name and (agent.private is None or (private_root and name == state_root.name))
-    )
-    for name, identity in agent_execution_instances(config, runtime_paths, candidates):
-        try:
-            other = resolve_agent_storage(name, config, runtime_paths, identity)
-        except ValueError:
-            # An invalid scope cannot establish ownership, just as in configured startup discovery.
-            continue
-        if other.state_root == state_root:
-            msg = f"Ambiguous conversation database: {agent_name!r} and {name!r} share state root {state_root}"
-            raise AmbiguousConversationDatabaseError(msg)
-
-
-def _legacy_scan_blockers(
-    storage: ConversationStore,
-    cursors: Mapping[str, Cursor],
-    needs_legacy_history: Callable[[Mapping[str, object]], bool],
-    check_legacy_owner: Callable[[], None] | None,
-) -> tuple[set[str], AmbiguousConversationDatabaseError | OSError | None]:
-    # PostgreSQL readers use only their own ledger's cursors, never unqualified SQLite progress.
-    if storage.is_postgres:
-        return set(), None
-    legacy = {
-        session_id for session_id, entry in cursors.items() if isinstance(entry, dict) and needs_legacy_history(entry)
-    }
-    if legacy:
-        try:
-            require_unambiguous_conversation_database(storage.path)
-            if check_legacy_owner is not None:
-                check_legacy_owner()
-        except (AmbiguousConversationDatabaseError, OSError) as exc:
-            return legacy, exc
-    return set(), None
-
-
 def due_conversations(
     storage: ConversationStore,
     cursors: Mapping[str, Cursor],
@@ -220,8 +158,6 @@ def due_conversations(
     now: float,
     idle_seconds: float,
     limit: int,
-    needs_legacy_history: Callable[[Mapping[str, object]], bool] = lambda _entry: False,
-    check_legacy_owner: Callable[[], None] | None = None,
     track_deadline: bool = False,
     skip: Callable[[str], bool] = lambda _session_id: False,
 ) -> _DueScan:
@@ -231,16 +167,8 @@ def due_conversations(
     Conversations ``skip`` names are left out, and ones without Matrix turns, such as conversations through the
     OpenAI-compatible API, take no place among the ``limit``. With ``track_deadline``, look past the limit to tell
     when the remaining work is ready.
-    With SQLite, leave legacy conversations out without touching their progress if a sibling DB or peer could own
-    their cursor, or if those ownership checks fail with an I/O error.
     """
     scan = _DueScan()
-    blocked, scan.legacy_history_error = _legacy_scan_blockers(
-        storage,
-        cursors,
-        needs_legacy_history,
-        check_legacy_owner,
-    )
     # At least a second, so a conversation updated after a pass always carries a later update time than it had then.
     idle_seconds = max(idle_seconds, 1)
     for session_id, updated_at in updated_sessions(storage, since=since):
@@ -248,7 +176,7 @@ def due_conversations(
         if at_limit and not track_deadline:
             break
         cursor = cursors.get(session_id)
-        if session_id in blocked or skip(session_id) or (cursor is not None and updated_at <= cursor["updated_at"]):
+        if skip(session_id) or (cursor is not None and updated_at <= cursor["updated_at"]):
             continue
         ready_at = max(updated_at + idle_seconds, cursor["retry_at"] if cursor is not None else 0)
         if ready_at > now:

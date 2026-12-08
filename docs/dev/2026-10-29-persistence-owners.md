@@ -33,9 +33,11 @@ A reader keeps the completed turns placed before the first run a redaction of an
 Holders of every status count, so a paused or cancelled turn that read a redacted message keeps the later turns out, and a run that folded, paused, and completed after a later run cuts back to its fold row.
 Legacy summary rows from before v2026.9.315 are not consulted; the agent's next reply removes those turns from history.
 
-### Progress files convert when a reader next reads the conversation
+### History-dependent progress converts only at configured startup
 
-An entry written by the released readers converts lazily, with the conversation's logged runs in hand, using the same first-sight rule a new conversation uses with the old marker as the floor.
+Configured startup translates a released entry against its verified conversation log, using the same first-sight rule a new conversation uses with the old marker as the floor.
+Workers leave untranslated history cursors untouched and continue processing fresh and current conversations.
+If ownership or database access cannot be verified, repair the storage and restart to convert the pending cursors and allow the v1 format stamp.
 No turn the old reader had not read is lost.
 A turn the old reader read is read once more when an unread turn precedes it in `seq` (after an approval, or between turns created in the same second, whose creation order follows random run ids while `seq` follows writes); a split run ingested part-way is rendered again from its start.
 A turn the old bug already skipped is not guaranteed to be recovered, because the old marker cannot tell it from one read normally.

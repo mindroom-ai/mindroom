@@ -13,11 +13,12 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import DEFAULT, AsyncMock, Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import runtime_resolution
 from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.database import StoreDatabaseConfig
@@ -51,8 +52,11 @@ from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker, migra
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
+from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.requester_identity import agent_instances
+from mindroom.session_storage import agent_storage
+from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_agent_state_storage,
@@ -486,7 +490,44 @@ def _deny_private_listing(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "iterdir", list_scope)
 
 
-@pytest.mark.parametrize("failure", ["listing", "owner_io", "missing", "invalid"])
+def _private_discovery_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    root: Path,
+    state_root: Path,
+    owner: Path,
+) -> None:
+    alias = state_root.with_name("pal")
+    lstat = Path.lstat
+
+    def stat_owner(path: Path) -> os.stat_result:
+        if path == (alias if failure == "alias_io" else owner):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return lstat(path)
+
+    if failure == "listing":
+        _deny_private_listing(root, monkeypatch)
+    elif failure in {"owner_io", "alias_io"}:
+        if failure == "alias_io":
+            alias.mkdir()
+        monkeypatch.setattr(Path, "lstat", stat_owner)
+    elif failure == "second_read_io":
+
+        def verify_with_io_failure(base: Path, key: str, requester: str, *, strict: bool) -> bool:
+            assert strict
+            if requester == "@bob:example.org":
+                return is_recorded_private_instance(base, key, requester, strict=strict)
+            with patch.object(Path, "lstat", stat_owner):
+                return is_recorded_private_instance(base, key, requester, strict=strict)
+
+        monkeypatch.setattr(runtime_resolution, "is_recorded_private_instance", verify_with_io_failure)
+    elif failure == "missing":
+        owner.unlink()
+    else:
+        owner.write_text("{", encoding="utf-8")
+
+
+@pytest.mark.parametrize("failure", ["listing", "owner_io", "second_read_io", "missing", "invalid", "alias_io"])
 async def test_private_cursor_discovery_blocks_only_on_io(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -516,81 +557,31 @@ async def test_private_cursor_discovery_blocks_only_on_io(
         {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
     )
     before = (flush.read_bytes(), graph.read_bytes())
-    lstat = Path.lstat
+    # Localized failures must still let a healthy sibling convert in the same boot.
+    bob_graph = None
+    if failure in {"owner_io", "second_read_io"}:
+        bob = replace(identity, requester_id="@bob:example.org")
+        sibling = create_session_storage(name, config, paths, bob)
+        _seed_turns(sibling, "history", "covered", "later")
+        bob_graph = graph.with_name(f"{graph_scope(name, config, paths, bob).graph_name}.json")
+        bob_graph.write_bytes(before[1])
+    _private_discovery_failure(monkeypatch, failure, root, state_root, owner)
 
-    def stat_owner(path: Path) -> os.stat_result:
-        if path == owner:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
-        return lstat(path)
-
-    if failure == "listing":
-        _deny_private_listing(root, monkeypatch)
-    elif failure == "owner_io":
-        monkeypatch.setattr(Path, "lstat", stat_owner)
-    elif failure == "missing":
-        owner.unlink()
-    else:
-        owner.write_text("{", encoding="utf-8")
-
-    assert agent_instances(config, paths, [name]) == []
+    assert ((name, "@li:example.org") in agent_instances(config, paths, [name])) is (
+        failure in {"second_read_io", "alias_io"}
+    )
     blockers = await prepare_configured_storage(paths, config)
     [volume] = finalize_storage_format(paths, blockers=blockers)
-    assert (flush.read_bytes(), graph.read_bytes()) == before
-    retryable = failure in {"listing", "owner_io"}
+    retryable = failure in {"listing", "owner_io", "second_read_io"}
     assert [b.partition(":")[0] for b in blockers] == (["auto_flush", "knowledge_graph"] if retryable else [])
     assert volume.stamp_path.exists() is not retryable
-
-
-@pytest.mark.parametrize("blocked_cursor", [False, True], ids=["healthy-only", "both"])
-async def test_startup_migrates_verified_private_sibling_after_directory_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    blocked_cursor: bool,
-) -> None:
-    """Partial discovery still migrates Bob; an unverified Alice cursor alone withholds the stamp."""
-    paths = _paths(tmp_path)
-    root = paths.storage_root
-    config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
-
-    def private_history(requester: str) -> tuple[Path, Path]:
-        identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id=requester)
-        storage = create_session_storage("pal", config, paths, identity)
-        _seed_turns(storage, "history", "covered", "later")
-        graph = graph_scope("pal", config, paths, identity).graph_name
-        return storage.path.parent.parent, root / "knowledge_graph" / "ingestion" / f"{graph}.json"
-
-    alice_root, alice_graph = private_history("@alice:example.org")
-    bob_root, bob_graph = private_history("@bob:example.org")
-    roots = (alice_root, bob_root) if blocked_cursor else (bob_root,)
-    flush = _write(
-        root / "tracking" / "memory_auto_flush.json",
-        {"scopes": {state.relative_to(root).as_posix(): {"history": {"marker": [10, "covered"]}} for state in roots}},
-    )
-    legacy = {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}}
-    _write(bob_graph, legacy)
-    if blocked_cursor:
-        _write(alice_graph, legacy)
-    iterdir = Path.iterdir
-
-    def deny_alice_listing(path: Path) -> Iterator[Path]:
-        if path == alice_root.parent:
-            raise PermissionError(errno.EACCES, "cannot list Alice's instance", path)
-        return iterdir(path)
-
-    monkeypatch.setattr(Path, "iterdir", deny_alice_listing)
-    blockers = await prepare_configured_storage(paths, config)
-    [volume] = finalize_storage_format(paths, blockers=blockers)
-
-    flush_scopes = json.loads(flush.read_bytes())["scopes"]
-    assert flush_scopes[bob_root.relative_to(root).as_posix()]["history"]["seq"] == 1
-    assert json.loads(bob_graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
-    assert [blocker.partition(":")[0] for blocker in blockers] == (
-        ["auto_flush", "knowledge_graph"] if blocked_cursor else []
-    )
-    assert volume.stamp_path.exists() is not blocked_cursor
-    if blocked_cursor:
-        assert flush_scopes[alice_root.relative_to(root).as_posix()] == {"history": {"marker": [10, "covered"]}}
-        assert alice_graph.read_bytes() == json.dumps(legacy).encode()
+    if failure == "alias_io":
+        assert json.loads(flush.read_bytes())["scopes"][scope_key]["history"]["seq"] == 1
+        assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
+    else:
+        assert (flush.read_bytes(), graph.read_bytes()) == before
+    if bob_graph is not None:
+        assert json.loads(bob_graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
 
 
 async def test_retired_private_flush_cursor_does_not_block_on_listing_failure(
@@ -632,7 +623,7 @@ async def test_retired_private_flush_cursor_does_not_block_on_listing_failure(
 def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:
     scope = graph_scope(agent, config, paths, None)
     root = paths.storage_root
-    scope_key = agent_state_root_path(root, agent).relative_to(root).as_posix()
+    scope_key = agent_state_root_path(root, agent).resolve().relative_to(root).as_posix()
     flush = _write(
         root / "tracking" / "memory_auto_flush.json",
         {"scopes": {scope_key: {session: {"marker": [10, run_id]} for session, run_id in covered_runs.items()}}},
@@ -649,31 +640,59 @@ def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **co
     return flush, graph
 
 
-async def test_shared_graph_conversion_does_not_block_on_private_listing_failure(
+@pytest.mark.parametrize("uncertain", [None, "namespace", "scope", "shared-root"])
+async def test_shared_cursor_blocks_only_if_ownership_is_uncertain(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    uncertain: str | None,
 ) -> None:
-    """Every history cursor can resolve to a shared scope even if private discovery fails."""
+    """A resolved shared link is not sufficient proof when it can hide an unreadable private owner."""
     paths = _paths(tmp_path)
+    root = paths.storage_root
     config = Config(
         agents={
             "pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user")),
             "shared": AgentConfig(display_name="Shared"),
         },
     )
+    scope_dir = root / "private_instances" / "unreadable-scope"
+    if uncertain in {"namespace", "scope"}:
+        leaf = scope_dir / "pal"
+        leaf.mkdir(parents=True)
+        (root / "agents").mkdir()
+        (root / "agents" / "shared").symlink_to(leaf, target_is_directory=True)
     store = create_session_storage("shared", config, paths, None)
     _seed_turns(store, "history", "covered", "later")
-    [covered, _later] = matrix_turns(store, "history")
     flush, graph = _legacy_progress_files(paths, config, "shared", history="covered")
-    flush.unlink()
-    (paths.storage_root / "private_instances").mkdir()
-    _deny_private_listing(paths.storage_root, monkeypatch)
+    key = store.path.parent.parent.relative_to(root).as_posix()
+    before = (flush.read_bytes(), graph.read_bytes())
+    if uncertain == "scope":
+        iterdir = Path.iterdir
+
+        def deny_scope(path: Path) -> Iterator[Path]:
+            if path == scope_dir:
+                raise PermissionError(errno.EACCES, "cannot list private scope", path)
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", deny_scope)
+    elif uncertain == "shared-root":
+        config.agents["unresolved"] = AgentConfig(display_name="Unresolved")
+        loop = root / "agents" / "unresolved"
+        loop.symlink_to(loop)
+    else:
+        (root / "private_instances").mkdir(exist_ok=True)
+        _deny_private_listing(root, monkeypatch)
 
     blockers = await prepare_configured_storage(paths, config)
     [volume] = finalize_storage_format(paths, blockers=blockers)
-    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
-    assert not blockers
-    assert volume.stamp_path.exists()
+    progress_blockers = [b.partition(":")[0] for b in blockers if b.startswith(("auto_flush:", "knowledge_graph:"))]
+    assert progress_blockers == (["auto_flush", "knowledge_graph"] if uncertain else [])
+    assert volume.stamp_path.exists() is (uncertain is None)
+    if uncertain:
+        assert (flush.read_bytes(), graph.read_bytes()) == before
+    else:
+        assert json.loads(flush.read_bytes())["scopes"][key]["history"]["seq"] == 1
+        assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
 
 
 async def test_unreadable_private_graph_progress_blocks_on_listing_failure(
@@ -702,17 +721,15 @@ async def test_unreadable_private_graph_progress_blocks_on_listing_failure(
 
     blockers = await prepare_configured_storage(paths, config)
     [volume] = finalize_storage_format(paths, blockers=blockers)
-    assert blockers == ("knowledge_graph: could not list instances of pal",)
+    assert blockers == (f"knowledge_graph: could not read {graph}",)
     assert not volume.stamp_path.exists()
 
 
-@pytest.mark.parametrize("migration", ["auto_flush", "knowledge_graph"])
 async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    migration: str,
 ) -> None:
-    """An owner read error cannot affect a cursor from a different state root."""
+    """An owner read error cannot affect cursors from a different state root."""
     paths = _paths(tmp_path)
     config = Config(
         agents={
@@ -726,9 +743,7 @@ async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
     assert owner.is_file()
     flush, graph = _legacy_progress_files(paths, config, "removed", history="covered")
     del config.agents["removed"]
-    progress, other = (flush, graph) if migration == "auto_flush" else (graph, flush)
-    other.unlink()
-    before = progress.read_bytes()
+    before = (flush.read_bytes(), graph.read_bytes())
     lstat = Path.lstat
 
     def stat_owner(path: Path) -> os.stat_result:
@@ -741,7 +756,7 @@ async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
     [volume] = finalize_storage_format(paths, blockers=blockers)
     assert not blockers
     assert volume.stamp_path.exists()
-    assert progress.read_bytes() == before
+    assert (flush.read_bytes(), graph.read_bytes()) == before
 
 
 async def test_progress_conversion_isolates_bad_message_rows_and_converts_empty_sessions(tmp_path: Path) -> None:
@@ -860,28 +875,11 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
         patch("mindroom.orchestrator.setup_logging"),
         patch("mindroom.orchestrator.load_startup_config", return_value=config),
         patch("mindroom.orchestrator._MultiAgentOrchestrator", side_effect=ReachedRuntimeError),
-        patch("mindroom.memory.legacy_auto_flush.open_prepared_conversation_store", side_effect=AssertionError),
-        patch("mindroom.knowledge_graph.legacy_ingestion.open_prepared_conversation_store", side_effect=AssertionError),
-        capture_logs() as logs,
+        patch.object(agent_storage, "open_prepared_conversation_store", side_effect=AssertionError),
         pytest.raises(ReachedRuntimeError),
     ):
         await main(log_level="INFO", runtime_paths=paths, api=False)
 
-    warnings = [log for log in logs if log["log_level"] == "warning" and "unresolved_count" in log]
-    assert warnings == [
-        {
-            "event": "Memory auto-flush legacy cursors unresolved in a shared workspace",
-            "log_level": "warning",
-            "scope": "agents/agent_a",
-            "unresolved_count": 2,
-        },
-        {
-            "event": "Knowledge graph legacy cursors unresolved in a shared workspace",
-            "log_level": "warning",
-            "graph": graph.stem,
-            "unresolved_count": 2,
-        },
-    ]
     flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/agent_a"]
     graph_entries = json.loads(graph.read_bytes())["sessions"]
     for session in ("history", "second"):
@@ -898,7 +896,7 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
     assert not peer_db.exists()
 
     blockers = await prepare_configured_storage(paths, config)
-    assert f"knowledge_graph: unresolved shared-workspace legacy cursors in {graph.stem}" in blockers
+    assert f"knowledge_graph: cannot verify the session database owner for {graph.stem}" in blockers
     [volume] = finalize_storage_format(paths, blockers=blockers)
     assert not volume.stamp_path.exists()
 
@@ -1015,46 +1013,58 @@ async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_
 
     warnings = [log for log in logs if log["log_level"] == "warning"]
     assert [log["event"] for log in warnings] == [
-        "Memory auto-flush migration could not read the session database",
-        "Knowledge graph migration could not read the session database",
+        "auto_flush: could not open the session database for agents/demo",
+        f"knowledge_graph: could not read the session database for {graph.stem}",
     ]
     assert all("Ambiguous conversation database" in log["error"] for log in warnings)
     assert {path: path.read_bytes() for path in (flush, graph)} == before
 
     del config.agents["demo"]
-    assert await migrate_legacy_auto_flush_state(paths, config) == 0  # The removed-agent fallback is also ambiguous.
+    blockers: list[str] = []
+    assert await migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
+    assert not blockers  # The retired fallback is ambiguous but need not hold the stamp.
     assert flush.read_bytes() == before[flush]
 
 
-@pytest.mark.parametrize("scope", ["live", "retired", "empty"])
-async def test_only_live_auto_flush_cursor_needing_history_blocks_on_ambiguous_db(tmp_path: Path, scope: str) -> None:
-    """An on-disk sibling DB is ambiguous even after its configured agent has been removed."""
+@pytest.mark.parametrize("refusal", ["database-link", "sessions-link", "reopen-link", "sessions-stat"])
+async def test_refused_live_database_preserves_both_cursors_and_withholds_stamp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+) -> None:
+    """An active store must pass the initial read-only probe and still be safe to reopen by name."""
     paths = _paths(tmp_path)
-    config = Config(agents={name: AgentConfig(display_name=name) for name in ("demo", "demo_")})
-    active = create_session_storage("demo", config, paths, None)
-    removed = create_session_storage("demo_", config, paths, None)
-    assert active.path.parent == removed.path.parent
-    assert active.path != removed.path
-    del config.agents["demo_"]
-    if scope == "retired":
-        del config.agents["demo"]
-    marker = [] if scope == "empty" else [10, "covered"]
-    flush = _write(
-        paths.storage_root / "tracking" / "memory_auto_flush.json",
-        {"scopes": {"agents/demo": {"history": {"marker": marker}}}},
-    )
-    before = flush.read_bytes()
-
-    assert not await prepare_runtime_storage(paths)
-    blockers = await prepare_configured_storage(paths, config)
-    [volume] = finalize_storage_format(paths, blockers=blockers)
-    assert volume.stamp_path.exists() is (scope != "live")
-    blocker = "auto_flush: could not open the session database for agents/demo"
-    assert blockers == ((blocker,) if scope == "live" else ())
-    if scope == "empty":
-        assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["history"]["seq"] is None
+    config = Config(agents={"demo": AgentConfig(display_name="Demo")})
+    db = create_session_storage("demo", config, paths, None).path
+    flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
+    before = (flush.read_bytes(), graph.read_bytes())
+    moved = tmp_path / "moved"
+    if refusal in {"database-link", "sessions-link"}:
+        linked = db if refusal == "database-link" else db.parent
+        linked.rename(moved)
+        linked.symlink_to(moved)
+    elif refusal == "reopen-link":
+        # Each migration first opens a safe DB, then the per-session reopen refuses a substituted link.
+        refusal_error = ValueError("Refusing to follow a conversation database link")
+        connect = Mock(wraps=store_module.connect_read_only_by_name, side_effect=[DEFAULT, refusal_error] * 2)
+        monkeypatch.setattr(store_module, "connect_read_only_by_name", connect)
     else:
-        assert flush.read_bytes() == before
+        lstat = Path.lstat
+
+        def deny_sessions_stat(path: Path) -> os.stat_result:
+            if path == db.parent:
+                raise PermissionError(errno.EACCES, "cannot stat sessions directory", path)
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", deny_sessions_stat)
+
+    blockers = await prepare_configured_storage(paths, config)
+    assert [b.partition(":")[0] for b in blockers if b.startswith(("auto_flush:", "knowledge_graph:"))] == [
+        "auto_flush",
+        "knowledge_graph",
+    ]
+    assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+    assert (flush.read_bytes(), graph.read_bytes()) == before
 
 
 async def test_live_graph_cursor_blocks_on_ambiguous_db_without_auto_flush_progress(tmp_path: Path) -> None:
@@ -1074,26 +1084,6 @@ async def test_live_graph_cursor_blocks_on_ambiguous_db_without_auto_flush_progr
     assert blockers == (f"knowledge_graph: could not read the session database for {graph.stem}",)
     assert not volume.stamp_path.exists()
     assert graph.read_bytes() == before
-
-
-async def test_os_noise_beside_the_session_database_does_not_block_startup(tmp_path: Path) -> None:
-    """Thumbs.db is not a possible owner of either legacy history cursor."""
-    paths = _paths(tmp_path)
-    config = Config(agents={"demo": AgentConfig(display_name="Demo")})
-    storage = create_session_storage("demo", config, paths, None)
-    _seed_turns(storage, "history", "covered", "later")
-    covered, _ = matrix_turns(storage, "history")
-    noise = storage.path.with_name("Thumbs.db")
-    noise.write_bytes(b"OS thumbnail cache")
-    flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
-
-    pre = await prepare_runtime_storage(paths)
-    post = await prepare_configured_storage(paths, config)
-    assert not (*pre, *post)
-    assert finalize_storage_format(paths, blockers=(*pre, *post))[0].status == "current"
-    assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["history"]["seq"] == covered.seq
-    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
-    assert noise.read_bytes() == b"OS thumbnail cache"
 
 
 def _write_background_legacy_progress(paths: RuntimePaths, config: Config) -> tuple[Path, Path]:
@@ -1149,8 +1139,8 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
             )
             if removed_owner
             else (
-                "auto_flush: unresolved shared-workspace legacy cursors in agents/demo",
-                f"knowledge_graph: unresolved shared-workspace legacy cursors in {graph.stem}",
+                "auto_flush: cannot verify the session database owner for agents/demo",
+                f"knowledge_graph: cannot verify the session database owner for {graph.stem}",
             )
         )
         assert not volume.stamp_path.exists()
@@ -1179,9 +1169,17 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
     [fresh] = matrix_turns(active, "fresh")
     assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["fresh"]["seq"] == fresh.seq
     assert json.loads(graph.read_bytes())["sessions"]["fresh"]["markers"]["conversation"] == [fresh.seq, RUN_DONE]
-    graph_failure.assert_called_once_with(
-        "Knowledge graph ingestion could not read a conversation: AmbiguousConversationDatabaseError",
-    )
+    graph_failure.assert_called_once_with(None)
+
+    if removed_owner:
+        (active.path.parent / "demo_.db").unlink()
+    else:
+        del config.agents["demo_"]
+    blockers = await prepare_configured_storage(paths, config)
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
+    assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["history"]["seq"] == 1
+    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
 
 
 async def test_postgres_workers_leave_ambiguous_sqlite_progress_for_startup(
@@ -1577,8 +1575,9 @@ async def test_runtime_finalizes_after_journal_binding_and_ledger_import(tmp_pat
                 await main(log_level="INFO", runtime_paths=paths, api=False)
         elif failure == "post_config":
             with (
-                patch(
-                    "mindroom.memory.legacy_auto_flush.open_prepared_conversation_store",
+                patch.object(
+                    agent_storage,
+                    "open_prepared_conversation_store",
                     side_effect=sqlite3.OperationalError("database temporarily locked"),
                 ) as open_db,
                 pytest.raises(ReachedBotStartupError),
@@ -1642,7 +1641,8 @@ async def test_only_retryable_graph_failures_block_finalization(
         monkeypatch.setattr(Path, "lstat", deny_read)
     elif case == "db_open":
         monkeypatch.setattr(
-            "mindroom.knowledge_graph.legacy_ingestion.open_prepared_conversation_store",
+            agent_storage,
+            "open_prepared_conversation_store",
             Mock(side_effect=sqlite3.OperationalError("database temporarily locked")),
         )
     elif case == "db_read":
