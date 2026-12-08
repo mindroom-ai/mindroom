@@ -62,21 +62,21 @@ _BEARER_TOKEN_PATTERN = re.compile(
     r"(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
+# Don't backtrack into the label and mask "provided" when the actual value is quoted.
 _API_KEY_MESSAGE_PATTERN = re.compile(
-    r"(?P<prefix>(?:(?:incorrect|invalid)\s+api\s+key(?:\s+provided)?|api\s+key(?:\s+provided)?)"
+    r"(?P<prefix>(?:(?:incorrect|invalid)\s+)?api\s+key(?:\s+provided(?=[:\s]))?+"
     r"(?::\s*|\s+))(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
-_ASSIGNMENT_PREFIX_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
-    r"(?P<open>[\"']?)(?P<key>[A-Za-z0-9_.-]++)(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+",
-    re.IGNORECASE,
+# Spaced API-key labels use assignment rules only for quoted values. The phrase matcher
+# handles unquoted values without consuming the rest of the message.
+_ASSIGNMENT_PREFIX = (
+    r"(?P<open>[\"']?)(?P<key>(?P<api_key_label>api[ \t]++key(?:[ \t]++provided)?)|[A-Za-z0-9_.-]++)"
+    r"(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+"
+    r"(?(api_key_label)(?=[\"']))"
 )
-_NEXT_ASSIGNMENT_PATTERN = re.compile(
-    r"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?"
-    r"[\"']?[A-Za-z0-9_.-]++[\"']?[^\S\r\n]*+(?::|=(?!=))",
-    re.IGNORECASE,
-)
+_ASSIGNMENT_PREFIX_PATTERN = re.compile(rf"(?<![A-Za-z0-9_.-]){_ASSIGNMENT_PREFIX}", re.IGNORECASE)
+_NEXT_ASSIGNMENT_PATTERN = re.compile(rf"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?{_ASSIGNMENT_PREFIX}", re.IGNORECASE)
 _ASSIGNMENT_VALUE_TERMINATOR_PATTERN = re.compile(r"[\r\n,&)\]}\"']")
 _YAML_LINE_BREAKS = "\r\n\x85\u2028\u2029"
 # YAML's literal/folded indicators can include indentation, chomping, and a trailing comment.

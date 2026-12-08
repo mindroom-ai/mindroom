@@ -180,6 +180,12 @@ def test_redact_sensitive_text_keeps_prose_about_credentials(text: str) -> None:
     ("text", "expected"),
     [
         ("API key: hunter", f"API key: {REDACTED}"),
+        ('API key: "example"', f'API key: "{REDACTED}"'),
+        (
+            r"Incorrect API key provided: 'ex\'ample'. Budget spent.",
+            f"Incorrect API key provided: '{REDACTED}'. Budget spent.",
+        ),
+        ('token=example API key: "another example"', f'token={REDACTED} API key: "{REDACTED}"'),
         ("Invalid API key hunter", f"Invalid API key {REDACTED}"),
         ("Authorization header Bearer hunter", f"Authorization header Bearer {REDACTED}"),
         ("Authorization: Bearer hunter", f"Authorization: Bearer {REDACTED}"),

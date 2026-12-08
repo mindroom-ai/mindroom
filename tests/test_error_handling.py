@@ -447,6 +447,23 @@ def test_proxy_http_400_budget_replies_redact_message_and_code() -> None:
         assert "Details: Bearer [redacted]: Budget exhausted for [redacted]" in text
 
 
+def test_proxy_http_400_budget_replies_redact_quoted_api_keys() -> None:
+    """A quoted value is private even when it has no recognizable token prefix."""
+    example_value = "example-opaque-value"
+    error = classify_provider_error(
+        f'Budget exhausted for API key: "{example_value}"',
+        provider="Proxy",
+        status_code=400,
+        code="proxy_budget_exceeded",
+    )
+
+    info = describe_reply_error(error)
+    for text in (info.plain_text, json.dumps(info.to_wire())):
+        assert example_value not in text
+        assert "proxy_budget_exceeded: Budget exhausted for API key:" in text
+        assert "[redacted]" in text
+
+
 def test_oversized_quota_replies_keep_bounded_summary_and_detail() -> None:
     """When reason text outgrows the summary, preserve more in detail without billing links."""
     credential = "sk-test-detail0123456789"
