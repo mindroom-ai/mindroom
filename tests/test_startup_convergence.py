@@ -467,6 +467,17 @@ async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise
     assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
 
 
+def _deny_private_listing(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    iterdir = Path.iterdir
+
+    def list_scope(path: Path) -> Iterator[Path]:
+        if path == root / "private_instances":
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", list_scope)
+
+
 @pytest.mark.parametrize("failure", ["listing", "owner_io", "missing", "invalid"])
 async def test_private_cursor_discovery_blocks_only_on_io(
     tmp_path: Path,
@@ -476,15 +487,18 @@ async def test_private_cursor_discovery_blocks_only_on_io(
     """Both migrators require verified owners and must distinguish an absent owner from I/O failure."""
     paths = _paths(tmp_path)
     root = paths.storage_root
-    config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
-    identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@li:example.org")
-    store = create_session_storage("pal", config, paths, identity)
+    name = "pal_"  # The private state path uses the exact name, not the normalized "pal".
+    config = Config(
+        agents={name: AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user", root="notes"))},
+    )
+    identity = build_requester_execution_identity(agent_name=name, runtime_paths=paths, requester_id="@li:example.org")
+    store = create_session_storage(name, config, paths, identity)
     _seed_turns(store, "history", "covered", "later")
     state_root = store.path.parent.parent
     owner = primary_records_dir(state_root.parent, paths) / ".mindroom-private-instance.json"
     assert owner.is_file()
     scope_key = state_root.relative_to(root).as_posix()
-    graph_name = graph_scope("pal", config, paths, identity).graph_name
+    graph_name = graph_scope(name, config, paths, identity).graph_name
     flush = _write(
         root / "tracking" / "memory_auto_flush.json",
         {"scopes": {scope_key: {"history": {"marker": [10, "covered"]}}}},
@@ -494,12 +508,7 @@ async def test_private_cursor_discovery_blocks_only_on_io(
         {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
     )
     before = (flush.read_bytes(), graph.read_bytes())
-    iterdir, lstat = Path.iterdir, Path.lstat
-
-    def list_scope(path: Path) -> Iterator[Path]:
-        if path == root / "private_instances":
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
-        return iterdir(path)
+    lstat = Path.lstat
 
     def stat_owner(path: Path) -> os.stat_result:
         if path == owner:
@@ -507,7 +516,7 @@ async def test_private_cursor_discovery_blocks_only_on_io(
         return lstat(path)
 
     if failure == "listing":
-        monkeypatch.setattr(Path, "iterdir", list_scope)
+        _deny_private_listing(root, monkeypatch)
     elif failure == "owner_io":
         monkeypatch.setattr(Path, "lstat", stat_owner)
     elif failure == "missing":
@@ -515,13 +524,49 @@ async def test_private_cursor_discovery_blocks_only_on_io(
     else:
         owner.write_text("{", encoding="utf-8")
 
-    assert agent_instances(config, paths, ["pal"]) == []
+    assert agent_instances(config, paths, [name]) == []
     blockers = await prepare_configured_storage(paths, config)
     [volume] = finalize_storage_format(paths, blockers=blockers)
     assert (flush.read_bytes(), graph.read_bytes()) == before
     retryable = failure in {"listing", "owner_io"}
     assert [b.partition(":")[0] for b in blockers] == (["auto_flush", "knowledge_graph"] if retryable else [])
     assert volume.stamp_path.exists() is not retryable
+
+
+async def test_retired_private_flush_cursor_does_not_block_on_listing_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a canonical private history key naming a configured agent needs strict discovery."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    private = AgentConfig(display_name="Private", private=AgentPrivateConfig(per="user"))
+    config = Config(agents={"pal": private, "removed": private})
+    identity = build_requester_execution_identity(
+        agent_name="removed",
+        runtime_paths=paths,
+        requester_id="@li:example.org",
+    )
+    store = create_session_storage("removed", config, paths, identity)
+    key = store.path.parent.parent.relative_to(root).as_posix()
+    del config.agents["removed"]
+    flush = _write(
+        root / "tracking" / "memory_auto_flush.json",
+        {
+            "scopes": {
+                scope: {"history": {"marker": [10, "covered"]}}
+                for scope in (key, f"{key}/pal", "private_instances//pal", "private_instances/../pal")
+            },
+        },
+    )
+    before = flush.read_bytes()
+    _deny_private_listing(root, monkeypatch)
+
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert not blockers
+    assert volume.stamp_path.exists()
+    assert flush.read_bytes() == before
 
 
 def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:
@@ -542,6 +587,33 @@ def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **co
         },
     )
     return flush, graph
+
+
+async def test_shared_graph_conversion_does_not_block_on_private_listing_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every history cursor can resolve to a shared scope even if private discovery fails."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={
+            "pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user")),
+            "shared": AgentConfig(display_name="Shared"),
+        },
+    )
+    store = create_session_storage("shared", config, paths, None)
+    _seed_turns(store, "history", "covered", "later")
+    [covered, _later] = matrix_turns(store, "history")
+    flush, graph = _legacy_progress_files(paths, config, "shared", history="covered")
+    flush.unlink()
+    (paths.storage_root / "private_instances").mkdir()
+    _deny_private_listing(paths.storage_root, monkeypatch)
+
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
+    assert not blockers
+    assert volume.stamp_path.exists()
 
 
 @pytest.mark.parametrize("migration", ["auto_flush", "knowledge_graph"])

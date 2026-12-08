@@ -46,11 +46,13 @@ def migrate_ingestion_progress(
     pending = [] if blockers is None else blockers
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
     scopes: dict[str, GraphScope | OSError | None] | None = None
+    listing_failures: list[str] = []
+    unresolved_history = False
 
     def is_active(graph: str) -> bool:
         nonlocal scopes
         if scopes is None:
-            scopes = _migration_scopes(config, runtime_paths, pending)
+            scopes = _migration_scopes(config, runtime_paths, pending, listing_failures)
         return graph in scopes
 
     migrated = 0
@@ -62,6 +64,8 @@ def migrate_ingestion_progress(
                 pending.append(f"knowledge_graph: could not read {path}")
             continue
         scope = scopes.get(path.stem) if history and scopes is not None else None
+        history_unresolved = history > 0 and scope is None
+        unresolved_history |= history_unresolved
         if isinstance(scope, OSError):
             pending.append(f"knowledge_graph: could not read the private owner for {path.stem}")
             logger.warning(
@@ -70,7 +74,7 @@ def migrate_ingestion_progress(
                 error=str(scope),
             )
             scope = None
-        elif history and active and scope is None:
+        elif active and history_unresolved:
             pending.append(f"knowledge_graph: unresolved shared-workspace legacy cursors in {path.stem}")
             logger.warning(
                 "Knowledge graph legacy cursors unresolved in a shared workspace",
@@ -83,6 +87,8 @@ def migrate_ingestion_progress(
             migrated += len(changed)
         elif is_active(path.stem):
             pending.append(f"knowledge_graph: could not save {path}")
+    # Graph names are opaque: a failed private listing matters only if a history cursor's scope is unresolved.
+    pending.extend(listing_failures if unresolved_history else ())
     return migrated
 
 
@@ -159,6 +165,7 @@ def _migration_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
     pending: list[str],
+    listing_failures: list[str],
 ) -> dict[str, GraphScope | OSError | None]:
     scopes: dict[str, GraphScope | OSError | None] = {}
 
@@ -171,7 +178,7 @@ def _migration_scopes(
             instances = agent_instances(config, runtime_paths, [agent], on_owner_error=on_owner_error)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             if isinstance(exc, OSError | sqlite3.Error):
-                pending.append(f"knowledge_graph: could not list instances of {agent}")
+                listing_failures.append(f"knowledge_graph: could not list instances of {agent}")
             logger.warning("Knowledge graph migration could not list agent instances", agent=agent, error=str(exc))
             continue
         for name, requester in instances:

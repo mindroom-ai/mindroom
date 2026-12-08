@@ -144,8 +144,12 @@ def _migration_scopes(
 ) -> dict[str, FlushScope | OSError | None]:
     configured: dict[str, FlushScope | OSError | None] = {}
     private_root = private_instances_root_path(runtime_paths.storage_root)
-    # Scope keys name the state root, not the authored private workspace or the configured session volume.
-    has_private_history = any(key.startswith(f"{private_root.name}/") for key in history_keys)
+    # Private state keys are `private_instances/<scope>/<agent_name>`, using the exact configured name.
+    private_history_agents = {
+        parts[2]
+        for key in history_keys
+        if len(parts := key.split("/")) == 3 and parts[0] == private_root.name and parts[1] not in {"", ".", ".."}
+    }
 
     def on_owner_error(state_root: Path, error: OSError) -> None:
         key = state_root.relative_to(private_root.parent).as_posix()
@@ -153,7 +157,7 @@ def _migration_scopes(
             configured[key] = error
 
     for name, agent in config.agents.items():
-        if agent.private is not None and not has_private_history:
+        if agent.private is not None and name not in private_history_agents:
             continue
         try:
             scopes = scopes_for_agents(config, runtime_paths, [name], on_owner_error)
