@@ -203,7 +203,15 @@ class ReplyAiRunProgress:
 
     def _receipt_cost(self) -> tuple[float | None, float | None, bool]:
         cost = self._subagent_cost
-        return (None, None, False) if cost is None else cost.reply_cost_breakdown()
+        if cost is None:
+            return None, None, False
+        return (
+            cost.subagents_usd,
+            cost.workflows_usd,
+            cost.reply_cost_unknown(
+                has_cost="cost" in (self._base_payload or {}),
+            ),
+        )
 
     def payload(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any] | None:
         """Return a fresh copy of the status-less ``io.mindroom.ai_run`` dict, or ``None`` if nothing is known."""

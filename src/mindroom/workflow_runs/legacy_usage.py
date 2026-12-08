@@ -14,10 +14,12 @@ __all__ = ["count_unowned_usage", "legacy_invocation_usage"]
 # the unowned rows at admission rather than relying on rowid or the reported attempt:
 # SQLite can renumber rowids, and collecting a cut-short turn can write to an older attempt.
 _SUBTREE = (
-    "WITH RECURSIVE runs(id) AS (SELECT run_id FROM workflow_runs WHERE run_id = ? "
-    "UNION ALL SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+    "WITH RECURSIVE runs(id, attached) AS (SELECT run_id, 1 FROM workflow_runs WHERE run_id = ? "
+    "UNION ALL SELECT run_id, attached AND substr(owner, 1, 7) = 'nested:' "
+    "AND (origin_job_id IS NULL OR origin_job_id = owner) AND NOT EXISTS (SELECT 1 FROM json_each(claims_json)) "
+    "FROM workflow_runs JOIN runs ON parent_run_id = id) "
 )
-_USAGE = "FROM runs JOIN workflow_usage u ON u.run_id = id JOIN workflow_runs r ON r.run_id = id"
+_USAGE = "FROM runs JOIN workflow_usage u ON u.run_id = id"
 _UNOWNED = (
     " LEFT JOIN workflow_usage_owners o ON (o.run_id, o.key, o.generation, o.turn) = (u.run_id, u.key, u.generation, u.turn)"
     " WHERE o.run_id IS NULL"
@@ -50,11 +52,11 @@ def legacy_invocation_usage(
     # Coverage: tests/test_workflow_run_store.py::test_preupgrade_live_resume_keeps_new_spend_as_a_lower_bound,
     # tests/test_workflow_run_store.py::test_preupgrade_start_combines_legacy_and_new_owned_usage,
     # tests/test_workflow_run_store.py::test_two_preupgrade_invocations_cannot_claim_the_combined_spend,
+    # tests/test_workflow_run_store.py::test_legacy_parent_cannot_claim_an_independently_resumed_descendants_spend,
     # tests/test_workflow_run_store.py::test_rollback_writer_adds_usage_to_an_unchanged_invocation,
     # tests/test_workflow_run_store.py::test_rollback_writer_with_multiple_invocations_reports_a_lower_bound.
     rows = connection.execute(
-        f"{_SUBTREE} SELECT u.usage_json, r.owner, r.origin_job_id, r.claims_json "
-        f"{_USAGE}{_UNOWNED if has_invocations else ''}",
+        f"{_SUBTREE} SELECT u.usage_json, attached {_USAGE}{_UNOWNED if has_invocations else ''}",
         (run_id,),
     ).fetchall()
     if not rows:
@@ -75,10 +77,7 @@ def legacy_invocation_usage(
             and run["owner"] == owner
             and run["origin_job_id"] in (None, owner)
             and not json.loads(run["claims_json"])
-            and all(
-                current is not None and first in (None, current) and not json.loads(claims)
-                for _, current, first, claims in rows
-            )
+            and all(attached for _, attached in rows)
         ):
             return entries, True
     else:
@@ -102,5 +101,6 @@ def legacy_invocation_usage(
         ):
             # Another legacy invocation, or unowned spend after a modern admission, makes the subtotal ambiguous.
             return entries, True
-    entries.extend(json.loads(raw) for raw, *_ in rows)
-    return entries, False
+    # Historical ancestry can outlive nested ownership. Do not claim rows beyond a changed owner.
+    entries.extend(json.loads(raw) for raw, attached in rows if attached)
+    return entries, any(not attached for _, attached in rows)

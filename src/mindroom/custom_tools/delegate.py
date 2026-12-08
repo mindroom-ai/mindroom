@@ -541,7 +541,13 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return ToolOutcome(content=str(error), is_error=True)
         # The turn that made this call receives what the settled child cost.
         direct = child if self._delegation_depth else None
-        receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown, direct=direct)
+        receive_subagent_cost(
+            child.delegation_id,
+            child.cost_usd,
+            unknown=child.cost_unknown,
+            nested_unknown=child.subagents_cost_unknown,
+            direct=direct,
+        )
         # The stable child record reference follows the child's answer.
         text = f"{result.text}\n\n{result.receipt}" if result.receipt else result.text
         return text if result.completed else ToolOutcome(content=text, is_error=True)

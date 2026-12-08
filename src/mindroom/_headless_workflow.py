@@ -44,7 +44,7 @@ from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.peer_delivery import workflow_peer_engine_scope
-from mindroom.workflow_runs.start import reserve_workflow, workflow_limits
+from mindroom.workflow_runs.start import receive_workflow_cost, reserve_workflow, workflow_limits
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -437,7 +437,9 @@ async def execute_tool_workflow(
         headers=headers,
         limits=limits,
         resume=resume,
-    ) as (run, _):
+    ) as (run, store):
+        assert run.owner is not None
+        await receive_workflow_cost(store, run.run_id, run.owner)
         outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
         return json.dumps({"run_id": run.run_id, "status": run.state.value, **outcome}, ensure_ascii=False)
 

@@ -34,6 +34,7 @@ __all__ = [
     "receive_subagent_cost",
     "received_cost_breakdown",
     "received_delegation_ids",
+    "received_reply_cost_unknown",
     "received_subagent_cost_unknown",
     "received_subagent_cost_usd",
     "receiving_subagent_cost",
@@ -92,6 +93,8 @@ class SubagentCost:
     unknown: bool = False
     received: set[str] = field(default_factory=set)
     direct: dict[str, DirectChildRun] = field(default_factory=dict)
+    # A wholly unpriced child can carry unknown spend beyond its own provider calls.
+    nested_unknown: bool = False
 
     @property
     def usd(self) -> float | None:
@@ -110,11 +113,13 @@ class SubagentCost:
         costs = [usd for key, usd in self.receipts.items() if key.startswith(WORKFLOW_RECEIPT_PREFIX)]
         return sum(costs) if costs else None
 
-    def reply_cost_breakdown(self) -> tuple[float | None, float | None, bool]:
-        """Split reply spend and mark workflow receipts or published subtotals that are incomplete."""
-        # Keep completely unpriced delegations out of reply cost metadata, as before.
-        incomplete = any(key.startswith(WORKFLOW_RECEIPT_PREFIX) or key in self.receipts for key in self.received)
-        return self.subagents_usd, self.workflows_usd, incomplete
+    def reply_cost_unknown(self, *, has_cost: bool) -> bool:
+        """Flag an incomplete subtotal or workflow, but not a bare unpriced model on its own."""
+        return (
+            (self.unknown and (has_cost or bool(self.receipts)))
+            or self.nested_unknown
+            or any(key.startswith(WORKFLOW_RECEIPT_PREFIX) for key in self.received)
+        )
 
     @classmethod
     def from_metadata(cls, *stored: Mapping[str, Any] | None) -> SubagentCost:
@@ -164,6 +169,7 @@ def receive_subagent_cost(
     delegation_id: str,
     usd: float | None,
     unknown: bool = False,
+    nested_unknown: bool = False,
     *,
     direct: DelegationChild | None = None,
 ) -> None:
@@ -177,6 +183,7 @@ def receive_subagent_cost(
                 storage_bindings=direct.storage_bindings,
             )
         cost.record_receipt(delegation_id, usd, unknown=unknown)
+        cost.nested_unknown |= nested_unknown
 
 
 def received_subagent_cost_usd() -> float | None:
@@ -185,10 +192,16 @@ def received_subagent_cost_usd() -> float | None:
     return None if cost is None else cost.usd
 
 
-def received_cost_breakdown() -> tuple[float | None, float | None, bool]:
+def received_cost_breakdown() -> tuple[float | None, float | None]:
     """Return the active turn's receipt costs for final reply metadata."""
     cost = _RECEIVING.get()
-    return (None, None, False) if cost is None else cost.reply_cost_breakdown()
+    return (None, None) if cost is None else (cost.subagents_usd, cost.workflows_usd)
+
+
+def received_reply_cost_unknown(*, has_cost: bool) -> bool:
+    """Return whether final reply metadata should flag omitted spend."""
+    cost = _RECEIVING.get()
+    return cost is not None and cost.reply_cost_unknown(has_cost=has_cost)
 
 
 def received_subagent_cost_unknown() -> bool:

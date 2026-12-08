@@ -1204,6 +1204,59 @@ def test_two_preupgrade_invocations_cannot_claim_the_combined_spend(open_store: 
     assert upgraded.usage_summary(_RUN_A).totals["cost_usd"] == 0.375
 
 
+def test_legacy_parent_cannot_claim_an_independently_resumed_descendants_spend(
+    open_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """Retain the parent's own spend and unchanged nested spend, but not the ambiguous descendant rows."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(_RUN_A, owner="parent", origin_job_id="parent"))
+    store.reserve_run(_run(_RUN_B, owner="nested:first", origin_job_id="nested:first", parent_run_id=_RUN_A))
+    store.reserve_run(_run(_RUN_C, owner="nested:sibling", origin_job_id="nested:sibling", parent_run_id=_RUN_A))
+    grandchild = new_workflow_run_id()
+    store.reserve_run(_run(grandchild, owner="nested:grandchild", parent_run_id=_RUN_B))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.125})
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    store.add_usage(_RUN_C, "@0", 1, 1, 1, {"cost_usd": 0.0625})
+    set_run(store, _RUN_B, state=WorkflowRunState.COMPLETED)
+    set_run(store, _RUN_B, state=WorkflowRunState.STARTING, owner="independent", job_id="independent")
+    store.add_usage(_RUN_B, "@0", 2, 1, 2, {"cost_usd": 0.5})
+    store.add_usage(grandchild, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_usage_owners")
+        connection.execute("DROP TABLE workflow_invocations")
+    store.close()
+
+    with closing(WorkflowRunStore(path, read_only=True)) as reader:
+        assert reader.invocation_cost(_RUN_A, "parent") == InvocationCost(0.1875, True)
+    assert open_store(path).invocation_cost(_RUN_A, "parent") == InvocationCost(0.1875, True)
+
+
+@pytest.mark.parametrize(
+    ("call", "settled", "unknown"),
+    [
+        ({}, {}, True),
+        ({"cost_usd": 0.125, "cost_unknown": True}, {}, True),
+        ({"cost_usd": 0.125}, {}, False),
+        ({}, {"cost_unknown": False}, False),
+    ],
+)
+def test_legacy_provider_attempt_can_make_an_invocation_cost_incomplete(
+    open_store: OpenStore,
+    tmp_path: Path,
+    call: dict[str, object],
+    settled: dict[str, bool],
+    *,
+    unknown: bool,
+) -> None:
+    """A legacy numeric subtotal is incomplete if one provider attempt lacks a price."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.375, "provider_calls": [call], **settled})
+    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, unknown)
+
+
 def _write_rollback_usage(path: Path, run_id: str, *, attempt: int = 1) -> None:
     # a2032626's add_usage writes only the usage row; the new tables survive the rollback untouched.
     with closing(sqlite3.connect(path)) as connection, connection:

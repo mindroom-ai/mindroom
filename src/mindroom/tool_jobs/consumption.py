@@ -451,7 +451,7 @@ class _StagedPayload:
     claim: JobClaim
     payload: ToolResultPayload
     returned_inline: bool
-    subagent_cost: tuple[str, float | None, bool] | None
+    subagent_cost: tuple[str, float | None, bool, bool] | None
     workflow: _WorkflowInvocation | None
 
 
@@ -484,7 +484,7 @@ class StagedConsumptions:
             if self.job_call is not None and owner is not None:
                 _require_call_identity(self.job_call)
             subagent_cost = (
-                (child.delegation_id, child.cost_usd, child.cost_unknown)
+                (child.delegation_id, child.cost_usd, child.cost_unknown, child.subagents_cost_unknown)
                 if job.kind == "delegation"
                 and not job.consumed
                 and (child := delegation_child(job))
@@ -502,7 +502,7 @@ class StagedConsumptions:
                 else None
             )
             if workflow is not None and (cost := await asyncio.to_thread(workflow.cost)) is not None:
-                subagent_cost = (f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}", cost.usd, cost.unknown)
+                subagent_cost = (f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}", cost.usd, cost.unknown, False)
         except BaseException:
             await runtime.release_wait(job.job_id, claim)
             raise

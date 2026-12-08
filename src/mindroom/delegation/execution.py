@@ -1381,7 +1381,12 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # Completed and failed children both close the parent call and its after hook.
         receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
     # The turn the parent call's answer reaches receives what the child cost.
-    receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
+    receive_subagent_cost(
+        child.delegation_id,
+        child.cost_usd,
+        unknown=child.cost_unknown,
+        nested_unknown=child.subagents_cost_unknown,
+    )
     failed = child.status != "completed"
     result = resolve_result(
         _finalize_delegation_output(

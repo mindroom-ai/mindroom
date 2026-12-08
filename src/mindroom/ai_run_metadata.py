@@ -13,7 +13,7 @@ from mindroom.constants import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, stored_by_id
+from mindroom.delegation.cost import merge_by_key, received_cost_breakdown, received_reply_cost_unknown, stored_by_id
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.usage import RunMetrics
 from mindroom.model_usage import (
@@ -431,7 +431,6 @@ def ai_run_metrics_fields(
     subagents_usd: float | None,
     include_duration: bool,
     workflows_usd: float | None = None,
-    cost_unknown: bool = False,
 ) -> dict[str, Any]:
     """Build the shared ``model``, ``usage``, ``cost``, and ``context`` fields for provisional and terminal payloads."""
     total_metrics = turn_usage(prior_usage, metrics)
@@ -465,8 +464,6 @@ def ai_run_metrics_fields(
         cost_payload["workflows_usd"] = format_cost_usd(workflows_usd)
     if cost_payload:
         fields["cost"] = cost_payload
-    if cost_unknown:
-        fields["cost_unknown"] = True
     context = _reply_context_tokens_from_messages(
         messages,
         prepared_history,
@@ -548,7 +545,7 @@ def build_ai_run_metadata_content(
     model requests. Subagent and workflow spend is published beside it, read from the turn running in this context
     when this builds: an approval resume makes its builder before its calls run.
     """
-    subagents_usd, workflows_usd, cost_unknown = received_cost_breakdown()
+    subagents_usd, workflows_usd = received_cost_breakdown()
     payload: dict[str, Any] = {
         "version": AI_RUN_METADATA_VERSION,
         "run_id": run_id,
@@ -567,10 +564,11 @@ def build_ai_run_metadata_content(
             prepared_history=prepared_history,
             subagents_usd=subagents_usd,
             workflows_usd=workflows_usd,
-            cost_unknown=cost_unknown,
             include_duration=True,
         ),
     }
+    if received_reply_cost_unknown(has_cost="cost" in payload):
+        payload["cost_unknown"] = True
     if prepared_history is not None:
         payload.update(_prepared_history_payload(prepared_history))
     payload["tools"] = {"count": tool_count}

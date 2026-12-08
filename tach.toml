@@ -4430,7 +4430,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.custom_tools.workflow"
 depends_on = [
-    "mindroom.delegation.cost",
     "mindroom.delegation.state",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.main",
@@ -20955,6 +20954,8 @@ path = "mindroom.workflow_runs.start"
 depends_on = [
     "mindroom.background_tasks",
     "mindroom.config.resolution",
+    "mindroom.constants",
+    "mindroom.delegation.cost",
     "mindroom.delegation.lifecycle",
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",

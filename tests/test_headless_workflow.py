@@ -21,7 +21,7 @@ from mindroom import _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.models import TOOL_PRESETS
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessConfigError,
@@ -34,6 +34,7 @@ from mindroom.headless import (
 )
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
+from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -58,7 +59,7 @@ from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import install_model_providers, publish_hook_plugin
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
@@ -356,6 +357,36 @@ async def test_detached_workflow_agent_inherits_owner_correlation_and_tool_filte
     names = {tool.name for tool in request.tools}
     assert (correlations, "calculate" in names) == ([correlation_id], False)
     assert "read_file" in names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
+async def test_headless_send_reports_inline_workflow_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    priced: bool,
+) -> None:
+    """The headless workflow's invocation is charged to its awaiting send."""
+    config = _config("workflow")
+    if priced:
+        config["models"]["default"]["pricing"] = {"input": 2, "output": 8}
+    source = 'from mindroom.workflow import agent\ndef main(args): return agent("Report")'
+    model = ScriptedModel(
+        [
+            calls(tool_call("workflow_write", "start", action="start", source=source)),
+            answer("Workflow report", usage(1000, 0)),
+            answer("Done"),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+        reply = await session.send("Start a workflow")
+    assert reply.text == "Done"
+    assert json.loads(_last_tool_result(model.requests[-1]))["report"] == "Workflow report"
+    payload = reply.run_metadata[AI_RUN_METADATA_KEY]
+    assert payload.get("cost") == ({"workflows_usd": "0.002"} if priced else None)
+    assert payload.get("cost_unknown", False) is not priced
 
 
 @pytest.mark.asyncio

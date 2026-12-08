@@ -12,11 +12,12 @@ import pytest_asyncio
 
 from mindroom.ai import ai_response
 from mindroom.cancellation import request_task_cancel
-from mindroom.config.models import ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY, WORKFLOW_RECEIPT_PREFIX, subagent_sessions_dir
 from mindroom.delegation.background import carried_job_cost
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationChild
+from mindroom.providers.identity import model_identity
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_turn import TurnSinks
 from mindroom.script_runs import manager
@@ -283,29 +284,40 @@ async def test_unread_workflow_job_keeps_its_cost_past_workflow_retention(
 
 
 @pytest.mark.parametrize(
-    "workflow_cost",
-    [InvocationCost(0.25, False), InvocationCost(0.25, True), InvocationCost(None, True)],
-    ids=["exact", "lower-bound", "unpriced"],
+    ("workflow_cost", "priced_parent"),
+    [
+        pytest.param(InvocationCost(0.25, False), True, id="exact"),
+        pytest.param(InvocationCost(0.25, True), True, id="lower-bound"),
+        pytest.param(InvocationCost(None, True), True, id="priced-parent-only"),
+        pytest.param(InvocationCost(None, True), False, id="entirely-unpriced"),
+    ],
 )
 async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     workflow_cost: InvocationCost,
+    priced_parent: bool,
 ) -> None:
     """A non-workflow child bills its inline workflow through the child's single delegation receipt."""
-    if workflow_cost.usd is None:
-        for model in stack.context.config.models.values():
-            model.pricing = None
-    stack.child_script(
+    known = workflow_cost.usd is not None
+    config = stack.context.config
+    if not known:
+        config.models["unpriced"] = ModelConfig(provider="openai", id="unpriced-model")
+        config.agents["helper"].model = "unpriced"
+    if not priced_parent:
+        config.models["default"].pricing = None
+    helper = stack.child_script(
         calls(tool_call("workflow_write", "inline", action="start", source=_SCRIPT), metrics=_USAGE),
         answer("Read workflow", _USAGE),
         agent="helper",
     )
+    if not known:
+        helper.identity = model_identity(config.models["unpriced"])
     _script_turn(
         stack,
         monkeypatch,
         calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Get a report")),
-        answer("Read child"),
+        answer("Read child", _USAGE),
     )
     live = ReplyAiRunProgress()
     async with asyncio.TaskGroup() as tasks:
@@ -316,13 +328,13 @@ async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
         stack.run_id = workflow.run_id
         _charge(stack, workflow_cost.usd, unknown=workflow_cost.unknown)
         await stack.finish_attempt("Inline report")
-    known = workflow_cost.usd is not None
     provisional = live.payload()
     assert provisional is not None
     assert "status" not in provisional
+    expected = ({"usd": "0.002"} if priced_parent else {}) | ({"subagents_usd": "0.254"} if known else {})
     for payload in (provisional, reply.result()):
-        assert payload.get("cost") == ({"subagents_usd": "0.254"} if known else None)
-        assert payload.get("cost_unknown", False) is (known and workflow_cost.unknown)
+        assert payload.get("cost") == (expected or None)
+        assert payload.get("cost_unknown", False) is workflow_cost.unknown
     (child_file,) = subagent_sessions_dir(stack.context.runtime_paths).glob("*.json")
     child = DelegationChild.from_dict(json.loads(child_file.read_text())["child"])
     assert child.cost_usd == (pytest.approx(0.254) if known else None)

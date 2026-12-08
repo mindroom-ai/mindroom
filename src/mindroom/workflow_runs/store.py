@@ -1100,10 +1100,22 @@ def _invocation_cost(entries: Sequence[dict[str, Any]], legacy_unknown: bool) ->
     if not entries and not legacy_unknown:
         return None
     costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
-    unknown = (
-        legacy_unknown or len(costs) != len(entries) or any(entry.get("cost_unknown") is True for entry in entries)
-    )
+    unknown = legacy_unknown or len(costs) != len(entries) or any(_usage_cost_incomplete(entry) for entry in entries)
     return InvocationCost(usd=math.fsum(costs) if costs else None, unknown=unknown)
+
+
+def _usage_cost_incomplete(entry: dict[str, Any]) -> bool:
+    if "cost_unknown" in entry:
+        return entry["cost_unknown"] is True
+    # LEGACY_COMPAT: Workflow ledger entries without settlement completeness.
+    # Legacy format: no `cost_unknown` on the entry, even when it contains provider attempts.
+    # Last legacy release: v2026.12.2.
+    # Handling: use saved attempt prices to distinguish a known subtotal from an exact price.
+    # Coverage: tests/test_workflow_run_store.py::test_legacy_provider_attempt_can_make_an_invocation_cost_incomplete.
+    return any(
+        isinstance(call, dict) and (call.get("cost_usd") is None or call.get("cost_unknown") is True)
+        for call in entry.get("provider_calls") or ()
+    )
 
 
 def _invocation_usage_entries(

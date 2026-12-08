@@ -13,12 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import (  # resolved by tool contract introspection
-    WORKFLOW_RECEIPT_PREFIX,
-    RuntimePaths,
-)
+from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools._model_catalog import format_model_catalog
-from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
@@ -75,6 +71,7 @@ from mindroom.workflow_runs.replay import calling_node, nested_key, result_diges
 from mindroom.workflow_runs.saved import list_saved, save_source
 from mindroom.workflow_runs.start import (
     preflight_source,
+    receive_workflow_cost,
     reserve_workflow,
     start_workflow_hooks,
     workflow_jobs_enabled,
@@ -504,7 +501,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if run.owner != origin and (report := run.claims.get(origin)) is not None:
             # This call took the run before and another has it now: it gets the report of its own attempt.
             if outer is None:
-                await _receive_workflow_cost(engine.store, run.run_id, origin)
+                await receive_workflow_cost(engine.store, run.run_id, origin)
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         call = current_tool_call()
@@ -1040,11 +1037,6 @@ def _outer_call() -> tuple[str, str, int] | None:
     return child.child.workflow_run_id, str(child.child.workflow_node_key), child.child.workflow_generation or 1
 
 
-async def _receive_workflow_cost(store: WorkflowRunStore, run_id: str, origin: str) -> None:
-    if (inv := await asyncio.to_thread(store.invocation_cost, run_id, origin)) is not None:
-        receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}{origin}", inv.usd, unknown=inv.unknown)
-
-
 async def _attend_with_cost(
     engine: WorkflowEngine,
     origin: str,
@@ -1066,10 +1058,10 @@ async def _attend_with_cost(
                 ):
                     run_id = found.run_id
                 if run_id is not None:
-                    await _receive_workflow_cost(engine.store, run_id, origin)
+                    await receive_workflow_cost(engine.store, run_id, origin)
         raise
     if not inside:
-        await _receive_workflow_cost(engine.store, ended.run_id, origin)
+        await receive_workflow_cost(engine.store, ended.run_id, origin)
     return await engine.delivery(ended)
 
 

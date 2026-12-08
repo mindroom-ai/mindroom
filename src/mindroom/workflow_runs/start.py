@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.resolution import authored_tool_entries
+from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.personas import persona_allows
 from mindroom.script_runs.manager import workflow_placement
@@ -36,10 +38,12 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "authorize_direct_start",
     "preflight_source",
+    "receive_workflow_cost",
     "require_workflow_placement",
     "reserve_workflow",
     "start_workflow_hooks",
@@ -47,6 +51,12 @@ __all__ = [
     "workflow_jobs_enabled",
     "workflow_limits",
 ]
+
+
+async def receive_workflow_cost(store: WorkflowRunStore, run_id: str, owner: str) -> None:
+    """Record an inline invocation's receipt on the turn that received its result."""
+    if (cost := await asyncio.to_thread(store.invocation_cost, run_id, owner)) is not None:
+        receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}{owner}", cost.usd, unknown=cost.unknown)
 
 
 def workflow_jobs_enabled(config: Config, paths: RuntimePaths) -> bool:
