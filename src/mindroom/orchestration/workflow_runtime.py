@@ -70,7 +70,7 @@ class WorkflowRuntimeLifecycle:
                 cutoff = datetime.now(UTC) - timedelta(seconds=self.script_runtime.retention_seconds)
                 # A report that a job has not saved as its own end is kept, also while nobody can say which those are.
                 undelivered = undelivered_workflow_jobs(paths)
-                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), undelivered)
+                await asyncio.to_thread(self.engine.store.prune, utc_timestamp(cutoff), undelivered, keep_headless=True)
         except Exception:
             logger.exception("workflow_maintenance_pass_failed")
 

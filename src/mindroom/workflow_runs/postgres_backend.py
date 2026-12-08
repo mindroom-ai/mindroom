@@ -250,7 +250,7 @@ _SCHEMA = (
         lane TEXT COLLATE "C" NOT NULL, idx BIGINT NOT NULL,
         digest TEXT NOT NULL, request_json TEXT NOT NULL, generation BIGINT NOT NULL, attempt BIGINT NOT NULL,
         state TEXT COLLATE "C" NOT NULL, waiting_on TEXT, handle_json TEXT NOT NULL, stale SMALLINT NOT NULL,
-        label TEXT NOT NULL, name TEXT COLLATE "C", phase TEXT, members_json TEXT NOT NULL, session_key TEXT COLLATE "C",
+        label BYTEA NOT NULL, name TEXT COLLATE "C", phase TEXT, members_json TEXT NOT NULL, session_key TEXT COLLATE "C",
         cached SMALLINT NOT NULL, started_at TEXT COLLATE "C", ended_at TEXT COLLATE "C",
         result_json TEXT NOT NULL, result_file TEXT, error_json TEXT NOT NULL, links_json TEXT NOT NULL,
         result_size_bytes BIGINT, light_request_json TEXT NOT NULL, sandboxed BOOLEAN NOT NULL, has_event_link BOOLEAN NOT NULL,

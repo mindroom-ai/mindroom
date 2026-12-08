@@ -112,6 +112,7 @@ _NODE_STAMP_FIELDS = frozenset(
     {"state", "waiting_on", "handle", "attempt", "stale", "label", "name", "phase", "members"}
     | {"session_key", "cached", "started_at", "links"},
 )
+_HEADLESS_ROOMS = "headless:%"
 _TERMINAL_STATE_VALUES = tuple(sorted(TERMINAL_RUN_STATES))
 _TERMINAL_STATE_PLACEHOLDERS = ", ".join("?" * len(_TERMINAL_STATE_VALUES))
 
@@ -427,11 +428,11 @@ class WorkflowRunStore:
 
     def unshown_runs(self) -> list[str]:
         """Return the runs with a card of their own whose card does not say how they ended: all that have not, too."""
-        runs = self._select_runs(
-            "parent_run_id IS NULL AND attempt > 0 AND (card_epoch IS NULL OR card_epoch != epoch)",
-            (),
-        )
-        return [run.run_id for run in runs]
+        where = "parent_run_id IS NULL AND attempt > 0 AND (card_epoch IS NULL OR card_epoch != epoch)"
+        if self.is_postgres:
+            # Headless roots in the shared store have no Matrix card.
+            where += " AND room_id NOT LIKE ?"
+        return [run.run_id for run in self._select_runs(where, (_HEADLESS_ROOMS,) if self.is_postgres else ())]
 
     def child_runs(self, run_id: str) -> list[WorkflowRun]:
         """Return the runs that nodes of *run_id* started."""
@@ -506,7 +507,7 @@ class WorkflowRunStore:
         if not changes or changes.keys() - _NODE_STAMP_FIELDS or changes.get("state") in _ENDED_NODE_STATES:
             msg = f"A node stamp cannot set {sorted(changes)}; outcomes go through settle_node."
             raise WorkflowRunStoreError(msg)
-        values = _row_values(changes, _NODE_JSON_FIELDS)
+        values = _node_row_values(changes, postgres=self.is_postgres)
         unsettled = " AND state IN ('queued', 'running', 'waiting')" if "state" in changes else ""
 
         def stamp(connection: WorkflowConnection) -> bool:
@@ -940,24 +941,33 @@ class WorkflowRunStore:
 
         return self.write(admit, run_id=run_id)
 
-    def prune(self, finished_before: str, held: Collection[str] | None = ()) -> int:
+    def prune(
+        self,
+        finished_before: str,
+        held: Collection[str] | None = (),
+        *,
+        keep_headless: bool = False,
+    ) -> int:
         """Delete finished runs that ended before *finished_before*, with all they own; return how many.
 
         A run of one of the jobs *held* stays: that job has not saved the run's report as its own end yet.
         So does every run of a job while nobody can say which those are (None). A run inside a run stays for as
         long as the run around it: what it spent is part of that run's totals, and its report is its call's.
+        With *keep_headless*, a shared PostgreSQL store keeps detached headless runs and their descendants.
         The timestamps are compared as instants, because their text leaves out a zero fraction of a second.
         """
         cutoff = datetime.fromisoformat(finished_before)
 
         def delete(connection: WorkflowConnection) -> list[str]:
             pg = isinstance(connection, PostgresConnection)
+            scope = " AND room_id NOT LIKE ?" if pg and keep_headless else ""
+            params = (*_TERMINAL_STATE_VALUES, _HEADLESS_ROOMS) if scope else _TERMINAL_STATE_VALUES
             # Ordered row locks keep the candidate states/timestamps stable against a concurrent reopen.
             lock = " ORDER BY run_id FOR NO KEY UPDATE" if pg else ""
             rows = connection.execute(
                 f"SELECT run_id, job_id, finished_at, parent_run_id FROM workflow_runs "  # noqa: S608
-                f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{lock}",
-                _TERMINAL_STATE_VALUES,
+                f"WHERE state IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND finished_at IS NOT NULL{scope}{lock}",
+                params,
             ).fetchall()
             rows = [row for row in rows if row["job_id"] is None or (held is not None and row["job_id"] not in held)]
             outer = {
@@ -1346,9 +1356,18 @@ _PG_NODE_PROJECTIONS = """
 """
 
 
+def _node_row_values(fields: Mapping[str, object], *, postgres: bool) -> dict[str, object]:
+    values = _row_values(fields, _NODE_JSON_FIELDS)
+    if postgres and isinstance(label := values.get("label"), str):
+        # Labels can contain NULs copied from a question, prompt or caller-supplied label.
+        values["label"] = label.encode()
+    return values
+
+
 def _put_node(connection: WorkflowConnection, node: WorkflowNode) -> None:
-    values = _row_values(asdict(node), _NODE_JSON_FIELDS)
-    if not isinstance(connection, PostgresConnection):
+    postgres = isinstance(connection, PostgresConnection)
+    values = _node_row_values(asdict(node), postgres=postgres)
+    if not postgres:
         del values["result_size_bytes"]
         _insert(connection, "INSERT OR REPLACE INTO workflow_nodes", values)
         return
@@ -1408,6 +1427,8 @@ def _run_from_row(row: WorkflowRow) -> WorkflowRun:
 
 def _node_from_row(row: WorkflowRow) -> WorkflowNode:
     values = _record_fields(row, skip={"light_request_json", "has_event_link", "sandboxed"})
+    if isinstance(label := values["label"], bytes):
+        values["label"] = label.decode()
     values.update(state=WorkflowNodeState(values["state"]), stale=bool(values["stale"]), cached=bool(values["cached"]))
     if values["handle"] is not None:
         values["handle"] = DispatchHandle(**values["handle"])

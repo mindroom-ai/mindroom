@@ -123,6 +123,32 @@ async def test_gateway_round_trips_nuls_in_progress_and_errors(
 
 
 @pytest.mark.asyncio
+async def test_gateway_question_preserves_nuls_in_derived_and_stamped_labels(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """Valid question text is kept verbatim in both the request and the label shown in the graph."""
+    question = "Keep 雪\0b?"
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            stack.show()
+            await stack.start()
+            async with stack.http() as client:
+                response = await client.post("nodes", json={"key": "@0", "kind": "ask", "args": {"question": question}})
+            assert response.status_code == 200
+            node = stack.store.node_by_id(stack.run_id, response.json()["id"])
+            assert node is not None
+            assert node.request["question"] == node.label == question
+
+            run = stack.store.get_run(stack.run_id)
+            label = "Updated 雪\0b?"
+            assert stack.store.update_node(run.run_id, node.key, node.generation, run.epoch, label=label)
+            assert [node.label for node in stack.store.nodes(run.run_id, light=True)] == [label]
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
 async def test_node_request_over_one_mebibyte_is_413_with_the_byte_count(
     stack: WorkflowStack,
     client: httpx.AsyncClient,

@@ -1521,6 +1521,41 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
         assert (await session.send("Continue")).text == "Still here"
 
 
+@pytest.mark.parametrize("fail_sync", [False, True], ids=["synced", "sync-failure"])
+def test_postgres_owner_marker_must_be_durable_before_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_sync: bool,
+) -> None:
+    """Commit a marker's file and pinned directory before exposing the lock to the caller."""
+    owner = f"inline:{uuid4().hex}"
+    marker = tmp_path / f"{owner}.lock"
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    real_fsync = os.fsync
+    synced: list[int] = []
+
+    def fsync(fd: int) -> None:
+        synced.append(os.fstat(fd).st_ino)
+        if fail_sync and fd == directory:
+            msg = "directory sync refused"
+            raise OSError(msg)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    admitted = False
+    try:
+        outcome = pytest.raises(OSError, match="directory sync refused") if fail_sync else nullcontext()
+        with outcome, _headless_workflow._owner_lock(directory, owner, create=True, allow_missing=False) as acquired:
+            assert acquired
+            assert synced == [marker.stat().st_ino, tmp_path.stat().st_ino]
+            admitted = True
+        assert admitted is not fail_sync
+        assert not marker.exists()
+    finally:
+        os.close(directory)
+
+
 @pytest.mark.asyncio
 async def test_postgres_headless_recovery_only_reclaims_local_owner_locks(
     tmp_path: Path,

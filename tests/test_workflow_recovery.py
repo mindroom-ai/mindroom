@@ -59,7 +59,8 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs import store as store_module
+from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
@@ -1410,6 +1411,55 @@ def _script_runtime(
         retention_seconds=3600.0,
         after_reconcile=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_maintenance_leaves_shared_headless_runs_to_their_owner(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matrix retention and card discovery must not claim a separate volume's headless work."""
+    monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 16)
+    finished = {"attempt": 1, "state": WorkflowRunState.COMPLETED, "finished_at": "2025-01-01T00:00:00Z"}
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            matrix = stack.reserve(**finished)
+            headless = stack.reserve(room_id="headless:" + "a" * 32, owner="inline:" + "b" * 32, attempt=1)
+            child = stack.reserve(parent_run_id=headless.run_id, **finished)
+            result = "a detached result stored out of row"
+            spill = stack.store.put_node(
+                WorkflowNode(
+                    run_id=headless.run_id,
+                    key="@0",
+                    kind="tool",
+                    lane="",
+                    idx=0,
+                    digest="first",
+                    attempt=headless.attempt,
+                    request={},
+                    state=WorkflowNodeState.COMPLETED,
+                    result=result,
+                ),
+                headless.epoch,
+            )
+            assert spill.result_file is not None
+            set_run(stack.store, headless.run_id, **finished)
+            targets = {matrix.run_id} if stack.store.is_postgres else {matrix.run_id, headless.run_id}
+            card_targets = set(stack.store.unshown_runs())
+
+            lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+            await lifecycle._maintain()
+
+            saved_ids = {run.run_id for run in stack.store.list_runs()}
+            if stack.store.is_postgres:
+                assert saved_ids == {headless.run_id, child.run_id}
+                assert stack.store.whole_result(spill) == result
+            else:
+                assert not saved_ids
+            assert card_targets == targets
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

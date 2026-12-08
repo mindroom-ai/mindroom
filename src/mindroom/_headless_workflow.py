@@ -199,8 +199,13 @@ def _owner_lock(directory: int, owner_id: str, *, create: bool = False, allow_mi
             yield False
             return
         _ACTIVE_OWNERS.add(owner_id)
-        remove = allow_missing
+        remove = allow_missing or create
         try:
+            if fd is not None and create and not allow_missing:
+                # PostgreSQL recovery needs this filename even after a host crash.
+                os.fsync(fd)
+                os.fsync(directory)
+                remove = False  # From here on, a failed admission may have committed a run.
             yield True
             remove = True
         finally:
@@ -248,11 +253,13 @@ def _new_engine(owner: _Owner) -> WorkflowEngine:
 
 
 @contextmanager
-def _local_locks(paths: RuntimePaths) -> Iterator[int]:
+def _local_locks(paths: RuntimePaths, *, durable: bool = False) -> Iterator[int]:
     root = paths.control_state_root
     assert root is not None
     root.mkdir(parents=True, exist_ok=True)
-    with open_directory_within_root(root, "workflow_runs/locks", create=True, mode=0o700) as locks:
+    # Also persist the control-root entry when admitting a PostgreSQL run on a fresh volume.
+    base, relative = (root.parent, f"{root.name}/workflow_runs/locks") if durable else (root, "workflow_runs/locks")
+    with open_directory_within_root(base, relative, create=True, mode=0o700, durable=durable) as locks:
         yield locks
 
 
@@ -348,7 +355,7 @@ async def execute_workflow(
         engine = _new_engine(owner)
         engine.owner_access = owner.authorize
         engine.owner_limits = lambda _context, _agent: limits
-        locks = stack.enter_context(_local_locks(paths))
+        locks = stack.enter_context(_local_locks(paths, durable=store.is_postgres))
         # Standalone calls sweep storage. For tool calls, the quota spans this agent and requester's conversations.
         active = store.list_runs(
             agent_name=None if recover_storage else identity.agent_name,

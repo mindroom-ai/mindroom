@@ -174,14 +174,16 @@ def open_directory_within_root(
     *,
     create: bool = False,
     mode: int = 0o777,
+    durable: bool = False,
 ) -> Iterator[int]:
     """Pin a directory through a no-follow walk; close owned descriptors on exit.
 
     A supplied root descriptor is borrowed, never closed. A supplied root path
     must already be trusted, with trusted ancestors; its final entry cannot be
     a symlink. Directory creation is relative to each pinned parent, which is
-    synced after it gains a new entry. Symlink swaps cannot redirect traversal;
-    arbitrary directory renames and hard links require the caller's storage
+    synced after it gains a new entry. With *durable* creation, every traversed entry
+    is synced, even if it already existed, and sync failures propagate.
+    Symlink swaps cannot redirect traversal; arbitrary directory renames and hard links require the caller's storage
     ownership/isolation policy.
     """
     parts = _relative_parts(relative_path)
@@ -191,11 +193,16 @@ def open_directory_within_root(
     try:
         for index, part in enumerate(parts, start=1):
             if create:
+                created = False
                 try:
                     os.mkdir(part, mode=mode, dir_fd=directory)
                 except FileExistsError:
                     pass
                 else:
+                    created = True
+                if durable:
+                    os.fsync(directory)
+                elif created:
                     with suppress(OSError):
                         os.fsync(directory)
             child = os.open(part, flags if index == len(parts) else walk_flags, dir_fd=directory)
