@@ -511,7 +511,7 @@ async def _call_job(
 
     async def ask_approval() -> ToolJobApproval:
         # The policy and approver current when the job asks decide, as for a paused reply.
-        return await ask_tool_call_approval(
+        decision = await ask_tool_call_approval(
             scope.runtime,
             job_id,
             detached,
@@ -520,6 +520,9 @@ async def _call_job(
             runtime_paths=scope.context.runtime_paths,
             response_event_id=response_event_id,
         )
+        if decision.approved:
+            scope.runtime.finish_pre_execution_approval(job_id)
+        return decision
 
     approval = ask_approval if function.gate is ToolGate.JOB else None
     return JobSpec(
@@ -533,6 +536,7 @@ async def _call_job(
             "authority": dict(job_call.tool.authority),
         },
         operation=lambda: _run_operation(inner, function, detached, owner, baseline, approval),
+        pre_execution_approval=approval is not None,
     )
 
 
@@ -603,6 +607,7 @@ async def _run_managed_call(
                     reply_id=None if reply is None else reply.reply_id,
                     reply_stop_order=None if reply is None else reply.reply.stop_receipt_order,
                     span_stopped=None if span is None else span.stopped,
+                    pre_execution_approval=job.pre_execution_approval,
                 )
             except BaseException:
                 if job.refused is not None:

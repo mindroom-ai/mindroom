@@ -219,7 +219,7 @@ class JobSpec:
     to cleanup. ``cancel`` settles the job's own work after a cancellation or shutdown in this process, before the
     runtime's cleanup for its kind. ``refused`` undoes what preparing the job wrote when the runtime refuses the job
     and holds none with its ID, and ``handle`` words what a call that stops waiting for the job returns, the job's
-    summary when None.
+    summary when None. ``pre_execution_approval`` tells a work-budget wait to wait for the operation's initial gate.
     """
 
     tool_name: str
@@ -230,6 +230,7 @@ class JobSpec:
     cancel: _Cleanup | None = None
     refused: Callable[[], Awaitable[object]] | None = None
     handle: Callable[[BackgroundJob], str] | None = None
+    pre_execution_approval: bool = False
 
 
 class ManagedJobToolkit:
@@ -628,6 +629,8 @@ class _Entry:
     drain: asyncio.Task[BackgroundJob] | None = None
     # The running tool's latest bounded raw report; snapshots redact it and terminal outcomes discard it.
     progress: LatestProgress | None = None
+    # A launched operation still has to pass its initial approval gate. This is not a saved job status.
+    pre_execution_approval_pending: bool = False
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
     approval_cards_open: bool = False
@@ -644,6 +647,12 @@ class _Entry:
         """Wake existing state waiters while keeping the next wait fresh."""
         self.changed.set()
         self.changed = asyncio.Event()
+
+    def finish_pre_execution_approval(self) -> None:
+        """Wake work-budget waiters once the initial gate has passed or the operation has ended."""
+        if self.pre_execution_approval_pending:
+            self.pre_execution_approval_pending = False
+            self.notify_changed()
 
     def claim_for(self, claim: JobClaim | None) -> JobClaim | None:
         """Keep a waiter's claim or claim an unclaimed outcome for it; None while another waiter holds it."""
@@ -805,18 +814,24 @@ def _approval_deadline(
 
 @dataclass
 class _WorkAllowance:
-    """The seconds of a job's work a wait still waits for; time the job spends awaiting approval does not count."""
+    """The remaining work time and the separate time limit for evaluating initial approval policy."""
 
     left: float
     since: float
+    evaluation_deadline: float | None
     paused: bool = False
 
-    def deadline(self, job: BackgroundJob, now: float) -> float | None:
-        """Spend the work since the last look; return when the allowance ends, None while the job awaits approval."""
+    def deadline(self, entry: _Entry, now: float) -> float | None:
+        """Spend work time only after approval; a posted card has its own allowance, independent of this one."""
         if not self.paused:
             self.left -= now - self.since
-        self.since, self.paused = now, job.status == "awaiting_approval"
-        return None if self.paused else now + self.left
+        awaiting = entry.job.status == "awaiting_approval"
+        checking = entry.pre_execution_approval_pending and entry.job.status == "running"
+        self.since, self.paused = now, awaiting or checking
+        if awaiting:
+            self.evaluation_deadline = None  # The policy has resolved; never apply its deadline after this card.
+            return None
+        return self.evaluation_deadline if checking else now + self.left
 
 
 class _HumanWaitPause:
@@ -1448,6 +1463,7 @@ class ToolJobRuntime:
             owner=owner,
             operation=spec.operation,
             cancel=spec.cancel,
+            pre_execution_approval=spec.pre_execution_approval,
         )
 
     def _reattach_entry(
@@ -1481,6 +1497,7 @@ class ToolJobRuntime:
         reply_id: str | None = None,
         reply_stop_order: int | None = None,
         span_stopped: Callable[[], bool] | None = None,
+        pre_execution_approval: bool = False,
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Durably accept exact operation ownership before spawning execution, claiming its outcome for the caller.
 
@@ -1518,7 +1535,9 @@ class ToolJobRuntime:
             else:
                 entry = _Entry(job, cancel=cancel)
                 try:
-                    await run_coroutine_until_complete(self._admit(entry, operation, span_stopped))
+                    await run_coroutine_until_complete(
+                        self._admit(entry, operation, span_stopped, pre_execution_approval=pre_execution_approval),
+                    )
                 except ToolJobExistsError:
                     if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
                         raise
@@ -1528,7 +1547,14 @@ class ToolJobRuntime:
                 snapshot = _redacted_job(snapshot)
             return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
 
-    async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
+    async def _admit(
+        self,
+        entry: _Entry,
+        operation: _Operation,
+        span_stopped: Callable[[], bool] | None,
+        *,
+        pre_execution_approval: bool,
+    ) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
         job = entry.job
         inherited = None if (context := get_tool_runtime_context()) is None else context.turn_restrictions
@@ -1540,7 +1566,11 @@ class ToolJobRuntime:
         if span_stopped is not None and span_stopped():
             await self._request_cancel(entry)
             return
+        entry.pre_execution_approval_pending = pre_execution_approval
         entry.task = asyncio.create_task(self._run(entry, operation), name=f"tool-job:{entry.job.job_id}")
+        if pre_execution_approval:
+            # Also wake the waiter if the task is cancelled before its operation can signal.
+            entry.task.add_done_callback(lambda _task: entry.finish_pre_execution_approval())
 
     def admission(self, job_id: str) -> asyncio.Lock:
         """Return the lock one delivery of a call holds from preparing its job until the runtime answered its start.
@@ -1553,6 +1583,10 @@ class ToolJobRuntime:
         """Recognize exact accepted adapter ownership even if its former waiter was cancelled."""
         entry = self._entries.get(job_id)
         return entry is not None and entry.job.adapter is adapter and entry.task is not None
+
+    def finish_pre_execution_approval(self, job_id: str) -> None:
+        """Tell the foreground wait that the admitted operation passed its initial approval gate."""
+        self._entries[job_id].finish_pre_execution_approval()
 
     async def record_parent_update(
         self,
@@ -1897,14 +1931,19 @@ class ToolJobRuntime:
 
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
-        during this wait; ``timeout`` bounds it all. ``while_waiting_on`` returns early if the live reason for an
-        ongoing human wait does not match the supplied reason.
+        during this wait. With a work budget, the initial approval check gets its own ``approval_timeout`` before
+        the wait releases, so the work timer cannot detach the caller before policy is evaluated. ``timeout`` bounds
+        it all. ``while_waiting_on`` returns early if the live reason for an ongoing human wait does not match.
         """
         timeout = validate_wait_seconds(timeout, argument="wait_timeout")
         started = asyncio.get_running_loop().time()
         deadline = None if timeout is None else started + timeout
         approval_deadline: float | None = None
-        work = None if work_timeout is None else _WorkAllowance(work_timeout, started)
+        work = (
+            None
+            if work_timeout is None
+            else _WorkAllowance(work_timeout, started, None if approval_timeout is None else started + approval_timeout)
+        )
         retained = False
         already_claimed = claim is not None
         async with self._lock:
@@ -1941,7 +1980,7 @@ class ToolJobRuntime:
                         return _JobWait(snapshot)
                     now = asyncio.get_running_loop().time()
                     approval_deadline = _approval_deadline(entry.job, approval_timeout, approval_deadline, now)
-                    work_deadline = None if work is None else work.deadline(entry.job, now)
+                    work_deadline = None if work is None else work.deadline(entry, now)
                     ends = [end for end in (deadline, approval_deadline, work_deadline) if end is not None]
                     remaining = min(ends) - now if ends else None
                     awaiting = entry.job.status == "awaiting_approval"
