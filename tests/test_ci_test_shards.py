@@ -653,8 +653,15 @@ def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> lis
     ]
 
 
-@pytest.mark.parametrize("warm", [False, True], ids=["parametrize-call", "warm-module-default"])
-def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm: bool) -> None:
+@pytest.mark.parametrize(
+    "warm_helper",
+    [
+        pytest.param("", id="parametrize-call"),
+        pytest.param("import defaults\n\ndef _timeout(): return defaults.TIMEOUT\n", id="warm-module-default"),
+        pytest.param("def _timeout():\n    from defaults import TIMEOUT\n    return TIMEOUT\n", id="warm-local-import"),
+    ],
+)
+def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm_helper: str) -> None:
     """Collection can call a helper, or read a default already computed for a different test."""
     defaults, settings = "src/defaults.py", "src/settings.py"
     consumer = "tests/test_settings.py"
@@ -672,14 +679,9 @@ def test_collection_time_defaults_select_the_consumer(tmp_path: Path, warm: bool
             def test_timeout(timeout): assert timeout == 5
         """,
     }
+    warm = bool(warm_helper)
     if warm:
-        files[settings] = """
-            import defaults
-
-            def _timeout(): return defaults.TIMEOUT
-            def _build(): return _timeout()
-            DEFAULT = _build()
-        """
+        files[settings] = warm_helper + "\ndef _build(): return _timeout()\nDEFAULT = _build()\n"
         files["tests/test_other.py"] = "from settings import DEFAULT\ndef test_other(): assert DEFAULT > 0\n"
         files[consumer] = "from settings import DEFAULT\ndef test_timeout(): assert DEFAULT == 5\n"
     _write_sources(tmp_path, files)

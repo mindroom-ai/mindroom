@@ -148,7 +148,7 @@ def _module(path: str) -> str:
     return path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
 
 
-def _runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
+def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iterator[tuple[ast.AST, bool]]:
     pending = [(tree, True)]
     while pending:
         node, top = pending.pop()
@@ -164,7 +164,7 @@ def _runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
                 orelse=orelse,
             ):
                 pending.extend((child, top) for child in orelse)
-            case ast.FunctionDef() | ast.AsyncFunctionDef() if top:
+            case ast.FunctionDef() | ast.AsyncFunctionDef() if top and track_function_scopes:
                 # Signatures and decorators execute outside the function; its body does not.
                 pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
             case _:
@@ -284,19 +284,21 @@ def _import_names(
         yield target, alias.asname or alias.name, target
 
 
-def _local_call_loads(tree: ast.Module, calls: set[str]) -> set[str]:
+def _local_call_init(tree: ast.Module, calls: set[str]) -> tuple[set[str], set[ast.AST]]:
     """Follow module-local helpers that can run while the module is importing."""
     functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    names = set()
+    names, imports = set(), set()
     while calls:
         if (function := functions.pop(calls.pop(), None)) is not None:
-            for node in ast.walk(function):
+            for node, _ in _runtime_nodes(function, track_function_scopes=False):
                 match node:
                     case ast.Name(id=name, ctx=ast.Load()):
                         names.add(name)
                     case ast.Call(func=ast.Name(id=name)):
                         calls.add(name)
-    return names
+                    case ast.Import() | ast.ImportFrom():
+                        imports.add(node)
+    return names, imports
 
 
 def _imports(
@@ -305,20 +307,13 @@ def _imports(
     modules: dict[str, str],
     requested: dict[str, set[str]],
 ) -> tuple[list[tuple[str, str, str, bool]], set[str], set[str]]:
-    imports = []
+    import_nodes = []
     used = set()
-    bindings: dict[str, set[str]] = defaultdict(set)
-    local_imports: set[str] = set()
     top_calls: set[str] = set()
     for node, top in _runtime_nodes(tree):
         match node:
             case ast.Import() | ast.ImportFrom():
-                for target, local, bound in _import_names(node, package, requested):
-                    imports.append((target, local, bound, top))
-                    if local != "*" and bound in modules:
-                        bindings[local].add(bound)
-                        if not top:
-                            local_imports.add(local)
+                import_nodes.append((node, top))
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
             case ast.Call(func=ast.Name(id=name)) if top:
@@ -331,7 +326,18 @@ def _imports(
                 used.update(
                     n.value for n in ast.walk(value) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 )
-    used.update(_local_call_loads(tree, top_calls))
+    init_loads, init_imports = _local_call_init(tree, top_calls)
+    used.update(init_loads)
+    imports = []
+    bindings: dict[str, set[str]] = defaultdict(set)
+    local_imports: set[str] = set()
+    for node, top in import_nodes:
+        for target, local, bound in _import_names(node, package, requested):
+            imports.append((target, local, bound, top or node in init_imports))
+            if local != "*" and bound in modules:
+                bindings[local].add(bound)
+                if not top:
+                    local_imports.add(local)
     return imports, used, _module_reads(tree, bindings, modules, requested, local_imports) if bindings else set()
 
 
