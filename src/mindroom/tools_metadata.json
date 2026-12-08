@@ -1961,8 +1961,10 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "boxd region for the machine (fra, nyc). If None, uses the organization's default",
-          "env": [],
+          "description": "boxd region for the machine (fra, nyc). Defaults to BOXD_REGION, then the home region (fra)",
+          "env": [
+            "BOXD_REGION"
+          ],
           "label": "Region",
           "name": "region",
           "options": null,
@@ -2069,7 +2071,7 @@
         {
           "authored_override": true,
           "default": "mindroom",
-          "description": "Prefix of the names of new machines",
+          "description": "Prefix of new machine names, also used to keep machine lookups separate",
           "env": [],
           "label": "Machine Name Prefix",
           "name": "machine_name_prefix",

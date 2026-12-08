@@ -924,7 +924,12 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     def abort() -> str:
         pytest.fail("a filtered host tool ran")
 
-    dispatchers = [("daytona", "daytona_run"), ("e2b", "e2b_run"), ("scheduler", "run_scheduled_call")]
+    dispatchers = [
+        ("boxd", "boxd_run"),
+        ("daytona", "daytona_run"),
+        ("e2b", "e2b_run"),
+        ("scheduler", "run_scheduled_call"),
+    ]
     assert all(name in builtin_tool_registry().entries[owner].function_names for owner, name in dispatchers)
     (function,) = toolkit(abort).functions
     blocked = replace(
@@ -957,8 +962,12 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     def e2b_inspect() -> str:
         return "inspect available"
 
+    def boxd_inspect() -> str:
+        return "inspect available"
+
     desktop = adapt_toolkit(Toolkit(name="desktop", tools=[desktop_read]), key="desktop")
     e2b = adapt_toolkit(Toolkit(name="e2b", tools=[e2b_inspect]), key="e2b")
+    boxd = adapt_toolkit(Toolkit(name="boxd", tools=[boxd_inspect]), key="boxd")
     result = await _script_result(
         f"""{_REFUSAL}
 assert len(list_tools(limit=1)) == 1
@@ -968,10 +977,11 @@ assert all(row['toolkit'] == 'data' and 'description' in row for row in rows)
 assert search_tools('total', toolkit='data')[0]['function'] == 'total'
 assert describe_tool('data', function='total')['parameters']['required'] == ['scores']
 assert len(describe_tool('data')) == 2
-assert len(list_tools()) == 4
+assert len(list_tools()) == 5
 assert tool('desktop.desktop_read') == 'read available'
 assert describe_tool('desktop')[0]['name'] == 'desktop_read'
 assert tool('e2b.e2b_inspect') == 'inspect available'
+assert tool('boxd.boxd_inspect') == 'inspect available'
 for qualified in {keys!r}:
     owner, name = qualified.split('.')
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
@@ -986,10 +996,11 @@ for qualified in {keys!r}:
         blocked,
         desktop,
         e2b,
+        boxd,
         adapt_toolkit(JobTools(authority.runtime_paths)),
     )
     assert "Result: filtered" in result
-    assert f"{len(keys) + 2} attempted" in result
+    assert f"{len(keys) + 3} attempted" in result
     footer = result.splitlines()[-1]
     assert f"unavailable failed x{len(keys)}" in footer
     assert not any(key in footer for key in keys)

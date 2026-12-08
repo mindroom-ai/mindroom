@@ -81,6 +81,7 @@ _BLOCKED_TOOLKITS = {
     "workflow_peers",  # Native workflow waits can yield the agent's workflow slot.
 }
 _BLOCKED_FUNCTIONS = {
+    ("boxd", "boxd_run"),
     ("daytona", "daytona_run"),
     ("desktop", "run_desktop_shell"),
     ("e2b", "e2b_run"),

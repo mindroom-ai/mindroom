@@ -15,7 +15,7 @@ Use these tools to invoke AWS Lambda functions, send email through Amazon SES, e
 | [`airflow`] | Nothing | Reading and writing Airflow DAG source files. |
 | [`e2b`] | E2B API key | A hosted code interpreter with file transfer, commands, and temporary public URLs. |
 | [`daytona`] | Daytona API key | A remote sandbox that keeps state and a working directory across calls. |
-| [`boxd`] | boxd API key | A persistent cloud machine per agent that keeps files and installed packages between replies. |
+| [`boxd`] | boxd API key | A persistent cloud machine per worker scope that keeps files and installed packages between replies. |
 | [`composio`] | Composio API key and connected accounts | Calling selected actions from many apps through one Composio account. |
 | [`custom_api`] | Nothing, or the target API's credentials | HTTP requests to public APIs. |
 
@@ -182,32 +182,35 @@ agents:
 
 ## [`boxd`]
 
-`boxd` runs code and shell commands on a [boxd](https://boxd.sh?ref=mindroom) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
+`boxd` runs code and shell commands on a [boxd](https://boxd.sh) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
 It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
 Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
 Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
-Changing `machine_labels` or the worker scope makes the tool create a new machine.
-Machines the tool creates are isolated: they cannot reach other machines in the boxd organization and hold no boxd credentials.
+Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
+If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
+Machines created from scratch are isolated from other machines in the boxd organization and hold no boxd credentials.
+Machines created with `from_snapshot` hold no boxd credentials but inherit any explicit named networks captured in the snapshot.
+An explicit `machine_id` uses that existing machine's networking and credentials.
 The API key stays in MindRoom and is never sent to the machine, and `machine_env_vars` reach every command.
 An idle machine hibernates and the next call wakes it; a stopped machine is started.
 The tool never deletes machines, so delete the ones you no longer need in the boxd console.
-The working directory persists only within one reply, and the next reply starts in `/home/boxd`.
+The working directory starts at `/home/boxd` and lasts for the current toolkit build: one text reply, or across turns of a voice call until the agent build is rebuilt.
 Change it with `boxd_files(action="change_directory", ...)` or a standalone `boxd_run(action="shell", command="cd <directory>")` call.
-A command still running after `timeout` seconds is stopped, a command or code run whose output is larger than 64 MiB returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+A command still running after `timeout` seconds is stopped, a command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
 It fails to load when no API key is available, reporting `boxd API key is required.`
 
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `api_key` | `password` | `null` | boxd API key. |
 | `org` | `text` | `null` | boxd organization; `null` uses the API key's organization. |
-| `region` | `text` | `null` | `fra` or `nyc`; `null` uses the organization's default. |
+| `region` | `text` | `null` | `fra` or `nyc`; `null` uses `BOXD_REGION` if set, otherwise boxd's home region (`fra`). |
 | `machine_id` | `text` | `null` | Existing machine to use for every reply instead of finding or creating one. |
 | `from_snapshot` | `text` | `null` | Snapshot to create new machines from, such as one with your tools preinstalled. |
 | `size` | `select` | `null` | `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB of memory) for new machines; `null` uses the organization's default. |
 | `auto_suspend_timeout` | `number` | `null` | Seconds without network traffic before a new machine goes to standby; `0` disables standby. |
 | `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for every command. |
-| `machine_labels` | `text` | `{}` | JSON object of string label names and values for new machines. |
-| `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names. |
+| `machine_labels` | `text` | `{}` | JSON object of string label names and values used to find machines and label new ones. |
+| `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names that also separates machine lookups. |
 | `language` | `text` | `python` | `python`, `javascript`, or `typescript` for the `code` action. |
 | `timeout` | `number` | `300` | Timeout in seconds for commands and for a machine to become ready. |
 | `instructions` | `text` | `null` | Custom toolkit instructions replacing the default ones. |

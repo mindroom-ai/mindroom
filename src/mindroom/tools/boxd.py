@@ -6,7 +6,9 @@ import hashlib
 import posixpath
 import re
 import shlex
-from typing import TYPE_CHECKING, Any, Literal
+from threading import Event, Timer
+from time import monotonic, sleep
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.logging_config import get_logger
@@ -21,11 +23,15 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.worker_routing import normal_worker_key
-from mindroom.tools.native_helpers import prepare_python_code, require_non_empty, status_error_json
+from mindroom.tool_system.worker_routing import normal_worker_key, worker_key_agent_name
+from mindroom.tools.native_helpers import prepare_python_code, status_error_json, validate_action_params
 from mindroom.tools.string_mapping import parse_string_mapping
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from boxd import Boxd, Machine
+
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = ["boxd_tools"]
@@ -39,25 +45,25 @@ _BoxdSize = Literal["1x4", "2x8", "4x16", "8x32"]
 # Pinned so an ambient BOXD_BASE_URL or BOXD_API_URL can never send the API key to another endpoint.
 _BASE_URL = "https://boxd.sh:9443"
 _HOME = "/home/boxd"
+_STDIN_CHUNK_CHARS = 1 << 16
 _CREATED_BY_LABEL = ("created-by", "mindroom")
 _REUSE_LABEL = "mindroom-worker"
-_LANGUAGES = {"python": ("python3", ".py"), "javascript": ("node", ".js"), "typescript": ("node", ".ts")}
+_LANGUAGES = {"python": "python3", "javascript": "node", "typescript": "node"}
 _SIZES: dict[str, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
-_NOT_READY_STATUSES = frozenset({"pending", "starting", "stopped"})
-# Runs the command in bash with its stdout and stderr kept in files on the machine, and returns at most one byte
-# more than MAX_READ_BYTES of each, so a large output is refused without loading it into MindRoom.
-_CAPPED_COMMAND = (
-    'out=$(mktemp) && err=$(mktemp) || exit 125; bash -c "$1" >"$out" 2>"$err"; status=$?; '
-    f'head -c {MAX_READ_BYTES + 1} "$out"; head -c {MAX_READ_BYTES + 1} "$err" >&2; rm -f "$out" "$err"; exit $status'
-)
+_NOT_READY_STATUSES = frozenset({"pending", "starting", "migrating"})
+# shlex.split does not recognize shell operators or expansions. Only intercept one literal path word.
+_LITERAL_CD = re.compile(r"""cd[ \t]+(?:[^\s'"\\;&|<>()$`*?\[~{}#!]|\\[^\n]|'[^']*'|"(?:[^"$`\\]|\\["\\])*")+""")
+_RUN_PARAMS = {"code": ("code",), "shell": ("command",)}
+_INSPECT_PARAMS = {"read_file": ("path",), "list_files": ("path",)}
+_FILES_PARAMS = {"create_file": ("path", "content"), "delete_file": ("path",), "change_directory": ("path",)}
 _DEFAULT_INSTRUCTIONS = (
     "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. "
     "Execute code on it and report the actual output."
 )
 
 
-def _normalize_choice(value: str | None, choices: dict[str, Any], field_name: str) -> str | None:
+def _normalize_choice(value: str | None, choices: Collection[str], field_name: str) -> str | None:
     if value is None or not str(value).strip():
         return None
     normalized = str(value).strip().lower()
@@ -73,28 +79,31 @@ def _optional_text(value: str | None) -> str | None:
 
 def _reuse_key(worker_target: ResolvedWorkerTarget | None) -> str | None:
     """Return the MindRoom worker key a machine serves, so calls that would share a worker share a machine."""
-    if worker_target is None:
-        return "default"
-    return normal_worker_key(worker_target)
+    return normal_worker_key(worker_target) if worker_target is not None else None
 
 
-def _format_exec_result(result: Any) -> str:  # noqa: ANN401 - optional boxd.models.ExecResult
-    stdout, stderr = bytes(result.stdout), bytes(result.stderr)
-    if len(stdout) > MAX_READ_BYTES or len(stderr) > MAX_READ_BYTES:
-        msg = f"command output exceeds {MAX_READ_BYTES >> 20} MiB"
-        raise ValueError(msg)
+def _format_exec_result(stdout: bytearray, stderr: bytearray, exit_code: int) -> str:
     out, err = stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
-    if result.exit_code == 0 and not err:
+    if not err and exit_code == 0:
         return out
-    parts = [out] if out else []
-    if err:
-        parts.append(f"STDERR:\n{err}")
-    parts.append(f"Exit code: {result.exit_code}")
-    return "\n".join(parts)
+    return "\n".join(filter(None, (out, f"STDERR:\n{err}" if err else "", f"Exit code: {exit_code}")))
+
+
+def _standalone_cd(command: str) -> str | None:
+    if _LITERAL_CD.fullmatch(command):
+        try:
+            args = shlex.split(command)
+        except ValueError:
+            return None
+        if len(args) == 2 and args[0] == "cd" and args[1] and not args[1].startswith("-"):
+            return args[1]
+    return None
 
 
 class _BoxdTools(Toolkit):
     """Execute code, shell commands, and file operations on a boxd cloud machine."""
+
+    requires_connect = True  # Toolkit.connect is a no-op; only calls that use boxd open a client.
 
     def __init__(
         self,
@@ -131,9 +140,8 @@ class _BoxdTools(Toolkit):
         self.language = _normalize_choice(language, _LANGUAGES, "language") or "python"
         self.timeout = timeout
         self._reuse_key = _reuse_key(worker_target)
-        self._agent_name = worker_target.routing_agent_name if worker_target is not None else None
 
-        self._client: Any | None = None
+        self._client: Boxd | None = None
         self._ready_machine_id: str | None = None
         self._working_directory = _HOME
 
@@ -146,39 +154,46 @@ class _BoxdTools(Toolkit):
             tools=[self.boxd_run, self.boxd_inspect, self.boxd_files],
         )
 
-    def _get_client(self) -> Any:  # noqa: ANN401 - optional boxd.Boxd client
+    def _get_client(self) -> Boxd:
         if self._client is None:
             from boxd import Boxd
 
             self._client = Boxd(api_key=self.api_key, base_url=_BASE_URL, region=self.region)
         return self._client
 
+    def close(self) -> None:
+        """Close the run's client, leaving the persistent machine and working directory intact."""
+        client, self._client = self._client, None
+        self._ready_machine_id = None
+        if client is not None:
+            client.close()
+
     def _labels(self) -> dict[str, str]:
         """Labels that find this toolkit's machine again, on top of any configured ones."""
         if self._reuse_key is None:
             msg = "boxd needs a resolved MindRoom worker for this agent, or a configured machine_id"
             raise ValueError(msg)
-        digest = hashlib.sha256(self._reuse_key.encode()).hexdigest()[:16]
+        digest = hashlib.sha256(f"{self.machine_name_prefix}\0{self._reuse_key}".encode()).hexdigest()[:16]
         return {**(self.machine_labels or {}), _CREATED_BY_LABEL[0]: _CREATED_BY_LABEL[1], _REUSE_LABEL: digest}
 
     def _machine_name(self, labels: dict[str, str]) -> str:
-        agent = re.sub(r"[^a-z0-9-]+", "-", (self._agent_name or "agent").lower()).strip("-") or "agent"
-        prefix = re.sub(r"[^a-z0-9-]+", "-", self.machine_name_prefix.lower()).strip("-") or "mindroom"
-        return f"{prefix}-{agent}"[:50].rstrip("-") + f"-{labels[_REUSE_LABEL][:8]}"
+        agent = worker_key_agent_name(self._reuse_key) if self._reuse_key else None
+        name = f"{self.machine_name_prefix}-{agent}" if agent else self.machine_name_prefix
+        prefix = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-") or "mindroom"
+        return prefix[:50].rstrip("-") + f"-{labels[_REUSE_LABEL][:8]}"
 
-    def _find_machine(self, labels: dict[str, str]) -> Any | None:  # noqa: ANN401 - optional boxd.Machine
+    def _find_machine(self, labels: dict[str, str]) -> Machine | None:
         machines = self._get_client().machines.list(org=self.org, labels=labels, region=self.region)
-        usable = [machine for machine in machines if machine.status not in _UNUSABLE_STATUSES]
-        return usable[0] if usable else None
+        return next((machine for machine in machines if machine.status not in _UNUSABLE_STATUSES), None)
 
-    def _create_machine(self, labels: dict[str, str]) -> Any:  # noqa: ANN401 - optional boxd.Machine
+    def _create_machine(self, labels: dict[str, str]) -> Machine:
         from boxd.errors import ConflictError
 
         vcpu, memory = _SIZES[self.size] if self.size else (None, None)
         name = self._machine_name(labels)
         machines = self._get_client().machines
 
-        def create(machine_name: str) -> Any:  # noqa: ANN401 - optional boxd.Machine
+        def create(machine_name: str) -> Machine:
             return machines.create(
                 machine_name,
                 org=self.org,
@@ -206,52 +221,96 @@ class _BoxdTools(Toolkit):
         return machine
 
     def _get_machine_id(self) -> str:
-        """Return the id of a running machine, creating, starting, or waiting for it once per reply."""
+        """Resolve the machine once per run, allowing sleeping machines to wake on demand."""
         if self._ready_machine_id is not None:
             return self._ready_machine_id
-        machines = self._get_client().machines
+        created = False
         if self.machine_id:
-            machine = machines.get(self.machine_id)
+            machine = self._get_client().machines.get(self.machine_id)
         else:
             labels = self._labels()
-            machine = self._find_machine(labels) or self._create_machine(labels)
-        if machine.status == "stopped":
+            machine = self._find_machine(labels)
+            if machine is None:
+                machine = self._create_machine(labels)
+                created = True
+        machines = self._get_client().machines
+        timeout = float(self.timeout)
+        was_stopped = machine.status == "stopped"
+        if was_stopped:
+            deadline = monotonic() + timeout
             machines.start(machine.id)
-        if machine.status in _NOT_READY_STATUSES:
-            machines.wait_until_ready(machine.id, timeout=self.timeout)
+            # start() does not return a new status; the SDK's readiness probe treats "stopped" as terminal.
+            while monotonic() < deadline:
+                machine = machines.get(machine.id)
+                if machine.status != "stopped":
+                    break
+                sleep(min(0.5, max(0, deadline - monotonic())))
+            if (timeout := deadline - monotonic()) <= 0:
+                msg = f"machine {machine.id} did not finish starting within {self.timeout}s"
+                raise TimeoutError(msg)
+        if created or was_stopped or machine.status in _NOT_READY_STATUSES:
+            machines.wait_until_ready(machine.id, timeout=timeout)
         self._ready_machine_id = machine.id
         return machine.id
 
-    def _exec(self, command: str, cwd: str | None = None) -> Any:  # noqa: ANN401 - optional boxd.models.ExecResult
-        return self._get_client().machines.exec(
-            self._get_machine_id(),
-            ["bash", "-c", _CAPPED_COMMAND, "mindroom", command],
+    def _exec(self, command: list[str], *, cwd: str | None = None, source: str | None = None) -> tuple[int, str]:
+        from boxd.errors import BoxdError
+
+        machine_id = self._get_machine_id()
+        stdout, stderr = bytearray(), bytearray()
+        # exec() collects the whole response. Use the cancellable stream instead, and never replay a command.
+        stream = self._get_client().machines.stream_exec(
+            machine_id,
+            command=command,
             env=self.machine_env_vars,
             cwd=cwd or self._working_directory,
-            timeout=self.timeout,
-            encoding="buffer",
+            close_stdin=source is None,
         )
+        expired = Event()
+
+        def cancel() -> None:
+            expired.set()
+            stream.close()  # Cancels the RPC and the server terminates the remote process group.
+
+        timer = Timer(self.timeout, cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            with stream:
+                if source is not None:
+                    for offset in range(0, len(source), _STDIN_CHUNK_CHARS):
+                        stream.write(source[offset : offset + _STDIN_CHUNK_CHARS])
+                    stream.write_eof()
+                for chunk in stream.iter_chunks():
+                    if len(stdout) + len(stderr) + len(chunk.data) > MAX_READ_BYTES:
+                        msg = f"command output exceeds {MAX_READ_BYTES >> 20} MiB"
+                        raise ValueError(msg)
+                    (stderr if chunk.is_stderr else stdout).extend(chunk.data)
+        except (BoxdError, RuntimeError):
+            # Cancellation interrupts the SDK reader (or a pending stdin write).
+            if not expired.is_set():
+                raise
+        finally:
+            timer.cancel()
+            timer.join()
+        if expired.is_set():
+            msg = f"command timed out after {self.timeout}s"
+            raise TimeoutError(msg)
+        if (exit_code := stream.exit_code) is None:
+            msg = "command stream ended without an exit code"
+            raise RuntimeError(msg)
+        return exit_code, _format_exec_result(stdout, stderr, exit_code)
 
     def _resolve_path(self, raw_path: str) -> str:
-        if raw_path.startswith("/"):
-            return posixpath.normpath(raw_path)
         return posixpath.normpath(posixpath.join(self._working_directory, raw_path))
 
     def _change_dir(self, raw_dir: str) -> str:
         target = self._resolve_path(raw_dir)
-        if self._exec(f"test -d {shlex.quote(target)}", cwd="/").exit_code != 0:
+        exit_code, _ = self._exec(["test", "-d", target], cwd="/")
+        if exit_code != 0:
             return f"Error: Directory {target} not found"
         self._working_directory = target
         return f"Changed directory to: {target}"
-
-    def _run_code(self, source: str) -> str:
-        interpreter, suffix = _LANGUAGES[self.language]
-        if self.language == "python":
-            source = prepare_python_code(source)
-        script = f"/tmp/mindroom-{uuid4().hex}{suffix}"  # noqa: S108 - a path on the remote machine
-        self._get_client().machines.fs.write(self._get_machine_id(), script, source.encode())
-        quoted = shlex.quote(script)
-        return _format_exec_result(self._exec(f"{interpreter} {quoted}; status=$?; rm -f {quoted}; exit $status"))
 
     def boxd_run(
         self,
@@ -265,17 +324,27 @@ class _BoxdTools(Toolkit):
         - `code`: execute `code` in the configured language (default Python).
         - `shell`: execute bash `command` in the current working directory (standalone `cd <dir>` updates cwd).
         """
+        if error := validate_action_params(
+            "boxd_run",
+            action,
+            _RUN_PARAMS,
+            {"code": code, "command": command},
+            required_by_action=_RUN_PARAMS,
+            reject_blank_required=True,
+        ):
+            return status_error_json(error)
         try:
             if action == "code":
-                return self._run_code(require_non_empty(code, "code"))
-            if action == "shell":
-                cmd = require_non_empty(command, "command")
-                if cmd.startswith("cd ") and "&&" not in cmd and ";" not in cmd and "|" not in cmd:
-                    return self._change_dir(cmd[3:].strip())
-                return _format_exec_result(self._exec(cmd))
+                assert code is not None
+                # Stdin programs resolve imports from cwd and need no script to clean up on cancellation.
+                source = prepare_python_code(code) if self.language == "python" else code
+                return self._exec([_LANGUAGES[self.language], "-"], source=source)[1]
+            assert command is not None
+            if target := _standalone_cd(command.strip()):
+                return self._change_dir(target)
+            return self._exec(["bash", "-c", command])[1]
         except Exception as exc:
             return status_error_json(f"Error in boxd_run ({action}): {exc}")
-        return status_error_json(f"Unsupported action: {action}")
 
     def boxd_inspect(
         self,
@@ -288,23 +357,32 @@ class _BoxdTools(Toolkit):
         - `read_file`: read contents of `path` (relative to working directory or absolute).
         - `list_files`: list entries in `path` (defaults to current working directory).
         """
+        if error := validate_action_params(
+            "boxd_inspect",
+            action,
+            _INSPECT_PARAMS,
+            {"path": path},
+            required_by_action={"read_file": ("path",)},
+            reject_blank_required=True,
+        ):
+            return status_error_json(error)
         try:
             if action == "read_file":
-                target = self._resolve_path(require_non_empty(path, "path"))
-                data = self._get_client().machines.fs.read(self._get_machine_id(), target, length=MAX_READ_BYTES + 1)
+                assert path is not None
+                machine_id = self._get_machine_id()
+                target = self._resolve_path(path)
+                data = self._get_client().machines.fs.read(machine_id, target, length=MAX_READ_BYTES + 1)
                 if len(data) > MAX_READ_BYTES:
                     return status_error_json(f"Error reading file: {target} exceeds {MAX_READ_BYTES >> 20} MiB")
                 return data.decode("utf-8", errors="replace")
-            if action == "list_files":
-                target = self._resolve_path(path) if path else self._working_directory
-                result = self._exec(f"ls -la {shlex.quote(target)}")
-                listing = _format_exec_result(result)
-                if result.exit_code != 0:
-                    return status_error_json(f"Error listing directory: {listing}")
-                return f"Contents of {target}:\n{listing}"
+            target = self._resolve_path(path) if path else self._working_directory
+            exit_code, listing = self._exec(["ls", "-la", target])
+            if exit_code != 0:
+                return status_error_json(f"Error listing directory: {listing}")
         except Exception as exc:
             return status_error_json(f"Error in boxd_inspect ({action}): {exc}")
-        return status_error_json(f"Unsupported action: {action}")
+        else:
+            return f"Contents of {target}:\n{listing}"
 
     def boxd_files(
         self,
@@ -317,25 +395,34 @@ class _BoxdTools(Toolkit):
         Actions:
         - `create_file`: write `content` to `path` (creating parent directories as needed).
         - `delete_file`: remove file or directory at `path`.
-        - `change_directory`: switch per-reply working directory to `path`.
+        - `change_directory`: switch the current working directory to `path`.
         """
+        if error := validate_action_params(
+            "boxd_files",
+            action,
+            _FILES_PARAMS,
+            {"path": path, "content": content},
+            required_by_action=dict.fromkeys(_FILES_PARAMS, ("path",)),
+            reject_blank_required=True,
+        ):
+            return status_error_json(error)
+        if action == "create_file" and content is None:
+            return status_error_json("Error creating file: content is required")
         try:
-            raw_path = require_non_empty(path, "path")
             if action == "change_directory":
-                return self._change_dir(raw_path)
-            target = self._resolve_path(raw_path)
+                return self._change_dir(path)
+            target = self._resolve_path(path)
+            machine_id = self._get_machine_id()
             fs = self._get_client().machines.fs
             if action == "create_file":
-                if content is None:
-                    return status_error_json("Error creating file: content is required")
-                fs.write(self._get_machine_id(), target, content.encode("utf-8"))
+                assert content is not None
+                fs.write(machine_id, target, content.encode("utf-8"))
                 return f"File created/updated: {target}"
-            if action == "delete_file":
-                fs.remove(self._get_machine_id(), target, recursive=True)
-                return f"Deleted: {target}"
+            fs.remove(machine_id, target, recursive=True)
         except Exception as exc:
             return status_error_json(f"Error in boxd_files ({action}): {exc}")
-        return status_error_json(f"Unsupported action: {action}")
+        else:
+            return f"Deleted: {target}"
 
 
 @register_tool_with_metadata(
@@ -370,11 +457,12 @@ class _BoxdTools(Toolkit):
         ),
         ConfigField(
             name="region",
+            env=("BOXD_REGION",),
             label="Region",
             type="text",
             required=False,
             placeholder="fra",
-            description="boxd region for the machine (fra, nyc). If None, uses the organization's default",
+            description="boxd region for the machine (fra, nyc). Defaults to BOXD_REGION, then the home region (fra)",
         ),
         ConfigField(
             name="machine_id",
@@ -430,7 +518,7 @@ class _BoxdTools(Toolkit):
             type="text",
             required=False,
             default="mindroom",
-            description="Prefix of the names of new machines",
+            description="Prefix of new machine names, also used to keep machine lookups separate",
         ),
         ConfigField(
             name="language",

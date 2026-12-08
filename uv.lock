@@ -4494,7 +4494,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'aws-bedrock'", specifier = ">=1.40.8" },
     { name = "boto3", marker = "extra == 'aws-lambda'", specifier = ">=1.40.8" },
     { name = "boto3", marker = "extra == 'aws-ses'", specifier = ">=1.40.8" },
-    { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.7,<1" },
+    { name = "boxd", marker = "extra == 'boxd'", specifier = ">=0.3.8,<1" },
     { name = "browserbase", marker = "extra == 'browserbase'" },
     { name = "cartesia", marker = "extra == 'cartesia'" },
     { name = "certifi", specifier = ">=2026.4.22" },

@@ -935,7 +935,7 @@
       },
       {
         "name": "boxd_files",
-        "description": "Create/overwrite files, delete files/directories, or change working directory on the boxd machine.\nActions:\n- `create_file`: write `content` to `path` (creating parent directories as needed).\n- `delete_file`: remove file or directory at `path`.\n- `change_directory`: switch per-reply working directory to `path`.",
+        "description": "Create/overwrite files, delete files/directories, or change working directory on the boxd machine.\nActions:\n- `create_file`: write `content` to `path` (creating parent directories as needed).\n- `delete_file`: remove file or directory at `path`.\n- `change_directory`: switch the current working directory to `path`.",
         "parameters": {
           "type": "object",
           "properties": {
