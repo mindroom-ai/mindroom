@@ -384,14 +384,25 @@ async def test_a_write_does_not_schedule_an_unverified_private_instance(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_dirty_private_scope_retries_owner_read_error(tmp_path: Path, extractor: _Extractor) -> None:
-    """An owner read failure is not a denial or permission to open the private DB."""
-    config = _private_config(tmp_path)
-    worker = await _started(config)
-    alice = _requester(config, ALICE)
-    session = _thread("private")
-    _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=alice)
-    [owner_record] = (tmp_path / "tracking" / "private_instances").glob("*/.mindroom-private-instance.json")
+@pytest.mark.parametrize("restart", [False, True], ids=["notified", "restart"])
+async def test_private_scope_retries_owner_read_error(tmp_path: Path, extractor: _Extractor, restart: bool) -> None:
+    """An owner read failure blocks only that scope, whether discovered or notified."""
+    config, clock = _private_config(tmp_path), _Clock()
+    worker = await _started(config, clock)
+    if restart:
+        worker._unsubscribe()
+    paths = runtime_paths_for(config)
+    alice, bob = _requester(config, ALICE), _requester(config, BOB)
+    failed, healthy = _thread("private-a"), _thread("private-b")
+    _seed(config, failed, [_run("r1", failed, T0 + 10)], agent="mind", identity=alice)
+    _seed(config, healthy, [_run("r2", healthy, T0 + 10)], agent="mind", identity=bob)
+    if restart:
+        # The new worker must discover both turns without ever receiving their write notifications.
+        worker = _worker(config, clock)
+    worker_key = resolve_worker_key("user", alice, agent_name="mind")
+    assert worker_key is not None
+    relative_scope = private_instance_scope_root_path(tmp_path, worker_key).relative_to(tmp_path)
+    owner_record = tmp_path / "tracking" / relative_scope / ".mindroom-private-instance.json"
     original_lstat = type(owner_record).lstat
 
     def unreadable_owner(path: Path) -> stat_result:
@@ -400,16 +411,23 @@ async def test_dirty_private_scope_retries_owner_read_error(tmp_path: Path, extr
             raise PermissionError(msg)
         return original_lstat(path)
 
-    with patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store:
+    with (
+        patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
+        patch.object(auto_flush, "agent_instances", wraps=requester_identity.agent_instances) as scan,
+    ):
         with patch.object(type(owner_record), "lstat", unreadable_owner):
             await worker._run_cycle(config)
-        open_store.assert_not_called()
-        assert not extractor.calls
+            await worker._run_cycle(config)
+        open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
+        assert extractor.lines() == [_lines("r2")]
+        open_store.reset_mock()
 
         await worker._run_cycle(config)
+        await worker._run_cycle(config)
 
-    open_store.assert_called_once_with("mind", config, runtime_paths_for(config), execution_identity=alice)
-    assert extractor.lines() == [_lines("r1")]
+    assert scan.call_count == (3 if restart else 0)
+    open_store.assert_called_once_with("mind", config, paths, execution_identity=alice)
+    assert extractor.lines() == [_lines("r2"), _lines("r1")]
 
 
 @pytest.mark.asyncio

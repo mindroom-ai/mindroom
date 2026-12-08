@@ -433,6 +433,11 @@ def test_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(tmp_pa
     recordless_root = tmp_path / "private_instances" / "ghost-0000000000000000" / "secret"
     recordless_root.mkdir(parents=True)
     (tmp_path / "private_instances" / "ghost-0000000000000000" / "other_agent").mkdir()
+    malformed_scope = tmp_path / "private_instances" / "malformed-0000000000000000"
+    (malformed_scope / "secret").mkdir(parents=True)
+    malformed_record = tmp_path / "tracking" / malformed_scope.relative_to(tmp_path) / ".mindroom-private-instance.json"
+    malformed_record.parent.mkdir(parents=True)
+    malformed_record.write_text("{", encoding="utf-8")
     external = tmp_path / "external"
     external.mkdir()
     (tmp_path / "private_instances" / "linked").symlink_to(external, target_is_directory=True)
@@ -445,6 +450,7 @@ def test_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(tmp_pa
                 PrivateInstance(owned_root, "requester-a"),
                 PrivateInstance(other_scope_root, None),
                 PrivateInstance(recordless_root, None),
+                PrivateInstance(malformed_scope / "secret", None),
             ),
             key=lambda instance: instance.state_root,
         ),

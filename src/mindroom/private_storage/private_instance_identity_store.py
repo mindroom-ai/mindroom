@@ -64,10 +64,12 @@ class PrivateInstance:
     ``requester_id`` is ``None`` when the primary's copy of the scope record is missing,
     unreadable, invalid, or belongs to a different worker scope than the agent runs under
     today; sandbox runner code can write a record into the scope itself, but not that copy.
+    ``owner_io_failed`` distinguishes a failed read from a conclusively unverified owner.
     """
 
     state_root: Path
     requester_id: str | None
+    owner_io_failed: bool = False
 
 
 def private_instances_for_agent(
@@ -82,7 +84,7 @@ def private_instances_for_agent(
         return ()
     instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
     instances = [
-        PrivateInstance(state_root, _instance_requester(trusted_base_path, scope_root, worker_scope))
+        _discovered_instance(trusted_base_path, scope_root, state_root, worker_scope)
         for scope_root in instances_root.iterdir()
         if scope_root.name not in OS_NOISE_ENTRY_NAMES and scope_root.is_dir() and not scope_root.is_symlink()
         for state_root in scope_root.iterdir()
@@ -91,15 +93,20 @@ def private_instances_for_agent(
     return tuple(sorted(instances, key=lambda instance: instance.state_root))
 
 
-def _instance_requester(trusted_base_path: Path, scope_root: Path, worker_scope: WorkerScope) -> str | None:
-    """Return the requester the primary's copy of one scope record names, when it is valid for ``worker_scope``."""
+def _discovered_instance(
+    trusted_base_path: Path,
+    scope_root: Path,
+    state_root: Path,
+    worker_scope: WorkerScope,
+) -> PrivateInstance:
+    """Report an owner only when the primary's record verifies it for this worker scope."""
     try:
         identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
-    except (PrivateInstanceIdentityError, OSError):
-        return None
+    except (PrivateInstanceIdentityError, OSError) as exc:
+        return PrivateInstance(state_root, None, owner_io_failed=_is_record_io_error(exc))
     if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
-        return None
-    return identity.requester_id
+        return PrivateInstance(state_root, None)
+    return PrivateInstance(state_root, identity.requester_id)
 
 
 def is_recorded_private_instance(
@@ -115,10 +122,14 @@ def is_recorded_private_instance(
     try:
         identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
     except (PrivateInstanceIdentityError, OSError) as exc:
-        if strict and (isinstance(exc, OSError) or isinstance(exc.__cause__, OSError)):
+        if strict and _is_record_io_error(exc):
             raise
         return False
     return identity == PrivateInstanceIdentity(worker_key, requester_id)
+
+
+def _is_record_io_error(error: PrivateInstanceIdentityError | OSError) -> bool:
+    return isinstance(error, OSError) or isinstance(error.__cause__, OSError)
 
 
 def _worker_key_scope(worker_key: str) -> str:

@@ -481,7 +481,8 @@ class _MemoryAutoFlushWorker:
     _storage_root: Path = field(init=False)
     _unsubscribe: Callable[[], None] = field(init=False, repr=False)
     _fingerprint: _ConfigFingerprint | None = field(default=None, init=False, repr=False)
-    _undiscovered_agents: list[str] = field(default_factory=list, init=False)
+    # Agents still to reconcile, with requesters already enqueued by a partial listing.
+    _undiscovered_agents: dict[str, set[str | None]] = field(default_factory=dict, init=False)
     _pending: dict[_Target, float] = field(default_factory=dict, init=False)
     _pending_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _last_start: _Target | None = field(default=None, init=False)
@@ -527,13 +528,10 @@ class _MemoryAutoFlushWorker:
             agent_names = _file_memory_agents(config)
             state = await self._load_pass_state(config, now, agent_names)
             await self._prune_pending(config)
-            self._undiscovered_agents = agent_names
+            self._undiscovered_agents = {name: set() for name in agent_names}
             self._fingerprint = fingerprint
         if self._undiscovered_agents:
-            discovered, remaining = await asyncio.to_thread(self._discover_targets, config)
-            with self._pending_lock:
-                self._pending.update(dict.fromkeys(discovered, 0.0))
-            self._undiscovered_agents = remaining
+            await self._reconcile(config)
 
         targets = self._ready_targets(config, now)
         if not targets:
@@ -559,17 +557,30 @@ class _MemoryAutoFlushWorker:
             await self._persist(state)
         return state
 
-    def _discover_targets(self, config: Config) -> tuple[list[_Target], list[str]]:
-        """Discover logical keys, retrying only the agent listings that fail."""
+    def _discover_targets(self, config: Config) -> tuple[list[_Target], set[str]]:
+        """Find verified keys and mark any agent whose discovery should be retried."""
         discovered: list[_Target] = []
-        remaining: list[str] = []
+        incomplete: set[str] = set()
         for name in self._undiscovered_agents:
             try:
-                discovered.extend(agent_instances(config, self.runtime_paths, (name,), strict=True))
+                discovered.extend(
+                    agent_instances(config, self.runtime_paths, (name,), strict=True, owner_read_failures=incomplete),
+                )
             except OSError as exc:
                 logger.warning("Memory auto-flush could not list agent instances", agent=name, error=str(exc))
-                remaining.append(name)
-        return discovered, remaining
+                incomplete.add(name)
+        return discovered, incomplete
+
+    async def _reconcile(self, config: Config) -> None:
+        """Enqueue verified keys once, retrying incomplete listings without reopening healthy scopes."""
+        discovered, incomplete = await asyncio.to_thread(self._discover_targets, config)
+        remaining = self._undiscovered_agents
+        for agent_name, requester_id in discovered:
+            seen = remaining[agent_name]
+            if requester_id not in seen:
+                self._enqueue((agent_name, requester_id), 0.0)
+                seen.add(requester_id)
+        self._undiscovered_agents = {name: seen for name, seen in remaining.items() if name in incomplete}
 
     async def _prune_pending(self, config: Config) -> None:
         with self._pending_lock:

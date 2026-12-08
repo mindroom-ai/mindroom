@@ -282,13 +282,15 @@ def agent_instances(
     agent_names: Iterable[str],
     *,
     strict: bool = False,
+    owner_read_failures: set[str] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
-    Readers that remember the listing use ``strict`` so they retry discovery rather than remembering a partial list.
+    ``strict`` propagates directory listing errors. ``owner_read_failures``, if supplied, records agents whose owner
+    records could not be read so callers can retry discovery while still using verified results.
     """
     instances: list[tuple[str, str | None]] = []
     for agent_name in agent_names:
@@ -304,6 +306,9 @@ def agent_instances(
             # Instances can be created or removed while they are listed; the next pass lists them again.
             logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))
             continue
+        if owner_read_failures is not None and any(record.owner_io_failed for record in records):
+            owner_read_failures.add(agent_name)
+            logger.warning("Some private instance owners could not be read", agent=agent_name)
         requesters = {
             record.requester_id
             for record in records
