@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,38 +17,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      reason: ${{ steps.plan.outputs.reason }}
+      run_313: ${{ steps.plan.outputs.run_313 }}
+      run_314: ${{ steps.plan.outputs.run_314 }}
+      publish_map: ${{ github.repository == 'mindroom-ai/mindroom' && steps.plan.outputs.publish_map || 'false' }}
+      shard_total: ${{ steps.plan.outputs.shard_total }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache/restore@v5
+        with:
+          path: .mindroom-ci/tia-map.json.gz
+          key: tia-map-v1-${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+          restore-keys: tia-map-v1-
+      - name: Select affected tests and pack shards
+        id: plan
+        env:
+          DIFF_BEFORE: ${{ github.event.before }}
+          MINDROOM_FORCE_FULL_PYTEST: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full-pytest') }}
+        run: |
+          python3 scripts/testing/pytest_plan.py --event "$GITHUB_EVENT_NAME" --repo-root . \
+            --tia-map .mindroom-ci/tia-map.json.gz --before "$DIFF_BEFORE" --head "$GITHUB_SHA" \
+            --output-github "$GITHUB_OUTPUT" --summary-file "$GITHUB_STEP_SUMMARY"
+
   test:
-    # The 3.13 full suite is split by test file into six shards to shorten runs and limit the impact of a lost runner.
-    name: test (${{ matrix.python-version }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
-    # Trusted upstream runs use Blacksmith runners: 16 vCPUs per 3.13 shard and 4 vCPUs for 3.14.
-    # Fork repositories and fork PRs use GitHub-hosted ubuntu-latest for both versions.
+    needs: [plan]
+    if: needs.plan.outputs.run_313 == 'true'
+    name: test (3.13, shard ${{ matrix.shard }}, ${{ matrix.tier }})
     runs-on: >-
       ${{
         github.repository == 'mindroom-ai/mindroom'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        && (matrix.python-version == '3.13' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404')
+        && (matrix.tier == '4vcpu' && 'blacksmith-4vcpu-ubuntu-2404' || matrix.tier == '8vcpu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404')
         || 'ubuntu-latest'
       }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - python-version: "3.13"
-            shard: "1/6"
-          - python-version: "3.13"
-            shard: "2/6"
-          - python-version: "3.13"
-            shard: "3/6"
-          - python-version: "3.13"
-            shard: "4/6"
-          - python-version: "3.13"
-            shard: "5/6"
-          - python-version: "3.13"
-            shard: "6/6"
-          - python-version: "3.14"
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     env:
-      UV_PYTHON: ${{ matrix.python-version }}
+      UV_PYTHON: "3.13"
 
     steps:
       - uses: actions/checkout@v5
@@ -56,28 +75,24 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
-      - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
+      - name: Set up Python
+        run: uv python install "$UV_PYTHON"
 
       - name: Install dependencies
-        run: |
-          uv sync --all-extras
+        run: uv sync --all-extras
 
       - name: Install just for recipe regression tests
-        if: matrix.python-version == '3.13'
         uses: taiki-e/install-action@v2
         with:
           tool: just@1.58.0
 
       - name: Set up Helm
-        if: matrix.python-version == '3.13'
         uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
 
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
       - name: Detect missing system tools
         id: missing_tools
-        if: matrix.python-version == '3.13'
         run: |
           set -euo pipefail
           packages=()
@@ -107,14 +122,14 @@ jobs:
 
       - name: Cache APT archives for test tools
         id: apt_tools_cache
-        if: matrix.python-version == '3.13' && steps.missing_tools.outputs.packages != ''
+        if: steps.missing_tools.outputs.packages != ''
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/apt-tools-cache
           key: ${{ steps.missing_tools.outputs.cache_key }}
 
       - name: Install missing system tools for tests
-        if: matrix.python-version == '3.13' && steps.missing_tools.outputs.packages != ''
+        if: steps.missing_tools.outputs.packages != ''
         env:
           MISSING_PACKAGES: ${{ steps.missing_tools.outputs.packages }}
         run: |
@@ -170,12 +185,10 @@ jobs:
 
       # The root-squash cases run the init in an unprivileged user namespace, which Ubuntu's AppArmor blocks by default.
       - name: Allow unprivileged user namespaces for content-bundle script tests
-        if: matrix.python-version == '3.13'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Configure Playwright browser cache
         id: playwright_config
-        if: matrix.python-version == '3.13'
         # Keep the installer and pytest on the same path even when tests isolate HOME or uv replaces .venv.
         run: |
           printf 'PLAYWRIGHT_BROWSERS_PATH=%s/playwright-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -184,7 +197,6 @@ jobs:
 
       - name: Cache Playwright Chromium
         id: playwright_cache
-        if: matrix.python-version == '3.13'
         uses: actions/cache@v5
         with:
           path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
@@ -193,39 +205,130 @@ jobs:
       # The live unpacked extension test needs full Chromium, not branded Chrome or the headless shell.
       # Blacksmith's Ubuntu image already has the Chromium runtime libraries; skip the slow APT pass from --with-deps.
       - name: Install Playwright Chromium for unpacked extension tests
-        if: matrix.python-version == '3.13' && steps.playwright_cache.outputs.cache-hit != 'true'
+        if: steps.playwright_cache.outputs.cache-hit != 'true'
         run: uv run playwright install --no-shell chromium
 
-      - name: Run full suite shard ${{ matrix.shard }} on Python 3.13
-        if: matrix.python-version == '3.13'
+      - name: Validate and write the shard file list
         env:
-          # tests/conftest.py collects only the test files whose path hashes to this 1-based shard.
-          MINDROOM_TEST_SHARD: ${{ matrix.shard }}
+          SHARD_FILES_JSON: ${{ toJSON(matrix.files) }}
         run: |
-          # -n auto counts only physical cores, underutilizing hyperthreaded fallback runners.
-          # Ubuntu's AppArmor profile permits the installed Chrome sandbox.
-          MINDROOM_TEST_BROWSER_EXECUTABLE="$(command -v google-chrome)" \
-            uv run pytest -n logical
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
 
-      # Guards Python 3.14 regressions where synchronous tools could execute successfully and then be recorded as failed during cleanup,
-      # and where sandboxed tools lost argument validation behind the output-file wrapper.
-      - name: Check tool execution on Python 3.14
-        if: matrix.python-version == '3.14'
+          files = json.loads(os.environ["SHARD_FILES_JSON"])
+          if not isinstance(files, list) or not files:
+              raise SystemExit("Expected a non-empty list of pytest files")
+          for path in files:
+              if (not isinstance(path, str) or not path.startswith("tests/")
+                  or ".." in path or any(c in path for c in ("\n", "\r", "\0", "::"))
+                  or not path.endswith(".py") or not Path(path).is_file()):
+                  raise SystemExit(f"Invalid pytest shard path: {path!r}")
+          (Path(os.environ["RUNNER_TEMP"]) / "shard-files.txt").write_text("\n".join(files) + "\n")
+          PYTHON
+
+      - name: Run pytest shard
+        env:
+          MINDROOM_TIA_OUT: ${{ needs.plan.outputs.publish_map == 'true' && format('{0}/tia-shard-{1}', runner.temp, matrix.shard_index) || '' }}
         run: |
-          uv run pytest tests/test_tool_job_execution.py tests/test_tool_job_background_after.py tests/test_tool_hooks.py tests/test_tool_output_files.py
+          readarray -t test_files < "$RUNNER_TEMP/shard-files.txt"
+          probe=()
+          if [[ -n "$MINDROOM_TIA_OUT" ]]; then
+            probe=(-p scripts.testing.pytest_probe)
+          fi
+          # -n auto counts only physical cores. Use -m so pytest can import the repo-local probe at startup.
+          # Ubuntu's AppArmor permits the installed Chrome sandbox.
+          MINDROOM_TEST_BROWSER_EXECUTABLE="$(command -v google-chrome)" \
+            uv run python -m pytest -n logical "${probe[@]}" -- "${test_files[@]}"
 
       - name: Check for uncommitted changes
-        run: |
-          git diff --exit-code || {
-            echo "::error::Tests produced uncommitted file changes. Run tests locally and commit the updated files."
-            git diff --stat
-            exit 1
-          }
+        run: git diff --exit-code
 
-      # - name: Upload coverage reports to Codecov
-      #   uses: codecov/codecov-action@v5
-      #   with:
-      #     file: ./coverage.xml
-      #     flags: unittests
-      #     name: codecov-umbrella
-      #     token: ${{ secrets.CODECOV_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.publish_map == 'true'
+        with:
+          name: tia-shard-${{ matrix.shard_index }}
+          path: ${{ runner.temp }}/tia-shard-${{ matrix.shard_index }}/*.json
+          retention-days: 1
+          if-no-files-found: error
+
+  test-314:
+    name: test (3.14)
+    needs: [plan]
+    if: needs.plan.outputs.run_314 == 'true'
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest'
+      }}
+    timeout-minutes: 60
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Install dependencies
+        run: |
+          uv python install "$UV_PYTHON"
+          uv sync --all-extras
+      # Guards tool cleanup after successful execution, and argument validation behind the output-file wrapper.
+      - name: Check tool execution on Python 3.14
+        run: |
+          uv run pytest tests/test_tool_job_execution.py tests/test_tool_job_background_after.py tests/test_tool_hooks.py tests/test_tool_output_files.py
+      - name: Check for uncommitted changes
+        run: git diff --exit-code
+
+  save-tia-map:
+    needs: [plan, test]
+    if: success() && needs.plan.outputs.publish_map == 'true' && github.repository == 'mindroom-ai/mindroom' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tia-shard-*
+          path: ${{ runner.temp }}/tia
+      - name: Merge TIA shard reports
+        env:
+          SHARD_TOTAL: ${{ needs.plan.outputs.shard_total }}
+        run: |
+          python3 -m scripts.testing.pytest_probe merge --input-dir "$RUNNER_TEMP/tia" \
+            --output .mindroom-ci/tia-map.json.gz --sha "$GITHUB_SHA" --python-version 3.13 \
+            --expected-shards "$SHARD_TOTAL" --repo-root .
+      - uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: .mindroom-ci/tia-map.json.gz
+          key: tia-map-v1-${{ github.sha }}
+
+  pytest:
+    name: pytest
+    needs: [plan, test, test-314]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require all planned pytest jobs to pass
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          TEST_313_RESULT: ${{ needs.test.result }}
+          TEST_314_RESULT: ${{ needs.test-314.result }}
+          RUN_313: ${{ needs.plan.outputs.run_313 }}
+          RUN_314: ${{ needs.plan.outputs.run_314 }}
+        run: |
+          if [[ "$PLAN_RESULT" == success \
+            && ( "$TEST_313_RESULT" == success || ( "$TEST_313_RESULT" == skipped && "$RUN_313" == false ) ) \
+            && ( "$TEST_314_RESULT" == success || ( "$TEST_314_RESULT" == skipped && "$RUN_314" == false ) ) ]]; then
+            exit 0
+          fi
+          echo "::error::Unexpected pytest results: plan=$PLAN_RESULT, 3.13=$TEST_313_RESULT, 3.14=$TEST_314_RESULT"
+          exit 1

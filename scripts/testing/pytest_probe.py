@@ -1,0 +1,142 @@
+"""Record test-file execution edges on Python 3.13 and merge full CI shard artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import sys
+from collections import defaultdict
+from functools import cache
+from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from types import CodeType
+
+    import pytest
+
+
+class _Entry(TypedDict):
+    executed: set[str]
+    duration_s: float
+    test_count: int
+
+
+def _entry() -> _Entry:
+    return {"executed": set(), "duration_s": 0.0, "test_count": 0}
+
+
+def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
+    return {path: dict(row, executed=sorted(row["executed"])) for path, row in sorted(files.items())}
+
+
+class _Probe:
+    def __init__(self, root: Path, output: Path) -> None:
+        self.root, self.output = root, output
+        self.files: dict[str, _Entry] = defaultdict(_entry)
+        self.current = ""
+        self.active: set[str] | None = None
+        self.monitor = sys.monitoring
+        self.tool = self.monitor.COVERAGE_ID
+        self.monitor.use_tool_id(self.tool, "mindroom-tia")
+        self.monitor.register_callback(self.tool, self.monitor.events.PY_START, self._start)
+
+        @cache
+        def relative(filename: str) -> str:
+            return filename.removeprefix(f"{root}/")
+
+        self.relative = relative
+
+    def _start(self, code: CodeType, _offset: int) -> object:
+        if self.active is None:
+            return None  # Do not disable a location that may first run between tests.
+        path = self.relative(code.co_filename)
+        if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
+            self.active.add(path)
+        return self.monitor.DISABLE
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        for item in session.items:
+            self.files[item.path.relative_to(self.root).as_posix()]  # Include files skipped in setup.
+
+    def pytest_runtest_logstart(self, nodeid: str) -> None:
+        path = nodeid.split("::", 1)[0]
+        if not self.current:
+            self.monitor.set_events(self.tool, self.monitor.events.PY_START)
+        if path != self.current:
+            self.current = path
+            self.monitor.restart_events()  # Work stealing can revisit a file after running another.
+        self.active = self.files[path]["executed"]
+
+    def pytest_runtest_logfinish(self) -> None:
+        self.active = None
+
+    def pytest_runtest_makereport(self, call: pytest.CallInfo[None]) -> None:
+        row = self.files[self.current]
+        row["duration_s"] += max(0.0, call.stop - call.start)
+        row["test_count"] += call.when == "call"
+
+    def pytest_sessionfinish(self) -> None:
+        self.monitor.set_events(self.tool, 0)
+        self.monitor.register_callback(self.tool, self.monitor.events.PY_START, None)
+        self.monitor.free_tool_id(self.tool)
+        self.output.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.output.with_suffix(".tmp")
+        temp.write_text(json.dumps(_serializable(self.files), separators=(",", ":")), encoding="utf-8")
+        temp.replace(self.output)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Install the probe in workers or a non-distributed pytest process, never the controller."""
+    worker = getattr(config, "workerinput", None)
+    if (output := os.environ.get("MINDROOM_TIA_OUT")) and (
+        worker is not None or not config.getoption("numprocesses", 0)
+    ):
+        # Resolve before tests replace temporary roots or change the current directory.
+        target = Path(output).resolve() / f"{(worker or {}).get('workerid', 'master')}.json"
+        config.pluginmanager.register(_Probe(config.rootpath, target))
+
+
+def _merge(args: argparse.Namespace) -> None:
+    files: dict[str, _Entry] = defaultdict(_entry)
+    for shard in range(1, args.expected_shards + 1):
+        found = False
+        for report in sorted((args.input_dir / f"tia-shard-{shard}").glob("*.json")):
+            for path, row in json.loads(report.read_text(encoding="utf-8")).items():
+                if not path.startswith("tests/") or ".." in path or not (args.repo_root / path).is_file():
+                    msg = f"Unexpected TIA test file {path!r} in {report}"
+                    raise ValueError(msg)
+                files[path]["executed"].update(row["executed"])
+                files[path]["duration_s"] += row["duration_s"]
+                files[path]["test_count"] += row["test_count"]
+                found = True
+        if not found:
+            msg = f"Missing or empty TIA shard {shard}"
+            raise ValueError(msg)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(args.output, "wt", encoding="utf-8") as stream:
+        data = {
+            "schema_version": 1,
+            "sha": args.sha,
+            "python_version": args.python_version,
+            "files": _serializable(files),
+        }
+        json.dump(data, stream, separators=(",", ":"))
+
+
+def main() -> None:
+    """Merge the artifacts from a successful full suite into a TIA map."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["merge"])
+    for flag in ("input-dir", "output", "repo-root"):
+        parser.add_argument(f"--{flag}", type=Path, required=True)
+    for flag in ("sha", "python-version"):
+        parser.add_argument(f"--{flag}", required=True)
+    parser.add_argument("--expected-shards", type=int, choices=range(1, 7), required=True)
+    _merge(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

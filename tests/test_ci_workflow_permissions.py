@@ -30,7 +30,10 @@ _CODE_RUNNING_JOBS = (
     ("platform-backend-tests.yml", "frontend"),
     ("plugin-ci.yml", "check"),
     ("pre-commit.yml", "pre-commit"),
+    ("pytest.yml", "plan"),
     ("pytest.yml", "test"),
+    ("pytest.yml", "test-314"),
+    ("pytest.yml", "save-tia-map"),
     ("release.yml", "build"),
     ("release.yml", "build_macos_helper"),
     ("security-scan.yml", "scan"),
@@ -119,7 +122,10 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
         runs_on = job.get("runs-on")
         job_key = (workflow_path.name, job_name)
         if job_key == ("pytest.yml", "test"):
-            pools = rf"\(matrix\.python-version == '3\.13' && '{blacksmith_runner}' \|\| '{blacksmith_runner}'\)"
+            pools = re.escape(
+                "(matrix.tier == '4vcpu' && 'blacksmith-4vcpu-ubuntu-2404' || "
+                "matrix.tier == '8vcpu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404')",
+            )
             route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
         elif job_key == ("build-mindroom.yml", "build"):
             route = rf"{guards} && matrix\.blacksmith_runner \|\| matrix\.runner"
@@ -308,3 +314,36 @@ def test_workflow_steps_name_only_test_files_that_exist() -> None:
                 named += [(path.name, base / test) for test in _TEST_PATH.findall(step.get("run", ""))]
     assert named
     assert [(name, str(test.relative_to(ROOT))) for name, test in named if not test.is_file()] == []
+
+
+def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:
+    """The stable required check must reject failed plans, cancelled shards and accidental skips."""
+    gate = _load_workflow("pytest.yml")["jobs"]["pytest"]
+    assert gate["if"] == "always()"
+    assert gate["needs"] == ["plan", "test", "test-314"]
+    bash = shutil.which("bash")
+    assert bash is not None
+    for plan, py313, py314, run313, run314, expected in (
+        ("success", "success", "success", "true", "true", 0),
+        ("success", "skipped", "skipped", "false", "false", 0),
+        ("failure", "skipped", "skipped", "false", "false", 1),
+        ("success", "cancelled", "success", "true", "true", 1),
+        ("success", "success", "failure", "true", "true", 1),
+        ("success", "skipped", "success", "true", "true", 1),
+        ("success", "success", "skipped", "true", "", 1),
+    ):
+        result = subprocess.run(
+            [bash, "-c", gate["steps"][0]["run"]],
+            env={
+                **os.environ,
+                "PLAN_RESULT": plan,
+                "TEST_313_RESULT": py313,
+                "TEST_314_RESULT": py314,
+                "RUN_313": run313,
+                "RUN_314": run314,
+            },
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        assert result.returncode == expected, result.stdout

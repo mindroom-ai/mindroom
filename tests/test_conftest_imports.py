@@ -18,7 +18,7 @@ def _run_python(source: str, *args: str) -> None:
     result = subprocess.run(
         [sys.executable, "-c", dedent(source), *args],
         cwd=_REPO_ROOT,
-        env={k: v for k, v in os.environ.items() if k not in {"PYTEST_ADDOPTS", "MINDROOM_TEST_SHARD"}},
+        env={k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"},
         capture_output=True,
         text=True,
         check=False,
@@ -596,3 +596,66 @@ def test_teardown_resets_state_from_lazy_imports(tmp_path: Path) -> None:
         """),
         str(test_file),
     )
+
+
+def test_teardown_only_unbinds_apps_with_embedded_runtime_state() -> None:
+    """Any binding, including one first imported during the test, is cleared; an untouched app is not rebound."""
+    _run_python("""
+        import sys
+        from contextlib import contextmanager
+        from inspect import unwrap
+        from unittest.mock import patch
+        from tests import conftest
+
+        withdraw = contextmanager(unwrap(conftest._withdraw_embedded_runtime_from_the_shared_api_app))
+        with withdraw():
+            assert "mindroom.api.main" not in sys.modules
+            from mindroom.api import main
+            main.app.state.workflow_engine = object()
+        assert main.app.state.workflow_engine is None
+
+        state = main.app.state
+        embedded = state.mindroom_app_state
+        with patch.object(main, "unbind_embedded_runtime", wraps=main.unbind_embedded_runtime) as unbind:
+            with withdraw():
+                pass
+            unbind.assert_not_called()
+            for owner, attr, value, cleared in (
+                (state, "workflow_engine", object(), None),
+                (state, "script_tool_broker", object(), None),
+                (embedded, "embedded", object(), None),
+                (embedded, "agent_cli_registry", object(), None),
+                (embedded, "agent_cli_gateway", True, False),
+            ):
+                with withdraw():
+                    setattr(owner, attr, value)
+                unbind.assert_called_once_with(main.app)
+                assert getattr(owner, attr) is cleared
+                unbind.reset_mock()
+    """)
+
+
+def test_teardown_scans_for_modules_only_after_loading_a_plugin_package() -> None:
+    """Skip the module scan when no package was loaded, but still unload new package modules."""
+    _run_python("""
+        import sys
+        from contextlib import contextmanager
+        from inspect import unwrap
+        from pathlib import Path
+        from types import ModuleType
+        from unittest.mock import patch
+        from mindroom.tool_system import plugins
+        from tests import conftest
+
+        restore = contextmanager(unwrap(conftest._restore_published_plugins))
+        with patch.object(plugins, "_modules_named", wraps=plugins._modules_named) as modules_named:
+            with restore():
+                pass
+            modules_named.assert_not_called()
+            with restore():
+                plugins._ROOT_PACKAGES["fake_plugin_package"] = Path.cwd()
+                sys.modules["fake_plugin_package"] = ModuleType("fake_plugin_package")
+            modules_named.assert_called_once_with(("fake_plugin_package",))
+            assert "fake_plugin_package" not in sys.modules
+            assert "fake_plugin_package" not in plugins._ROOT_PACKAGES
+    """)

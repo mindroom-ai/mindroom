@@ -15,7 +15,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import zlib
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -347,8 +346,9 @@ def _restore_published_plugins() -> Iterator[None]:
     if (plugins := sys.modules.get("mindroom.tool_system.plugins")) is not None:
         # The modules the test's package plugins loaded under their package names go too.
         test_packages = tuple(set(plugins._ROOT_PACKAGES) - root_packages.keys())
-        for name in set(plugins._modules_named(test_packages)) - imported:
-            del sys.modules[name]
+        if test_packages:
+            for name in set(plugins._modules_named(test_packages)) - imported:
+                del sys.modules[name]
         plugins._PUBLISHED = published if published is not None else plugins.PluginGeneration()
         plugins._PROCESS_STATE.clear()
         plugins._ROOT_PACKAGES.clear()
@@ -592,7 +592,22 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
     """Withdraw a runtime a test lent the shared dashboard app, so each test binds the runtime it needs."""
     yield
     api_main = sys.modules.get("mindroom.api.main")
-    if api_main is not None:
+    if api_main is None:
+        return
+    state = api_main.app.state
+    embedded_state = getattr(state, "mindroom_app_state", None)
+    if (
+        getattr(state, "workflow_engine", None) is not None
+        or getattr(state, "script_tool_broker", None) is not None
+        or (
+            embedded_state is not None
+            and (
+                embedded_state.embedded is not None
+                or embedded_state.agent_cli_registry is not None
+                or embedded_state.agent_cli_gateway
+            )
+        )
+    ):
         api_main.unbind_embedded_runtime(api_main.app)
 
 
@@ -922,34 +937,6 @@ def _fail_tests_that_reach_the_network(_refused_dials: list[_RefusedDial]) -> Ge
         pytest.fail(failure, pytrace=False)
 
 
-def ci_shard_from_env() -> tuple[int, int] | None:
-    """Read ``MINDROOM_TEST_SHARD="<index>/<total>"`` (1-based index, e.g. ``2/3``); unset runs every test file."""
-    value = os.environ.get("MINDROOM_TEST_SHARD", "").strip()
-    if not value:
-        return None
-    match = re.fullmatch(r"(\d+)/(\d+)", value)
-    if match is None or not 1 <= int(match[1]) <= int(match[2]):
-        msg = f"MINDROOM_TEST_SHARD must be '<index>/<total>' with 1 <= index <= total, got {value!r}"
-        raise pytest.UsageError(msg)
-    return int(match[1]), int(match[2])
-
-
-def ci_shard_of_test_file(relative_path: str, total: int) -> int:
-    """Return the 1-based CI shard of a test file, keyed by its repo-relative POSIX path so it never moves."""
-    return zlib.crc32(relative_path.encode()) % total + 1
-
-
-def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    """Skip test files that belong to another CI shard before pytest imports them."""
-    shard = ci_shard_from_env()
-    if shard is None or not collection_path.name.startswith("test_") or collection_path.suffix != ".py":
-        return None
-    if not collection_path.is_relative_to(config.rootpath):
-        return None
-    relative_path = collection_path.relative_to(config.rootpath).as_posix()
-    return True if ci_shard_of_test_file(relative_path, shard[1]) != shard[0] else None
-
-
 def _configure_import_watch(config: pytest.Config) -> None:
     watch = _ImportWatch()
     config.stash[_IMPORT_WATCH] = watch
@@ -1013,7 +1000,6 @@ def pytest_configure(config: pytest.Config) -> None:
     Git also ignores the developer's global and system config, so commits in test repositories never sign or run
     template hooks.
     """
-    ci_shard_from_env()  # Reject a malformed MINDROOM_TEST_SHARD before collection starts.
     host_temp_root = getattr(config, "workerinput", {}).get(_HOST_TEMP_ROOT_WORKER_KEY)
     if host_temp_root is not None:
         global _HOST_TEMP_ROOT
