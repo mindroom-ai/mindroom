@@ -14,6 +14,7 @@ import httpx
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.oauth.atlassian import (
     ATLASSIAN_PRODUCTS,
+    atlassian_function_names,
     atlassian_product_scopes,
     normalize_cloud_id,
     normalize_site_url,
@@ -370,7 +371,12 @@ async def _verify_atlassian_site_access(
     """Check the grant against the same destination and product scopes as the toolkit, without exposing sites."""
     if pin is None:
         settings = context.tool_settings or {}
-        products = tuple(product for product in products if settings.get(f"{product}_spaces") != [])
+        offered = settings.get("offered_functions")
+        products = tuple(
+            product
+            for product in products
+            if not isinstance(offered, frozenset) or not offered.isdisjoint(atlassian_function_names((product,)))
+        )
         try:
             pin = AtlassianSitePin.from_settings(settings.get("site_url"), settings.get("cloud_id"))
         except (TypeError, ValueError):

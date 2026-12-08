@@ -109,7 +109,12 @@ from mindroom.oauth.service import (
 from mindroom.origins import dashboard_origin
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.settings import ToolConfigOverrideError, ToolInitOverrideError, resolve_tool_settings
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    ToolInitOverrideError,
+    offered_functions,
+    resolve_tool_settings,
+)
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -1628,17 +1633,27 @@ async def _atlassian_verification_tool_settings(
         overrides = entry.tool_config_overrides if entry is not None else None
         if worker_target.worker_scope is not None:
             shared_services = config.get_worker_grantable_credentials()
+    tools = builtin_tool_registry()
     settings = await asyncio.to_thread(
         resolve_tool_settings,
         "atlassian",
         context.runtime_paths,
-        tools=builtin_tool_registry(),
+        tools=tools,
         worker_target=worker_target,
         credentials_manager=context.credentials_manager,
         allowed_shared_services=shared_services,
         tool_config_overrides=overrides,
     )
-    return settings.values
+    # The built-in toolkit's declared functions, write flag, and space limits predict its constructor's surface.
+    try:
+        functions, _ = offered_functions(tools.entries["atlassian"], settings.values, validate_filters=True)
+    except (TypeError, ValueError) as exc:
+        raise ToolConfigOverrideError(str(exc)) from exc
+    return {
+        "site_url": settings.values.get("site_url"),
+        "cloud_id": settings.values.get("cloud_id"),
+        "offered_functions": functions,
+    }
 
 
 @dataclass(frozen=True)

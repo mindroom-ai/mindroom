@@ -657,6 +657,41 @@ describe("Integrations", () => {
     }
   });
 
+  it.each([
+    { status_error: "Status service unavailable." },
+    { oauth_issue: "temporarily_unavailable" },
+  ])(
+    "retries shared provider status from a dependent tool card (%o)",
+    async (error) => {
+      oauthStatus("acme", { status: "not_connected", ...error });
+      listTools([
+        acmeTool("acme_files", "Acme Files"),
+        acmeTool("acme_mail", "Acme Mail"),
+      ]);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Acme Files"));
+      expect(card.getByText("Requires Acme")).toBeInTheDocument();
+      expect(
+        card.queryByRole("button", { name: "Setup" }),
+      ).not.toBeInTheDocument();
+      expect(
+        card.getByRole("button", { name: "Status unavailable" }),
+      ).toBeDisabled();
+      oauthStatus("acme", { status: "connected" });
+      fireEvent.click(card.getByRole("button", { name: "Retry status" }));
+
+      expect(
+        await card.findByRole("button", { name: "Configure" }),
+      ).toBeEnabled();
+      expect(
+        mockOAuthLoadStatus.mock.calls.filter(([id]) => id === "acme"),
+      ).toHaveLength(2);
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["manual_auth_configured", "environment_auth_configured"] as const)(
     "keeps a dependent tool with %s connected when the shared provider needs attention",
     async (configuredFallback) => {
@@ -760,6 +795,44 @@ describe("Integrations", () => {
     },
   );
 
+  const atlassianTool = tool({
+    name: "atlassian",
+    display_name: "Atlassian",
+    description: "Work with Jira and Confluence",
+    auth_provider: "atlassian",
+    config_fields: [
+      { name: "site_url", label: "Site URL", type: "url", required: false },
+      { name: "cloud_id", label: "Cloud ID", type: "text", required: false },
+    ],
+  });
+
+  it.each([
+    [true, "Connect"],
+    [false, "Configure client"],
+  ])(
+    "lets the dashboard manager edit the Atlassian destination without a saved grant (client configured: %s)",
+    async (clientConfigured, action) => {
+      oauthStatus("atlassian", {
+        status: "not_connected",
+        oauth_client_configured: clientConfigured,
+        oauth_client_config_service: "atlassian_oauth_client",
+        oauth_has_saved_grant: false,
+      });
+      listTools([atlassianTool]);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Atlassian"));
+      expect(card.getByRole("button", { name: action })).toBeEnabled();
+      fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
+      expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+        service: "atlassian",
+        configFields: atlassianTool.config_fields,
+      });
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+    },
+  );
+
   it("lets the dashboard manager edit the Atlassian destination or disconnect the saved grant", async () => {
     const detail =
       "This account can access several Atlassian sites. Configure a site URL or cloud ID.";
@@ -781,19 +854,7 @@ describe("Integrations", () => {
     mockOAuthLoadStatus.mockImplementation((id) =>
       id === "atlassian" ? provider.loadStatus() : { status: "available" },
     );
-    const configFields = [
-      { name: "site_url", label: "Site URL", type: "url", required: false },
-      { name: "cloud_id", label: "Cloud ID", type: "text", required: false },
-    ];
-    listTools([
-      tool({
-        name: "atlassian",
-        display_name: "Atlassian",
-        description: "Work with Jira and Confluence",
-        auth_provider: "atlassian",
-        config_fields: configFields,
-      }),
-    ]);
+    listTools([atlassianTool]);
 
     render(<Integrations />);
 
@@ -805,7 +866,7 @@ describe("Integrations", () => {
     fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
     expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
       service: "atlassian",
-      configFields,
+      configFields: atlassianTool.config_fields,
     });
     expect(mockOAuthConnect).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
@@ -1978,6 +2039,9 @@ describe("Integrations", () => {
     expect(
       within(githubCard).getByRole("button", { name: "Connect with GitHub" }),
     ).toBeInTheDocument();
+    expect(
+      within(githubCard).queryByRole("button", { name: "Edit tool settings" }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(
       within(githubCard).getByRole("button", { name: "Use access token" }),

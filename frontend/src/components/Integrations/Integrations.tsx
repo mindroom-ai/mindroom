@@ -623,6 +623,10 @@ export function Integrations() {
       }
 
       if (provider.connect) {
+        if (hasTemporaryStatusError(integration)) {
+          await loadIntegrations();
+          return;
+        }
         connectRef.current?.abort();
         const controller = new AbortController();
         connectRef.current = controller;
@@ -724,6 +728,22 @@ export function Integrations() {
       ? integrationsState.integrations
       : NO_INTEGRATIONS;
 
+  const temporaryStatusControls = (
+    <>
+      <Button disabled variant="outline" size="sm">
+        Status unavailable
+      </Button>
+      <Button
+        onClick={() => void loadIntegrations()}
+        disabled={loading}
+        variant="outline"
+        size="sm"
+      >
+        Retry status
+      </Button>
+    </>
+  );
+
   const getActionButton = (integration: Integration) => {
     if (blocksScopedDashboardCredentials(integration)) {
       return (
@@ -780,6 +800,23 @@ export function Integrations() {
           Use {manualFallbackActionLabel}
         </Button>
       ) : null;
+    const toolSettingsButton =
+      integration.setup_type === "oauth" &&
+      integration.status !== "connected" &&
+      hasConfigFields(integration) &&
+      !manualFallbackButton ? (
+        <Button
+          onClick={() => openToolConfigDialog(integration)}
+          disabled={loading}
+          variant="outline"
+          size="sm"
+        >
+          <Settings className="h-4 w-4 mr-1" />
+          Edit tool settings
+        </Button>
+      ) : null;
+    const disconnectedSettingsButton =
+      manualFallbackButton ?? toolSettingsButton;
     const configuredFallbackControls =
       manualFallbackAvailable &&
       integration.environment_auth_configured === true &&
@@ -862,28 +899,32 @@ export function Integrations() {
           : integration.status === "connected");
       if (!providerConnected) {
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline" className="text-muted-foreground">
               Requires {authProvider?.name || integration.auth_provider}
             </Badge>
-            <Button
-              onClick={() => {
-                if (authProvider) {
-                  handleIntegrationAction(authProvider);
-                } else {
-                  toast({
-                    title: `Connect ${integration.auth_provider} first`,
-                    description: `Please connect to ${integration.auth_provider} to use this tool.`,
-                  });
-                }
-              }}
-              disabled={loading}
-              variant="outline"
-              size="sm"
-            >
-              <ExternalLink className="h-4 w-4 mr-1" />
-              Setup
-            </Button>
+            {authProvider && hasTemporaryStatusError(authProvider) ? (
+              temporaryStatusControls
+            ) : (
+              <Button
+                onClick={() => {
+                  if (authProvider) {
+                    handleIntegrationAction(authProvider);
+                  } else {
+                    toast({
+                      title: `Connect ${integration.auth_provider} first`,
+                      description: `Please connect to ${integration.auth_provider} to use this tool.`,
+                    });
+                  }
+                }}
+                disabled={loading}
+                variant="outline"
+                size="sm"
+              >
+                <ExternalLink className="h-4 w-4 mr-1" />
+                Setup
+              </Button>
+            )}
           </div>
         );
       }
@@ -932,7 +973,7 @@ export function Integrations() {
       integration.oauth_reset_required === true
     ) {
       return (
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <Button
             onClick={disconnectProvider}
             disabled={loading || !disconnectProvider}
@@ -943,7 +984,7 @@ export function Integrations() {
             Reset connection
           </Button>
           {oauthClientConfigButton}
-          {configuredFallbackControls ?? manualFallbackButton}
+          {configuredFallbackControls ?? disconnectedSettingsButton}
         </div>
       );
     }
@@ -963,36 +1004,10 @@ export function Integrations() {
     ) {
       return (
         <div className="flex flex-wrap gap-2 items-center">
-          {integration.oauth_issue &&
-            hasConfigFields(integration) &&
-            !manualFallbackButton && (
-              <Button
-                onClick={() => openToolConfigDialog(integration)}
-                disabled={loading}
-                variant="outline"
-                size="sm"
-              >
-                <Settings className="h-4 w-4 mr-1" />
-                Edit tool settings
-              </Button>
-            )}
-          {hasTemporaryStatusError(integration) ? (
-            <>
-              <Button disabled variant="outline" size="sm">
-                Status unavailable
-              </Button>
-              <Button
-                onClick={() => void loadIntegrations()}
-                disabled={loading}
-                variant="outline"
-                size="sm"
-              >
-                Retry status
-              </Button>
-            </>
-          ) : (
-            actionButton
-          )}
+          {toolSettingsButton}
+          {hasTemporaryStatusError(integration)
+            ? temporaryStatusControls
+            : actionButton}
           {oauthClientConfigButton}
           {manualFallbackButton}
           {integration.oauth_has_saved_grant && disconnectProvider && (
@@ -1011,10 +1026,10 @@ export function Integrations() {
 
     if (integration.status !== "connected" && canConfigureOAuthClient) {
       return (
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           {actionButton}
           {oauthClientConfigButton}
-          {manualFallbackButton}
+          {disconnectedSettingsButton}
         </div>
       );
     }
@@ -1025,7 +1040,7 @@ export function Integrations() {
       integration.oauth_service_account_configured !== true
     ) {
       return (
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <Button
             onClick={() => handleIntegrationAction(integration)}
             disabled={loading || !integration.oauth_client_config_service}
@@ -1034,7 +1049,7 @@ export function Integrations() {
           >
             Configure client
           </Button>
-          {manualFallbackButton}
+          {disconnectedSettingsButton}
         </div>
       );
     }
@@ -1084,10 +1099,10 @@ export function Integrations() {
       );
     }
 
-    return manualFallbackButton ? (
-      <div className="flex gap-2 items-center">
+    return disconnectedSettingsButton ? (
+      <div className="flex flex-wrap gap-2 items-center">
         {actionButton}
-        {manualFallbackButton}
+        {disconnectedSettingsButton}
       </div>
     ) : (
       actionButton

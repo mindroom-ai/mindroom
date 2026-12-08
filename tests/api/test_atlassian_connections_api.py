@@ -626,6 +626,68 @@ def test_atlassian_checks_only_enabled_products(atlassian_portal: dict[str, Any]
     assert len(portal["gateway"].requests) == 2  # An invalid pin needs no upstream request.
 
 
+@pytest.mark.parametrize(
+    ("settings", "unoffered_scopes"),
+    [
+        ({"include_tools": ["jira_read"]}, CONFLUENCE_SCOPES),
+        ({"exclude_tools": ["jira_read", "jira_write"]}, JIRA_SCOPES),
+        ({"write": False, "exclude_tools": ["confluence_read"]}, CONFLUENCE_SCOPES),
+    ],
+)
+def test_atlassian_verifies_only_products_with_offered_functions(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, object],
+    unoffered_scopes: list[str],
+) -> None:
+    """Access to a filtered-out product neither permits sign-in nor forces a site pin."""
+    portal = atlassian_portal
+    provider, paths = portal["providers"]["atlassian"], portal["paths"]
+    portal["payload"]["agents"]["personal"]["tools"] = [{"atlassian": settings}]
+    publish_api_payload(main.app, portal["payload"])
+    _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+    sites = portal["gateway"].sites_by_token
+    sites["new-access"] = [site(OTHER_CLOUD_ID, OTHER_SITE_URL, scopes=unoffered_scopes)]
+
+    rejected = _connect(portal, provider.id)
+
+    assert rejected.status_code == 400, rejected.text
+    assert _stored_oauth_credentials(provider, paths, agent_name="personal") is None
+    sites["new-access"].append(site())  # Only the filtered-out product now has two sites.
+    accepted = _connect(portal, provider.id)
+    assert accepted.status_code == 307, accepted.text
+    status = _status(portal, provider.id)
+    assert status["connected"] is True
+    assert status["issue"] is None
+
+
+@pytest.mark.parametrize("include_tools", [["confluence_write"], True])
+def test_atlassian_handles_invalid_runtime_filters(
+    atlassian_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    include_tools: object,
+) -> None:
+    """Persisted bad filter types and includes of disabled functions both surface as configuration errors."""
+    portal = atlassian_portal
+    provider, paths = portal["providers"]["atlassian"], portal["paths"]
+    manager = get_runtime_credentials_manager(paths)
+    manager.for_primary_runtime_scope(ALICE, "personal").save_credentials(
+        "atlassian",
+        {"write": False, "include_tools": include_tools},
+    )
+    _publish_stored_oauth_credentials(provider, paths, grant("prior-access", provider), agent_name="personal")
+    portal["gateway"].sites_by_token.update({"prior-access": [site()], "new-access": [site()]})
+    _mock_token_endpoint(monkeypatch, provider, issued="new-access")
+
+    status = _status(portal, provider.id)
+    assert status["issue"] == "destination_mismatch"
+    assert status["issue_detail"] == "The Atlassian tool settings are invalid."
+    rejected = _connect(portal, provider.id)
+    assert rejected.status_code == 400, rejected.text
+    assert "The Atlassian tool settings are invalid." in rejected.text
+    assert not portal["gateway"].requests
+
+
 @pytest.fixture
 def retired_atlassian_settings(atlassian_portal: dict[str, Any]) -> dict[str, Any]:
     """Persist a tool filter from before the Jira verbs were consolidated."""
