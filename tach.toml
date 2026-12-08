@@ -4149,6 +4149,7 @@ expose = [
 path = "mindroom.workflow_runs.recovery"
 depends_on = [
     "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.store",
     "mindroom.logging_config",
 ]

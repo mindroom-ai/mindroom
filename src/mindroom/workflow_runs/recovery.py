@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState, nested_owner_parent
+from mindroom.workflow_runs.replay import RUN_ENDED
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
@@ -23,6 +24,21 @@ NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
 
+def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
+    """Visit each run's owners before it, without following cycles indefinitely."""
+    pending = {run.run_id: run for run in runs}
+    ordered = []
+    for run in runs:
+        chain = []
+        current = pending.pop(run.run_id, None)
+        while current is not None:
+            chain.append(current)
+            parent = current.owner and nested_owner_parent(current.owner, current.parent_run_id)
+            current = pending.pop(parent, None) if parent else None
+        ordered.extend(reversed(chain))
+    return ordered
+
+
 async def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     """Follow nested ownership, not ancestry left by a run resumed as its own job."""
     seen = {run.run_id}
@@ -37,7 +53,7 @@ async def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun |
     return run
 
 
-async def recover_runs(  # noqa: C901
+async def recover_runs(  # noqa: C901, PLR0912
     engine: WorkflowEngine,
     job_standing: Callable[[str], str],
     admission: Callable[[str], asyncio.Lock],
@@ -50,9 +66,11 @@ async def recover_runs(  # noqa: C901
     under its admission lock, and fence cancellations and launches by the judged owner and epoch.
     """
     resumed, ending = [], []
-    for listed in await asyncio.to_thread(engine.store.list_runs, include_finished=False):
+    for listed in _owners_first(await asyncio.to_thread(engine.store.list_runs, include_finished=False)):
         try:
             run = await asyncio.to_thread(engine.store.get_run, listed.run_id)
+            if run.state not in LIVE_RUN_STATES:
+                continue
             if (owner_run := await _owning_run(engine, run)) is None:
                 continue
             reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
@@ -77,6 +95,14 @@ async def recover_runs(  # noqa: C901
                         ),
                     )
                 continue
+            if owner_run.run_id != run.run_id:
+                owner_standing = "ended" if owner_run.job_id is None else job_standing(owner_run.job_id)
+                if owner_standing == "stopped" or engine.is_stopping(owner_run.run_id):
+                    # Its owner will stop it; do not start an attempt before that stop lands.
+                    continue
+                if owner_run.state not in LIVE_RUN_STATES:
+                    ending.append(engine.cancel_as_task(run.run_id, owner=run.owner, epoch=run.epoch, reason=RUN_ENDED))
+                    continue
             standing = "ended" if run.job_id is None else job_standing(run.job_id)
             if standing == "stopped":
                 # End in an engine task so waiting for its agents holds up no other run.
