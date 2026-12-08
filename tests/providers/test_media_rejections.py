@@ -25,7 +25,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
+from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
@@ -43,7 +43,7 @@ from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES, prompt_text, sends, user_parts
-from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
+from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider, sse_response
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -155,6 +155,23 @@ def _rejected(error: dict[str, Any]) -> httpx.Response:
 
 def _claude_rejected(message: str) -> httpx.Response:
     return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+
+
+def _failed_response(error: dict[str, str]) -> httpx.Response:
+    event = {
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "model": "gpt-6-astra",
+            "status": "failed",
+            "output": [],
+            "error": error,
+        },
+    }
+    return sse_response([event], named=True)
 
 
 async def _sent_after(family: str, root: Path, rejection: httpx.Response, *media: Message) -> list[dict[str, Any]]:
@@ -279,6 +296,29 @@ async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_m
 
     assert len(wire.requests) == 2
     assert wire.body()["messages"][-1]["content"] == f"{_PROMPT}\n\n{_NOTE}"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_unauthorized_image_download_retries_with_pdf(tmp_path: Path) -> None:
+    """The upstream code, not OpenRouter's generic code or the bare auth wording, names the rejected image."""
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={"provider": "openrouter", "id": "z-ai/glm-5.3", "api_key": "test-key"},
+    )
+    upstream = {"error": {"code": "failed_to_download_image", "message": "Unauthorized"}}
+    body = {"message": "Provider returned error", "code": 400, "metadata": {"raw": json.dumps(upstream)}}
+    wire = Wire(_rejected(body), spec.reply())
+    url = "https://media.test/map.png"
+    image = Image(id="att_map", url=url)
+    message = Message(role="user", content=_PROMPT, images=[image], files=[_REPORT])
+
+    turn = await complete(pipeline_provider(spec.adapter(tmp_path, wire)), ModelRequest(messages=[message]))
+
+    assert (turn.content, len(wire.requests)) == ("ok", 2)
+    assert user_parts(wire.body(0))[1]["image_url"]["url"] == url
+    assert sends(wire.body(0), b"%PDF-1.4 report")
+    assert [part["type"] for part in user_parts(wire.body(1))] == ["text", "file"]
+    assert sends(wire.body(1), b"%PDF-1.4 report")
 
 
 @pytest.mark.asyncio
@@ -610,6 +650,32 @@ def test_openrouter_upstream_error_detail_is_surfaced(
         body["metadata"] = metadata
     failure = openai_provider_error(_sdk_rejection(body), provider=provider)
     assert str(failure) == expected
+    assert failure.provider_code == "400"
+
+
+@pytest.mark.parametrize("outer_code", ["400", None])
+def test_openrouter_upstream_error_type_identifies_provider_auth(outer_code: str | None) -> None:
+    """A generic wrapper must not hide an upstream credential failure with no auth wording."""
+    upstream = {"error": {"code": "invalid_api_key", "type": "authentication_error", "message": "Access denied"}}
+    body = {"message": "Provider returned error", "code": outer_code, "metadata": {"raw": json.dumps(upstream)}}
+
+    failure = openai_provider_error(_sdk_rejection(body), provider="OpenRouter")
+
+    assert isinstance(failure, AuthenticationFailed)
+    assert (failure.status_code, failure.provider_code) == (400, "invalid_api_key")
+
+
+def test_openrouter_upstream_code_does_not_replace_the_only_status() -> None:
+    """The outer code is the only status for a stream error, so a 502 remains retryable."""
+    upstream = {"error": {"code": "failed_to_download_image", "message": "Unauthorized"}}
+    body = {"message": "Provider returned error", "code": 502, "metadata": {"raw": json.dumps(upstream)}}
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    error = openai.APIError("Provider returned error", request=request, body=body)
+
+    failure = openai_provider_error(error, provider="OpenRouter")
+
+    assert isinstance(failure, ProviderUnavailable)
+    assert (failure.status_code, failure.provider_code) == (None, "502")
 
 
 def test_openrouter_upstream_error_detail_redacts_before_truncation() -> None:
@@ -707,6 +773,27 @@ async def test_openrouter_webp_url_rejection_beside_local_webp_does_not_transcod
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "detail",
+    ["Failed to download image: 401 Unauthorized", "Unauthorized"],
+    ids=["wording", "code"],
+)
+async def test_responses_unauthorized_image_download_retries_with_pdf(tmp_path: Path, detail: str) -> None:
+    """A failed response can reject the image without an HTTP error or an attachment URL in its message."""
+    url = "https://media.test/map.png"
+    image = Image(id="att_map", url=url)
+    message = Message(role="user", content=_PROMPT, images=[image], files=[_REPORT])
+    rejection = _failed_response({"code": "failed_to_download_image", "message": detail})
+
+    first, retry = await _sent_after("openai_responses", tmp_path, rejection, message)
+
+    assert user_parts(first)[1]["image_url"] == url
+    assert sends(first, b"%PDF-1.4 report")
+    assert [part["type"] for part in user_parts(retry)] == ["input_text", "input_file"]
+    assert sends(retry, b"%PDF-1.4 report")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("status", "error", "expected", "marker"),
     [
         (
@@ -715,6 +802,7 @@ async def test_openrouter_webp_url_rejection_beside_local_webp_does_not_transcod
             ProviderError,
             QUOTA_EXHAUSTED,
         ),
+        (400, {"message": "Invalid API key"}, AuthenticationFailed, None),
         (401, {"message": "Unauthorized"}, AuthenticationFailed, None),
         (
             403,
@@ -722,27 +810,32 @@ async def test_openrouter_webp_url_rejection_beside_local_webp_does_not_transcod
             AuthenticationFailed,
             None,
         ),
+        (None, {"code": "invalid_api_key", "message": "Invalid API key"}, AuthenticationFailed, None),
     ],
 )
 async def test_billing_and_auth_rejections_neither_strip_media_nor_teach_the_route(
     tmp_path: Path,
-    status: int,
+    status: int | None,
     error: dict[str, str],
     expected: type[ProviderError],
     marker: str | None,
 ) -> None:
-    """Once the rejection is resolved, the route still sends inline images normally."""
+    """Once the rejection is resolved, the route still sends both attachments normally."""
     spec = FAMILIES["openai_responses"]
-    wire = Wire(httpx.Response(status, json={"error": error}), spec.reply())
+    rejection = _failed_response(error) if status is None else httpx.Response(status, json={"error": error})
+    wire = Wire(rejection, spec.reply())
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
-    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_PHOTO])])
+    image = Image(id="att_map", url="https://media.test/map.png")
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[image], files=[_REPORT])])
 
     with pytest.raises(expected) as raised:
         await complete(provider, request)
 
     assert (type(raised.value), raised.value.code, len(wire.requests)) == (expected, marker, 1)
     assert (await complete(provider, request)).content == "ok"
-    assert all(sends(wire.body(index), b"PNG photo") for index in (0, 1))
+    for index in (0, 1):
+        assert user_parts(wire.body(index))[1]["image_url"] == image.url
+        assert sends(wire.body(index), b"%PDF-1.4 report")
 
 
 @pytest.mark.asyncio

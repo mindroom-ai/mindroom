@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GEMINI_FILTERED_FINISH_REASONS",
+    "IMAGE_DOWNLOAD_ERROR_CODES",
     "MALFORMED_FUNCTION_CALL_FINISH_REASON",
     "CliLoginError",
     "classify_provider_error",
@@ -184,8 +185,9 @@ _CREDENTIAL_WORDING = re.compile(
 )
 # A URL quoted in an error can contain auth terms without saying anything about provider credentials.
 _ERROR_HTTP_URL = re.compile(r"""https?://[^\s<>"'`]+""")
-# A 400 can report the result of fetching an attachment, including an authorization error from the URL's host.
-_ATTACHMENT_DOWNLOAD_NAMES = frozenset({"invalid_image_url", "failed_to_download_image"})
+# Codes for a rejected image fetch, including when the host of the URL needs credentials.
+IMAGE_DOWNLOAD_ERROR_CODES = frozenset({"invalid_image_url", "failed_to_download_image"})
+# An HTTP 400 can report that same failure in its message rather than its code.
 _ATTACHMENT_DOWNLOAD_WORDING = re.compile(r"\bfailed to download (?:an? |the )?(?:image|file|audio|video|attachment)\b")
 
 # How OpenAI words the 429 of a request larger than the account's tokens-per-minute limit, which it sends with the
@@ -288,8 +290,8 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     5. A transient name, or wording that reports overload or an upstream timeout, is ``ProviderUnavailable``, unless
        the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
        names every status but 400 and 404 ``api_error``.
-    6. Credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``,
-       except when a 400 names an attachment download rejection rather than a provider credential failure.
+    6. A failed attachment download on a 400 or an image-download code in a statusless stream is ``InvalidRequest``.
+       Other credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``.
     7. An invalid-request status is ``InvalidRequest``.
     8. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
@@ -329,16 +331,13 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
         names & _TRANSIENT_NAMES or any(wording in lowered for wording in _TRANSIENT_WORDING)
     ) and status not in _HTTP_CLIENT_ERROR_RANGE:
         return typed(ProviderUnavailable)
-    if (
-        client_side
-        and not (
-            status == _BAD_REQUEST_STATUS
-            and (names & _ATTACHMENT_DOWNLOAD_NAMES or _ATTACHMENT_DOWNLOAD_WORDING.search(lowered))
-        )
-        and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered))
-    ):
+    rejected_download = status in {None, _BAD_REQUEST_STATUS} and (
+        names & IMAGE_DOWNLOAD_ERROR_CODES
+        or (status == _BAD_REQUEST_STATUS and _ATTACHMENT_DOWNLOAD_WORDING.search(lowered))
+    )
+    if client_side and not rejected_download and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered)):
         return typed(AuthenticationFailed)
-    if status in _INVALID_REQUEST_STATUSES:
+    if rejected_download or status in _INVALID_REQUEST_STATUSES:
         return typed(InvalidRequest)
     return typed(ProviderError)
 

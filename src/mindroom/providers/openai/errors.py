@@ -13,9 +13,10 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import InvalidRequest, ProviderError
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.errors import (
+    IMAGE_DOWNLOAD_ERROR_CODES,
     classify_provider_error,
     media_ids,
     part_at,
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = [
     "body_retry_after",
     "provider_error",
+    "rejected_download_media",
     "rejected_media",
     "sdk_failures",
 ]
@@ -54,9 +56,7 @@ _PART_KINDS: dict[str, MediaKind] = {
 # to download file.", ``invalid_image_url``), and Responses' unreadable image ("The image data you provided does not
 # represent a valid image. ...", ``invalid_value`` with ``param: "input"``). The other codes identify image download
 # or parse failures.
-_IMAGE_CODES = frozenset(
-    {"invalid_image_format", "invalid_image_url", "failed_to_download_image", "image_parse_error", "invalid_image"},
-)
+_IMAGE_CODES = IMAGE_DOWNLOAD_ERROR_CODES | {"invalid_image_format", "image_parse_error", "invalid_image"}
 _IMAGE_WORDING = ("does not represent a valid image",)
 # How OpenAI names a rejected file whose ``param`` names no part: Azure's ``unsupported_file`` code, Responses'
 # unreadable file, recorded in October 2026 without a code or ``param`` ("You uploaded an invalid file. Please try again
@@ -85,51 +85,60 @@ def _is_openrouter(provider: str, endpoint: str | None) -> bool:
     return provider.casefold() == "openrouter" or (endpoint or "").rstrip("/") == OPENROUTER_BASE_URL_DEFAULT
 
 
-def _upstream_error_detail(metadata: object) -> str | None:
-    """Extract a redacted, concise upstream error detail from OpenRouter's ``metadata.raw`` payload."""
+def _upstream_error_fields(metadata: object) -> tuple[str | None, str | None, str | None]:
+    """Read the redacted message and structured fields from OpenRouter's ``metadata.raw`` payload."""
     if (
         not isinstance(metadata, Mapping)
         or not isinstance(raw := metadata.get("raw"), str)
         or not (stripped := raw.strip())
     ):
-        return None
-    detail: str | None = stripped
+        return None, None, None
     try:
         parsed = json.loads(stripped)
     except ValueError:
-        pass
-    else:
-        detail = None
-        if isinstance(parsed, list) and len(parsed) == 1:
-            parsed = parsed[0]
-        if isinstance(parsed, Mapping):
-            nested = parsed.get("error")
-            for candidate in (
-                nested.get("message") if isinstance(nested, Mapping) else None,
-                parsed.get("message"),
-            ):
-                if isinstance(candidate, str) and candidate.strip():
-                    detail = candidate.strip()
-                    break
-    if not detail:
-        return None
-    return redact_sensitive_text(detail, max_length=_MAX_UPSTREAM_DETAIL_CHARS)
+        return redact_sensitive_text(stripped, max_length=_MAX_UPSTREAM_DETAIL_CHARS), None, None
+    if isinstance(parsed, list) and len(parsed) == 1:
+        parsed = parsed[0]
+    if not isinstance(parsed, Mapping):
+        return None, None, None
+    nested = parsed.get("error")
+    fields = nested if isinstance(nested, Mapping) else parsed
+    message = fields.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = parsed.get("message")
+    detail = message.strip() if isinstance(message, str) else ""
+    code, error_type = fields.get("code"), fields.get("type")
+    return (
+        redact_sensitive_text(detail, max_length=_MAX_UPSTREAM_DETAIL_CHARS) if detail else None,
+        str(code).strip() if isinstance(code, str | int) and not isinstance(code, bool) else None,
+        error_type.strip() if isinstance(error_type, str) else None,
+    )
 
 
-def _error_fields(body: object, *, openrouter: bool = False) -> tuple[str | None, str | None, str | None]:
+def _error_fields(
+    body: object,
+    *,
+    openrouter: bool = False,
+    has_http_status: bool = False,
+) -> tuple[str | None, str | None, str | None]:
     """Return the message, code, and type of an error body the SDK already unwrapped from its ``error`` envelope."""
     if not isinstance(body, Mapping):
         return (body if isinstance(body, str) and body else None), None, None
     fields = cast("Mapping[str, Any]", body)
-    message, code, error_type = fields.get("message"), fields.get("code"), fields.get("type")
+    message, raw_code, raw_type = fields.get("message"), fields.get("code"), fields.get("type")
     text = message if isinstance(message, str) else None
-    if openrouter and text == _OPENROUTER_PROVIDER_ERROR and (detail := _upstream_error_detail(fields.get("metadata"))):
-        text = f"{text}: {detail}"
-    return (
-        text,
-        str(code) if code is not None else None,
-        error_type if isinstance(error_type, str) else None,
-    )
+    code = str(raw_code) if raw_code is not None else None
+    error_type = raw_type if isinstance(raw_type, str) else None
+    if openrouter and text == _OPENROUTER_PROVIDER_ERROR:
+        detail, upstream_code, upstream_type = _upstream_error_fields(fields.get("metadata"))
+        if detail:
+            text = f"{text}: {detail}"
+        # Inside a stream a numeric code is the only status, not redundant wrapper metadata.
+        if code is None or not code.strip() or (has_http_status and code.isdecimal()):
+            code = upstream_code or code
+            if error_type is None or not error_type.strip() or error_type.isdecimal():
+                error_type = upstream_type or error_type
+    return text, code, error_type
 
 
 def body_retry_after(body: object) -> float | None:
@@ -154,7 +163,7 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
         return failure
     openrouter = _is_openrouter(provider, endpoint)
     if isinstance(error, openai.APIStatusError):
-        message, code, error_type = _error_fields(error.body, openrouter=openrouter)
+        message, code, error_type = _error_fields(error.body, openrouter=openrouter, has_http_status=True)
         if message is None:
             message = error.response.text or str(error)
         retry_after = retry_after_seconds(error.response.headers)
@@ -177,6 +186,13 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
             retry_after_seconds=body_retry_after(error.body),
         )
     return ProviderError(failure_text(error), provider=provider)
+
+
+def rejected_download_media(failure: ProviderError, messages: Sequence[Message]) -> frozenset[str]:
+    """Identify images by a download code alone when no trustworthy request path is available."""
+    if isinstance(failure, InvalidRequest) and (failure.provider_code or "").casefold() in IMAGE_DOWNLOAD_ERROR_CODES:
+        return media_ids(messages, "image")
+    return frozenset()
 
 
 def rejected_media(  # noqa: PLR0911 - one return per rule
@@ -205,7 +221,11 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     if not isinstance(error, openai.APIError):
         return frozenset()
-    message, code, _error_type = _error_fields(error.body, openrouter=_is_openrouter(provider, endpoint))
+    message, code, _error_type = _error_fields(
+        error.body,
+        openrouter=_is_openrouter(provider, endpoint),
+        has_http_status=isinstance(error, openai.APIStatusError),
+    )
     text = message or ""
     lowered = text.casefold()
     if isinstance(error.param, str):

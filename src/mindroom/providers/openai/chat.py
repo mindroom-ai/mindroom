@@ -44,7 +44,7 @@ from mindroom.providers.openai.chat_wire import (
     is_empty_keepalive_chunk,
     wraps_openrouter_gemini_tool_results,
 )
-from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import provider_error, rejected_download_media, rejected_media, sdk_failures
 from mindroom.providers.openai.openrouter_cache import (
     openrouter_prompt_cache_control,
     request_kwargs_with_prompt_cache,
@@ -332,8 +332,10 @@ class ChatAdapter:
                 return
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
-            # OpenRouter's rejections index the body its upstream received, which it rewrote, so they name nothing here.
-            if self.wire.route != "openrouter":
+            # OpenRouter's upstream paths refer to its rewritten request; a download code can still name a kind.
+            if self.wire.route == "openrouter":
+                failure.rejected_media = rejected_download_media(failure, request.messages)
+            else:
                 failure.rejected_media = rejected_media(
                     error,
                     kwargs,
