@@ -25,6 +25,26 @@ if TYPE_CHECKING:
 
     from mindroom.oauth.atlassian import AtlassianProduct
 
+__all__ = [
+    "MAX_JSON_RESPONSE_BYTES",
+    "MAX_UNAUTHORIZED_BODY_BYTES",
+    "AtlassianAccessRejectedError",
+    "AtlassianError",
+    "AtlassianSite",
+    "AtlassianSitePin",
+    "accessible_sites",
+    "bearer_headers",
+    "bounded_body",
+    "decode_json_response",
+    "make_atlassian_access_verifier",
+    "new_http_client",
+    "select_site",
+    "send_json",
+    "status_error",
+    "transport_error",
+    "unauthorized_error",
+]
+
 _ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
 _REQUEST_TIMEOUT_SECONDS = 20.0
 # Generous bounds for one API call as a whole: memory for its body, and time including a trickling body.
@@ -327,7 +347,7 @@ def select_site(
     )
 
 
-async def verify_atlassian_site_access(
+async def _verify_atlassian_site_access(
     context: OAuthAccessVerificationContext,
     *,
     products: Sequence[AtlassianProduct],
@@ -356,6 +376,7 @@ async def verify_atlassian_site_access(
     except AtlassianError as exc:
         return _site_lookup_issue(exc)
     unpinned = pin.site_url is None and pin.cloud_id is None
+    # Live status verifies one destination for the connection; runtime calls select a site per product.
     if unpinned and len(sites) > 1 and not context.is_callback:
         return OAuthAccessVerificationResult(
             "destination_mismatch",
@@ -408,7 +429,7 @@ def make_atlassian_access_verifier(
 ) -> Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]]:
     """Bind Atlassian access checks to a configured plugin destination or the built-in tool's settings."""
     return partial(
-        verify_atlassian_site_access,
+        _verify_atlassian_site_access,
         products=tuple(products),
         pin=AtlassianSitePin(site_url=site_url, cloud_id=cloud_id),
         read_tool_settings=read_tool_settings,

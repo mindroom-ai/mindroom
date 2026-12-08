@@ -112,12 +112,20 @@ export function oauthIntegrationProvider(
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
         const resetRequired = data.reset_required === true;
-        const temporarilyUnavailable = data.issue === "temporarily_unavailable";
+        const issue =
+          !resetRequired &&
+          (data.issue === "temporarily_unavailable" ||
+            data.issue === "reauth_required" ||
+            data.issue === "destination_mismatch")
+            ? data.issue
+            : undefined;
         const status: IntegrationStatus = {
           status:
-            data.connected === true
+            data.connected === true && !issue
               ? "connected"
-              : !resetRequired && !temporarilyUnavailable && hasClientConfig
+              : !resetRequired &&
+                  issue !== "temporarily_unavailable" &&
+                  hasClientConfig
                 ? "available"
                 : "not_connected",
           oauth_client_configured: hasClientConfig,
@@ -136,20 +144,19 @@ export function oauthIntegrationProvider(
           oauth_service_account_configured:
             data.has_service_account_config === true,
           oauth_reset_required: resetRequired,
+          oauth_issue: issue,
+          oauth_has_saved_grant: data.has_saved_grant === true,
         };
         if (resetRequired) {
           status.helper_text =
             "Stored OAuth credentials cannot be read. Reset the OAuth connection to remove them.";
-        } else if (temporarilyUnavailable) {
+        } else if (issue === "temporarily_unavailable") {
           status.status_error =
             typeof data.issue_detail === "string"
               ? data.issue_detail
               : fallback;
           status.helper_text = status.status_error;
-        } else if (
-          data.issue === "reauth_required" ||
-          data.issue === "destination_mismatch"
-        ) {
+        } else if (issue) {
           // These issues need the normal connect action, not the status-error retry action.
           status.helper_text =
             typeof data.issue_detail === "string"

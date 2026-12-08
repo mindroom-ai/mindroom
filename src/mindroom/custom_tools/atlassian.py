@@ -17,17 +17,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RETAINED_MEDIA_MAX_BYTES
 from mindroom.credentials.manager import CredentialsManager  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.custom_tools.atlassian_client import (
-    AtlassianAccessRejectedError,
-    AtlassianError,
-    AtlassianSite,
-    AtlassianSitePin,
-    accessible_sites,
-    download,
-    request_json,
-    select_site,
-    upload_multipart,
-)
+from mindroom.custom_tools.atlassian_client import download, request_json, upload_multipart
 from mindroom.custom_tools.atlassian_spaces import (
     CONFLUENCE_SPACE_KEY_PATTERN,
     JIRA_PROJECT_KEY_PATTERN,
@@ -48,6 +38,14 @@ from mindroom.oauth.atlassian import (
     atlassian_product_scopes,
     normalize_cloud_id,
     normalize_site_url,
+)
+from mindroom.oauth.atlassian_sites import (
+    AtlassianAccessRejectedError,
+    AtlassianError,
+    AtlassianSite,
+    AtlassianSitePin,
+    accessible_sites,
+    select_site,
 )
 from mindroom.oauth.client import active_oauth_credential_context
 from mindroom.oauth.credential_lifecycle import (

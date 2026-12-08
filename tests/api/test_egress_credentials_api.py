@@ -52,6 +52,7 @@ from mindroom.egress_broker.user_services import (
 )
 from mindroom.oauth import credential_store as oauth_credential_store
 from mindroom.oauth import github as github_oauth
+from mindroom.oauth import google as google_oauth
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.github import _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthProvider
@@ -1218,6 +1219,41 @@ def test_listing_finds_logins_without_provisioning_an_oauth_client(
     logins = _listed_agents(portal, "alice")["personal"]["oauth_logins"]
     assert [(login["provider"], login["connected"]) for login in logins] == [("github", False), ("google_drive", False)]
     provision.assert_not_called()
+
+
+def test_agent_keys_offers_connect_before_provisioning_an_oauth_client(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired localhost users can connect Drive; only their connect POST fetches the client."""
+    portal = egress_portal
+    portal["payload"]["egress_broker"]["services"]["drive"] = _oauth_services()["drive"]
+    _restart_with_env(portal, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
+    pairing = Mock(return_value=None)
+    monkeypatch.setattr(google_oauth, "local_provisioning_client_credentials_from_env", pairing)
+    provision = AsyncMock(return_value=("test-client", "test-secret"))
+    monkeypatch.setattr(google_oauth, "_fetch_provisioned_google_client", provision)
+    remote = portal["client"]
+    local = TestClient(main.app, base_url="http://localhost")
+    portal["client"] = local
+
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+    pairing.return_value = ("test-pairing-id", "test-pairing-proof")
+    portal["client"] = remote
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+
+    portal["client"] = local
+    agent = _listed_agents(portal, "alice")["personal"]
+    drive = next(row for row in agent["services"] if row["name"] == "drive")["oauth"]
+    assert not drive["connected"]
+    assert not agent["oauth_logins"]  # The preset picker still requires an already configured client.
+    provision.assert_not_awaited()
+    assert drive["can_connect"]
+
+    response = _account_action(portal, "alice", "personal", "drive", "connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
+    provision.assert_awaited_once()
 
 
 def test_listing_offers_a_localhost_only_client_only_on_a_loopback_host(

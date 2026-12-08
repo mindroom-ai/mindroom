@@ -2290,6 +2290,7 @@ expose = [
 path = "mindroom.oauth.atlassian_sites"
 depends_on = ["mindroom.bounded_bytes", "mindroom.oauth.atlassian", "mindroom.oauth.providers"]
 visibility = [
+    "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.atlassian_client",
     "mindroom.oauth.registry",
     "mindroom.tool_system.atlassian_connections",
@@ -2412,6 +2413,7 @@ expose = [
     "GOOGLE_DRIVE_WRITE_SCOPE",
     "GOOGLE_GMAIL_SETTINGS_SCOPE",
     "google_cloud_oauth_provider",
+    "google_oauth_client_can_be_provisioned",
     "google_oauth_provider",
     "google_oauth_providers",
     "google_service_scopes",
@@ -18948,6 +18950,7 @@ depends_on = [
     "mindroom.tools.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.atlassian",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.oauth.client",
     "mindroom.oauth.providers",
     "mindroom.oauth.service",

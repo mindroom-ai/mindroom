@@ -226,9 +226,11 @@ const IntegrationCard = ({
   const usesGoogleUserData = integration.id.startsWith("google_");
   const statusLabel = integration.status_error
     ? "Status error"
-    : integration.status === "not_connected"
-      ? "Needs setup"
-      : "Available";
+    : integration.oauth_issue
+      ? "Needs attention"
+      : integration.status === "not_connected"
+        ? "Needs setup"
+        : "Available";
 
   return (
     <Card className="h-full">
@@ -503,7 +505,8 @@ export function Integrations() {
       displayName: integration.name,
       description: integration.description,
       configFields,
-      isEditing: integration.status === "connected",
+      isEditing:
+        integration.status === "connected" || integration.oauth_has_saved_grant,
       docsUrl: integration.docs_url || null,
       helperText: integration.helper_text || null,
     });
@@ -790,7 +793,9 @@ export function Integrations() {
       integration.setup_type === "special"
         ? "Setup"
         : integration.setup_type === "oauth"
-          ? "Connect"
+          ? integration.oauth_issue
+            ? "Reconnect"
+            : "Connect"
           : "Configure";
     const icon =
       integration.setup_type === "special" ? (
@@ -919,22 +924,52 @@ export function Integrations() {
       );
     }
 
-    if (integration.setup_type === "oauth" && integration.status_error) {
+    if (
+      integration.setup_type === "oauth" &&
+      (integration.status_error || integration.oauth_issue)
+    ) {
       return (
-        <div className="flex gap-2 items-center">
-          <Button disabled variant="outline" size="sm">
-            Status unavailable
-          </Button>
+        <div className="flex flex-wrap gap-2 items-center">
+          {integration.oauth_issue && hasConfigFields(integration) && (
+            <Button
+              onClick={() => openToolConfigDialog(integration)}
+              disabled={loading}
+              variant="outline"
+              size="sm"
+            >
+              <Settings className="h-4 w-4 mr-1" />
+              Edit tool settings
+            </Button>
+          )}
+          {integration.status_error ? (
+            <>
+              <Button disabled variant="outline" size="sm">
+                Status unavailable
+              </Button>
+              <Button
+                onClick={() => void loadIntegrations()}
+                disabled={loading}
+                variant="outline"
+                size="sm"
+              >
+                Retry status
+              </Button>
+            </>
+          ) : (
+            actionButton
+          )}
           {oauthClientConfigButton}
           {manualFallbackButton}
-          <Button
-            onClick={() => void loadIntegrations()}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Retry status
-          </Button>
+          {integration.oauth_has_saved_grant && disconnectProvider && (
+            <Button
+              onClick={disconnectProvider}
+              disabled={loading}
+              variant="destructive"
+              size="sm"
+            >
+              Disconnect
+            </Button>
+          )}
         </div>
       );
     }

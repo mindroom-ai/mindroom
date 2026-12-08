@@ -40,6 +40,7 @@ __all__ = [
     "GOOGLE_DRIVE_WRITE_SCOPE",
     "GOOGLE_GMAIL_SETTINGS_SCOPE",
     "google_cloud_oauth_provider",
+    "google_oauth_client_can_be_provisioned",
     "google_oauth_provider",
     "google_oauth_providers",
     "google_service_scopes",
@@ -171,6 +172,16 @@ def _provisioning_client_credentials(runtime_paths: RuntimePaths) -> tuple[str, 
         msg = "MINDROOM_PROVISIONING_URL must use HTTPS, except for localhost development."
         raise OAuthProviderError(msg)
     return provisioning_url, *credentials
+
+
+def google_oauth_client_can_be_provisioned(provider: OAuthProvider, runtime_paths: RuntimePaths) -> bool:
+    """Check local pairing for an OAuth client that the connect action can fetch on demand."""
+    if provider.runtime_bootstrapper is not _google_runtime_bootstrapper:
+        return False
+    try:
+        return _provisioning_client_credentials(runtime_paths) is not None
+    except (OAuthProviderError, httpx.InvalidURL):
+        return False
 
 
 def _valid_provisioned_google_client(payload: object) -> tuple[str, str] | None:

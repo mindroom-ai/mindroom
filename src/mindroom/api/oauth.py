@@ -73,7 +73,7 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.discovery import client_id_metadata_document
-from mindroom.oauth.google import with_google_account_picker
+from mindroom.oauth.google import google_oauth_client_can_be_provisioned, with_google_account_picker
 from mindroom.oauth.providers import (
     OAuthAccessVerificationContext,
     OAuthAccessVerificationResult,
@@ -181,8 +181,12 @@ class OAuthStatusResponse(BaseModel):
     default_redirect_uri: str
     connected: bool
     has_client_config: bool
+    # Internal hint for offline views that offer first-time client setup on Connect.
+    can_provision_client: bool = Field(default=False, exclude=True)
     has_custom_client_config: bool = False
     has_service_account_config: bool = False
+    # A grant can still be removed even when refresh or destination verification says it cannot be used.
+    has_saved_grant: bool = False
     reset_required: bool = False
     issue: OAuthConnectionIssue | None = None
     issue_detail: str | None = None
@@ -1584,7 +1588,7 @@ def personal_connection_view(result: OAuthStatusResponse, *, can_manage: bool) -
     show_issue = personal and can_manage and not result.reset_required
     return PersonalConnectionView(
         connected=connected,
-        can_connect=result.has_client_config and personal and can_manage,
+        can_connect=(result.has_client_config or result.can_provision_client) and personal and can_manage,
         reset_required=result.reset_required,
         account_label=result.account_label if personal and (can_manage or connected) else None,
         issue=result.issue if show_issue else None,
@@ -1631,36 +1635,35 @@ async def connection_status(
     context: OAuthCredentialContext,
     *,
     refresh: bool = True,
-    bootstrap_client: bool = True,
+    offer_client_setup: bool = False,
     tool_settings: Mapping[str, object] | None = None,
 ) -> OAuthStatusResponse:
     """Load connection state after the caller has authorized the credential target.
 
     `refresh=False` is offline: it skips refresh, access verification, and OAuth client bootstrap, and reads a
     scope that never stored anything as not connected without creating its store.
-    `bootstrap_client=False` reads only the stored OAuth client and never bootstraps one over the network: `connected`
-    is the same (it uses the stored client either way), and `has_client_config` stays false until a client is stored.
+    `offer_client_setup` lets Agent Keys offer Connect before a paired install has fetched its OAuth client.
+    Only the connect action fetches it in that flow; `has_client_config` stays false until a client is stored.
     """
     provider, runtime_paths = context.provider, context.runtime_paths
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
     credentials = credential_status.credentials or {}
     has_service_account_config = oauth_provider_service_account_configured(provider, runtime_paths)
-    bootstrap_client = refresh and bootstrap_client
-    client_config_resolution = (
-        await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
-        if has_service_account_config or not bootstrap_client
-        else await _client_config_resolution_for_request(
+    if refresh and not has_service_account_config:
+        client_config_resolution = await _client_config_resolution_for_request(
             request,
             provider,
             runtime_paths,
             reject_remote_provisioned=False,
         )
-    )
-    # A stored client counts, as a bootstrapped one does, only where it can return to this browser host.
-    if not (
-        has_service_account_config or bootstrap_client or client_config_resolution is None
-    ) and not _client_returns_to_request(request, provider, runtime_paths, client_config_resolution):
-        client_config_resolution = None
+    else:
+        client_config_resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
+        if (
+            not has_service_account_config
+            and client_config_resolution is not None
+            and not _client_returns_to_request(request, provider, runtime_paths, client_config_resolution)
+        ):
+            client_config_resolution = None
     has_client_config = client_config_resolution is not None
     credentials_usable = await _credentials_usable(provider, runtime_paths, credentials)
     verification = OAuthAccessVerificationResult("ok")
@@ -1700,8 +1703,16 @@ async def connection_status(
         default_redirect_uri=provider.default_redirect_uri(runtime_paths),
         connected=connected,
         has_client_config=has_client_config,
+        can_provision_client=(
+            offer_client_setup
+            and not has_client_config
+            and not has_service_account_config
+            and is_oauth_loopback_hostname(request.url.hostname)
+            and google_oauth_client_can_be_provisioned(provider, runtime_paths)
+        ),
         has_custom_client_config=(client_config_resolution is not None and client_config_resolution.custom),
         has_service_account_config=has_service_account_config,
+        has_saved_grant=bool(credentials),
         reset_required=credential_status.reset_required,
         issue=None if verification.status == "ok" else verification.status,
         issue_detail=None if verification.status == "ok" else verification.detail,

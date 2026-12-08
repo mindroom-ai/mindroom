@@ -652,6 +652,72 @@ describe("Integrations", () => {
     },
   );
 
+  it("lets the dashboard manager edit the Atlassian destination or disconnect the saved grant", async () => {
+    const detail =
+      "This account can access several Atlassian sites. Configure a site URL or cloud ID.";
+    const { oauthIntegrationProvider } = await vi.importActual<
+      typeof import("./integrations/index")
+    >("./integrations/index");
+    const fetchStatus = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () =>
+        Response.json({
+          connected: false,
+          has_client_config: true,
+          has_custom_client_config: true,
+          client_config_service: "atlassian_oauth_client",
+          has_saved_grant: true,
+          issue: "destination_mismatch",
+          issue_detail: detail,
+        }),
+      );
+    const provider = oauthIntegrationProvider("atlassian", "Atlassian");
+    mockOAuthLoadStatus.mockImplementation((id) =>
+      id === "atlassian" ? provider.loadStatus() : { status: "available" },
+    );
+    const configFields = [
+      { name: "site_url", label: "Site URL", type: "url", required: false },
+      { name: "cloud_id", label: "Cloud ID", type: "text", required: false },
+    ];
+    listTools([
+      tool({
+        name: "atlassian",
+        display_name: "Atlassian",
+        description: "Work with Jira and Confluence",
+        auth_provider: "atlassian",
+        config_fields: configFields,
+      }),
+    ]);
+
+    try {
+      render(<Integrations />);
+
+      const card = within(await findCard("Atlassian"));
+      expect(card.getByText(detail)).toBeInTheDocument();
+      expect(card.getByText("Needs attention")).toBeInTheDocument();
+      expect(card.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(card.getByRole("button", { name: "Edit client" })).toBeEnabled();
+      fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
+      expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+        service: "atlassian",
+        configFields,
+      });
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Save configuration" }),
+      );
+      fireEvent.click(card.getByRole("button", { name: "Disconnect" }));
+      await waitFor(() => {
+        expect(mockOAuthDisconnect).toHaveBeenCalledExactlyOnceWith(
+          "atlassian",
+          sharedScope,
+        );
+      });
+    } finally {
+      fetchStatus.mockRestore();
+    }
+  });
+
   it("keeps cards mounted, and keyboard focus inside them, while statuses reload", async () => {
     oauthStatus("acme_drive", {
       status: "not_connected",

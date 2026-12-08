@@ -757,6 +757,14 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "AUTHENTICATED_USER_SCOPE_KEY",
   "AuthenticatedMatrixUser",
 ]
+"mindroom.custom_tools.atlassian_client" = [
+  "AtlassianAccessRejectedError",
+  "AtlassianError",
+  "AtlassianSite",
+  "AtlassianSitePin",
+  "accessible_sites",
+  "select_site",
+]
 "mindroom.headless" = [
   "ApprovalHandler",
   "HeadlessApprovalDecision",

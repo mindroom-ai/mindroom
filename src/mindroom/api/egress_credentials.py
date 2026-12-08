@@ -337,7 +337,14 @@ async def egress_services_for_agent(
     services = await asyncio.to_thread(agent_services, config, manager, target)
 
     async def row(name: str, service: EgressService) -> EgressCredentialService:
-        oauth_part = await _listed_oauth_status(request, name, service, target, can_manage=can_manage)
+        oauth_part = await _listed_oauth_status(
+            request,
+            name,
+            service,
+            target,
+            can_manage=can_manage,
+            offer_client_setup=True,
+        )
         sources = await egress_service_status(manager, target, service, name, oauth_part)
         return EgressCredentialService(
             name=name,
@@ -370,7 +377,7 @@ async def _listed_oauth_status(
     target: ResolvedWorkerTarget,
     *,
     can_manage: bool,
-    bootstrap: bool = True,
+    offer_client_setup: bool = False,
 ) -> OAuthStatus | None:
     """Return service `name`'s OAuth status as the personal listing shows it, read without a token refresh."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
@@ -391,8 +398,7 @@ async def _listed_oauth_status(
             request,
             resolve_oauth_credential_context(provider, runtime_paths, manager, target, config=config),
             refresh=False,
-            # Without `bootstrap`, only a stored OAuth client counts: none is provisioned over the network.
-            bootstrap_client=bootstrap,
+            offer_client_setup=offer_client_setup,
         ),
         reuse_target=lambda _provider: target,
     )
@@ -407,7 +413,7 @@ async def _oauth_logins(request: Request, target: ResolvedWorkerTarget) -> list[
     presets = {name: EgressService.model_validate({"preset": name}) for name in EGRESS_PRESETS}
     statuses = await load_concurrently(
         (
-            functools.partial(_listed_oauth_status, request, name, service, target, can_manage=True, bootstrap=False)
+            functools.partial(_listed_oauth_status, request, name, service, target, can_manage=True)
             for name, service in presets.items()
         ),
         limited=True,

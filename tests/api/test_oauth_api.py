@@ -6859,6 +6859,7 @@ def test_status_reports_transient_refresh_failure_without_deleting_credentials(
     assert status_response.json()["connected"] is False
     assert status_response.json()["issue"] == "temporarily_unavailable"
     assert status_response.json()["reset_required"] is False
+    assert status_response.json()["has_saved_grant"] is True
     assert "transient refresh failure" not in status_response.text
     assert seen["refresh"] is True
     stored_credentials = _stored_oauth_credentials(provider, runtime_paths)
@@ -6942,6 +6943,7 @@ def test_status_disconnects_after_terminal_refresh_rejection(
     assert status_response.json()["connected"] is False
     assert status_response.json()["issue"] == "reauth_required"
     assert status_response.json()["reset_required"] is False
+    assert status_response.json()["has_saved_grant"] is False
     assert _stored_oauth_credentials(provider, runtime_paths) is None
     verifier.assert_not_awaited()
 

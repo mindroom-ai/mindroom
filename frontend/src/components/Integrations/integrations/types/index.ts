@@ -1,5 +1,6 @@
 import type { WorkerScope } from "@/types/config";
 import type { ToolFieldSchema } from "@/hooks/useTools";
+import type { ConnectionIssue } from "@/connections/types";
 
 /**
  * Core type definitions for all integrations
@@ -25,6 +26,8 @@ export interface Integration {
   oauth_default_redirect_uri?: string;
   oauth_service_account_configured?: boolean;
   oauth_reset_required?: boolean;
+  oauth_issue?: ConnectionIssue;
+  oauth_has_saved_grant?: boolean;
   status_error?: string;
   config_service?: string;
   oauth_fallback_fields?: string[];
