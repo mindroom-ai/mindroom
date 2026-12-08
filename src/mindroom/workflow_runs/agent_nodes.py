@@ -63,7 +63,7 @@ from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntim
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.graph import redacted_title
-from mindroom.workflow_runs.limits import budget_exceeded
+from mindroom.workflow_runs.limits import budget_exceeded, run_usage
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     RECHECK_SECONDS,
@@ -533,6 +533,7 @@ async def launch_child(
     *correction*: it is authorized as the first was, and is a job and a ledger entry of its own. *made* says
     whether an earlier turn started a tool call, which the node keeps.
     """
+    await engine.ensure_run_budget(run)
     budget = _admit_node_budget(run, node, is_correction=correction is not None)
     context, runtime = engine.authorize(run), engine.agents()
     if context is None:
@@ -1237,6 +1238,18 @@ async def _settle_turn(
     return further
 
 
+def _node_generation_spend_usd(store: WorkflowRunStore, run_id: str, node: WorkflowNode) -> float:
+    """Include nested workflows started by this node generation, which have their own usage rows."""
+    summary = store.usage_summary(run_id)
+    spent = summary.by_generation.get((node.key, node.generation), {}).get("cost_usd", 0.0)
+    for child in store.child_runs(run_id):
+        if child.parent_node_key != node.key or (group := store.get_node(run_id, f"{node.key}/{child.run_id}")) is None:
+            continue
+        if group.links.get("parent_generation", "1") == str(node.generation):
+            spent += run_usage(store, child.run_id)["cost_usd"]
+    return spent
+
+
 async def _correct(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -1261,8 +1274,7 @@ async def _correct(
     source = session.request if session is not None else node.request
     cap = validate_max_cost_usd(source.get("max_cost_usd"))
     if cap is not None:
-        summary = await asyncio.to_thread(engine.store.usage_summary, run.run_id)
-        spent = summary.by_generation.get((node.key, node.generation), {}).get("cost_usd", 0.0)
+        spent = await asyncio.to_thread(_node_generation_spend_usd, engine.store, run.run_id, node)
         cap = remaining_cost_usd(spent, cap)
         if cap <= 0:
             mark_workflow_budget_stopped(run.run_id)

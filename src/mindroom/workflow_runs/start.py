@@ -164,7 +164,8 @@ async def reserve_workflow(
     if budget is not None:
         if remaining <= 0:
             raise WorkflowRunStoreError(budget.child_refusal())
-        max_cost = remaining if max_cost is None else min(max_cost, remaining)
+        if outer is None:
+            max_cost = remaining if max_cost is None else min(max_cost, remaining)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     raw_desc = arguments.get("description")

@@ -333,6 +333,32 @@ async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack)
 
 
 @pytest.mark.asyncio
+async def test_schema_retry_counts_nested_workflow_spend_in_explicit_node_cap(stack: WorkflowStack) -> None:
+    """A wrong final answer cannot buy a correction after its own and nested spend reach the node cap."""
+    await stack.start()
+    parent = stack.run_id
+    model = stack.child_script(
+        calls(_START, metrics=usage(20_000, 0)),
+        answer("inside", usage(50_000, 0)),
+        answer("wrong", usage(40_000, 0)),
+        answer('{"would": "match"}'),
+    )
+    receipt = await stack.submit("@0", "agent", {**_PROMPT, "schema": {"type": "object"}, "max_cost_usd": 0.10})
+    child = await _nested(stack, parent)
+    stack.run_id = child.run_id
+    assert await stack.result("@0", "agent", {"prompt": "Work inside"}) == "inside"
+    await stack.finish_attempt(result="Nested work done")
+
+    stack.run_id = parent
+    settled = await stack.settled(receipt)
+    assert settled.error is not None
+    assert "cost-limited agent's final answer" in str(settled.error.get("message"))
+    assert len(model.requests) == 3
+    assert stack.store.usage_summary(parent).totals["cost_usd"] == pytest.approx(0.06)
+    assert run_usage(stack.store, parent)["cost_usd"] == pytest.approx(0.11)
+
+
+@pytest.mark.asyncio
 async def test_independent_resume_receives_only_new_spend_from_formerly_nested_run(stack: WorkflowStack) -> None:
     """A standalone caller of resume gets the new attempt's receipt, despite its original nesting in storage."""
     await stack.start()

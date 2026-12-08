@@ -643,6 +643,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 child,
                 workflow_cost_limit(arguments.get("max_cost_usd")),
                 context.config,
+                nested=True,
             ),
             limits=self.limits,
             owner=origin,
@@ -675,9 +676,15 @@ async def _resume_cost_limit(
     run: WorkflowRun,
     requested: float | None,
     config: Config,
+    *,
+    nested: bool = False,
 ) -> float | None:
-    budget, remaining = budget_for_child_admission(config, parent_workflow_id=run.parent_run_id)
+    budget, remaining = budget_for_child_admission(config, parent_workflow_id=run.parent_run_id if nested else None)
     if budget is None:
+        return requested
+    if remaining <= 0:
+        raise WorkflowRunStoreError(budget.child_refusal())
+    if nested:
         return requested
     already = (await asyncio.to_thread(run_usage, engine.store, run.run_id))["cost_usd"]
     remaining = min(remaining, budget.remaining_child_usd)
@@ -924,6 +931,7 @@ async def continued_workflow_job(job: BackgroundJob) -> JobSpec | BackgroundOutc
     run = engine.store.get_run(str(job.adapter.get("workflow")))
     if run.owner == job.job_id and run.state in TERMINAL_RUN_STATES:
         return await _workflow_job_outcome(engine, run)
+    await engine.ensure_run_budget(run)
     limits = workflow_limits(context, run.agent_name)
     return _run_job(engine, run, job.job_id, context, limits, resume=job.adapter.get("resume"))
 

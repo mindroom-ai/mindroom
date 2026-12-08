@@ -232,12 +232,14 @@ class WorkflowEngine:
             parent_child_id = outer.parent_child_id
             scope_parent = outer.scope_key or parent_child_id
         cap = None if run.max_cost_usd is None else remaining_cost_usd(prior_spend_usd, run.max_cost_usd)
+        # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
+        scope_key = run.budget_scope_key
         if budget is None:
             if cap is None or cap <= 0:
                 return
             budget = RunCostBudget(cap, child_budget_fraction=1)
-        # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
-        scope_key = run.budget_scope_key
+            # There is no enclosing caller to divide the reserve among: the workflow owns one branch.
+            parent_child_id = scope_key
         budget.register_workflow_scope(scope_key, parent=scope_parent, explicit_cap_usd=cap)
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
@@ -245,6 +247,25 @@ class WorkflowEngine:
             parent_child_id=parent_child_id,
             scope_key=scope_key,
         )
+
+    async def ensure_run_budget(self, run: WorkflowRun) -> None:
+        """Rebuild missing live scopes from durable spend, starting at the outermost unbound run."""
+        missing = []
+        current = run
+        while current.state not in TERMINAL_RUN_STATES and current.run_id not in self._budget_bindings:
+            if current.max_cost_usd is not None or current.parent_run_id is not None:
+                missing.append(current)
+            if current.parent_run_id is None:
+                break
+            current = self.store.get_run(current.parent_run_id)
+        for target in reversed(missing):
+            prior = (await asyncio.to_thread(run_usage, self.store, target.run_id))["cost_usd"]
+            if self.closed:
+                return
+            # Another waiter can take or settle this run while we read its ledger.
+            fresh = self.store.get_run(target.run_id)
+            if fresh.epoch == target.epoch:
+                self.bind_run_budget(fresh, current_run_cost_budget(), prior_spend_usd=prior)
 
     def unbind_run_budget(self, run_id: str, *, settled_scope_key: str | None = None) -> None:
         """Release this engine's binding, leaving any successor's binding alone."""
@@ -846,6 +867,8 @@ class WorkflowEngine:
             state, refusal, replay = WorkflowRunState.INTERRUPTED, admitted, run.script_run_id is not None
             if isinstance(admitted, tuple):
                 context, limits = admitted
+                needs_binding = run_id not in self._budget_bindings
+                await self.ensure_run_budget(run)
                 try:
                     with entity_ai_policy_scope(context.current_config, run.agent_name):
                         attempt = await self.scripts.run(
@@ -861,6 +884,8 @@ class WorkflowEngine:
                         logger.warning("workflow_launch_refused", run_id=run_id, error=str(exc))
                     run_state.refused = True
                     if replay or (run.job_id is not None and isinstance(exc, ScriptRuntimeNotReadyError)):
+                        if needs_binding:
+                            self.unbind_run_budget(run_id)
                         return run
                     state, refusal = WorkflowRunState.FAILED, str(exc)
                 else:
