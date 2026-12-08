@@ -16,7 +16,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.memory.file_backend as file_memory_module
 from mindroom.ai import ai_response
-from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope, team_ai_policy_scope
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -44,13 +44,16 @@ from mindroom.judgment.state import (
 )
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
-from mindroom.llm.errors import AuthenticationFailed, ProviderError
+from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.llm.media import File
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, TurnCompleted
+from mindroom.llm.provider import ModelRequest, ModelSelected, TurnCompleted
 from mindroom.matrix_rtc import call_backends
 from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
+from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline import remote_media, retry
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
     RoomMessageSourceSpec,
@@ -198,6 +201,153 @@ async def test_outage_skips_blocked_fallback_before_build(
             await drain(provider, request)
         assert len(failed.requests) == 1
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_retained_provider_denies_revoked_primary_in_cooldown(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A primary in cooldown must still be allowed before an eligible fallback can run."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "primary": {"provider": "openai", "id": "primary", "tags": ["zdr"], "fallbacks": ["backup"]},
+                "backup": {"provider": "openai", "id": "backup", "tags": ["local"]},
+            },
+            "ai_policy": {"default": ["local", "zdr"]},
+        },
+    )
+    primary = ScriptedModel([answer("Primary response")])
+    backup = ScriptedModel([answer("Fallback response")])
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        return {"primary": primary, "backup": backup}[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    provider = registry.build_model_provider(config, runtime_paths, "primary")
+    cooldown_key = registry._cooldown_key(config, "primary", runtime_paths=runtime_paths)
+    monkeypatch.setitem(fallback_stage._COOLDOWN_UNTIL, cooldown_key, float("inf"))
+    live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+    request = ModelRequest(messages=(Message(role="user", content="test"),))
+
+    with (
+        capture_logs() as logs,
+        live_config_context(lambda: live),
+        pytest.raises(AIPolicyError, match=r"models\.primary"),
+    ):
+        await drain(provider, request)
+
+    assert primary.requests == backup.requests == []
+    assert [log["destination"] for log in logs if log["event"] == "ai_policy_blocked"] == ["models.primary"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["download", "retry"])
+async def test_coordinator_dispatch_rechecks_policy_after_pipeline_wait(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    during: str,
+) -> None:
+    """Download preparation and retry backoff cannot carry a revoked team grant into an adapter dispatch."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "coordinator", "tags": ["local"]}},
+            "agents": {name: {"display_name": name, "allow_ai_tags": ["local"]} for name in ("writer", "checker")},
+        },
+    )
+    live = config
+    revoked = config.model_copy(deep=True)
+    revoked.agents["checker"].allow_ai_tags = []
+
+    async def download(*_args: object) -> tuple[bytes, str]:
+        nonlocal live
+        await asyncio.sleep(0)
+        live = revoked
+        return b"file contents", "text/plain"
+
+    async def outage() -> None:
+        nonlocal live
+        live = revoked
+        msg = "Transient outage"
+        raise ProviderUnavailable(msg, provider="openai")
+
+    if during == "download":
+        monkeypatch.setattr(remote_media, "_download", download)
+        message = Message(role="user", content="Read this", files=[File(url="https://media.example.test/notes")])
+        adapter = ScriptedModel([answer("Read it")])
+    else:
+        monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
+        message = Message(role="user", content="Try this")
+        adapter = ScriptedModel([[Await(outage)], answer("Recovered")])
+    monkeypatch.setattr(registry, "_build_adapter", Mock(return_value=adapter))
+
+    with team_ai_policy_scope(config, ("writer", "checker")):
+        provider = registry.build_model_provider(config, runtime_paths)
+    with live_config_context(lambda: live), pytest.raises(AIPolicyError, match=r"models\.default"):
+        await drain(provider, ModelRequest(messages=(message,)))
+
+    assert live is revoked
+    assert len(adapter.requests) == (0 if during == "download" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_selection", [False, True], ids=["primary-outage", "selected-fallback"])
+async def test_outage_skips_fallback_revoked_during_request(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    after_selection: bool,
+) -> None:
+    """Failover still reaches the next authorized route when the first fallback loses its grant."""
+    config = Config.model_validate(
+        {
+            "models": {
+                name: {
+                    "provider": "openai",
+                    "id": name,
+                    "tags": ["local"],
+                    "fallbacks": ["first", "second"] if name == "primary" else [],
+                }
+                for name in ("primary", "first", "second")
+            },
+            "ai_policy": {"default": ["local"]},
+        },
+    )
+    live = config
+    revoked = config.model_copy(deep=True)
+    revoked.models["first"].tags = []
+
+    async def outage() -> None:
+        nonlocal live
+        if not after_selection:
+            live = revoked
+        msg = "Primary outage"
+        raise AuthenticationFailed(msg, provider="openai")
+
+    adapters = {
+        "primary": ScriptedModel([[Await(outage)]]),
+        "first": ScriptedModel([]),
+        "second": ScriptedModel([answer("Authorized fallback")]),
+    }
+    built: list[str] = []
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        built.append(model.id)
+        return adapters[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    provider = registry.build_model_provider(config, runtime_paths, "primary")
+    with live_config_context(lambda: live):
+        request = ModelRequest(messages=(Message(role="user", content="test"),))
+        async for event in provider.stream(request):
+            if after_selection and isinstance(event, ModelSelected) and event.model_name == "first":
+                live = revoked
+            if isinstance(event, TurnCompleted):
+                assert event.message.meta.fallback_model == "second"
+    assert built == (["primary", "first", "second"] if after_selection else ["primary", "second"])
+    assert len(adapters["second"].requests) == 1
+    assert adapters["first"].requests == []
 
 
 def test_secondary_llm_targets_cannot_bypass_policy(

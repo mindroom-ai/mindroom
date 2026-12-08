@@ -11207,6 +11207,7 @@ depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.pro
 [[modules]]
 path = "mindroom.providers.pipeline"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.constants",
     "mindroom.llm",
@@ -12265,7 +12266,7 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat"]
+visibility = ["mindroom.api.openai_compat", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -13809,6 +13810,7 @@ depends_on = [
     "mindroom.providers.pipeline",
     "mindroom.providers.synthetic_adapter",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.runtime_context",
     "mindroom.budgets.monitor",
     "mindroom.logging_config",
     "mindroom.providers.reasoning",
@@ -15219,6 +15221,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = [
     # Agent assembly admits the calls of agents and team leaders as jobs, and the loop hooks offer their wait budget.
@@ -15239,6 +15242,7 @@ expose = [
     "agent_tool_middleware",
     "approval_can_run_as_job",
     "assembled_job_tools",
+    "bind_inline_call_authority",
     "job_definitions_hook",
     "offered_definitions",
     "wait_mode",
@@ -15541,6 +15545,7 @@ path = "mindroom.tool_jobs.authorization"
 depends_on = [
     "mindroom.tool_system.construction",
     "mindroom.tool_system.filters",
+    "mindroom.tool_system.placement",
     "mindroom.config.knowledge_graph",
     "mindroom.config.models",
     "mindroom.desktop.credentials",
@@ -16589,6 +16594,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.session_storage.agent_storage",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = ["mindroom.knowledge_graph.store"]
 

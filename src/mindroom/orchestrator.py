@@ -2417,6 +2417,9 @@ async def _run_runtime(  # noqa: C901, PLR0915
         runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
+        # The API may serve sandboxed calls while startup is still waiting for Matrix.
+        orchestrator._tool_job_runtime.publish_authorizer()
+        runtime_lifetime.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
