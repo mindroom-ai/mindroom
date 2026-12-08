@@ -29,6 +29,9 @@ __all__ = [
 
 _SYNTHESIZE = "Do not launch or continue this child work; synthesize now from available findings."
 
+type _WorkflowBranch = tuple[str, str, int]
+type _BranchKey = str | _WorkflowBranch
+
 
 def validate_child_budget_fraction(value: float) -> None:
     """Require a positive fraction of the run's budget, at most one."""
@@ -62,7 +65,7 @@ class RunCostBudget:
         self._lock = Lock()
         self._spend: dict[str, float] = {}
         self._child_spend: dict[str, float] = {}
-        self._branch: dict[str, str] = {}
+        self._branch: dict[str, _BranchKey] = {}
         self._parents: dict[str, str] = {}
         self._explicit_caps: dict[str, float] = {}
         self._active: set[str] = set()
@@ -87,12 +90,19 @@ class RunCostBudget:
                 ledger = self._child_spend if is_child else self._spend
                 ledger[key] = max(ledger.get(key, 0.0), cost_usd)
 
-    def register_child(self, key: str, parent: str | None, explicit_cap_usd: float | None) -> None:
+    def register_child(
+        self,
+        key: str,
+        parent: str | None,
+        explicit_cap_usd: float | None,
+        *,
+        workflow_branch: _WorkflowBranch | None = None,
+    ) -> None:
         """Keep each child's ancestry for subtree caps and count only active branch roots as siblings."""
         if self._session is not None:
-            self._session.register_child(key, parent, explicit_cap_usd)
+            self._session.register_child(key, parent, explicit_cap_usd, workflow_branch=workflow_branch)
         with self._lock:
-            self._branch[key] = key if parent is None else self._branch.get(parent, parent)
+            self._branch[key] = (workflow_branch or key) if parent is None else self._branch.get(parent, parent)
             if parent is None:
                 self._active.add(key)
             else:
@@ -181,6 +191,29 @@ class RunCostBudget:
             remaining = min(self._explicit_headroom(key), self._remaining(*self._totals())[1])
         return remaining if self._session is None else min(remaining, self._session.remaining_for_child(key))
 
+    def workflow_correction_exhausted(self, branch: _WorkflowBranch, *, parent: str | None) -> bool:
+        """Check a node's cumulative share before starting another attempt of the same generation."""
+        with self._lock:
+            _, remaining = self._remaining(*self._totals())
+            owner = branch if parent is None else self._branch.get(parent, parent)
+            exhausted = remaining <= 0 or self._share_exhausted(owner, remaining)
+        return exhausted or (
+            self._session is not None and self._session.workflow_correction_exhausted(branch, parent=parent)
+        )
+
+    def _share_exhausted(self, branch: _BranchKey, remaining: float) -> bool:
+        """Test the branch's share of the pool, including it in the cohort even before admission."""
+        active = {self._branch[key] for key in self._active} | {branch}
+        branch_spend, active_spend = 0.0, 0.0
+        for child, spent in self._child_spend.items():
+            owner = self._branch.get(child, child)
+            if owner == branch:
+                branch_spend += spent
+            if owner in active:
+                active_spend += spent
+        # Add back the active branches' charges before dividing: each branch can spend its own share once.
+        return limit_reached(branch_spend, (remaining + active_spend) / len(active))
+
     def _child_limits(self, key: str, explicit_cap_usd: float | None) -> tuple[bool, bool]:
         with self._lock:
             run, children = self._totals()
@@ -188,18 +221,7 @@ class RunCostBudget:
             _, remaining = self._remaining(run, children)
             if remaining <= 0 or self._explicit_headroom(key, explicit_cap_usd) <= 0:
                 return True, wrap
-            branch = self._branch.get(key, key)
-            active = self._active
-            branch_spend, active_spend = 0.0, 0.0
-            for child, spent in self._child_spend.items():
-                owner = self._branch.get(child, child)
-                if owner == branch:
-                    branch_spend += spent
-                if owner == branch or owner in active:
-                    active_spend += spent
-            # Add back the active branches' charges before dividing: each branch can spend its own share once.
-            fair_share = (remaining + active_spend) / max(1, len(active))
-            return limit_reached(branch_spend, fair_share), wrap
+            return self._share_exhausted(self._branch.get(key, key), remaining), wrap
 
     def child_limit_decision(
         self,

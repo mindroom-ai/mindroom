@@ -1576,6 +1576,85 @@ async def test_inline_workflow_budget_crosses_rpc_without_changing_validated_out
 
 
 @pytest.mark.asyncio
+async def test_schema_corrections_share_one_workflow_branch_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two invalid answers cost $0.42 together, exceeding the $0.375 share while a sibling is active."""
+    source = """\
+from mindroom.workflow import WorkflowError, agent, parallel
+
+def count():
+    try:
+        return agent("Count items", model="count", schema={"type": "integer"})
+    except WorkflowError:
+        return "count stopped"
+
+def main(args):
+    return parallel(count, lambda: agent("Look for context", model="sibling"))
+"""
+    config = _config("workflow", "shell")
+    for name in ("count", "sibling"):
+        config["models"][name] = {"provider": "openai", "id": name, "pricing": {"input": 1, "output": 1}}
+    sibling_active, correction_decided = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_sibling() -> None:
+        async with asyncio.timeout(10):
+            await sibling_active.wait()
+
+    async def hold_sibling() -> None:
+        sibling_active.set()
+        async with asyncio.timeout(10):
+            await correction_decided.wait()
+
+    async def release_sibling() -> None:
+        correction_decided.set()
+
+    launch_child = agent_nodes.launch_child
+
+    async def release_on_refusal(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        try:
+            return await launch_child(*args, **kwargs)
+        except agent_nodes.AgentNodeError:
+            if kwargs.get("turn") == 3:
+                correction_decided.set()
+            raise
+
+    monkeypatch.setattr(agent_nodes, "launch_child", release_on_refusal)
+    lead = ScriptedModel(
+        [calls(tool_call("workflow_write", "start", action="start", source=source, max_concurrent=2)), answer("Done")],
+    )
+    count = ScriptedModel(
+        [
+            [Await(wait_for_sibling), *answer("invalid", usage(210_000, 0))],
+            answer("still invalid", usage(210_000, 0)),
+            [Await(release_sibling), *answer("2", usage(210_000, 0))],
+        ],
+        identity=ModelIdentity(id="count", provider="OpenAI"),
+    )
+    sibling = ScriptedModel(
+        [
+            [
+                Await(hold_sibling),
+                *calls(tool_call("run_shell_command", "check", args="echo context"), metrics=usage(300_000, 0)),
+            ],
+            answer("Sibling findings", usage(20_000, 0)),
+        ],
+        identity=ModelIdentity(id="sibling", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "count": count, "sibling": sibling})
+
+    result = await run_turn(config, agent="coder", prompt="Run workflow", storage=tmp_path, max_cost_usd=1)
+
+    assert len(count.requests) == 2
+    assert len(sibling.requests) == 2
+    assert result.text == "Done"
+    report = json.loads(_last_tool_result(lead.requests[-1]))
+    assert (report["status"], report["report"]) == ("completed", ["count stopped", "Sibling findings"])
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.74)
+
+
+@pytest.mark.asyncio
 async def test_workflow_delegate_tool_preserves_explicit_child_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

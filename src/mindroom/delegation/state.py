@@ -286,6 +286,17 @@ class DelegationChild:
     max_cost_usd: float | None = None
     budget_stopped: bool = False
 
+    @property
+    def workflow_branch(self) -> tuple[str, str, int] | None:
+        """Identify a workflow node generation, shared by its schema correction attempts."""
+        if (
+            self.workflow_run_id is not None
+            and self.workflow_node_key is not None
+            and self.workflow_generation is not None
+        ):
+            return self.workflow_run_id, self.workflow_node_key, self.workflow_generation
+        return None
+
     def adopt_retained_attempt(self, retained: DelegationChild) -> None:
         """Reconcile attempt identity within one delegation turn, never across follow-ups sharing its subagent_id."""
         if retained.delegation_id != self.delegation_id:

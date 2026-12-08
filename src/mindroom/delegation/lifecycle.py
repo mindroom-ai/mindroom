@@ -812,7 +812,12 @@ async def child_run_context(
     if budget is None and child.max_cost_usd is not None:
         budget = RunCostBudget(child.max_cost_usd, child_budget_fraction=1)
     if budget is not None:
-        budget.register_child(child.delegation_id, parent_key, child.max_cost_usd)
+        budget.register_child(
+            child.delegation_id,
+            parent_key,
+            child.max_cost_usd,
+            workflow_branch=child.workflow_branch,
+        )
     token = _CHILD_RUN.set(observation)
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."

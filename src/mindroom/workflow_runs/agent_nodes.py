@@ -32,6 +32,7 @@ from mindroom.delegation.lifecycle import (
     delegation_cost_limit,
     prepare_child_turn,
     reload_stopped_child_result,
+    running_child_id,
 )
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import (
@@ -501,7 +502,13 @@ async def launch_child(  # noqa: C901
     whether an earlier turn started a tool call, which the node keeps.
     """
     budget = lookup_workflow_budget(run.run_id) or current_run_cost_budget()
-    if budget is not None and budget.children_exhausted:
+    if budget is not None and (
+        budget.children_exhausted
+        or (
+            correction is not None
+            and budget.workflow_correction_exhausted((run.run_id, node.key, node.generation), parent=running_child_id())
+        )
+    ):
         mark_workflow_budget_stopped(run.run_id)
         raise AgentNodeError(budget.child_refusal())
     context, runtime = engine.authorize(run), engine.agents()

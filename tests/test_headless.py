@@ -1294,6 +1294,37 @@ def _priced_model(name: str = "scripted") -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("output", ["valid", "invalid", "partial"])
+async def test_structured_reply_at_the_cost_cap(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
+    """An accepted final answer still needs validation; a tool-batch cutoff is not a final answer."""
+    config = _config()
+    config["models"]["default"] = _priced_model()
+    text = '{"count":2}' if output == "valid" else '{"count":"draft"}'
+    metrics = usage(100_000, 0)
+    turn = (
+        calls(tool_call("run_shell_command", "work", args="echo 2"), content=text, metrics=metrics)
+        if output == "partial"
+        else answer(text, metrics)
+    )
+    model = ScriptedModel([turn], identity=ModelIdentity(id="scripted", provider="OpenAI"))
+    install_model_providers(monkeypatch, {"default": model})
+    schema = {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}
+
+    result = await run_turn(config, agent="coder", prompt="Count", max_cost_usd=0.1, schema=schema)
+
+    assert result.text == text
+    assert result.model_calls == 1
+    if output == "invalid":
+        assert (result.failed, result.completed, result.stop_reason) == (True, False, "error")
+        assert result.error is not None
+        assert result.error.type == "invalid_structured_output"
+        assert result.parsed is None
+    else:
+        assert (result.completed, result.stop_reason) == (True, "max_cost_usd")
+        assert result.parsed == ({"count": 2} if output == "valid" else None)
+
+
+@pytest.mark.asyncio
 async def test_parallel_subagents_stop_at_the_child_pool_and_leave_root_synthesis(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
