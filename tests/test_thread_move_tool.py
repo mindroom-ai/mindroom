@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import nio
 import pytest
+from aiohttp import ClientConnectionError
 
 import mindroom.tools  # noqa: F401
 from mindroom.config.agent import AgentConfig
@@ -44,7 +46,14 @@ from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
-from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagRecord, ThreadTagsError, ThreadTagsState
+from mindroom.thread_tags import (
+    RESOLVED_THREAD_TAG,
+    SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
+    ThreadTagRecord,
+    ThreadTagsError,
+    ThreadTagsState,
+)
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.events import (
     ToolTraceEntry,
@@ -341,6 +350,7 @@ MODULE = "mindroom.custom_tools.thread_move"
 class _Move:
     context: ToolRuntimeContext
     ids: dict[str, str]
+    source_state: nio.RoomGetStateResponse
 
 
 @dataclass
@@ -362,6 +372,11 @@ def _move(
     runtime_paths = runtime_paths_for(config)
     ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, runtime_paths).items()}
     client = make_matrix_client_mock(user_id=ids["general"])
+    source_state = nio.RoomGetStateResponse(
+        [{"type": "m.room.create", "state_key": "", "content": {}}],
+        SOURCE_ROOM_ID,
+    )
+    client.room_get_state.return_value = source_state
     room = nio.MatrixRoom(SOURCE_ROOM_ID, ids["general"])
     room.add_member(REQUESTER_ID, "Dominic", None)
     context = make_test_tool_runtime_context(
@@ -375,7 +390,7 @@ def _move(
         conversation_reader=make_conversation_reader_mock(),
         room=room,
     )
-    return _Move(context=context, ids=ids)
+    return _Move(context=context, ids=ids, source_state=source_state)
 
 
 def _thread(move: _Move) -> list[ResolvedVisibleMessage]:
@@ -409,13 +424,16 @@ def _matrix(
     members: set[str] | None = None,
     encryption: tuple[bool | MatrixDeliveryFailure, bool | MatrixDeliveryFailure] = (False, False),
     send: AsyncMock | None = None,
-    tags: ThreadTagsState | None = None,
     set_tag: AsyncMock | None = None,
     full_history: bool = True,
 ) -> Iterator[_MatrixMocks]:
     if members is None:
         members = {REQUESTER_ID, move.ids["general"], move.ids["code"]}
-    mocks = _MatrixMocks(send or _delivered_sends(), set_tag or AsyncMock(), AsyncMock(return_value=members))
+    mocks = _MatrixMocks(
+        send or _delivered_sends(),
+        set_tag or AsyncMock(return_value=None),
+        AsyncMock(return_value=members),
+    )
 
     async def room_encryption(_client: object, room_id: str, **_kwargs: object) -> bool | MatrixDeliveryFailure:
         return encryption[0] if room_id == SOURCE_ROOM_ID else encryption[1]
@@ -428,7 +446,6 @@ def _matrix(
         patch(f"{MODULE}.get_room_members", new=mocks.members),
         patch(f"{MODULE}.resolve_room_encryption_outcome", new=AsyncMock(side_effect=room_encryption)),
         patch(f"{MODULE}.send_message_result", new=mocks.send),
-        patch(f"{MODULE}.get_thread_tags", new=AsyncMock(return_value=tags)),
         patch(f"{MODULE}.set_thread_tag", new=mocks.set_tag),
         tool_runtime_context(move.context),
     ):
@@ -536,7 +553,7 @@ async def test_move_thread_rejects_unauthorized_target(tmp_path: Path) -> None:
 @pytest.mark.parametrize("unreadable", [False, True])
 @pytest.mark.asyncio
 async def test_move_thread_requires_the_moving_agent_in_target(tmp_path: Path, *, unreadable: bool) -> None:
-    """The moving agent posts the copies and writes the tags, so it must be in the target room."""
+    """The moving agent posts the copies, so it must be in the target room."""
     move = _move(tmp_path)
     members = {REQUESTER_ID, *move.ids.values()} - {move.ids["general"]}
     with (
@@ -564,6 +581,140 @@ async def test_move_thread_rejects_incomplete_history(tmp_path: Path) -> None:
 
     assert payload["message"] == "This thread could not be read in full, so it cannot be moved."
     mocks.send.assert_not_awaited()
+
+
+def _set_joined_history_visibility(move: _Move) -> None:
+    """Give the mover and requester different cutoffs for source history."""
+    move.source_state.events.extend(
+        [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 1,
+                "content": {"history_visibility": "joined"},
+            },
+            *(
+                {
+                    "type": "m.room.member",
+                    "state_key": user_id,
+                    "sender": user_id,
+                    "origin_server_ts": timestamp,
+                    "content": {"membership": "join"},
+                }
+                for user_id, timestamp in ((move.ids["general"], 10), (REQUESTER_ID, 30))
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["active-thread", "explicit-pre-join-reply"])
+@pytest.mark.asyncio
+async def test_move_thread_refuses_history_the_requester_cannot_read(tmp_path: Path, *, explicit: bool) -> None:
+    """The bot joined before the thread started; the requester can only see its later replies."""
+    move = _move(tmp_path)
+    client = move.context.client
+    _set_joined_history_visibility(move)
+    history = [replace(message, timestamp=ts) for message, ts in zip(_thread(move), (20, 25, 40, 41, 42), strict=True)]
+    history[0] = replace(history[0], sender=move.ids["general"])
+    old_reply = history[1]
+    raw_reply = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "event_id": old_reply.event_id,
+            "room_id": SOURCE_ROOM_ID,
+            "sender": old_reply.sender,
+            "origin_server_ts": old_reply.timestamp,
+            "content": {**old_reply.content, "m.relates_to": {"rel_type": "m.thread", "event_id": ROOT_ID}},
+        },
+    )
+    client.room_get_event = AsyncMock(
+        side_effect=lambda _, event_id: (
+            raw_reply if event_id == old_reply.event_id else nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND")
+        ),
+    )
+    put_state = client.room_put_state = AsyncMock()
+    move.context = replace(move.context, relations=make_relation_lookup(client=client))
+    with _matrix(move, history) as mocks:
+        payload = await _run(thread_id=old_reply.event_id if explicit else None)
+        if explicit:
+            assert payload == await _run(thread_id="$missing:localhost")
+
+    assert payload["status"] == "error"
+    assert payload["message"] == (
+        "Failed to resolve a canonical thread root for the target event."
+        if explicit
+        else "This thread could not be read in full, so it cannot be moved."
+    )
+    mocks.send.assert_not_awaited()
+    mocks.set_tag.assert_not_awaited()
+    put_state.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("root_ts", "redacted", "allowed"),
+    [
+        pytest.param(35, True, True, id="post-join-redaction"),
+        pytest.param(20, True, False, id="pre-join-redaction"),
+        pytest.param(35, False, False, id="unredacted"),
+        pytest.param(None, False, False, id="missing"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_move_thread_verifies_the_absent_root(
+    tmp_path: Path,
+    root_ts: int | None,
+    *,
+    redacted: bool,
+    allowed: bool,
+) -> None:
+    """An absent root permits a move only if Matrix confirms it is redacted and visible to the requester."""
+    move = _move(tmp_path)
+    _set_joined_history_visibility(move)
+    client = move.context.client
+    if root_ts is None:
+        root = nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND")
+    else:
+        root = nio.RoomGetEventResponse.from_dict(
+            {
+                "type": "m.room.message",
+                "event_id": ROOT_ID,
+                "room_id": SOURCE_ROOM_ID,
+                "sender": move.ids["general"],
+                "origin_server_ts": root_ts,
+                "content": {} if redacted else {"msgtype": "m.text", "body": "Original root"},
+                "unsigned": {"redacted_because": {"event_id": "$redaction", "sender": REQUESTER_ID, "content": {}}}
+                if redacted
+                else {},
+            },
+        )
+    client.room_get_event = AsyncMock(return_value=root)
+    replies = [replace(message, timestamp=ts) for message, ts in zip(_thread(move)[1:3], (40, 41), strict=True)]
+
+    with _matrix(move, replies) as mocks:
+        payload = await _run()
+
+    if allowed:
+        assert payload["status"] == "ok", payload
+        assert payload["copied"] == 2
+        first_copy, second_copy, notice = mocks.send.await_args_list
+        assert first_copy.args[1] == second_copy.args[1] == TARGET_ROOM_ID
+        assert first_copy.args[2]["body"].endswith(replies[0].body)
+        assert "m.relates_to" not in first_copy.args[2]
+        assert second_copy.args[2]["m.relates_to"]["event_id"] == payload["thread_id"]
+        assert notice.args[1] == SOURCE_ROOM_ID
+        mocks.set_tag.assert_awaited_once_with(
+            client,
+            SOURCE_ROOM_ID,
+            ROOT_ID,
+            RESOLVED_THREAD_TAG,
+            set_by=REQUESTER_ID,
+        )
+    else:
+        assert payload["status"] == "error"
+        assert payload["message"] == "This thread could not be read in full, so it cannot be moved."
+        mocks.send.assert_not_awaited()
+        mocks.set_tag.assert_not_awaited()
+    client.room_get_event.assert_awaited_once_with(SOURCE_ROOM_ID, ROOT_ID)
 
 
 @pytest.mark.parametrize(
@@ -689,36 +840,42 @@ async def test_moved_message_mentions_whom_its_original_did(tmp_path: Path, case
 
 
 @pytest.mark.asyncio
-async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path: Path) -> None:
-    """The copy keeps the thread's tags and the original points to it and is resolved."""
+async def test_move_thread_leaves_tags_on_source_posts_notice_and_resolves_source(tmp_path: Path) -> None:
+    """Even on repeat moves, source tags and their claimed authors never reach the destination."""
     move = _move(tmp_path)
-    record = ThreadTagRecord(
-        set_by="@mindroom_general:localhost",
-        set_at="2026-10-09T12:00:00Z",
-        data={"level": "high"},
-    )
-    tags = ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags={"priority": record, "ideas": record})
-    with _matrix(move, _thread(move), tags=tags) as mocks:
-        payload = await _run()
-
     general = move.context.client
-    assert [call.args for call in mocks.set_tag.await_args_list] == [
-        (general, TARGET_ROOM_ID, "$copy0:localhost", "ideas"),
-        (general, TARGET_ROOM_ID, "$copy0:localhost", "priority"),
-        (general, SOURCE_ROOM_ID, ROOT_ID, RESOLVED_THREAD_TAG),
-    ]
-    assert {call.kwargs["set_by"] for call in mocks.set_tag.await_args_list} == {REQUESTER_ID}
-    assert mocks.set_tag.await_args_list[0].kwargs["data"] == {"level": "high"}
-    notice_call = mocks.send.await_args_list[-1]
-    assert notice_call.args[:2] == (general, SOURCE_ROOM_ID)
-    notice = notice_call.args[2]
-    assert notice["msgtype"] == "m.notice"
-    assert notice["body"] == f"Moved to {payload['link']}"
-    assert notice[SKIP_MENTIONS_KEY] is True
-    assert notice["m.relates_to"]["event_id"] == ROOT_ID
-    assert notice["m.relates_to"]["m.in_reply_to"] == {"event_id": "$current:localhost"}
-    assert payload["tags_copied"] == ["ideas", "priority"]
-    assert payload["warnings"] == []
+    move.source_state.events.extend(
+        {
+            "type": THREAD_TAGS_EVENT_TYPE,
+            "state_key": json.dumps([ROOT_ID, tag]),
+            "sender": HUMAN_ID,
+            "origin_server_ts": 100,
+            "content": {"set_by": HUMAN_ID, "set_at": "2026-10-09T12:00:00Z", **content},
+        }
+        for tag, content in {
+            "ideas": {"note": "Source-room topic"},
+            "pending-restart": {"set_by": REQUESTER_ID, "data": {"target": "source-only"}},
+            SNOOZED_THREAD_TAG: {"data": {"until": "2026-10-10T12:00:00Z"}},
+            RESOLVED_THREAD_TAG: {},
+        }.items()
+    )
+    with _matrix(move, _thread(move)) as mocks:
+        payloads = [await _run(), await _run()]
+
+    resolve = call(general, SOURCE_ROOM_ID, ROOT_ID, RESOLVED_THREAD_TAG, set_by=REQUESTER_ID)
+    assert mocks.set_tag.await_args_list == [resolve, resolve]
+    assert move.context.resolved_thread_ids == {ROOT_ID}
+    assert payloads[0]["link"] != payloads[1]["link"]
+    notices = [sent.args[2] for sent in mocks.send.await_args_list if sent.args[1] == SOURCE_ROOM_ID]
+    for notice, payload in zip(notices, payloads, strict=True):
+        assert notice["msgtype"] == "m.notice"
+        assert notice["body"] == f"Moved to {payload['link']}"
+        assert notice[SKIP_MENTIONS_KEY] is True
+        assert notice["m.relates_to"]["event_id"] == ROOT_ID
+        assert notice["m.relates_to"]["m.in_reply_to"] == {"event_id": "$current:localhost"}
+        assert payload["status"] == "ok"
+        assert payload["tags_copied"] == []
+        assert payload["warnings"] == []
 
 
 _SHELL_CALL = {"type": "tool_call_completed", "tool_name": "shell"}
@@ -885,21 +1042,74 @@ async def test_move_thread_reports_partial_copy_on_send_failure(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_move_thread_reports_tag_failure_as_warning(tmp_path: Path) -> None:
-    """Once the copy exists, a tag failure is reported instead of failing the move."""
+async def test_move_thread_reports_resolve_failure_as_warning(tmp_path: Path) -> None:
+    """Once the copy exists, a resolve failure is reported instead of failing the move."""
     move = _move(tmp_path)
     with _matrix(move, _thread(move), set_tag=AsyncMock(side_effect=ThreadTagsError("forbidden"))) as mocks:
         payload = await _run()
 
     assert payload["status"] == "ok"
     assert payload["warnings"] == ["Could not mark the original thread resolved: forbidden"]
+    assert not move.context.resolved_thread_ids
     assert mocks.send.await_args_list[-1].args[2]["msgtype"] == "m.notice"
 
 
+def _resolved_source_state(*, snoozed: bool = True) -> ThreadTagsState:
+    record = ThreadTagRecord(set_by=REQUESTER_ID, set_at=datetime(2026, 10, 9, tzinfo=UTC))
+    tags = {RESOLVED_THREAD_TAG: record}
+    if snoozed:
+        tags[SNOOZED_THREAD_TAG] = record.model_copy(update={"data": {"until": "2026-10-10T12:00:00Z"}})
+    return ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags=tags)
+
+
+@pytest.mark.parametrize("resnoozed", [False, True])
 @pytest.mark.asyncio
-async def test_move_thread_reports_each_follow_up_failure_as_a_warning(tmp_path: Path) -> None:
-    """Failing to read tags, copy a tag, or post the notice leaves a complete copy and says what is missing."""
+async def test_move_thread_ends_source_snooze_unless_it_was_written_again(tmp_path: Path, *, resnoozed: bool) -> None:
+    """Clear the runtime's wake only when removal did not leave a concurrent snooze behind."""
     move = _move(tmp_path)
+    orchestrator = MagicMock()
+    move.context = replace(move.context, orchestrator=orchestrator)
+    remove = AsyncMock(return_value=_resolved_source_state(snoozed=resnoozed))
+    with (
+        _matrix(move, _thread(move), set_tag=AsyncMock(return_value=_resolved_source_state())),
+        patch(f"{MODULE}.remove_thread_tag", new=remove),
+    ):
+        payload = await _run()
+
+    assert payload["status"] == "ok"
+    assert payload["warnings"] == []
+    assert move.context.resolved_thread_ids == {ROOT_ID}
+    remove.assert_awaited_once_with(
+        move.context.client,
+        SOURCE_ROOM_ID,
+        ROOT_ID,
+        SNOOZED_THREAD_TAG,
+        requester_user_id=REQUESTER_ID,
+    )
+    if resnoozed:
+        orchestrator.thread_snooze.unsnoozed.assert_not_called()
+    else:
+        orchestrator.thread_snooze.unsnoozed.assert_called_once_with(SOURCE_ROOM_ID, ROOT_ID)
+
+
+@pytest.mark.parametrize(
+    ("remove_error", "detail"),
+    [
+        pytest.param(ThreadTagsError("forbidden"), "forbidden", id="state-error"),
+        pytest.param(TimeoutError(), "Matrix request failed.", id="timeout"),
+        pytest.param(ClientConnectionError(), "Matrix request failed.", id="connection-error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_move_thread_reports_each_follow_up_failure_as_a_warning(
+    tmp_path: Path,
+    remove_error: Exception,
+    detail: str,
+) -> None:
+    """A failed notice and snooze removal leave a complete copy and the source resolve intact."""
+    move = _move(tmp_path)
+    orchestrator = MagicMock()
+    move.context = replace(move.context, orchestrator=orchestrator)
     sends = _delivered_sends()
 
     async def send(
@@ -910,27 +1120,28 @@ async def test_move_thread_reports_each_follow_up_failure_as_a_warning(tmp_path:
     ) -> DeliveredMatrixEvent | None:
         return None if room_id == SOURCE_ROOM_ID else await sends(client, room_id, content, **kwargs)
 
-    with _matrix(move, _thread(move), send=AsyncMock(side_effect=send)):
-        with patch(f"{MODULE}.get_thread_tags", new=AsyncMock(side_effect=ThreadTagsError("unreadable"))):
-            unreadable = await _run()
-        record = ThreadTagRecord(set_by=REQUESTER_ID, set_at="2026-10-09T12:00:00Z")
-        tags = ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags={"ideas": record})
-        with (
-            patch(f"{MODULE}.get_thread_tags", new=AsyncMock(return_value=tags)),
-            patch(f"{MODULE}.set_thread_tag", new=AsyncMock(side_effect=[ThreadTagsError("forbidden"), None])),
-        ):
-            uncopied = await _run()
+    remove = AsyncMock(side_effect=remove_error)
+    with (
+        _matrix(
+            move,
+            _thread(move),
+            send=AsyncMock(side_effect=send),
+            set_tag=AsyncMock(return_value=_resolved_source_state()),
+        ),
+        patch(f"{MODULE}.remove_thread_tag", new=remove),
+    ):
+        payload = await _run()
 
-    assert unreadable["status"] == "ok"
-    assert unreadable["warnings"] == [
-        "Could not read the thread's tags: unreadable",
+    assert payload["status"] == "ok"
+    assert payload["copied"] == 3
+    assert payload["link"] == "https://matrix.to/#/%21target%3Alocalhost/%24copy0%3Alocalhost?via=localhost"
+    assert payload["warnings"] == [
         "Could not post the move notice in the original thread.",
+        f"Could not end the snooze in the original thread: {detail}",
     ]
-    assert uncopied["tags_copied"] == []
-    assert uncopied["warnings"] == [
-        "Could not copy tag ideas: forbidden",
-        "Could not post the move notice in the original thread.",
-    ]
+    assert move.context.resolved_thread_ids == {ROOT_ID}
+    remove.assert_awaited_once()
+    orchestrator.thread_snooze.unsnoozed.assert_not_called()
 
 
 @pytest.mark.asyncio
