@@ -52,6 +52,7 @@ from mindroom.matrix_rtc import call_backends
 from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
+from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import remote_media, retry
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
@@ -200,6 +201,45 @@ async def test_outage_skips_blocked_fallback_before_build(
             await drain(provider, request)
         assert len(failed.requests) == 1
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_retained_provider_denies_revoked_primary_in_cooldown(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A primary in cooldown must still be allowed before an eligible fallback can run."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "primary": {"provider": "openai", "id": "primary", "tags": ["zdr"], "fallbacks": ["backup"]},
+                "backup": {"provider": "openai", "id": "backup", "tags": ["local"]},
+            },
+            "ai_policy": {"default": ["local", "zdr"]},
+        },
+    )
+    primary = ScriptedModel([answer("Primary response")])
+    backup = ScriptedModel([answer("Fallback response")])
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        return {"primary": primary, "backup": backup}[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    provider = registry.build_model_provider(config, runtime_paths, "primary")
+    cooldown_key = registry._cooldown_key(config, "primary", runtime_paths=runtime_paths)
+    monkeypatch.setitem(fallback_stage._COOLDOWN_UNTIL, cooldown_key, float("inf"))
+    live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+    request = ModelRequest(messages=(Message(role="user", content="test"),))
+
+    with (
+        capture_logs() as logs,
+        live_config_context(lambda: live),
+        pytest.raises(AIPolicyError, match=r"models\.primary"),
+    ):
+        await drain(provider, request)
+
+    assert primary.requests == backup.requests == []
+    assert [log["destination"] for log in logs if log["event"] == "ai_policy_blocked"] == ["models.primary"]
 
 
 @pytest.mark.asyncio

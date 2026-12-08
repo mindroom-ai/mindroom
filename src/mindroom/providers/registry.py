@@ -64,7 +64,7 @@ from mindroom.tool_system.context_scope import current_budget_monitor, current_r
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -226,6 +226,24 @@ def _model_denial(
     )
 
 
+def _policy_guard_stage(
+    config: Config,
+    model_name: str,
+    purpose: AIPurpose,
+    bound_scope: AIPolicyScope | None,
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
+    """Build a stream stage that refuses a request under the model's live policy and bound scope."""
+
+    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
+                raise denial
+        return inner.stream(request)
+
+    return stream_in_scope
+
+
 def build_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -331,7 +349,9 @@ def _build_model_provider(
             ),
             allow_fallback=allow_fallback,
         )
-        provider = WrappedProvider(provider, stage)
+        # Cooldown can put a fallback first; require primary authorization before every chain entry.
+        policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
+        provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
     return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
 
@@ -457,21 +477,15 @@ def _build_single_provider(
         storage_root=runtime_paths.storage_root,
     )
 
-    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        live = live_runtime_config() or config
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-                raise denial
-        return inner.stream(request)
-
     # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.
+    policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
-        WrappedProvider(adapter, stream_in_scope),
+        WrappedProvider(adapter, policy_guard),
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
     )
-    return WrappedProvider(provider, stream_in_scope)
+    return WrappedProvider(provider, policy_guard)
 
 
 def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:
