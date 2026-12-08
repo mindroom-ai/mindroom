@@ -62,6 +62,8 @@ def migrate_ingestion_progress(
         if state is None:
             if active:
                 pending.append(f"knowledge_graph: could not read {path}")
+            else:
+                unresolved_history = True
             continue
         scope = scopes.get(path.stem) if history and scopes is not None else None
         history_unresolved = history > 0 and scope is None
@@ -87,7 +89,7 @@ def migrate_ingestion_progress(
             migrated += len(changed)
         elif is_active(path.stem):
             pending.append(f"knowledge_graph: could not save {path}")
-    # Graph names are opaque: a failed private listing matters only if a history cursor's scope is unresolved.
+    # Graph names are opaque: a failed private listing matters if a history cursor or unreadable file has no known scope.
     pending.extend(listing_failures if unresolved_history else ())
     return migrated
 

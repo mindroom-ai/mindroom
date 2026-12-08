@@ -616,6 +616,36 @@ async def test_shared_graph_conversion_does_not_block_on_private_listing_failure
     assert volume.stamp_path.exists()
 
 
+async def test_unreadable_private_graph_progress_blocks_on_listing_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed private listing may conceal the owner of an unreadable progress file."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
+    identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@li:example.org")
+    create_session_storage("pal", config, paths, identity)
+    graph_name = graph_scope("pal", config, paths, identity).graph_name
+    graph = _write(
+        paths.storage_root / "knowledge_graph" / "ingestion" / f"{graph_name}.json",
+        {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
+    )
+    lstat = Path.lstat
+
+    def deny_graph_read(path: Path) -> os.stat_result:
+        if path == graph:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return lstat(path)
+
+    _deny_private_listing(paths.storage_root, monkeypatch)
+    monkeypatch.setattr(Path, "lstat", deny_graph_read)
+
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert blockers == ("knowledge_graph: could not list instances of pal",)
+    assert not volume.stamp_path.exists()
+
+
 @pytest.mark.parametrize("migration", ["auto_flush", "knowledge_graph"])
 async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
     tmp_path: Path,
