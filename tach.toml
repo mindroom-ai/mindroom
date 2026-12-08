@@ -6032,6 +6032,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.runtime_resolution",
     "mindroom.workers.backend_kinds",
+    "mindroom.workers.backends.docker_config",
     "mindroom.script_runs.models",
     "mindroom.script_runs.reasons",
     "mindroom.script_runs.store",
@@ -13085,6 +13086,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.agent_cli.shell_access",
+    "mindroom.orchestration.script_runtime",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.legacy_state_root_mounts",
     "mindroom.workers.runtime",

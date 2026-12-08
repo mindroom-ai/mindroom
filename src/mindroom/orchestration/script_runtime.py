@@ -61,7 +61,8 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
 )
 from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 from .runtime import cancel_task, create_logged_task
 from .script_checks import script_check_launch_timeout_seconds
@@ -1386,9 +1387,10 @@ def _script_retention_seconds(runtime_paths: RuntimePaths) -> float:
 
 async def _script_gateway_url(runtime_paths: RuntimePaths, *, host: str, port: int) -> str:
     """Return the gateway URL injected into isolated script processes."""
+    backend_kind = worker_backend_kind(runtime_paths)
     worker_process_enabled = script_execution_uses_worker(
         runtime_paths,
-        worker_backend_configured=worker_backend_kind(runtime_paths).dedicated,
+        worker_backend_configured=backend_kind.dedicated,
     )
     if not worker_process_enabled:
         gateway_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)  # noqa: S104
@@ -1398,7 +1400,10 @@ async def _script_gateway_url(runtime_paths: RuntimePaths, *, host: str, port: i
     explicit_url = (runtime_paths.env_value("MINDROOM_SCRIPT_GATEWAY_URL") or "").strip()
     if explicit_url:
         gateway_url = explicit_url.rstrip("/")
-        await _validate_script_gateway(gateway_url)
+        await _validate_script_gateway(
+            gateway_url,
+            allow_docker_host_alias=backend_kind is WorkerBackendKind.DOCKER,
+        )
         return gateway_url
     if public_url := configured_public_url(runtime_paths):
         gateway_url = f"{public_url}/api/script-gateway"
@@ -1421,7 +1426,7 @@ async def optional_script_gateway_url(runtime_paths: RuntimePaths, *, host: str,
         return ""
 
 
-async def _validate_script_gateway(gateway_url: str) -> None:
+async def _validate_script_gateway(gateway_url: str, *, allow_docker_host_alias: bool = False) -> None:
     parsed = urlsplit(gateway_url)
     try:
         port = parsed.port
@@ -1439,6 +1444,9 @@ async def _validate_script_gateway(gateway_url: str) -> None:
     ):
         msg = "Background-script gateway must be a valid HTTP(S) URL."
         raise ValueError(msg)
+    if allow_docker_host_alias and parsed.hostname == DOCKER_HOST_ALIAS:
+        # The Docker backend injects this hostname into the worker's hosts file, not the primary's.
+        return
     try:
         resolved = await asyncio.to_thread(
             socket.getaddrinfo,
