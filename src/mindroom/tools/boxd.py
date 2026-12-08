@@ -150,7 +150,7 @@ class _BoxdTools(Toolkit):
     async def close(self) -> None:  # ty: ignore[incompatible-method-override] - the toolkit lifecycle awaits async close
         """Close the run's client, leaving the persistent machine and working directory intact."""
         client, self._client = self._client, None
-        self._machine_id = self._probed_machine_id = None
+        self._probed_machine_id = None
         if client is not None:
             await client.close()
 

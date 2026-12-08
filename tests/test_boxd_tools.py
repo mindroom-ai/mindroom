@@ -313,12 +313,14 @@ async def test_boxd_skips_unusable_machines_and_restarts_a_cached_machine() -> N
 
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("not_found", [False, True])
+@pytest.mark.parametrize("between_turns", [False, True], ids=["same-turn", "next-turn"])
 @pytest.mark.asyncio
 async def test_boxd_detects_a_destroyed_cached_machine(
     monkeypatch: pytest.MonkeyPatch,
     *,
     explicit: bool,
     not_found: bool,
+    between_turns: bool,
 ) -> None:
     """Losing a VM never redirects a write; an auto-managed replacement is used only on retry."""
     client = _FakeBoxd()
@@ -327,6 +329,9 @@ async def test_boxd_detects_a_destroyed_cached_machine(
     client.machines.machines = [machine]
     client.machines.streams = [_ExecStream([OutputChunk(b"/home/boxd/project\n", False)])]
     assert await tool.boxd_files("change_directory", path="project") == "Changed directory to: /home/boxd/project"
+    if between_turns:
+        await tool.close()
+        monkeypatch.setattr("boxd.AsyncBoxd", lambda **_: _FakeBoxd(client.machines))
     machine.status = "destroyed"
     expected = "machine gone is 'destroyed'"
     if not_found:
@@ -334,10 +339,11 @@ async def test_boxd_detects_a_destroyed_cached_machine(
         monkeypatch.setattr(client.machines, "get", AsyncMock(side_effect=NotFoundError(expected)))
     write = AsyncMock(wraps=client.machines.fs.write)
     monkeypatch.setattr(client.machines.fs, "write", write)
-    result = json.loads(await tool.boxd_files("create_file", path="note.txt", content="fresh"))
-    assert result["status"] == "error"
+    reply = await tool.boxd_files("create_file", path="note.txt", content="fresh")
     assert client.machines.created == []
     write.assert_not_awaited()
+    result = json.loads(reply)
+    assert result["status"] == "error"
     if explicit:
         assert expected in result["message"]
         assert tool._working_directory == "/home/boxd/project"
@@ -569,7 +575,7 @@ async def test_boxd_run_lifecycle_closes_only_a_used_client(monkeypatch: pytest.
     await close()
     await tool.close()
     assert tool._client is None
-    assert tool._machine_id is None
+    assert tool._machine_id == ("m-1" if used else None)
     assert tool._probed_machine_id is None
     assert len(opened) == client.closed == int(used)
     assert len(client.machines.machines) == int(used)
@@ -618,7 +624,7 @@ async def test_boxd_cancellation_during_stream_setup_never_opens_exec(
         await tool.close()
     assert client.closed == 1
     assert tool._client is None
-    assert tool._machine_id is None
+    assert tool._machine_id == machine.id
 
 
 @pytest.mark.asyncio
