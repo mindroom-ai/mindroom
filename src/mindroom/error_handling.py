@@ -53,6 +53,8 @@ __all__ = [
 logger = get_logger(__name__)
 
 _STALL_DURATION_RE = re.compile(r"\bfor\s+(\d+(?:\.\d+)?)s\b")
+_QUOTA_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+|[\r\n]+")
+_QUOTA_URL_RE = re.compile(r"""https?://[^\s<>"'`]*""", re.IGNORECASE)
 # Bound exception-derived fields in ``io.mindroom.ai_run.error`` so oversized provider errors
 # cannot push Matrix edit payloads (duplicated into top-level and ``m.new_content``) over the 64 KiB limit.
 _MAX_ERROR_SUMMARY_CHARS = 1_000
@@ -190,6 +192,29 @@ def _truncate_error_text(text: str, max_chars: int) -> str:
     return f"{text[: max_chars - 1].rstrip()}…"
 
 
+def _quota_error_detail(error: ProviderError, safe_error: str) -> str:
+    """Keep the redacted quota reason and symbolic provider code without billing links."""
+    detail = safe_error.strip()
+    if _QUOTA_URL_RE.search(detail):
+        without_link_sentences = " ".join(
+            sentence.strip()
+            for sentence in _QUOTA_SENTENCE_BREAK_RE.split(detail)
+            if not _QUOTA_URL_RE.search(sentence)
+        ).strip()
+        detail = without_link_sentences or _QUOTA_URL_RE.sub("", detail).strip()
+
+    if error.provider_code:
+        code = _redact_user_error_text(error.provider_code, max_length=_MAX_ERROR_CODE_CHARS).strip()
+        if (
+            code
+            and not code.isdecimal()
+            and not _QUOTA_URL_RE.search(code)
+            and code.casefold() not in detail.casefold()
+        ):
+            detail = f"{code}: {detail}" if detail else code
+    return _truncate_error_text(detail, _MAX_ERROR_DETAIL_CHARS)
+
+
 def with_error_fallback(
     error_info: Mapping[str, Any] | None,
     fallback: str | None,
@@ -246,6 +271,7 @@ def _classify_provider_error(  # noqa: PLR0911 - one return per provider error k
     *,
     raw_error: str,
     safe_summary: str,
+    safe_detail: str,
     resolved_model: str | None,
     resolved_provider: str | None,
 ) -> tuple[_ReplyErrorKind, str, str, bool, _ReplyErrorAction | None]:
@@ -255,16 +281,13 @@ def _classify_provider_error(  # noqa: PLR0911 - one return per provider error k
     provider_inline = resolved_provider or "the model provider"
 
     if error.code == QUOTA_EXHAUSTED:
-        return (
-            "quota_exhausted",
-            "Account quota reached",
-            (
-                f"{provider_text} rejected this request because the account's quota or credits are exhausted. "
-                "Add credit, renew the plan, or raise the spending limit, then try again."
-            ),
-            False,
-            None,
+        summary = (
+            f"{provider_text} rejected this request because the account's quota or credits are exhausted. "
+            "Add credit, renew the plan, or raise the spending limit, then try again."
         )
+        if safe_detail:
+            summary = _truncate_error_text(f"{summary} Details: {safe_detail}", _MAX_ERROR_SUMMARY_CHARS)
+        return ("quota_exhausted", "Account quota reached", summary, False, None)
     if isinstance(error, AuthenticationFailed):
         title = f"Authentication failed ({resolved_provider})" if resolved_provider else "Authentication failed"
         return ("authentication_failed", title, safe_summary, False, None)
@@ -337,7 +360,10 @@ def describe_reply_error(
     An error's type alone decides its classification: a provider error was classified from the provider's status and
     wording where its adapter raised it, and any other error shows its own text, except that a timeout says so.
     """
-    raw_error = failure_text(error)
+    provider_error = error if isinstance(error, ProviderError) else None
+    quota_exhausted = provider_error is not None and provider_error.code == QUOTA_EXHAUSTED
+    # If there is no quota message, the guidance alone is more useful than the exception's type name.
+    raw_error = str(error) if quota_exhausted else failure_text(error)
     safe_error = _redact_user_error_text(raw_error, max_length=_MAX_ERROR_DETAIL_CHARS)
     safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
     if isinstance(error, AIPolicyError | ModelOutputLimitError):
@@ -347,7 +373,6 @@ def describe_reply_error(
             else ("Output token limit reached", "output_limit")
         )
         return _ReplyErrorInfo(kind="runtime_error", title=title, summary=safe_summary, code=code)
-    provider_error = error if isinstance(error, ProviderError) else None
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"
     raw_provider = (provider_error.provider or provider) if provider_error is not None else None
@@ -389,10 +414,12 @@ def describe_reply_error(
         summary = _missing_provider_key_message(runtime_paths, safe_error)
         code = MISSING_API_KEY
     elif provider_error is not None:
+        safe_error = _quota_error_detail(provider_error, safe_error) if quota_exhausted else safe_error
         kind, title, summary, retryable, action = _classify_provider_error(
             provider_error,
             raw_error=raw_error,
             safe_summary=safe_summary,
+            safe_detail=safe_error,
             resolved_model=resolved_model,
             resolved_provider=resolved_provider,
         )
@@ -407,11 +434,12 @@ def describe_reply_error(
         title = "Reply failed"
         summary = safe_summary
 
+    detail_in_summary = safe_error in summary if kind == "quota_exhausted" else safe_error == summary
     return _ReplyErrorInfo(
         kind=kind,
         title=title,
         summary=summary,
-        detail=None if kind == "quota_exhausted" or not safe_error or safe_error == summary else safe_error,
+        detail=None if detail_in_summary else safe_error or None,
         code=code,
         status_code=status_code,
         provider=resolved_provider,

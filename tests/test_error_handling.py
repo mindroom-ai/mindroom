@@ -10,6 +10,7 @@ from mindroom import constants
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.error_handling import (
     _MAX_ERROR_DETAIL_CHARS,
+    _MAX_ERROR_SUMMARY_CHARS,
     _ReplyErrorInfo,
     describe_reply_error,
     empty_response_error_info,
@@ -324,42 +325,60 @@ def test_minimal_subagent_failure_suggests_a_standard_subagent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status_code", "code", "message"),
+    ("status_code", "code", "reason", "billing_text"),
     [
         pytest.param(
             402,
             None,
-            "Insufficient credits. Add more using https://openrouter.ai/settings/credits",
+            "Insufficient credits.",
+            " Add more using https://openrouter.ai/settings/credits",
             id="openrouter-402",
         ),
         pytest.param(
             403,
             None,
-            "Key limit exceeded (monthly limit). Manage it using https://openrouter.ai/settings/keys",
+            "Key limit exceeded (monthly limit).",
+            " Manage it using https://openrouter.ai/settings/keys",
             id="openrouter-key-limit",
         ),
-        pytest.param(402, None, "Insufficient Balance", id="deepseek"),
-        pytest.param(429, "1113", "Insufficient balance or no resource package. Please recharge.", id="zai"),
-        pytest.param(429, "1309", "Your GLM Coding Plan package has expired.", id="zai-plan-expired"),
-        pytest.param(429, "1314", "Your enterprise package has expired.", id="zai-package-expired"),
+        pytest.param(
+            402,
+            None,
+            "Refill your credits:",
+            " HTTPS://openrouter.ai/settings/credits",
+            id="one-sentence-with-link",
+        ),
+        pytest.param(402, None, "", "https://openrouter.ai/settings/credits", id="link-only"),
+        pytest.param(402, None, "", "", id="no-message"),
+        pytest.param(402, None, "Insufficient Balance", "", id="deepseek"),
+        pytest.param(
+            429,
+            "1113",
+            "Insufficient balance or no resource package. Please recharge.",
+            "",
+            id="zai",
+        ),
+        pytest.param(429, "1309", "Your GLM Coding Plan package has expired.", "", id="zai-plan-expired"),
+        pytest.param(429, "1314", "Your enterprise package has expired.", "", id="zai-package-expired"),
     ],
 )
 def test_a_used_up_ai_budget_says_so_without_the_providers_billing_text(
     status_code: int,
     code: str | None,
-    message: str,
+    reason: str,
+    billing_text: str,
 ) -> None:
-    """A provider refusing for lack of credit gets one plain reply, not its own text and billing links."""
-    error = classify_provider_error(message, provider="openrouter", status_code=status_code, code=code)
+    """Quota guidance preserves the provider's reason without including its billing links."""
+    error = classify_provider_error(reason + billing_text, provider="openrouter", status_code=status_code, code=code)
     info = describe_reply_error(error)
     reply = info.plain_text
+    assert "openrouter.ai" not in reply
+    assert "openrouter.ai" not in str(info.to_wire())
     assert reply == (
         "💳 Account quota reached — "
         "OpenRouter rejected this request because the account's quota or credits are exhausted. "
         "Add credit, renew the plan, or raise the spending limit, then try again."
-    )
-    assert "openrouter.ai" not in reply
-    assert "openrouter.ai" not in str(info.to_wire())
+    ) + (f" Details: {reason}" if reason else "")
     assert info.detail is None
     assert "detail" not in info.to_wire()
     assert info.kind == "quota_exhausted"
@@ -367,6 +386,81 @@ def test_a_used_up_ai_budget_says_so_without_the_providers_billing_text(
     assert info.provider == "OpenRouter"
     assert info.retryable is False
     assert info.action is None
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_detail"),
+    [
+        pytest.param(
+            "PROXY_BUDGET_EXCEEDED: agent budget ($3.5) is spent",
+            "PROXY_BUDGET_EXCEEDED: agent budget ($3.5) is spent",
+            id="code-in-message",
+        ),
+        pytest.param(
+            "No remaining spend for this agent",
+            "proxy_budget_exceeded: No remaining spend for this agent",
+            id="code-only-in-field",
+        ),
+    ],
+)
+def test_proxy_http_400_budget_replies_preserve_the_reason(message: str, expected_detail: str) -> None:
+    """A proxy's structured refusal remains non-retryable and tells the user why the request was denied."""
+    error = classify_provider_error(message, provider="Proxy", status_code=400, code="proxy_budget_exceeded")
+    assert error.code == QUOTA_EXHAUSTED
+    assert error.provider_code == "proxy_budget_exceeded"
+    assert str(error) == message
+    assert error.retryable is False
+
+    info = describe_reply_error(error)
+    wire = info.to_wire()
+    assert info.summary.endswith(f" Details: {expected_detail}")
+    assert info.plain_text == wire["fallback"] == f"💳 Account quota reached — {info.summary}"
+    assert info.detail is None
+    assert "detail" not in wire
+    assert wire["code"] == QUOTA_EXHAUSTED
+    assert wire["status_code"] == 400
+
+
+def test_proxy_http_400_budget_replies_redact_message_and_code() -> None:
+    """Neither field can leak a credential into the quota summary or wire payload."""
+    message_credential = "sk-test-message0123456789"
+    code_credential = "tok_test_code0123456789_budget_exceeded"
+    error = classify_provider_error(
+        f"Budget exhausted for {message_credential}",
+        provider="Proxy",
+        status_code=400,
+        code=f"Bearer {code_credential}",
+    )
+    assert error.code == QUOTA_EXHAUSTED
+    info = describe_reply_error(error)
+    for text in (info.summary, info.plain_text, str(info.to_wire())):
+        assert message_credential not in text
+        assert code_credential not in text
+        assert "***redacted***" not in text
+        assert "Details: Bearer [redacted]: Budget exhausted for [redacted]" in text
+
+
+def test_oversized_quota_replies_keep_bounded_summary_and_detail() -> None:
+    """When reason text outgrows the summary, preserve more in detail without billing links."""
+    credential = "sk-test-detail0123456789"
+    message = (
+        "Agent budget is spent. Manage billing at https://openrouter.ai/settings/credits. "
+        + "x" * _MAX_ERROR_SUMMARY_CHARS
+        + f" {credential} "
+        + "quota diagnostics " * _MAX_ERROR_DETAIL_CHARS
+    )
+    error = classify_provider_error(message, provider="Proxy", status_code=400, code="proxy_budget_exceeded")
+    info = describe_reply_error(error)
+    wire = info.to_wire()
+    assert "openrouter.ai" not in str(wire)
+    assert credential not in str(wire)
+    assert len(info.summary) <= _MAX_ERROR_SUMMARY_CHARS
+    assert info.summary.endswith("…")
+    assert info.plain_text == wire["fallback"]
+    assert info.detail == wire["detail"]
+    assert len(info.summary) < len(wire["detail"]) <= _MAX_ERROR_DETAIL_CHARS
+    assert wire["detail"].startswith("proxy_budget_exceeded: Agent budget is spent. ")
+    assert "[redacted] quota diagnostics" in wire["detail"]
 
 
 @pytest.mark.parametrize(
