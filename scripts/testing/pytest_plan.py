@@ -179,33 +179,24 @@ def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iter
                 pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
             case _:
                 yield node, top
-                # Inside a function, only statements and their containers can hold imports.
-                pending.extend(
-                    (child, top)
-                    for child in ast.iter_child_nodes(node)
-                    if top or isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case))
-                )
+                if top:
+                    pending.extend((child, True) for child in ast.iter_child_nodes(node))
+                else:  # Only compound statement blocks can contain nested imports.
+                    for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                        if block := getattr(node, field, None):
+                            pending.extend((child, False) for child in block)
 
 
 _ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
-_DOTTED_REF = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+_STRING_MODULE_REF = re.compile(rb"""['"]([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?::[^'"]*)?['"]""")
 
 
-def _string_module_refs(tree: ast.AST, modules: dict[str, str], exclude: str) -> set[str]:
-    """Resolve literal patch targets and dynamic imports, including inside fixtures."""
-    refs = set()
-    pending = [tree]
-    while pending:
-        match pending.pop():
-            case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"), orelse=orelse):
-                pending.extend(orelse)
-            case ast.Constant(value=str(text)):
-                target = text.partition(":")[0]
-                if _DOTTED_REF.fullmatch(target):
-                    refs.update(path for _, path in _module_prefixes(target, modules, exclude=exclude))
-            case node:
-                pending.extend(ast.iter_child_nodes(node))
-    return refs
+def _string_module_refs(source: bytes, modules: dict[str, str], roots: set[bytes], exclude: str) -> Iterator[str]:
+    """Find quoted dotted targets without another AST walk."""
+    for match in _STRING_MODULE_REF.finditer(source):
+        raw = match[1]
+        if raw.partition(b".")[0] in roots:
+            yield from (path for _, path in _module_prefixes(raw.decode("ascii"), modules, exclude=exclude))
 
 
 def _attribute_chain(expr: ast.expr) -> tuple[ast.expr, list[str]]:
@@ -416,9 +407,9 @@ def _propagate_module_readers(
                 pending.add(dependency)
 
 
-def _parse_python(root: Path, path: str) -> ast.Module:
+def _parse_python(source: bytes, path: str) -> ast.Module:
     try:
-        return ast.parse((root / path).read_bytes(), filename=path)
+        return ast.parse(source, filename=path)
     except (SyntaxError, ValueError) as exc:
         msg = f"Cannot parse Python file {path!r}"
         raise ValueError(msg) from exc
@@ -427,6 +418,7 @@ def _parse_python(root: Path, path: str) -> ast.Module:
 def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
     existing = _files(root, "src", "*.py") | _files(root, "tests", "*.py")
     modules = {_module(path): path for path in (*sorted(paths), *sorted(existing))}
+    top_packages = {name.partition(".")[0].encode() for name in modules}
     requested: dict[str, set[str]] = defaultdict(set)
     runtime: dict[str, set[str]] = defaultdict(set)
     top_callers: dict[str, set[str]] = defaultdict(set)
@@ -437,9 +429,10 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
         module = _module(path)
         package = path.endswith("/__init__.py")
         parent = module if package else module.rpartition(".")[0]
-        tree = _parse_python(root, path)
+        source = (root / path).read_bytes()
+        tree = _parse_python(source, path)
         imports, used, opaque, callees = _imports(tree, parent, modules, requested)
-        for dependency in _string_module_refs(tree, modules, path):
+        for dependency in _string_module_refs(source, modules, top_packages, path):
             runtime[dependency].add(path)
         for dependency in callees - {path}:
             top_callers[dependency].add(path)
