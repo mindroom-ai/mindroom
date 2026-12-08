@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "migrate_auto_flush_progress",
+    "needs_legacy_flush_history",
     "released_flush_start",
     "released_note_covers",
     "released_note_turns",
@@ -80,7 +81,8 @@ def migrate_auto_flush_progress(
     return migrated
 
 
-def _needs_session_log(entry: dict[str, Any]) -> bool:
+def needs_legacy_flush_history(entry: Mapping[str, object]) -> bool:
+    """Return whether a released cursor needs the session log to convert."""
     marker = entry.get("marker")
     return isinstance(marker, list) and bool(marker) and entry.get("seq") is None
 
@@ -191,7 +193,7 @@ def _migrate_flush_scopes(
         for key, conversations in state["scopes"].items()
         if isinstance(conversations, dict)
     }
-    history_keys = {key for key, entries in legacy.items() if any(map(_needs_session_log, entries.values()))}
+    history_keys = {key for key, entries in legacy.items() if any(map(needs_legacy_flush_history, entries.values()))}
     configured = (
         _migration_scopes(config, runtime_paths, scopes_for_agents, history_keys, blockers) if history_keys else {}
     )
@@ -205,7 +207,7 @@ def _migrate_flush_scopes(
                 blockers.append(f"auto_flush: could not read the private owner for {key}")
             logger.warning("Memory auto-flush migration could not read the private owner", scope=key, error=str(scope))
             scope = None
-        elif history_count := sum(map(_needs_session_log, entries.values())):
+        elif history_count := sum(map(needs_legacy_flush_history, entries.values())):
             # A known but ambiguous scope must not fall back to the removed-agent path.
             if scope is None and key in configured:
                 if blockers is not None:
@@ -236,7 +238,7 @@ def _convert_flush_entries(
             logger.warning("Memory auto-flush migration skipped a malformed marker", session_id=session_id)
             continue
         # An empty marker becomes the current unstarted cursor; the worker applies its live start time on first read.
-        if _needs_session_log(entry):
+        if needs_legacy_flush_history(entry):
             if storage is None:
                 continue
             try:
@@ -278,8 +280,10 @@ def remove_legacy_flush_queue(storage_root: Path) -> None:
 # cannot tell it from one flushed normally. A flushed turn is read once more when an unflushed one precedes it in the
 # log, between turns created in the same second, so one extraction can repeat facts. An entry
 # held back for an approval is read again once that turn's approval ends and saves it, which updates the conversation.
-# Coverage: tests/test_memory_auto_flush.py::test_released_progress_reads_only_the_turns_after_its_marker and
-# tests/test_memory_auto_flush.py::test_released_progress_that_never_flushed_starts_like_a_conversation_first_seen.
+# A sibling database prevents both startup and the worker from guessing which log the cursor names.
+# Coverage: tests/test_memory_auto_flush.py::test_released_progress_reads_only_the_turns_after_its_marker,
+# tests/test_memory_auto_flush.py::test_released_progress_that_never_flushed_starts_like_a_conversation_first_seen, and
+# tests/test_startup_convergence.py::test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts.
 def released_flush_start(entry: Mapping[str, Any], turns: Sequence[LoggedRun]) -> int | None:
     """Return the place a released entry's unflushed turns follow, or None when it is current or never flushed."""
     marker = entry.get("marker")

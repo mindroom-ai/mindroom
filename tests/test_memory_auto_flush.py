@@ -663,11 +663,11 @@ def _save_released_entry(
 
 
 @pytest.mark.asyncio
-async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_turn(
+async def test_ambiguous_shared_workspace_holds_auto_flush_progress(
     tmp_path: Path,
     extractor: _Extractor,
 ) -> None:
-    """A high-seq legacy marker must not become a seq that skips a peer's first reply after boot."""
+    """A peer's first reply in a shared workspace cannot establish which DB the legacy cursor names."""
     config = _config(
         tmp_path,
         agents={
@@ -695,14 +695,13 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
     _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
     await worker._run_cycle(config)
 
-    assert extractor.lines() == [_lines("new_b")]
-    actual = json.loads(progress.read_bytes())["scopes"]
-    assert actual["agents/agent_a"][session]["seq"] == 1
+    assert not extractor.calls
+    assert progress.read_bytes() == before
 
     blockers.clear()
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 0
-    assert not blockers
-    assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
+    assert blockers == ["auto_flush: unresolved shared-workspace legacy cursors in agents/agent_a"]
+    assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
 
 
 @pytest.mark.asyncio

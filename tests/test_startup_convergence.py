@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -22,6 +22,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryAutoFlushConfig, MemoryConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -34,13 +35,17 @@ from mindroom.history.session_runs import matrix_turns
 from mindroom.history.types import HistoryScope
 from mindroom.knowledge.indexing_config import knowledge_git_dir
 from mindroom.knowledge_graph.episodes import RUN_DONE
-from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
+from mindroom.knowledge_graph.ingestion import (
+    KnowledgeGraphIngestionWorker,
+    migrate_legacy_knowledge_graph_ingestion_state,
+)
 from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.knowledge_graph.store import GraphStore
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
-from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
+from mindroom.memory.auto_flush import _MemoryAutoFlushWorker, migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
@@ -1014,6 +1019,61 @@ async def test_live_graph_cursor_blocks_on_ambiguous_db_without_auto_flush_progr
     assert blockers == (f"knowledge_graph: could not read the session database for {graph.stem}",)
     assert not volume.stamp_path.exists()
     assert graph.read_bytes() == before
+
+
+async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts(tmp_path: Path) -> None:
+    """A runtime pass must not make the next boot stamp v1 while a sibling database is still present."""
+    paths = _paths(tmp_path)
+    config = Config(
+        agents={
+            "demo": AgentConfig(display_name="Demo", knowledge_graph=True),
+            "demo_": AgentConfig(display_name="Old"),
+        },
+        models={"graph": ModelConfig(provider="openai", id="test-model")},
+        knowledge_graph=KnowledgeGraphConfig(model="graph"),
+        memory=MemoryConfig(backend="file", auto_flush=MemoryAutoFlushConfig(enabled=True)),
+    )
+    active = create_session_storage("demo", config, paths, None)
+    removed = create_session_storage("demo_", config, paths, None)
+    _seed_turns(active, "history", "a-surviving-turn")
+    _seed_turns(removed, "history", "covered", "later")
+    flush, graph = _legacy_progress_files(paths, config, "demo_", history="covered")
+    del config.agents["demo_"]
+
+    cursor = {"updated_at": 0, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
+    flush_state, graph_state = (json.loads(path.read_bytes()) for path in (flush, graph))
+    flush_state.update(started_at=0, agents={"demo": 0})
+    flush_state["scopes"]["agents/demo"]["history"].update(cursor)
+    graph_state["started_at"] = 0
+    graph_state["sessions"]["history"].update(cursor, bad_outputs=0, failing_piece=[])
+    _write(flush, flush_state)
+    _write(graph, graph_state)
+    before = (flush.read_bytes(), graph.read_bytes())
+
+    async def assert_blocked_boot() -> None:
+        assert not await prepare_runtime_storage(paths)
+        blockers = await prepare_configured_storage(paths, config)
+        [volume] = finalize_storage_format(paths, blockers=blockers)
+        assert blockers == (
+            "auto_flush: could not open the session database for agents/demo",
+            f"knowledge_graph: could not read the session database for {graph.stem}",
+        )
+        assert not volume.stamp_path.exists()
+        assert (flush.read_bytes(), graph.read_bytes()) == before
+
+    await assert_blocked_boot()
+    [(_, updated_at)] = active.list_updated_sessions(since=0)
+    now = updated_at + 300
+    redacted = AsyncMock(return_value=frozenset())
+    flush_worker = _MemoryAutoFlushWorker(paths, lambda: config, redacted, clock=lambda: now)
+    graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
+    await flush_worker._run_cycle(config)
+    with patch("mindroom.knowledge_graph.ingestion.record_knowledge_graph_failure") as graph_failure:
+        await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
+    await assert_blocked_boot()
+    graph_failure.assert_called_once_with(
+        "Knowledge graph ingestion failed for an agent: AmbiguousConversationDatabaseError",
+    )
 
 
 @pytest.mark.parametrize("bad_timestamp", [math.nan, 10**400], ids=["nan", "overflowing-int"])

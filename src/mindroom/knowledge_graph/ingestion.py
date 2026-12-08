@@ -37,13 +37,18 @@ from mindroom.knowledge_graph.episodes import (
     newest_display_names,
     render_episodes,
 )
-from mindroom.knowledge_graph.legacy_ingestion import migrate_ingestion_progress, released_ingestion_markers
+from mindroom.knowledge_graph.legacy_ingestion import (
+    has_legacy_ingestion_markers,
+    migrate_ingestion_progress,
+    released_ingestion_markers,
+)
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scopes
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import require_unambiguous_conversation_database
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -358,6 +363,8 @@ class KnowledgeGraphIngestionWorker:
             execution_identity=scope.execution_identity,
         )
         sessions = state["sessions"]
+        if any(has_legacy_ingestion_markers(entry.get("markers")) for entry in sessions.values()):
+            require_unambiguous_conversation_database(storage.path)
         scan = due_conversations(
             storage,
             sessions,

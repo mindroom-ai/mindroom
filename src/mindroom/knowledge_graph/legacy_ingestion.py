@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
-__all__ = ["migrate_ingestion_progress", "released_ingestion_markers"]
+__all__ = ["has_legacy_ingestion_markers", "migrate_ingestion_progress", "released_ingestion_markers"]
 
 # A released ingestion marker is `[created_at, run_id, piece]`.
 _RELEASED_MARKER_LENGTH = 3
@@ -117,11 +117,18 @@ class _LegacySession(NamedTuple):
     old_marker: bool
 
 
+def has_legacy_ingestion_markers(markers: object) -> bool:
+    """Return whether any marker still needs the session log to convert."""
+    return isinstance(markers, dict) and any(
+        isinstance(marker, list) and len(marker) == _RELEASED_MARKER_LENGTH for marker in markers.values()
+    )
+
+
 def _legacy_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, _LegacySession]]:
     for session_id, entry in sessions.items():
         if not isinstance(entry, dict) or not isinstance(markers := (entry.get("markers") or {}), dict):
             continue
-        old_marker = any(isinstance(m, list) and len(m) == _RELEASED_MARKER_LENGTH for m in markers.values())
+        old_marker = has_legacy_ingestion_markers(markers)
         if old_marker or "recheck_at" in entry:
             yield session_id, _LegacySession(entry, markers, old_marker)
 
@@ -271,8 +278,10 @@ def _convert_graph_progress(
 # had not ingested is lost. A turn it skipped, one that sorted before an ingested turn created in the same second, is
 # not guaranteed to be recovered. An ingested turn is rendered again when an uningested one precedes it in the log,
 # which repeats its extraction cost and can add provenance, since episodes carry no stable id.
-# Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers
-# and tests/test_knowledge_graph_ingestion.py::test_released_progress_part_way_through_a_run_renders_it_again.
+# A sibling database prevents both startup and the worker from guessing which log the cursor names.
+# Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers,
+# tests/test_knowledge_graph_ingestion.py::test_released_progress_part_way_through_a_run_renders_it_again, and
+# tests/test_startup_convergence.py::test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts.
 def released_ingestion_markers(
     markers: Mapping[str, Sequence[int | str]],
     turns: Sequence[LoggedRun],

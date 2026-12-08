@@ -42,6 +42,7 @@ from mindroom.logging_config import get_logger
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
 from mindroom.memory.legacy_auto_flush import (
     migrate_auto_flush_progress,
+    needs_legacy_flush_history,
     released_flush_start,
     released_note_covers,
     released_note_turns,
@@ -53,6 +54,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import require_unambiguous_conversation_database
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -501,6 +503,8 @@ class _MemoryAutoFlushWorker:
             execution_identity=scope.execution_identity,
         )
         conversations = state["scopes"].setdefault(scope.key, {})
+        if any(map(needs_legacy_flush_history, conversations.values())):
+            require_unambiguous_conversation_database(storage.path)
         in_contact_room = contact_session_check(config, self.runtime_paths, scope.agent_name)
         scan = due_conversations(
             storage,

@@ -467,8 +467,8 @@ def _save_released_state(
 
 
 @pytest.mark.asyncio
-async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn(tmp_path: Path) -> None:
-    """Starting up with an ambiguous cursor leaves it usable by the next agent replying in the same session."""
+async def test_ambiguous_shared_workspace_holds_graph_ingestion_progress(tmp_path: Path) -> None:
+    """Ingestion does not guess which agent's DB the legacy graph cursor came from."""
     config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
     config.agents = {
         "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=False),
@@ -489,11 +489,10 @@ async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn
     assert progress.read_bytes() == before
 
     _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
-    assert await _pass(worker, config, now=T0 + 100)
+    assert not await _pass(worker, config, now=T0 + 100)
 
-    assert {episode.name.rsplit(" ", 1)[-1] for _, episode, _ in store.episodes} == {"new_b"}
-    actual = json.loads(progress.read_bytes())["sessions"][session]
-    assert actual["markers"]["conversation"] == [1, RUN_DONE]
+    assert not store.episodes
+    assert progress.read_bytes() == before
 
 
 @pytest.mark.asyncio
