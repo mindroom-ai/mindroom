@@ -3961,8 +3961,14 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.workflow_runs.legacy_usage"
+depends_on = []
+visibility = ["mindroom.workflow_runs.store"]
+
+[[modules]]
 path = "mindroom.workflow_runs.store"
 depends_on = [
+    "mindroom.workflow_runs.legacy_usage",
     "mindroom.constants",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.models",
@@ -9490,6 +9496,7 @@ visibility = [
     "mindroom.plugin_context",
     "mindroom.response_turn",
     "mindroom.script_runs.broker",
+    "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.execution_authority",
@@ -13963,6 +13970,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.workflow_runs.store",
     "mindroom.ai_policy",
     "mindroom.run_telemetry",
     "mindroom.delegation.steering",
@@ -15135,6 +15143,8 @@ expose = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
+    "mindroom.workflow_runs.store",
+    "mindroom.tool_system.context_scope",
     "mindroom.constants",
     "mindroom.delegation.parent_updates",
     "mindroom.llm",

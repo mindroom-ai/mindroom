@@ -132,8 +132,6 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
         prepared_history=prepared,
         tool_count=0,
         subagents_usd=0.0125,
-        workflows_usd=0.025,
-        cost_unknown=True,
     )[AI_RUN_METADATA_KEY]
     assert_provisional_contract(built)
     assert built["usage"] == {
@@ -143,8 +141,8 @@ def test_provisional_ai_run_metadata_and_progress_unit(tmp_path: Path) -> None:
         "time_to_first_token": "0.25",
         "uncached_input_tokens": 1_000,
     }
-    assert built["cost"] == {"usd": "0.0024", "subagents_usd": "0.0125", "workflows_usd": "0.025"}
-    assert built["cost_unknown"] is True
+    assert built["cost"] == {"usd": "0.0024", "subagents_usd": "0.0125"}
+    assert "cost_unknown" not in built
     assert built["context"] == {"input_tokens": 1_500, "window_tokens": 100_000}
     assert "tools" not in built
 
@@ -229,6 +227,9 @@ def test_unpriced_workflow_receipt_alone_updates_streaming_progress() -> None:
     initial = progress.snapshot_version()
     assert not progress.has_metrics()
     with receiving_subagent_cost(cost):
+        receive_subagent_cost("unpriced-subagent", None, unknown=True)
+        assert not progress.has_metrics()
+        assert progress.snapshot_version() == initial
         receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}unpriced", None, unknown=True)
     assert progress.has_metrics()
     assert progress.snapshot_version() != initial

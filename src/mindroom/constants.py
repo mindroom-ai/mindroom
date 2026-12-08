@@ -164,7 +164,6 @@ __all__ = [
     "VOICE_TRANSCRIPT_KEY",
     "WAKE_MENTIONED_KEY",
     "WORKER_RUNTIME_PATH_ENV_NAMES",
-    "WORKFLOW_COST_KEY",
     "WORKFLOW_PEER_ACK_SEQS",
     "WORKFLOW_PEER_CONTINUED",
     "WORKFLOW_PEER_CONTINUED_ANSWER",
@@ -1468,7 +1467,6 @@ SUBAGENT_COST_RUN_METADATA_KEY = "mindroom_subagent_cost_usd"
 SUBAGENT_RECEIPTS_RUN_METADATA_KEY = "mindroom_subagent_receipts"
 RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
 DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
-WORKFLOW_COST_KEY = "workflow_cost"
 WORKFLOW_RECEIPT_PREFIX = "wf:"
 JOB_ACKNOWLEDGED_BY_KEY = "acknowledged_by_run"
 WORKFLOW_PEER_ACK_SEQS = "workflow_peer_ack_seqs"

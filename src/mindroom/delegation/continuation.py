@@ -252,21 +252,19 @@ async def _continued_cost(
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
     caller_run_ids = (child.run_id,)
+    workflow_store = context.orchestrator.workflow_engine.store if context.orchestrator is not None else None
     if run is not None:
         _, own_usd, usage_unknown = child_own_usage(run, config)
         own_unknown |= usage_unknown
         ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
         caller_run_ids = tuple(ran)
-        received = await carried_job_cost(ran, runtime.receipt_jobs)
+        received = await carried_job_cost(ran, runtime.receipt_jobs, workflow_store=workflow_store)
         cost.add(received.receipts)
         cost.received.update(received.received)
         if own_usd is not None:
             cost.add({child.delegation_id: own_usd})
-    if context.orchestrator is not None:
-        inline_costs = await asyncio.to_thread(
-            context.orchestrator.workflow_engine.store.caller_invocation_costs,
-            caller_run_ids,
-        )
+    if workflow_store is not None:
+        inline_costs = await asyncio.to_thread(workflow_store.caller_invocation_costs, caller_run_ids)
         for receipt_id, inv in inline_costs.items():
             cost.record_receipt(receipt_id, inv.usd, unknown=inv.unknown)
     if own_unknown:

@@ -1512,9 +1512,10 @@ class ResponseRunner:
                     runtime.receipt_jobs if runtime is not None else lambda ids: saved_jobs(journal(), receipt_ids=ids)
                 )
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
-                received = await carried_job_cost(turn.ran, load_jobs)
+                workflow_store = self.deps.runtime.orchestrator.workflow_engine.store
+                received = await carried_job_cost(turn.ran, load_jobs, workflow_store=workflow_store)
                 inline_costs = await asyncio.to_thread(
-                    self.deps.runtime.orchestrator.workflow_engine.store.caller_invocation_costs,
+                    workflow_store.caller_invocation_costs,
                     tuple(turn.ran),
                 )
                 for receipt_id, cost in inline_costs.items():

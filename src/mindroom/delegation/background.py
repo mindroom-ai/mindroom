@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationTerminalStatus
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "DELEGATION_VETOED_KEY",
@@ -46,21 +48,21 @@ def delegation_child(job: BackgroundJob) -> DelegationChild:
     return DelegationChild.from_dict(job.adapter["child"])
 
 
-def _job_acknowledgers(jobs: Iterable[BackgroundJob]) -> dict[str, str | None]:
-    """Return the run that acknowledged each subagent or workflow job, by its receipt ID.
-
-    Its adapter keeps the parent run whose saved result first acknowledged it (``JOB_ACKNOWLEDGED_BY_KEY``); None stands for a
-    job none acknowledged yet, or one a release that kept no such record acknowledged. Nothing else of a child is read,
-    so one no reader decodes stops no replay; a job whose adapter or child is no mapping, or names no id, is no receipt's.
-    """
+def _job_acknowledgers(
+    jobs: Iterable[BackgroundJob],
+    workflow_store: WorkflowRunStore | None = None,
+) -> dict[str, str | None]:
+    """Read who acknowledged each job, from delegation adapters or the workflow ledger."""
     acknowledgers: dict[str, str | None] = {}
     for job in jobs:
-        receipt = (
-            f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}"
-            if job.kind == "workflow"
-            else job_delegation_id_from_payload(job.kind, job.adapter)
-        )
-        if receipt is not None:
+        if job.kind == "workflow":
+            run_id = job.adapter.get("workflow")
+            acknowledgers[f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}"] = (
+                workflow_store.invocation_acknowledger(run_id, job.job_id)
+                if job.consumed and isinstance(run_id, str) and workflow_store is not None
+                else None
+            )
+        elif (receipt := job_delegation_id_from_payload(job.kind, job.adapter)) is not None:
             by = job.adapter.get(JOB_ACKNOWLEDGED_BY_KEY) if job.consumed else None
             acknowledgers[receipt] = by if isinstance(by, str) else None
     return acknowledgers
@@ -69,12 +71,20 @@ def _job_acknowledgers(jobs: Iterable[BackgroundJob]) -> dict[str, str | None]:
 async def carried_job_cost(
     ran: Mapping[str, Mapping[str, Any] | None],
     load_jobs: Callable[[Sequence[str]], Awaitable[Iterable[BackgroundJob]]],
+    *,
+    workflow_store: WorkflowRunStore | None = None,
 ) -> SubagentCost:
     """Return what cut-short runs received, loading only the jobs named by their receipts."""
     received = SubagentCost.from_metadata(*ran.values())
     received.receipts.pop(LEGACY_COST_ID, None)
     ids = received.receipts.keys() | received.received
-    return carried_subagent_cost(ran, _job_acknowledgers(await load_jobs(tuple(ids))) if ids else {}, received)
+    jobs = await load_jobs(tuple(ids)) if ids else ()
+    acknowledgers = (
+        await asyncio.to_thread(_job_acknowledgers, jobs, workflow_store)
+        if workflow_store is not None and any(receipt.startswith(WORKFLOW_RECEIPT_PREFIX) for receipt in ids)
+        else _job_acknowledgers(jobs)
+    )
+    return carried_subagent_cost(ran, acknowledgers, received)
 
 
 def delegation_outcome(status: DelegationTerminalStatus, text: str) -> BackgroundOutcome:

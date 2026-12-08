@@ -72,6 +72,7 @@ from mindroom.tool_system.runtime_context import attachment_id_available_in_tool
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
+from mindroom.workflow_runs.store import WorkflowRunStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -443,6 +444,8 @@ async def price_child(
     response: RunRecord,
     config: Config,
     paths: RuntimePaths,
+    *,
+    interrupted: bool = False,
 ) -> tuple[tuple[int, int] | None, float | None]:
     """Set the turn's cost from its attempts and received subagents, returning its own usage for the activity feed."""
 
@@ -453,10 +456,21 @@ async def price_child(
             child_execution_identity(child),
         )
 
+    def recover_workflow_costs(received: SubagentCost) -> None:
+        # An inline workflow can commit usage before the interrupted model run saves its receipt.
+        with WorkflowRunStore.open_existing(paths) as store:
+            if store is not None:
+                for receipt, cost in store.caller_invocation_costs(
+                    (response.run_id, *prior_usage_by_run(response.metadata)),
+                ).items():
+                    received.record_receipt(receipt, cost.usd, unknown=cost.unknown)
+
     earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
     received = SubagentCost.from_metadata(response.metadata)
+    if interrupted:
+        await asyncio.to_thread(recover_workflow_costs, received)
     costs = (child.subagents_cost_usd, received.usd)
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)
     known = [usd for usd in (own_usd, child.subagents_cost_usd) if usd is not None]

@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import (  # resolved by tool contract introspection
-    WORKFLOW_COST_KEY,
     WORKFLOW_RECEIPT_PREFIX,
     RuntimePaths,
 )
@@ -894,11 +893,7 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
     text = await engine.delivery(run)
-    inv = (
-        await asyncio.to_thread(engine.store.invocation_cost, run.run_id, run.owner) if run.owner is not None else None
-    )
-    patch = {WORKFLOW_COST_KEY: {"usd": inv.usd, "unknown": inv.unknown}} if inv is not None else None
-    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)), adapter_patch=patch)
+    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
 
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
@@ -1064,10 +1059,14 @@ async def _attend_with_cost(
         ended = await engine.attend(origin, reserve, context, limits)
     except asyncio.CancelledError:
         if not inside:
-            if run_id is None and (found := await asyncio.to_thread(engine.store.run_at_origin, origin)) is not None:
-                run_id = found.run_id
-            if run_id is not None:
-                await _receive_workflow_cost(engine.store, run_id, origin)
+            with suppress(Exception):
+                if (
+                    run_id is None
+                    and (found := await asyncio.to_thread(engine.store.run_at_origin, origin)) is not None
+                ):
+                    run_id = found.run_id
+                if run_id is not None:
+                    await _receive_workflow_cost(engine.store, run_id, origin)
         raise
     if not inside:
         await _receive_workflow_cost(engine.store, ended.run_id, origin)

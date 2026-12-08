@@ -283,7 +283,7 @@ async def interrupt_child(
             )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
-        await price_child(child, response, config, runtime_paths)
+        await price_child(child, response, config, runtime_paths, interrupted=True)
     await finish_child_turn(child, config=config, runtime_paths=runtime_paths, status=status, reason=reason)
 
 

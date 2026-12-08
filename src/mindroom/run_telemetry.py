@@ -226,7 +226,7 @@ def workflow_reply_summary(
     usage = ReplyUsage(tokens, None, duration, None).to_wire()
     payload.update(workflow_run_id=run.run_id, usage=usage, tools={"count": tool_count})
     if spend is not None:
-        payload["cost"] = {"subagents_usd": format_cost_usd(spend)}
+        payload["cost"] = {"workflows_usd": format_cost_usd(spend)}
     if cost_unknown:
         payload["cost_unknown"] = True
     return RunTelemetry(

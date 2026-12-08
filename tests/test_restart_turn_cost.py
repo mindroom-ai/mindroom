@@ -30,7 +30,6 @@ from mindroom.constants import (
     PRIOR_USAGE_RUN_METADATA_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
-    WORKFLOW_COST_KEY,
     WORKFLOW_RECEIPT_PREFIX,
 )
 from mindroom.delegation import hooks as delegation_hooks
@@ -71,7 +70,7 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowRunState, new_workflow_run_id
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
@@ -1509,11 +1508,31 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_only", [False, True], ids=["saved-receipts", "ledger-only-workflows"])
 async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost_to_parent_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ledger_only: bool,
 ) -> None:
     """When a subagent job hits the restart continuation cap and ends interrupted, its spent cost still reaches the parent."""
+    attempts = 0
+
+    async def write_ledger_without_receipts(bot: AgentBot, runtime: ToolJobRuntime) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts != 3:
+            return
+        child = delegation_child(*runtime.retained_jobs())
+        storage = create_session_storage("worker", bot.config, bot.runtime_paths, execution_identity=None)
+        *_, caller = storage.list_runs(child.session_id)
+        assert caller.run_id == child.run_id
+        assert not any(receipt.startswith(WORKFLOW_RECEIPT_PREFIX) for receipt in _receipts(caller))
+        store = bot.orchestrator.workflow_engine.store
+        origin = "inline:interrupted-before-saving-receipt"
+        run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=caller.run_id)
+        store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.375, "cost_unknown": True})
+        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
+
     _, stopped, ai_run = await _run_subagent_job_with_restarts(
         tmp_path,
         monkeypatch,
@@ -1528,9 +1547,12 @@ async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost
         expected_status="interrupted",
         start_source="$start-cap-subagent",
         collect_source="$collect-cap-subagent",
+        while_stalled=write_ledger_without_receipts if ledger_only else None,
     )
-    assert delegation_child(stopped).cost_usd == pytest.approx(6.8)
-    assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "6.8"}
+    child = delegation_child(stopped)
+    assert child.cost_usd == pytest.approx(7.175 if ledger_only else 6.8)
+    assert child.subagents_cost_unknown is ledger_only
+    assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "7.175" if ledger_only else "6.8"}
 
 
 @pytest.mark.asyncio
@@ -1729,12 +1751,13 @@ async def test_subagent_takeover_recovers_managed_and_inline_workflow_receipts(
         child = delegation_child(*runtime.retained_jobs())
         owner = replace(job_owner(), agent_name="worker", session_id=child.session_id)
 
+        store = bot.orchestrator.workflow_engine.store
+        managed, _ = store.reserve_run(workflow_run(new_workflow_run_id(), owner=job_id, origin_job_id=job_id))
+        store.add_usage(managed.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
+        set_run(store, managed.run_id, state=WorkflowRunState.COMPLETED)
+
         async def finish() -> BackgroundOutcome:
-            return BackgroundOutcome(
-                "completed",
-                "Workflow complete.",
-                adapter_patch={WORKFLOW_COST_KEY: {"usd": 0.25, "unknown": False}},
-            )
+            return BackgroundOutcome("completed", "Workflow complete.")
 
         await start_job(
             runtime,
@@ -1742,13 +1765,13 @@ async def test_subagent_takeover_recovers_managed_and_inline_workflow_receipts(
             tool_name="workflow",
             depth=1,
             kind="workflow",
-            adapter={},
+            adapter={"workflow": managed.run_id},
             owner=owner,
             operation=finish,
         )
         waited = await runtime.wait(job_id, owner=owner, depth=1)
-        await runtime.acknowledge_wait(job_id, waited.claim, adapter={JOB_ACKNOWLEDGED_BY_KEY: child.run_id})
-        store = bot.orchestrator.workflow_engine.store
+        store.acknowledge_invocation(managed.run_id, job_id, child.run_id)
+        await runtime.acknowledge_wait(job_id, waited.claim)
         origin = "inline:worker-workflow"
         run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=child.run_id)
         store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.125})

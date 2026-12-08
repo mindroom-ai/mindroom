@@ -1059,6 +1059,17 @@ class WorkflowStack:
         await nodes_module.finish(self.engine, self.attempt, result=result, error=error)
         await self.end_attempt(ScriptRunState.EXITED if error is None else ScriptRunState.FAILED)
 
+    def run_usage_entries(self) -> list[dict[str, Any]]:
+        """Read the raw ledger entries committed by this run, regardless of their invocation owner."""
+        with self.store.read_connection() as connection:
+            return [
+                json.loads(raw)
+                for (raw,) in connection.execute(
+                    "SELECT usage_json FROM workflow_usage WHERE run_id = ?",
+                    (self.run_id,),
+                )
+            ]
+
     async def collect(self, job: BackgroundJob) -> object:
         """Return the whole result an ended job delivers to the conversation that started it."""
         return (await read_result_payload(self.jobs, job)).value

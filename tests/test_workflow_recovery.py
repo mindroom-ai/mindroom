@@ -30,6 +30,8 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.custom_tools.job import JobTools
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
@@ -47,6 +49,7 @@ from mindroom.script_runs.reasons import (
 )
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.runtime import workflow_job_standing
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
@@ -1303,6 +1306,7 @@ async def test_run_whose_job_was_stopped_for_the_access_its_owner_lost_ends_inte
 async def test_run_that_waits_for_an_attempt_when_its_job_is_stopped_is_ended_too(stack: WorkflowStack) -> None:
     """A run with no process and no job would wait for ever and count against its owner's limit."""
     handle = await _started(stack)
+    assert stack.store.add_usage(stack.run_id, "@0", 1, 1, 1, {"cost_usd": 0.375})
     await _interrupt(stack, RUNTIME_RESTARTED)
     stack.scripts.refuse_launch = RuntimeError("Background script runtime reconciliation is in progress.")
     assert await stack.maintain() == []
@@ -1310,7 +1314,23 @@ async def test_run_that_waits_for_an_attempt_when_its_job_is_stopped_is_ended_to
     await stack.jobs.cancel(handle["job_id"], owner=stack.context.execution_identity, depth=0)
     await wait_for_status(stack.jobs, handle["job_id"], "cancelled")
 
+    async def read_cost(context: ToolRuntimeContext) -> SubagentCost:
+        cost = SubagentCost()
+        with tool_runtime_context(context), receiving_subagent_cost(cost):
+            await JobTools(context.runtime_paths).job(action="wait", job_id=handle["job_id"])
+        return cost
+
+    # Tool-job recovery may publish a result before the workflow pass has made its run terminal. The result
+    # still carries committed spend as a lower bound, including when only the read-only ledger is available.
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
+    early = await read_cost(replace(stack.context, orchestrator=None))
+    assert early.workflows_usd == 0.375
+    assert early.workflows_cost_unknown
+
     assert await stack.recover() == []
+    settled = await read_cost(stack.context)
+    assert settled.workflows_usd == 0.375
+    assert not settled.workflows_cost_unknown
 
     run = stack.store.get_run(stack.run_id)
     assert (run.state, run.error) == (

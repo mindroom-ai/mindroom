@@ -24,7 +24,7 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY, WORKFLOW_RECEIPT_PREFIX
+from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     can_wake_for_blocker,
@@ -204,8 +204,6 @@ class BackgroundOutcome:
     result: str | None = None
     # The adapter's full result, saved beside the job; the job keeps only a summary of `result`.
     result_payload: EncodedResultPayload | None = None
-    # Outcome metadata for the adapter, persisted with the job's terminal state and payload.
-    adapter_patch: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -339,7 +337,7 @@ def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not its provenance or approval phase."""
-    ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY, JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY}
+    ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
@@ -1245,12 +1243,11 @@ class ToolJobRuntime:
         path that ends such a job instead of continuing it publishes here.
         """
         if outcome.status == "interrupted" and entry.control.reply_stopped and self._continues(entry.job):
-            outcome = replace(outcome, result=_REPLY_STOPPED_REASON, result_payload=None)
+            outcome = BackgroundOutcome("interrupted", _REPLY_STOPPED_REASON)
         text = outcome.result
         job = _updated(
             entry.job,
             status=outcome.status,
-            adapter={**entry.job.adapter, **outcome.adapter_patch} if outcome.adapter_patch else entry.job.adapter,
             result=text[:_JOB_SUMMARY_MAX_CHARS] if text is not None else None,
             summary_truncated=text is not None and len(text) > _JOB_SUMMARY_MAX_CHARS,
             has_result_payload=outcome.result_payload is not None,

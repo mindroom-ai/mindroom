@@ -487,6 +487,38 @@ def test_prune_keeps_a_run_inside_a_run_for_as_long_as_the_run_around_it(open_st
     assert store.prune("2002-01-01T00:00:00Z") == 1
 
 
+@pytest.mark.parametrize("with_usage", [False, True], ids=["invocation-link-only", "with-owned-usage"])
+def test_prune_keeps_unrelated_runs_resumed_by_a_live_workflow(
+    open_store: OpenStore,
+    tmp_path: Path,
+    with_usage: bool,
+) -> None:
+    """The report and spend from an unrelated resume belong to the workflow still waiting for it."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(_RUN_A, owner="outer", state=WorkflowRunState.WAITING))
+    store.reserve_run(_run(_RUN_B, owner="previous"))
+    old = {"state": WorkflowRunState.COMPLETED, "finished_at": "2000-01-01T00:00:00Z"}
+    ended = store.update_run(_RUN_B, 0, **old)
+    resumed = store.update_run(
+        _RUN_B,
+        ended.epoch,
+        when=TERMINAL_RUN_STATES,
+        owner="inline:resume",
+        state=WorkflowRunState.STARTING,
+        enclosing_run_id=_RUN_A,
+    )
+    if with_usage:
+        store.add_usage(_RUN_B, "@0", 1, 1, 2, {"cost_usd": 0.375})
+    store.update_run(_RUN_B, resumed.epoch, **old)
+
+    assert store.prune("2001-01-01T00:00:00Z") == 0
+    assert store.get_run(_RUN_B).parent_run_id is None
+    assert store.invocation_cost(_RUN_A, "outer") == (InvocationCost(0.375, False) if with_usage else None)
+
+    store.update_run(_RUN_A, 0, **old)
+    assert store.prune("2001-01-01T00:00:00Z") == 2
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -1117,42 +1149,20 @@ def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenSt
         connection.execute("DROP TABLE workflow_invocations")
     store.close()
 
+    with closing(WorkflowRunStore(path, read_only=True)) as reader:
+        assert reader.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, True)
+        assert not reader.caller_invocation_costs(("caller",))
+
     upgraded = open_store(path)
     upgraded.add_usage(_RUN_A, "@0", 1, 2, 1, {"cost_usd": 0.5})
     set_run(upgraded, _RUN_A, state=WorkflowRunState.FAILED)
     set_run(upgraded, _RUN_A, owner="resume", state=WorkflowRunState.STARTING)
     upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
+    upgraded.acknowledge_invocation(_RUN_A, "first", "first-caller")
+    upgraded.acknowledge_invocation(_RUN_A, "first", "second-caller")
+    assert upgraded.invocation_acknowledger(_RUN_A, "first") == "first-caller"
     assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.75, True)
     assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
-
-
-def test_invocation_caller_link_migrates_without_a_schema_bump(open_store: OpenStore, tmp_path: Path) -> None:
-    """Opening the older invocation table preserves its rows and adds caller and enclosing links."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(owner="old", origin_job_id="old"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    with store.write_transaction() as connection:
-        connection.execute("DROP INDEX workflow_invocations_caller_idx")
-        connection.execute("ALTER TABLE workflow_invocations DROP COLUMN caller_run_id")
-        connection.execute("ALTER TABLE workflow_invocations DROP COLUMN enclosing_run_id")
-    version = _schema_version(path)
-    store.close()
-
-    upgraded = open_store(path)
-    assert _schema_version(path) == version
-    assert upgraded.invocation_cost(_RUN_A, "old") == InvocationCost(0.25, False)
-    ended = set_run(upgraded, _RUN_A, state=WorkflowRunState.COMPLETED)
-    upgraded.update_run(
-        _RUN_A,
-        ended.epoch,
-        when=TERMINAL_RUN_STATES,
-        state=WorkflowRunState.STARTING,
-        owner="inline:resume",
-        caller_run_id="caller",
-    )
-    assert upgraded.caller_invocation_costs(("caller",)) == {"wf:inline:resume": InvocationCost(None, True)}
-    assert not upgraded.caller_invocation_costs(("other",))
 
 
 def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:

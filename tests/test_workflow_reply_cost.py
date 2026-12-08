@@ -13,22 +13,17 @@ import pytest_asyncio
 from mindroom.ai import ai_response
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    JOB_ACKNOWLEDGED_BY_KEY,
-    WORKFLOW_COST_KEY,
-    WORKFLOW_RECEIPT_PREFIX,
-    subagent_sessions_dir,
-)
+from mindroom.constants import AI_RUN_METADATA_KEY, WORKFLOW_RECEIPT_PREFIX, subagent_sessions_dir
 from mindroom.delegation.background import carried_job_cost
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationChild
 from mindroom.script_runs import manager
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
-from mindroom.tool_jobs.runtime import BackgroundOutcome, saved_jobs
+from mindroom.tool_jobs.runtime import BackgroundOutcome, _admitted_operation, saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.store import InvocationCost, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.conftest import make_turn_context
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
@@ -42,9 +37,10 @@ from tests.test_restart_turn_cost import (
     _serve_jobs,
 )
 from tests.test_workflow_nested import _nested, _report
+from tests.test_workflow_run_store import _run as workflow_run
 from tests.test_workflow_tool import _inline, _started
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
-from tests.workflow_helpers import workflow_stack
+from tests.workflow_helpers import set_run, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -147,7 +143,7 @@ async def test_background_reply_receives_nested_workflow_spend_once(
     job = stack.jobs.retained_job(job_id)
     assert job is not None
     assert "cost" not in await stack.jobs.read_payload(job)
-    assert job.adapter[WORKFLOW_COST_KEY] == {"usd": 0.254, "unknown": True}
+    assert stack.store.invocation_cost(parent, job_id) == InvocationCost(0.254, True)
 
     params = {"job_id": job_id} if action == "wait" else {}
     _script_turn(
@@ -197,7 +193,7 @@ async def test_an_agent_nodes_resume_is_charged_to_the_outer_invocation_once(
     await wait_for_status(stack.jobs, parent["job_id"], "completed")
     job = stack.jobs.retained_job(parent["job_id"])
     assert job is not None
-    assert job.adapter[WORKFLOW_COST_KEY] == {"usd": 0.129, "unknown": False}
+    assert stack.store.invocation_cost(parent["run_id"], job.job_id) == InvocationCost(0.129, False)
 
 
 @pytest.mark.parametrize("status", ["cancelled", "failed"])
@@ -235,8 +231,8 @@ async def test_collecting_a_stopped_workflow_and_its_resume_charges_each_invocat
         answer("Second report"),
     )
     assert (await _reply(stack, "second-reply"))["cost"] == {"workflows_usd": "0.125"}
-    assert original.adapter[WORKFLOW_COST_KEY] == {"usd": 0.25, "unknown": False}
-    assert sum(entry["cost_usd"] for entry in stack.store.tree_usage_entries(stack.run_id)) == 0.375
+    assert stack.store.invocation_cost(stack.run_id, original.job_id) == InvocationCost(0.25, False)
+    assert stack.store.usage_summary(stack.run_id).totals["cost_usd"] == 0.375
 
 
 async def test_a_regular_subagents_inline_workflow_rolls_into_the_child_cost(
@@ -296,6 +292,23 @@ async def test_cancelled_inline_call_hands_off_accrued_spend_for_recovery(
     assert await carried_job_cost({"interrupted-reply": cost.to_metadata()}, stack.jobs.receipt_jobs) == cost
 
 
+async def test_closed_workflow_store_does_not_mask_inline_cancellation(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown can close the ledger before the cancelled call can collect its partial spend."""
+    call = await _inline(stack)
+
+    def closed_store(_origin: str) -> None:
+        msg = "Workflow run store is closed."
+        raise WorkflowRunStoreError(msg)
+
+    monkeypatch.setattr(stack.store, "run_at_origin", closed_store)
+    request_task_cancel(call, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
 async def test_redelivered_inline_resume_reads_its_own_report_and_cost(stack: WorkflowStack) -> None:
     """An old replay sees neither the next invocation's report nor its spend."""
     first = await _inline(stack)
@@ -339,30 +352,38 @@ async def test_recovery_carries_only_acknowledged_workflow_cost_and_can_reattach
 ) -> None:
     """A saved acknowledgement controls restart attribution but does not change operation identity."""
     handle = await _started(stack, call_id="same-start")
+    job_id, run_id = handle["job_id"], handle["run_id"]
+    admission = stack.jobs.retained_job(job_id)
+    assert admission is not None
+    adapter = dict(admission.adapter)
     _charge(stack, 0.25, unknown=True)
     await stack.finish_attempt("Saved report")
-    job_id = handle["job_id"]
     await wait_for_status(stack.jobs, job_id, "completed")
     receipt = f"{WORKFLOW_RECEIPT_PREFIX}{job_id}"
     cost = SubagentCost({receipt: 0.25}, unknown=True, received={receipt})
     ran = {"reads-report": cost.to_metadata()}
-    assert await carried_job_cost(ran, stack.jobs.receipt_jobs) == SubagentCost()
+    assert await carried_job_cost(ran, stack.jobs.receipt_jobs, workflow_store=stack.store) == SubagentCost()
 
     _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
     assert (await _reply(stack, "reads-report"))["cost"] == {"workflows_usd": "0.25"}
     (acknowledged,) = await stack.jobs.receipt_jobs([receipt])
     assert acknowledged.consumed
-    assert acknowledged.adapter[JOB_ACKNOWLEDGED_BY_KEY] == "reads-report"
-    assert await carried_job_cost(ran, stack.jobs.receipt_jobs) == cost
+    assert acknowledged.adapter == adapter
+    assert _admitted_operation(acknowledged) == _admitted_operation(admission)
+    assert stack.store.invocation_acknowledger(run_id, job_id) == "reads-report"
+    assert await carried_job_cost(ran, stack.jobs.receipt_jobs, workflow_store=stack.store) == cost
 
     await stack.restart()
 
     async def saved(ids: Sequence[str]) -> list[BackgroundJob]:
         return await saved_jobs(stack.jobs.journal, receipt_ids=ids)
 
-    assert await carried_job_cost(ran, saved) == cost
-    assert await carried_job_cost(ran, stack.jobs.receipt_jobs) == cost
-    assert await carried_job_cost({"another-reply": cost.to_metadata()}, stack.jobs.receipt_jobs) == SubagentCost()
+    assert await carried_job_cost(ran, saved, workflow_store=stack.store) == cost
+    assert await carried_job_cost(ran, stack.jobs.receipt_jobs, workflow_store=stack.store) == cost
+    wrong_turn = {"another-reply": cost.to_metadata()}
+    assert await carried_job_cost(wrong_turn, stack.jobs.receipt_jobs, workflow_store=stack.store) == SubagentCost()
+    (restored,) = await saved([receipt])
+    assert restored.adapter == adapter
     assert "Saved report" in await stack.call(
         "workflow_write",
         action="start",
@@ -380,12 +401,16 @@ async def test_workflow_job_follow_up_publishes_the_receipt(tmp_path: Path, monk
         _serve_jobs(bot, runtime)
         key, owner = _job_conversation()
 
+        store = bot.orchestrator.workflow_engine.store
+        run, _ = store.reserve_run(workflow_run(owner="report", origin_job_id="report"))
+        store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
+        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
+
         async def finish() -> BackgroundOutcome:
             return BackgroundOutcome(
                 "completed",
                 "Workflow report",
                 encode_result_payload(ToolResultPayload(value="Workflow report")),
-                adapter_patch={WORKFLOW_COST_KEY: {"usd": 0.25, "unknown": False}},
             )
 
         job = await start_job(
@@ -395,7 +420,7 @@ async def test_workflow_job_follow_up_publishes_the_receipt(tmp_path: Path, monk
             kind="workflow",
             owner=owner,
             depth=0,
-            adapter={},
+            adapter={"workflow": run.run_id},
             operation=finish,
         )
         await wait_for_status(runtime, job.job_id, "completed")

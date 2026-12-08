@@ -43,8 +43,6 @@ def build_provisional_ai_run_content(
     prepared_context_tokens: int | None = None,
     tool_count: int | None = None,
     subagents_usd: float | None = None,
-    workflows_usd: float | None = None,
-    cost_unknown: bool = False,
 ) -> dict[str, Any]:
     """Build provisional, status-less ``io.mindroom.ai_run`` metadata carrying live usage, cost, context, and tools.
 
@@ -66,8 +64,6 @@ def build_provisional_ai_run_content(
             prepared_history=prepared_history,
             prepared_context_tokens=prepared_context_tokens,
             subagents_usd=subagents_usd,
-            workflows_usd=workflows_usd,
-            cost_unknown=cost_unknown,
             include_duration=False,
         ),
     }
@@ -207,7 +203,11 @@ class ReplyAiRunProgress:
 
     def _receipt_cost(self) -> tuple[float | None, float | None, bool]:
         cost = self._subagent_cost
-        return (None, None, False) if cost is None else (cost.subagents_usd, cost.workflows_usd, cost.unknown)
+        return (
+            (None, None, False)
+            if cost is None
+            else (cost.subagents_usd, cost.workflows_usd, cost.workflows_cost_unknown)
+        )
 
     def payload(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any] | None:
         """Return a fresh copy of the status-less ``io.mindroom.ai_run`` dict, or ``None`` if nothing is known."""
