@@ -6,15 +6,24 @@ Level: pure (the SDK against `FakeWorkflowGateway`).
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from urllib.error import HTTPError, URLError
 
 import pytest
 
 import mindroom.workflow as workflow_sdk
-from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
+from mindroom.script_runs import transport as gateway_transport
+from mindroom.script_runs.launch_contract import (
+    ENTRY_ENV,
+    RUN_ID_ENV,
+    WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
+    WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+)
+from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.workflow_runs.replay import node_digest
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
@@ -22,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
     from types import ModuleType
+    from urllib.request import Request
 
 _MODULE_LEVEL = "Call agent() inside main(args). MindRoom calls main; remove your own call."
 
@@ -58,6 +68,20 @@ def run_source(sdk: ModuleType, tmp_path: Path) -> Callable[[str], None]:
         sdk.run_workflow(str(path))
 
     return run
+
+
+@pytest.fixture
+def retry_clock(sdk: ModuleType, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Advance virtual time for gateway retries without sleeping."""
+    clock = SimpleNamespace(now=0.0, waits=[])
+
+    def wait(seconds: float) -> None:
+        clock.waits.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(gateway_transport, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(sdk._gateway()._stopped, "wait", wait)
+    return clock
 
 
 @pytest.mark.parametrize(
@@ -586,25 +610,156 @@ def test_oversized_finish_report_names_report_and_actual_limit(gateway: FakeWork
 
 
 @pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize("status", [500, 503])
 def test_server_fault_that_repeats_ends_the_call_and_a_try_again_never_does(
     gateway: FakeWorkflowGateway,
     sdk: ModuleType,
+    retry_clock: SimpleNamespace,
+    status: int,
+) -> None:
+    """A 500 that repeats hits the fault cap; a 503 can keep retrying until the grace deadline."""
+    gateway.refuse = (status, {"detail": "boom"})
+    if status == 500:
+        with pytest.raises(sdk.WorkflowError, match=r"\(500\): boom"):
+            sdk.tool("files", "read", path="a.txt")
+        assert retry_clock.waits == [1, 2, 4, 8, 10]
+        assert len(gateway.requests) == 6
+    else:
+        with pytest.raises(SystemExit) as caught:
+            sdk.tool("files", "read", path="a.txt")
+        assert caught.value.code == WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE
+        assert retry_clock.now == 300
+        assert retry_clock.waits == [1, 2, 4, 8] + [10] * 28 + [5]
+        assert len(gateway.requests) == len(retry_clock.waits)
+
+
+@pytest.mark.usefixtures("in_main")
+def test_transient_outages_do_not_break_healthy_long_polling(
+    sdk: ModuleType,
+    retry_clock: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A 500 that repeats is a fault the script gets as an error; a 503 says try again, however often it comes."""
-    waits: list[int] = []
+    """Several two-minute outages with valid pending receipts between them get independent budgets."""
+    healthy_at, replies = 120.0, 0
 
-    def wait(_seconds: float) -> None:
-        waits.append(gateway.refuse[0] if gateway.refuse else 0)
-        if len(waits) == 40:
-            gateway.refuse = (500, {"detail": "boom"})
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        nonlocal healthy_at, replies
+        if retry_clock.now < healthy_at:
+            raise URLError(TimeoutError("private error text"))
+        assert timeout_seconds == 40.0
+        replies += 1
+        if request.method == "GET":
+            retry_clock.now += 25
+        healthy_at = retry_clock.now + 120
+        reply = completed("recovered") if replies == 3 else {"id": "n0", "state": "pending"}
+        return io.BytesIO(json.dumps(reply).encode())
 
-    monkeypatch.setattr(sdk.time, "sleep", wait)
-    gateway.refuse = (503, {"detail": "not ready"})
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    assert sdk.tool("files", "read") == "recovered"
+    assert retry_clock.now > 360
+    assert retry_clock.waits[:6] == [1, 2, 4, 8, 10, 10]
 
-    with pytest.raises(sdk.WorkflowError, match=r"\(500\): boom"):
-        sdk.tool("files", "read", path="a.txt")
-    assert waits == [503] * 40 + [500] * 5
+
+@pytest.mark.parametrize(
+    ("route", "mixed", "exit_code"),
+    [
+        ("nodes", False, WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE),
+        ("nodes", True, WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE),
+        ("finish", False, WORKFLOW_FINISH_ACK_LOST_EXIT_CODE),
+    ],
+)
+def test_workflow_gateway_exhaustion_exits_once_and_keeps_the_diagnostic(
+    run_source: Callable[[str], None],
+    retry_clock: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    route: str,
+    mixed: bool,
+    exit_code: int,
+) -> None:
+    """Socket time counts from the first failure; SystemExit does not try to report another finish."""
+    timeouts: list[float] = []
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        if request.full_url.endswith("/run"):
+            return io.BytesIO(b'{"args":{}}')
+        assert request.full_url.endswith(f"/{route}")
+        timeouts.append(timeout_seconds)
+        if mixed and len(timeouts) % 2 == 1 and timeout_seconds == 40:
+            raise HTTPError(request.full_url, 503, "private error text", {}, io.BytesIO())
+        retry_clock.now += timeout_seconds
+        raise URLError(TimeoutError("private error text"))
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    action = 'tool("files", "read")' if route == "nodes" else "None"
+    source = (
+        f'from mindroom.workflow import tool\ndef main(args):\n    print("x" * 5000, end="")\n    return {action}\n'
+    )
+    with pytest.raises(SystemExit) as caught:
+        run_source(source)
+    assert caught.value.code == exit_code
+    assert retry_clock.now == 300
+    assert timeouts[0] == 40
+    assert 0 < timeouts[-1] < 40
+    output = capsys.readouterr()
+    *warnings, terminal = output.err.splitlines()
+    assert 1 < len(warnings) <= 5
+    assert all(line.startswith("Retrying script gateway:") for line in warnings)
+    assert ("HTTP 503" if mixed else "TimeoutError") in warnings[0]
+    assert "reconnect deadline exhausted:" in terminal
+    assert "TimeoutError" in terminal
+    assert "private error text" not in output.err
+    assert output.out.splitlines() == ["x" * 5000, terminal]
+
+
+@pytest.mark.usefixtures("in_main")
+def test_gateway_exhaustion_fences_other_fan_out_lanes(
+    sdk: ModuleType,
+    retry_clock: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A later lane wakes when the first exhausts and neither lane submits an error node."""
+    fenced = sdk._gateway()._stopped
+    lead_waiting, late_waiting = threading.Event(), threading.Event()
+    lane = threading.local()
+    requests: list[tuple[str, str]] = []
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        del timeout_seconds
+        body = json.loads(request.data or b"{}")
+        if body["kind"] == "group":
+            return io.BytesIO(json.dumps(completed(None)).encode())
+        requests.append((lane.name, body["kind"]))
+        raise URLError(TimeoutError())
+
+    def wait(seconds: float) -> None:
+        if lane.name == "late":
+            late_waiting.set()
+            assert threading.Event.wait(fenced, 5)
+        else:
+            lead_waiting.set()
+            assert late_waiting.wait(5)
+            retry_clock.now += seconds
+
+    def call(name: str) -> object:
+        lane.name = name
+        if name == "late":
+            assert lead_waiting.wait(5)
+            retry_clock.now += 20
+        return sdk.tool("files", "read")
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    monkeypatch.setattr(fenced, "wait", wait)
+    with pytest.raises(SystemExit) as caught:
+        sdk.foreach(["lead", "late"], call, max_concurrent=2)
+    assert caught.value.code == WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE
+    assert retry_clock.now == 300
+    assert requests.count(("late", "tool")) == 1
+    assert {kind for _, kind in requests} == {"tool"}
+    stderr = capsys.readouterr().err
+    assert stderr.count("Retrying script gateway:") == 5
+    assert stderr.count("reconnect deadline exhausted") == 1
 
 
 @pytest.mark.usefixtures("in_main")

@@ -36,6 +36,7 @@ from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.script_runs.launch_contract import WORKFLOW_FINISH_ACK_LOST_EXIT_CODE
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
 from mindroom.script_runs.store import ScriptRunNotFoundError
@@ -170,11 +171,15 @@ def _run_outcome(
     reason = _ATTEMPT_GONE if attempt is None else attempt.cancellation_reason
     if state is ScriptRunState.CANCELLED:
         return stopped, reason
-    if attempt is not None and state is ScriptRunState.FAILED:
+    if (
+        attempt is not None
+        and state is ScriptRunState.FAILED
+        and not (attempt.exit_code == WORKFLOW_FINISH_ACK_LOST_EXIT_CODE and run.finished_at is not None)
+    ):
         tail = (attempt.error or attempt.output).encode()[-_ERROR_TAIL_BYTES:]
         return WorkflowRunState.FAILED, run.error or tail.decode(errors="ignore")
     if run.finished_at is not None:
-        # The script reported and its process then ended cleanly or with the primary, so the report decides.
+        # The report also decides when the script lost the acknowledgement to its saved finish request.
         return (WorkflowRunState.COMPLETED if run.error is None else WorkflowRunState.FAILED), run.error
     if state is ScriptRunState.EXITED:
         return WorkflowRunState.FAILED, _NO_RETURN

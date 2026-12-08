@@ -6,10 +6,13 @@ import http.client
 import io
 import json
 import urllib.error
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom import script_sdk
+from mindroom.script_runs import transport as gateway_transport
 from mindroom.script_runs.launch_contract import MAX_TOKEN_BYTES, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
@@ -71,7 +74,7 @@ def test_script_sdk_polls_the_same_accepted_call_id_until_completed(
     _configure(monkeypatch, tmp_path)
     requests: list[Request] = []
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         requests.append(request)
         if request.method == "POST":
             payload = json.loads(request.data or b"{}")
@@ -111,7 +114,7 @@ def test_script_sdk_digests_the_json_wire_argument_representation(
     _configure(monkeypatch, tmp_path)
     posted_arguments: dict[str, object] = {}
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         payload = json.loads(request.data or b"{}")
         posted_arguments.update(payload["arguments"])
         return io.BytesIO(
@@ -152,7 +155,7 @@ def test_script_sdk_rejects_invalid_arguments_before_post(
     _configure(monkeypatch, tmp_path)
     requests: list[Request] = []
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         requests.append(request)
         return io.BytesIO(b"{}")
 
@@ -179,7 +182,7 @@ def test_script_sdk_rejects_cyclic_arguments_before_post(
     _configure(monkeypatch, tmp_path)
     requests: list[Request] = []
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         requests.append(request)
         return io.BytesIO(b"{}")
 
@@ -206,6 +209,100 @@ def test_script_sdk_rejects_cyclic_arguments_before_post(
 
 def _http_error(request: Request, status: int, reason: str, detail: bytes) -> urllib.error.HTTPError:
     return urllib.error.HTTPError(request.full_url, status, reason, {}, io.BytesIO(detail))
+
+
+@pytest.fixture
+def retry_clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Advance virtual time for retries without patching the process-wide time module."""
+    clock = SimpleNamespace(now=0.0, sleeps=[])
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+        clock.sleeps.append(seconds)
+
+    clock.monotonic, clock.sleep = lambda: clock.now, sleep
+    monkeypatch.setattr(gateway_transport, "time", clock)
+    monkeypatch.setattr(script_sdk, "time", clock)
+    return clock
+
+
+@pytest.mark.parametrize(
+    ("status", "poll", "ambiguous_first", "state", "kind", "message"),
+    [
+        (None, False, False, "indeterminate", "transport", "TimeoutError (timed out)"),
+        (503, False, False, "indeterminate", "gateway_unavailable", "status 503"),
+        (429, False, False, "rejected", "rate_limited", "status 429"),
+        (429, False, True, "indeterminate", "rate_limited", "status 429"),
+        (429, True, False, "indeterminate", "rate_limited", "status 429"),
+    ],
+)
+def test_retry_budget_preserves_call_identity_and_acceptance_uncertainty(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    retry_clock: SimpleNamespace,
+    status: int | None,
+    poll: bool,
+    ambiguous_first: bool,
+    state: str,
+    kind: str,
+    message: str,
+) -> None:
+    """A prolonged outage stops retries without redriving a new logical call or polluting stdout."""
+    _configure(monkeypatch, tmp_path)
+    methods: list[str] = []
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        methods.append(request.method)
+        if poll and request.method == "POST":
+            return io.BytesIO(_receipt("pending"))
+        if status is None or (ambiguous_first and len(methods) == 1):
+            retry_clock.now += timeout_seconds
+            raise urllib.error.URLError(TimeoutError("secret error text"))
+        raise _http_error(request, status, "Refused", b'{"detail":"secret error text"}')
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    with pytest.raises(MindRoomToolCallError) as caught:
+        MindRoomTools(poll_interval_seconds=1).call("website", "read_url", url="https://example.org/")
+
+    assert (caught.value.state, caught.value.kind, caught.value.retryable, caught.value.call_id) == (
+        state,
+        kind,
+        False,
+        "stable-call",
+    )
+    assert message in str(caught.value)
+    assert "secret error text" not in str(caught.value)
+    assert methods == ["POST"] + ["GET" if poll else "POST"] * (len(methods) - 1)
+    assert retry_clock.now == 300 + poll
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "secret error text" not in output.err
+    assert 1 < len(output.err.splitlines()) <= 5
+    assert message in output.err
+
+
+def test_pending_receipts_reset_the_poll_retry_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    retry_clock: SimpleNamespace,
+) -> None:
+    """Separate poll outages can last more than five minutes in total without ending the call."""
+    _configure(monkeypatch, tmp_path)
+    healthy_at = 0.0
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        nonlocal healthy_at
+        if request.method == "POST" or retry_clock.now >= healthy_at:
+            assert timeout_seconds == 15.0
+            healthy_at = retry_clock.now + 170
+            return io.BytesIO(_receipt("completed" if healthy_at > 500 else "pending", result="done"))
+        raise _http_error(request, 503, "Unavailable", b"")
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    assert MindRoomTools(poll_interval_seconds=0.5).call("website", "read_url", url="https://example.org/") == "done"
+    assert retry_clock.now > 300
+    assert retry_clock.sleeps[:5] == [0.5, 0.5, 1, 2, 4]
 
 
 @pytest.mark.parametrize(
@@ -240,7 +337,7 @@ def test_script_sdk_retries_same_submit_after_a_retryable_failure(
     methods: list[str] = []
     payloads: list[bytes | None] = []
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         methods.append(request.method)
         payloads.append(request.data)
         if len(methods) == 1:
@@ -275,7 +372,7 @@ def test_script_sdk_rejects_old_conflicting_receipt_after_ambiguous_submit(
     _configure(monkeypatch, tmp_path)
     methods: list[str] = []
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         methods.append(request.method)
         if len(methods) == 1:
             raise _http_error(request, 503, "Service Unavailable", b'{"detail":"acceptance not yet determined"}')
@@ -307,7 +404,7 @@ def test_script_sdk_raises_stable_terminal_error(monkeypatch: pytest.MonkeyPatch
     """A terminal broker failure must retain its failure kind and retryability."""
     _configure(monkeypatch, tmp_path)
 
-    def open_request(_self: ScriptGatewayTransport, _request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, _request: Request, **_options: float) -> io.BytesIO:
         return io.BytesIO(
             _receipt(
                 "failed",
@@ -333,7 +430,7 @@ def test_script_sdk_raises_typed_approval_denial(
     """A denied background call is distinguishable from a successful string result."""
     _configure(monkeypatch, tmp_path)
 
-    def open_request(_self: ScriptGatewayTransport, _request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, _request: Request, **_options: float) -> io.BytesIO:
         return io.BytesIO(
             _receipt(
                 "failed",
@@ -370,7 +467,7 @@ def test_script_sdk_rejects_invalid_receipts(
     """Removed call states, malformed states, and non-receipt bodies become one stable non-retryable SDK error."""
     _configure(monkeypatch, tmp_path)
 
-    def open_request(_self: ScriptGatewayTransport, _request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, _request: Request, **_options: float) -> io.BytesIO:
         return io.BytesIO(body)
 
     monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
@@ -410,7 +507,7 @@ def test_script_sdk_marks_a_call_the_gateway_never_accepted_as_rejected(
     _configure(monkeypatch, tmp_path)
     remaining = list(failures)
 
-    def open_request(_self: ScriptGatewayTransport, request: Request) -> io.BytesIO:
+    def open_request(_self: ScriptGatewayTransport, request: Request, **_options: float) -> io.BytesIO:
         status = remaining.pop(0)
         raise _http_error(request, status, "Refused", b'{"detail":"refused"}')
 

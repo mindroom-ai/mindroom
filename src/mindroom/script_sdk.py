@@ -14,15 +14,16 @@ from mindroom.script_runs.launch_contract import digest_arguments
 from mindroom.script_runs.transport import (
     GatewayDecodeError,
     GatewayHTTPError,
+    GatewayRetryBudget,
     GatewayTransportError,
     ScriptGatewayTransport,
+    warn_gateway_retry,
 )
 
 __all__ = ["MindRoomToolCallError", "MindRoomTools", "json_wire_arguments"]
 
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 _DEFAULT_POLL_INTERVAL_SECONDS = 0.5
-_TRANSPORT_ERROR = "The background tool gateway transport failed after dispatch may have been accepted."
 _INVALID_RECEIPT_ERROR = "The background tool gateway returned an invalid receipt."
 _CONFLICTING_RECEIPT_ERROR = "The stable call ID belongs to a different tool request."
 _INVALID_ARGUMENTS_ERROR = "Background tool arguments must have an unambiguous JSON representation."
@@ -92,6 +93,7 @@ class MindRoomTools:
             msg = "poll_interval_seconds must be positive."
             raise ValueError(msg)
         self._transport = ScriptGatewayTransport(timeout_seconds=http_timeout_seconds)
+        self._http_timeout_seconds = http_timeout_seconds
         self._poll_interval_seconds = poll_interval_seconds
         self._structured_shell = structured_shell
 
@@ -101,91 +103,34 @@ class MindRoomTools:
         wire_arguments = json_wire_arguments(arguments, call_id=call_id)
         structured_shell = self._structured_shell and (toolkit_name, function_name) == ("shell", "run_shell_command")
         arguments_digest = digest_arguments(wire_arguments, structured_shell=structured_shell)
-        receipt: _Receipt | None = None
-        # Only a 4xx answer proves the gateway did not record a submission.
-        maybe_accepted = False
-        while receipt is None:
-            try:
-                receipt = self._submit(
-                    call_id,
-                    toolkit_name,
-                    function_name,
-                    wire_arguments,
-                    arguments_digest=arguments_digest,
-                    structured_shell=structured_shell,
-                )
-            except MindRoomToolCallError as exc:
-                maybe_accepted = maybe_accepted or exc.kind not in {"request_rejected", "rate_limited"}
-                if not exc.retryable:
-                    if not maybe_accepted:
-                        exc.state = "rejected"
-                    raise
-                time.sleep(self._poll_interval_seconds)
-
-        while receipt.state == "pending":
-            time.sleep(self._poll_interval_seconds)
-            try:
-                receipt = self._poll(
-                    call_id,
-                    toolkit_name=toolkit_name,
-                    function_name=function_name,
-                    arguments_digest=arguments_digest,
-                )
-            except MindRoomToolCallError as exc:
-                if not exc.retryable:
-                    raise
-
-        if receipt.state == "completed":
-            return receipt.result
-        raise MindRoomToolCallError.from_receipt(receipt)
-
-    def _submit(
-        self,
-        call_id: str,
-        toolkit_name: str,
-        function_name: str,
-        arguments: dict[str, object],
-        *,
-        arguments_digest: str,
-        structured_shell: bool,
-    ) -> _Receipt:
         payload: dict[str, object] = {
             "run_id": self._transport.run_id,
             "call_id": call_id,
             "toolkit_name": toolkit_name,
             "function_name": function_name,
-            "arguments": arguments,
+            "arguments": wire_arguments,
         }
         if structured_shell:
             payload["structured_shell"] = True
-        return self._request(
-            "POST",
-            "calls",
-            payload,
-            call_id=call_id,
-            toolkit_name=toolkit_name,
-            function_name=function_name,
-            arguments_digest=arguments_digest,
-        )
-
-    def _poll(
-        self,
-        call_id: str,
-        *,
-        toolkit_name: str,
-        function_name: str,
-        arguments_digest: str,
-    ) -> _Receipt:
         run_id = urllib.parse.quote(self._transport.run_id, safe="")
-        encoded_call_id = urllib.parse.quote(call_id, safe="")
-        return self._request(
-            "GET",
-            f"runs/{run_id}/calls/{encoded_call_id}",
-            call_id=call_id,
-            toolkit_name=toolkit_name,
-            function_name=function_name,
-            arguments_digest=arguments_digest,
-        )
+        receipt_path = f"runs/{run_id}/calls/{urllib.parse.quote(call_id, safe='')}"
+        method, path = "POST", "calls"
+        while True:
+            receipt = self._request(
+                method,
+                path,
+                payload if method == "POST" else None,
+                call_id=call_id,
+                toolkit_name=toolkit_name,
+                function_name=function_name,
+                arguments_digest=arguments_digest,
+            )
+            if receipt.state == "completed":
+                return receipt.result
+            if receipt.state != "pending":
+                raise MindRoomToolCallError.from_receipt(receipt)
+            method, path = "GET", receipt_path
+            time.sleep(self._poll_interval_seconds)
 
     def _request(
         self,
@@ -198,27 +143,51 @@ class MindRoomTools:
         function_name: str,
         arguments_digest: str,
     ) -> _Receipt:
-        try:
-            payload = self._transport.request_json(method, path, body)
-        except GatewayHTTPError as exc:
-            raise _http_error(exc, call_id=call_id) from exc
-        except GatewayTransportError as exc:
-            raise MindRoomToolCallError(
-                _TRANSPORT_ERROR,
-                kind="transport",
-                retryable=True,
-                call_id=call_id,
-            ) from exc
-        except GatewayDecodeError as exc:
-            raise _invalid_receipt(call_id) from exc
-        return _parse_receipt(
-            payload,
-            expected_run_id=self._transport.run_id,
-            expected_call_id=call_id,
-            expected_toolkit_name=toolkit_name,
-            expected_function_name=function_name,
-            expected_arguments_digest=arguments_digest,
-        )
+        retry = GatewayRetryBudget(initial_delay_seconds=self._poll_interval_seconds)
+        remaining = retry.remaining
+        next_warning_at = -math.inf
+        maybe_accepted = method == "GET"
+        while True:
+            try:
+                payload = self._transport.request_json(
+                    method,
+                    path,
+                    body,
+                    timeout_seconds=min(self._http_timeout_seconds, remaining),
+                )
+            except GatewayHTTPError as exc:
+                error = _http_error(exc, call_id=call_id)
+                if not error.retryable:
+                    if not maybe_accepted and error.kind == "request_rejected":
+                        error.state = "rejected"
+                    raise error from exc
+            except GatewayTransportError as exc:
+                error = MindRoomToolCallError(str(exc), kind="transport", retryable=True, call_id=call_id)
+            except GatewayDecodeError as exc:
+                raise _invalid_receipt(call_id) from exc
+            else:
+                return _parse_receipt(
+                    payload,
+                    expected_run_id=self._transport.run_id,
+                    expected_call_id=call_id,
+                    expected_toolkit_name=toolkit_name,
+                    expected_function_name=function_name,
+                    expected_arguments_digest=arguments_digest,
+                )
+            # A 429 refused the POST, but a transport error or 5xx may have lost its receipt after acceptance.
+            maybe_accepted |= error.kind != "rate_limited"
+            if retry.remaining > 0:
+                next_warning_at = warn_gateway_retry(str(error), next_warning_at)
+                retry.pause(time.sleep)
+            if (remaining := retry.remaining) <= 0:
+                msg = f"Script gateway reconnect deadline exhausted: {error}"
+                raise MindRoomToolCallError(
+                    msg,
+                    kind=error.kind,
+                    retryable=False,
+                    call_id=call_id,
+                    state="indeterminate" if maybe_accepted else "rejected",
+                )
 
 
 def json_wire_arguments(arguments: dict[str, object], *, call_id: str) -> dict[str, object]:
@@ -325,7 +294,7 @@ def _http_error(exc: GatewayHTTPError, *, call_id: str) -> MindRoomToolCallError
         # Blocked 3xx redirect; leave state indeterminate rather than rejected.
         kind, retryable = "unexpected_redirect", False
     return MindRoomToolCallError(
-        exc.detail or f"Background tool gateway request failed with status {exc.status}.",
+        (exc.detail if not retryable else None) or f"Background tool gateway request failed with status {exc.status}.",
         kind=kind,
         retryable=retryable,
         call_id=call_id,

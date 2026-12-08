@@ -280,12 +280,11 @@ class FakeWorkflowGateway:
 
 
 def sdk_env(monkeypatch: pytest.MonkeyPatch, gateway: FakeWorkflowGateway) -> None:
-    """Point the SDK at *gateway* as the launcher would, with no pause between retries."""
+    """Point the SDK at *gateway* as the launcher would."""
     monkeypatch.setenv(ENTRY_ENV, "workflow")
     monkeypatch.setenv(GATEWAY_URL_ENV, gateway.url)
     monkeypatch.setenv(RUN_ID_ENV, SCRIPT_RUN_ID)
     monkeypatch.setenv(TOKEN_PATH_ENV, str(gateway.token_path))
-    monkeypatch.setattr(sdk, "_RETRY_SECONDS", 0.0)
     sdk._gateway.cache_clear()
 
 
@@ -515,9 +514,11 @@ class FakeScripts:
         *,
         reason: str = PROCESS_EXIT_OBSERVED,
         output: str = "",
+        exit_code: int | None = None,
     ) -> ScriptRunRecord:
         """End the attempt's process as the manager records it: the exit, the broker's calls, the terminal state."""
-        exit_code = 0 if state is ScriptRunState.EXITED else 1
+        if exit_code is None:
+            exit_code = 0 if state is ScriptRunState.EXITED else 1
         self.ending.add(run_id)
         try:
             self.store.record_process_exit(
