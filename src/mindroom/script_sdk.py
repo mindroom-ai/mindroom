@@ -96,6 +96,7 @@ class MindRoomTools:
         self._http_timeout_seconds = http_timeout_seconds
         self._poll_interval_seconds = poll_interval_seconds
         self._structured_shell = structured_shell
+        self._next_warning_at = -math.inf
 
     def call(self, toolkit_name: str, function_name: str, /, **arguments: object) -> object:
         """Execute one logical governed call and poll only its stable call ID."""
@@ -145,7 +146,6 @@ class MindRoomTools:
     ) -> _Receipt:
         retry = GatewayRetryBudget(initial_delay_seconds=self._poll_interval_seconds)
         remaining = retry.remaining
-        next_warning_at = -math.inf
         maybe_accepted = method == "GET"
         while True:
             try:
@@ -177,7 +177,7 @@ class MindRoomTools:
             # A 429 refused the POST, but a transport error or 5xx may have lost its receipt after acceptance.
             maybe_accepted |= error.kind != "rate_limited"
             if retry.remaining > 0:
-                next_warning_at = warn_gateway_retry(str(error), next_warning_at)
+                self._next_warning_at = warn_gateway_retry(str(error), self._next_warning_at)
                 retry.pause(time.sleep)
             if (remaining := retry.remaining) <= 0:
                 msg = f"Script gateway reconnect deadline exhausted: {error}"

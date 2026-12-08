@@ -305,6 +305,38 @@ def test_pending_receipts_reset_the_poll_retry_budget(
     assert retry_clock.sleeps[:5] == [0.5, 0.5, 1, 2, 4]
 
 
+def test_pending_receipts_reset_retry_budget_but_not_warning_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    retry_clock: SimpleNamespace,
+) -> None:
+    """Alternating 503s and pending receipts survive past the grace period without spamming stderr."""
+    _configure(monkeypatch, tmp_path)
+    failed_at: float | None = None
+    warned_at: list[float] = []
+
+    def open_request(_self: ScriptGatewayTransport, request: Request, *, timeout_seconds: float) -> io.BytesIO:
+        nonlocal failed_at
+        assert timeout_seconds == 15.0
+        if request.method == "GET":
+            if failed_at is None:
+                failed_at = retry_clock.now
+                raise _http_error(request, 503, "Unavailable", b"")
+            if lines := capsys.readouterr().err.splitlines():
+                assert len(lines) == 1
+                assert lines[0].startswith("Retrying script gateway:")
+                warned_at.append(failed_at)
+            failed_at = None
+        state = "completed" if retry_clock.now >= 310 else "pending"
+        return io.BytesIO(_receipt(state, result="done"))
+
+    monkeypatch.setattr(ScriptGatewayTransport, "_open", open_request)
+    assert MindRoomTools(poll_interval_seconds=5).call("website", "read_url", url="https://example.org/") == "done"
+    assert retry_clock.now == 310
+    assert warned_at == [5, 65, 125, 185, 245, 305]
+
+
 @pytest.mark.parametrize(
     "first_failure",
     [

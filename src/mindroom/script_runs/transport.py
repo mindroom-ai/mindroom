@@ -22,10 +22,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = [
-    "GATEWAY_RETRY_GRACE_SECONDS",
-    "GATEWAY_RETRY_INITIAL_DELAY_SECONDS",
-    "GATEWAY_RETRY_LOG_INTERVAL_SECONDS",
-    "GATEWAY_RETRY_MAX_DELAY_SECONDS",
     "GatewayDecodeError",
     "GatewayHTTPError",
     "GatewayRetryBudget",
@@ -35,18 +31,18 @@ __all__ = [
 ]
 
 _CAPABILITY_INVALID_MESSAGE = "The MindRoom script capability token is invalid."
-GATEWAY_RETRY_GRACE_SECONDS = 300.0
-GATEWAY_RETRY_INITIAL_DELAY_SECONDS = 1.0
-GATEWAY_RETRY_MAX_DELAY_SECONDS = 10.0
-GATEWAY_RETRY_LOG_INTERVAL_SECONDS = 60.0
+_GATEWAY_RETRY_GRACE_SECONDS = 300.0
+_GATEWAY_RETRY_INITIAL_DELAY_SECONDS = 1.0
+_GATEWAY_RETRY_MAX_DELAY_SECONDS = 10.0
+_GATEWAY_RETRY_LOG_INTERVAL_SECONDS = 60.0
 
 
 class GatewayRetryBudget:
     """Bound one consecutive failure streak, including time spent on the first attempt."""
 
-    def __init__(self, *, initial_delay_seconds: float = GATEWAY_RETRY_INITIAL_DELAY_SECONDS) -> None:
-        self._deadline = time.monotonic() + GATEWAY_RETRY_GRACE_SECONDS
-        self._delay = min(initial_delay_seconds, GATEWAY_RETRY_MAX_DELAY_SECONDS)
+    def __init__(self, *, initial_delay_seconds: float = _GATEWAY_RETRY_INITIAL_DELAY_SECONDS) -> None:
+        self._deadline = time.monotonic() + _GATEWAY_RETRY_GRACE_SECONDS
+        self._delay = min(initial_delay_seconds, _GATEWAY_RETRY_MAX_DELAY_SECONDS)
 
     @property
     def remaining(self) -> float:
@@ -57,7 +53,7 @@ class GatewayRetryBudget:
         """Back off without waiting past the deadline, optionally waking early when fenced."""
         if (delay := min(self._delay, self.remaining)) > 0:
             wait(delay)
-        self._delay = min(2 * self._delay, GATEWAY_RETRY_MAX_DELAY_SECONDS)
+        self._delay = min(2 * self._delay, _GATEWAY_RETRY_MAX_DELAY_SECONDS)
 
 
 def warn_gateway_retry(diagnostic: str, next_warning_at: float) -> float:
@@ -65,7 +61,7 @@ def warn_gateway_retry(diagnostic: str, next_warning_at: float) -> float:
     now = time.monotonic()
     if now >= next_warning_at:
         print(f"Retrying script gateway: {diagnostic}", file=sys.stderr, flush=True)
-        return now + GATEWAY_RETRY_LOG_INTERVAL_SECONDS
+        return now + _GATEWAY_RETRY_LOG_INTERVAL_SECONDS
     return next_warning_at
 
 
