@@ -1,7 +1,4 @@
-import {
-  OAUTH_FLOW_TIMEOUT_MS,
-  watchOAuthCompletion,
-} from "@/lib/oauthCompletion";
+import { watchOAuthCompletion } from "@/lib/oauthCompletion";
 
 export interface OAuthAuthorization {
   provider: string;
@@ -48,9 +45,8 @@ function isAllowedOAuthUrl(url: URL, allowLocalHttp: boolean): boolean {
  * Open the provider's consent page in a popup and settle when it answers.
  * A `provider` of null accepts the provider the authorization names, for a
  * sign-in whose leading provider the server picks.
- * `confirmConnected`, when given, is asked once about that provider if the
- * popup closes without answering, so a connection that completed before the
- * answer was read is not reported as cancelled.
+ * `confirmConnected`, when given, recovers connections that finish without
+ * answering, including a late split-origin callback when the user returns.
  */
 export async function connectWithPopup(
   provider: string | null,
@@ -84,6 +80,7 @@ export async function connectWithPopup(
       expectedOrigin: () => expectedOrigin,
       flowId: () => authorization?.flow_id ?? null,
       pollIntervalMs: 500,
+      signal,
       cancellationMessage: "Authorization was cancelled.",
       errorMessage: "Could not connect. Try again.",
       confirmConnected:
@@ -94,25 +91,12 @@ export async function connectWithPopup(
             ? Promise.resolve(false)
             : confirmConnected(provider);
         }),
-      onSettled: (error, popupClosesItself) => {
-        window.clearTimeout(deadline);
-        signal.removeEventListener("abort", onAbort);
-        // A page that answered closes itself after a moment, or stays open, so its text can be read.
-        if (!popup.closed && !popupClosesItself) popup.close();
+      onSettled: (error) => {
         if (error) reject(error);
         else resolve();
       },
     });
-    const onAbort = () =>
-      completion.finish(new Error("Authorization was cancelled."));
-    const deadline = window.setTimeout(
-      () =>
-        completion.finish(
-          new Error("Authorization timed out. Try connecting again."),
-        ),
-      OAUTH_FLOW_TIMEOUT_MS,
-    );
-    signal.addEventListener("abort", onAbort, { once: true });
+    if (completion.finished) return;
     void authorize()
       .then((data) => {
         if (completion.finished) return;

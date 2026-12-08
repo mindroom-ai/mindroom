@@ -1,6 +1,9 @@
 /// <reference types="vitest/jsdom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
+import {
+  OAUTH_FLOW_TIMEOUT_MS,
+  subscribeOAuthConnected,
+} from "@/lib/oauthCompletion";
 import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import { connectWithPopup } from "./oauthPopup";
 
@@ -232,7 +235,7 @@ describe("connection popup", () => {
       controller.signal,
     ).then(() => settled("connected"), settled);
     try {
-      await vi.advanceTimersByTimeAsync(299_999);
+      await vi.advanceTimersByTimeAsync(599_999);
       expect(settled).not.toHaveBeenCalled();
       expect(popup.location.href).toBe(authorization.auth_url);
       await vi.advanceTimersByTimeAsync(1);
@@ -279,7 +282,7 @@ describe("connection popup", () => {
       controller.signal,
     ).then(() => settled("connected"), settled);
     try {
-      await vi.advanceTimersByTimeAsync(300_000);
+      await vi.advanceTimersByTimeAsync(OAUTH_FLOW_TIMEOUT_MS);
       expect(settled).toHaveBeenCalledWith(
         expect.objectContaining({
           message: expect.stringMatching(/timed out/i),
@@ -453,6 +456,84 @@ describe("connection popup", () => {
       await rejection;
       expect(confirm).toHaveBeenCalledTimes(1);
     });
+
+    it("reports a late split-origin connection on return without overlapping status checks", async () => {
+      let answer!: (connected: boolean) => void;
+      const confirm = vi
+        .fn<() => Promise<boolean>>()
+        .mockResolvedValueOnce(false)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answer = resolve;
+            }),
+        );
+      const onConnected = vi.fn();
+      const unsubscribe = subscribeOAuthConnected(onConnected);
+      try {
+        const { operation } = await open(confirm);
+        const rejection = expect(operation).rejects.toThrow(/cancelled/i);
+        popup.closed = true;
+        window.dispatchEvent(new Event("focus"));
+        await rejection;
+        expect(onConnected).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(1);
+
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("focus"));
+        expect(confirm).toHaveBeenCalledTimes(2);
+        answer(true);
+        await Promise.resolve();
+
+        expect(onConnected).toHaveBeenCalledExactlyOnceWith("mail");
+        expect(vi.getTimerCount()).toBe(0);
+        window.dispatchEvent(new Event("focus"));
+        expect(confirm).toHaveBeenCalledTimes(2);
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it.each(["abort", "deadline"])(
+      "ignores an in-flight late split-origin check after %s",
+      async (ending) => {
+        let answer!: (connected: boolean) => void;
+        const confirm = vi
+          .fn<() => Promise<boolean>>()
+          .mockResolvedValueOnce(false)
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                answer = resolve;
+              }),
+          );
+        const onConnected = vi.fn();
+        const unsubscribe = subscribeOAuthConnected(onConnected);
+        try {
+          const { operation } = await open(confirm);
+          const rejection = expect(operation).rejects.toThrow(/cancelled/i);
+          await vi.advanceTimersByTimeAsync(OAUTH_FLOW_TIMEOUT_MS - 1000);
+          popup.closed = true;
+          window.dispatchEvent(new Event("focus"));
+          await rejection;
+          window.dispatchEvent(new Event("focus"));
+          expect(confirm).toHaveBeenCalledTimes(2);
+
+          if (ending === "abort") controller.abort();
+          else await vi.advanceTimersByTimeAsync(1000);
+          answer(true);
+          await Promise.resolve();
+
+          expect(onConnected).not.toHaveBeenCalled();
+          expect(vi.getTimerCount()).toBe(0);
+          window.dispatchEvent(new Event("focus"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          expect(confirm).toHaveBeenCalledTimes(2);
+        } finally {
+          unsubscribe();
+        }
+      },
+    );
 
     it("says cancelled when the status cannot be read", async () => {
       const { operation } = await open(async () => {

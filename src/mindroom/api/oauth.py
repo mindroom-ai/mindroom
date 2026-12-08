@@ -808,7 +808,22 @@ def _opener_notice_script(
     message = {"type": _OAUTH_OPENER_MESSAGE_TYPE, "status": status, "provider": notice.provider_id}
     if notice.flow_id is not None:
         message["flow_id"] = notice.flow_id
-    close_condition = "mindroomNotified || mindroomRecordedOrigin" if status == "connected" else "mindroomNotified"
+    has_ui_flow = notice.opener_origin is not None and notice.flow_id is not None
+    broadcast = (
+        """ else if (mindroomTarget === window.location.origin && typeof BroadcastChannel === "function") {
+        try {
+          const mindroomChannel = new BroadcastChannel("mindroom-oauth");
+          mindroomChannel.postMessage(mindroomMessage);
+          mindroomChannel.close();
+          mindroomNotified = true;
+        } catch (error) {}
+      }"""
+        if has_ui_flow
+        else ""
+    )
+    close_condition = (
+        "mindroomNotified || !mindroomOpener" if status == "connected" and has_ui_flow else "mindroomNotified"
+    )
     close = (
         f"""
       if ({close_condition}) {{
@@ -820,7 +835,6 @@ def _opener_notice_script(
     return f"""
       const mindroomTarget = {_script_json(notice.opener_origin)} || window.location.origin;
       const mindroomMessage = {_script_json(message)};
-      const mindroomRecordedOrigin = {_script_json(notice.opener_origin)};
       let mindroomOpener = null;
       try {{
         if (
@@ -837,14 +851,7 @@ def _opener_notice_script(
       if (mindroomOpener) {{
         mindroomOpener.postMessage(mindroomMessage, mindroomTarget);
         mindroomNotified = true;
-      }} else if (mindroomRecordedOrigin === window.location.origin && typeof BroadcastChannel === "function") {{
-        try {{
-          const mindroomChannel = new BroadcastChannel("mindroom-oauth");
-          mindroomChannel.postMessage(mindroomMessage);
-          mindroomChannel.close();
-          mindroomNotified = true;
-        }} catch (error) {{}}
-      }}{close}"""
+      }}{broadcast}{close}"""
 
 
 def _oauth_browser_error_response(

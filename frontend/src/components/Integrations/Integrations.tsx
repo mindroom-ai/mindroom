@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/select";
 import { useToast } from "@/components/ui/use-toast";
 import { apiErrorMessageFromResponse } from "@/lib/api";
+import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   useTools,
@@ -339,8 +340,9 @@ export function Integrations() {
     integrations: [],
   });
   const [loading, setLoading] = useState(false);
-  const activeConnectRef = useRef<AbortController | null>(null);
-  useLayoutEffect(() => () => activeConnectRef.current?.abort(), []);
+  // A split-origin flow can still check for completion after the action settles.
+  const connectRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => connectRef.current?.abort(), []);
   const loadRequestIdRef = useRef(0);
   const currentScopeKeyRef = useRef(currentScopeKey);
   useLayoutEffect(() => {
@@ -486,6 +488,7 @@ export function Integrations() {
   useEffect(() => {
     reloadIntegrations();
   }, [backendTools, currentScopeKey]);
+  useEffect(() => subscribeOAuthConnected(() => void reloadIntegrations()), []);
 
   // OAuth cards connect for the selected agent's scope; other credentials stay shared-only.
   const blocksScopedDashboardCredentials = (integration: Integration) =>
@@ -600,9 +603,9 @@ export function Integrations() {
       }
 
       if (provider.connect) {
-        activeConnectRef.current?.abort();
+        connectRef.current?.abort();
         const controller = new AbortController();
-        activeConnectRef.current = controller;
+        connectRef.current = controller;
         setLoading(true);
         try {
           await provider.connect(scope, controller.signal);
@@ -619,9 +622,6 @@ export function Integrations() {
             });
           }
         } finally {
-          if (activeConnectRef.current === controller) {
-            activeConnectRef.current = null;
-          }
           if (!controller.signal.aborted) setLoading(false);
         }
       }

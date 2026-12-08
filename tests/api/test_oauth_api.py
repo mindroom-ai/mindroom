@@ -2487,7 +2487,7 @@ def _expect_opener_notice(
 ) -> None:
     """The page posts its outcome to the recorded opener origin, else its own, never `*`.
 
-    On its own origin it posts only to a same-origin opener.
+    Only a UI flow with a recorded origin and flow ID can broadcast or close without an opener.
     """
     payload = {"type": "mindroom-oauth", "status": status, "provider": provider_id}
     if flow_id is not None:
@@ -2495,21 +2495,20 @@ def _expect_opener_notice(
     message = json.dumps(payload)
     assert f"const mindroomTarget = {json.dumps(opener_origin)} || window.location.origin;" in response.text
     assert f"const mindroomMessage = {message};" in response.text
-    assert f"const mindroomRecordedOrigin = {json.dumps(opener_origin)};" in response.text
     assert "mindroomOpener.postMessage(mindroomMessage, mindroomTarget);" in response.text
     assert (
         "(mindroomTarget !== window.location.origin || window.opener.location.origin === window.location.origin)"
     ) in response.text
-    assert (
-        "mindroomNotified = true;\n"
-        '      } else if (mindroomRecordedOrigin === window.location.origin && typeof BroadcastChannel === "function") {\n'
-        "        try {\n"
-        '          const mindroomChannel = new BroadcastChannel("mindroom-oauth");\n'
-        "          mindroomChannel.postMessage(mindroomMessage);\n"
-        "          mindroomChannel.close();\n"
-        "          mindroomNotified = true;"
-    ) in response.text
-    close_condition = "mindroomNotified || mindroomRecordedOrigin" if status == "connected" else "mindroomNotified"
+    has_ui_flow = opener_origin is not None and flow_id is not None
+    if has_ui_flow:
+        assert 'mindroomTarget === window.location.origin && typeof BroadcastChannel === "function"' in response.text
+        assert 'new BroadcastChannel("mindroom-oauth")' in response.text
+        assert "mindroomChannel.postMessage(mindroomMessage);" in response.text
+    else:
+        assert "BroadcastChannel" not in response.text
+    close_condition = (
+        "mindroomNotified || !mindroomOpener" if status == "connected" and has_ui_flow else "mindroomNotified"
+    )
     assert (
         f"if ({close_condition}) {{\n        window.setTimeout(() => window.close(), 1500);\n      }}" in response.text
     ) is auto_close
@@ -2611,6 +2610,38 @@ def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_pa
     assert "evil.example" not in forged.text
     for page in malformed:
         _expect_opener_notice(page, provider_id=provider.id, status="connected", opener_origin=opener_origin)
+
+
+def test_callback_with_legacy_reset_state_notifies_only_a_live_opener(tmp_path: Path) -> None:
+    """A reset started before flow IDs could record an opener origin but cannot broadcast or close without one."""
+    api_app = _split_origin_app(tmp_path)
+    provider = _fake_provider()
+
+    def issue_without_flow_id(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401
+        return credentials_oauth_flows_issue_pending_oauth_state(*args, **(kwargs | {"flow_id": None}))
+
+    with (
+        patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}),
+        patch("mindroom.api.oauth.issue_pending_oauth_state", side_effect=issue_without_flow_id),
+        TestClient(api_app, base_url=_LOCAL_ORIGIN, headers=_DASHBOARD_BEARER) as client,
+    ):
+        connected = client.post(
+            f"/api/oauth/{provider.id}/connect?agent_name=general",
+            headers={"Origin": _LOCAL_ORIGIN},
+        )
+        assert connected.status_code == 200, connected.text
+        state = _state_from_auth_url(connected.json()["auth_url"])
+        redirected = client.get(
+            f"/api/oauth/{provider.id}/callback?code=test-code&state={state}",
+            follow_redirects=False,
+        )
+        assert redirected.status_code == 307, redirected.text
+        location = urlparse(redirected.headers["location"])
+        assert parse_qs(location.query) == {"opener_origin": [_LOCAL_ORIGIN]}
+        page = client.get(f"{location.path}?{location.query}")
+
+    assert page.status_code == 200
+    _expect_opener_notice(page, provider_id=provider.id, status="connected", opener_origin=_LOCAL_ORIGIN)
 
 
 def test_cors_wildcard_never_becomes_a_message_target(tmp_path: Path) -> None:

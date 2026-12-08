@@ -18,10 +18,7 @@ import {
   apiErrorMessageFromResponse,
   withAgentExecutionScope,
 } from "@/lib/api";
-import {
-  OAUTH_FLOW_TIMEOUT_MS,
-  watchOAuthCompletion,
-} from "@/lib/oauthCompletion";
+import { watchOAuthCompletion } from "@/lib/oauthCompletion";
 import {
   IntegrationProvider,
   IntegrationScope,
@@ -94,36 +91,21 @@ export function oauthIntegrationProvider(
       throw new Error("OAuth popup was blocked");
     }
     return new Promise((resolve, reject) => {
-      const completion = watchOAuthCompletion(authWindow, {
+      watchOAuthCompletion(authWindow, {
         provider: () => providerId,
         expectedOrigin: () => expectedCompletionOrigin,
         flowId: () => flowId,
         pollIntervalMs: 1000,
+        signal,
+        timeoutMessage: `${displayName} authorization timed out. Try connecting again.`,
         cancellationMessage,
         confirmConnected: async () =>
           (await integration.loadStatus(scope)).status === "connected",
-        onSettled: (error, popupClosesItself) => {
-          window.clearTimeout(deadline);
-          signal?.removeEventListener("abort", onAbort);
-          if (!authWindow.closed && !popupClosesItself) authWindow.close();
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve();
+        onSettled: (error) => {
+          if (error) reject(error);
+          else resolve();
         },
       });
-      const onAbort = () => completion.finish(new Error(cancellationMessage));
-      const deadline = window.setTimeout(
-        () =>
-          completion.finish(
-            new Error(
-              `${displayName} authorization timed out. Try connecting again.`,
-            ),
-          ),
-        OAUTH_FLOW_TIMEOUT_MS,
-      );
-      signal?.addEventListener("abort", onAbort, { once: true });
     });
   };
 

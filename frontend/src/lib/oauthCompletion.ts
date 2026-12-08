@@ -4,18 +4,16 @@ interface OAuthCompletionOptions {
   expectedOrigin: () => string | null;
   flowId?: () => string | null;
   pollIntervalMs: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  timeoutMessage?: string;
   /** What a popup that was closed or answered `cancelled` reports. */
   cancellationMessage: string;
   /** What a popup that answered `error` reports. */
   errorMessage?: string;
   /** Recover a completion when the popup appears closed without answering. */
   confirmConnected?: () => Promise<boolean>;
-  /**
-   * Called once. `popupClosesItself` is true when the popup's own page
-   * answered: it closes itself after a moment so that its text can be read,
-   * or stays open for the user to close when it has more to say.
-   */
-  onSettled: (error?: Error, popupClosesItself?: boolean) => void;
+  onSettled: (error?: Error) => void;
 }
 
 type Outcome = "connected" | "cancelled" | "error";
@@ -26,7 +24,8 @@ type OAuthOutcome = {
 };
 type BroadcastHandler = (outcome: OAuthOutcome) => boolean;
 
-export const OAUTH_FLOW_TIMEOUT_MS = 5 * 60 * 1000;
+// Match _PENDING_OAUTH_STATE_TTL_SECONDS in src/mindroom/api/credentials_oauth_flows.py.
+export const OAUTH_FLOW_TIMEOUT_MS = 10 * 60 * 1000;
 
 // The pages of the OAuth popup answer `connected`, `cancelled`, or `error`.
 const OUTCOME_TYPE = "mindroom-oauth";
@@ -52,6 +51,10 @@ const watchers = new Set<BroadcastHandler>();
 const connectedSubscribers = new Set<(provider: string) => void>();
 let channel: BroadcastChannel | null = null;
 
+function notifyConnected(provider: string) {
+  for (const onConnected of connectedSubscribers) onConnected(provider);
+}
+
 function openChannel() {
   if (channel || typeof BroadcastChannel !== "function") return;
   try {
@@ -63,10 +66,8 @@ function openChannel() {
     const outcome = readOutcomeData(data);
     if (!outcome) return;
     const handled = [...watchers].some((watch) => watch(outcome));
-    if (outcome.status === "connected" && !handled) {
-      for (const onConnected of connectedSubscribers)
-        onConnected(outcome.provider);
-    }
+    if (outcome.status === "connected" && !handled)
+      notifyConnected(outcome.provider);
   };
 }
 
@@ -96,20 +97,40 @@ export function watchOAuthCompletion(
   popup: Window,
   options: OAuthCompletionOptions,
 ) {
+  const { signal, confirmConnected } = options;
+  const cancelled = () => new Error(options.cancellationMessage);
   let finished = false;
+  let stopped = false;
   let popupClosed = false;
   let confirming = false;
-  const finish = (error?: Error, popupClosesItself = false) => {
+  const stopChecking = () => {
+    stopped = true;
+    window.clearTimeout(deadline);
+    signal?.removeEventListener("abort", onAbort);
+    window.removeEventListener("focus", onFocus);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+  const finish = (
+    error?: Error,
+    popupClosesItself = false,
+    keepChecking = false,
+  ) => {
     if (finished) return;
     finished = true;
     window.clearInterval(poll);
     window.removeEventListener("message", onMessage);
-    window.removeEventListener("focus", onFocus);
-    document.removeEventListener("visibilitychange", onVisibilityChange);
     watchers.delete(onBroadcast);
     closeChannelIfIdle();
-    options.onSettled(error, popupClosesItself);
+    if (!keepChecking) stopChecking();
+    // A page that answered closes itself or stays open so its text can be read.
+    if (!popup.closed && !popupClosesItself) popup.close();
+    options.onSettled(error);
   };
+  const end = (error: Error) => {
+    if (finished) stopChecking();
+    else finish(error);
+  };
+  const onAbort = () => end(cancelled());
   const settleOutcome = (outcome: Outcome) =>
     finish(
       outcome === "connected"
@@ -128,17 +149,34 @@ export function watchOAuthCompletion(
     if (outcome && outcome.provider === options.provider())
       settleOutcome(outcome.status);
   };
-  const runClosedCheck = () => {
-    if (finished || confirming) return;
-    confirming = true;
-    const cancelled = new Error(options.cancellationMessage);
-    if (!options.confirmConnected) {
-      finish(cancelled);
+  const reportClosedStatus = (connected: boolean | null) => {
+    confirming = false;
+    if (stopped) return;
+    if (finished) {
+      if (connected) {
+        stopChecking();
+        const provider = options.provider();
+        if (provider !== null) notifyConnected(provider);
+      }
       return;
     }
-    return options.confirmConnected().then(
-      (connected) => finish(connected ? undefined : cancelled),
-      () => finish(cancelled),
+    const origin = options.expectedOrigin();
+    // A split-origin callback cannot broadcast here. Settle now but check again on return.
+    const keepChecking =
+      connected === false &&
+      origin !== null &&
+      origin !== window.location.origin;
+    finish(connected ? undefined : cancelled(), false, keepChecking);
+  };
+  const runClosedCheck = () => {
+    if (stopped || confirming) return;
+    if (!confirmConnected) {
+      finish(cancelled());
+      return;
+    }
+    confirming = true;
+    void confirmConnected().then(reportClosedStatus, () =>
+      reportClosedStatus(null),
     );
   };
   const onBroadcast: BroadcastHandler = ({ status, provider, flowId }) => {
@@ -157,7 +195,7 @@ export function watchOAuthCompletion(
     if (!popupClosed && !popup.closed) return;
     popupClosed = true;
     window.clearInterval(poll);
-    void runClosedCheck();
+    runClosedCheck();
   };
   const onFocus = checkClosedOnReturn;
   const onVisibilityChange = () => {
@@ -168,13 +206,25 @@ export function watchOAuthCompletion(
     // COOP can make the popup look closed while the user is still signing in.
     popupClosed = true;
     window.clearInterval(poll);
-    if (visibleAndFocused()) void runClosedCheck();
+    if (visibleAndFocused()) runClosedCheck();
   }, options.pollIntervalMs);
+  const deadline = window.setTimeout(
+    () =>
+      end(
+        new Error(
+          options.timeoutMessage ??
+            "Authorization timed out. Try connecting again.",
+        ),
+      ),
+    options.timeoutMs ?? OAUTH_FLOW_TIMEOUT_MS,
+  );
   window.addEventListener("message", onMessage);
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", onVisibilityChange);
   watchers.add(onBroadcast);
   openChannel();
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
   return {
     finish,
     get finished() {
