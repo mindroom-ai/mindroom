@@ -45,7 +45,7 @@ from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
-from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -168,12 +168,24 @@ class AmbiguousConversationDatabaseError(ValueError):
     """A legacy cursor names a directory with more than one possible database owner."""
 
 
+def _could_be_conversation_database(path: Path) -> bool:
+    if path.suffix != ".db":
+        return False
+    if path.name not in OS_NOISE_ENTRY_NAMES:
+        return True
+    # Thumbs.db can be a real conversation DB. Only ignore it when we can rule out SQLite safely.
+    magic = b"SQLite format 3\x00"
+    try:
+        return read_regular_file_within_root(path.parent, path.name, max_bytes=len(magic), truncate=True) == magic
+    except (OSError, ValueError):
+        return True
+
+
 def require_unambiguous_conversation_database(path: Path) -> None:
     """Refuse to translate legacy progress when a sibling database could own the cursor."""
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
     if path.parent.is_dir(follow_symlinks=False) and any(
-        sibling.suffix == ".db" and sibling.name != path.name and sibling.name not in OS_NOISE_ENTRY_NAMES
-        for sibling in path.parent.iterdir()
+        sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()
     ):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise AmbiguousConversationDatabaseError(msg)

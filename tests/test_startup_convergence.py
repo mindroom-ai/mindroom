@@ -538,6 +538,58 @@ async def test_private_cursor_discovery_blocks_only_on_io(
     assert volume.stamp_path.exists() is not retryable
 
 
+@pytest.mark.parametrize("blocked_cursor", [False, True], ids=["healthy-only", "both"])
+async def test_startup_migrates_verified_private_sibling_after_directory_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_cursor: bool,
+) -> None:
+    """Partial discovery still migrates Bob; an unverified Alice cursor alone withholds the stamp."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
+
+    def private_history(requester: str) -> tuple[Path, Path]:
+        identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id=requester)
+        storage = create_session_storage("pal", config, paths, identity)
+        _seed_turns(storage, "history", "covered", "later")
+        graph = graph_scope("pal", config, paths, identity).graph_name
+        return storage.path.parent.parent, root / "knowledge_graph" / "ingestion" / f"{graph}.json"
+
+    alice_root, alice_graph = private_history("@alice:example.org")
+    bob_root, bob_graph = private_history("@bob:example.org")
+    roots = (alice_root, bob_root) if blocked_cursor else (bob_root,)
+    flush = _write(
+        root / "tracking" / "memory_auto_flush.json",
+        {"scopes": {state.relative_to(root).as_posix(): {"history": {"marker": [10, "covered"]}} for state in roots}},
+    )
+    legacy = {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}}
+    _write(bob_graph, legacy)
+    if blocked_cursor:
+        _write(alice_graph, legacy)
+    iterdir = Path.iterdir
+
+    def deny_alice_listing(path: Path) -> Iterator[Path]:
+        if path == alice_root.parent:
+            raise PermissionError(errno.EACCES, "cannot list Alice's instance", path)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_alice_listing)
+    blockers = await prepare_configured_storage(paths, config)
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+
+    flush_scopes = json.loads(flush.read_bytes())["scopes"]
+    assert flush_scopes[bob_root.relative_to(root).as_posix()]["history"]["seq"] == 1
+    assert json.loads(bob_graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
+    assert [blocker.partition(":")[0] for blocker in blockers] == (
+        ["auto_flush", "knowledge_graph"] if blocked_cursor else []
+    )
+    assert volume.stamp_path.exists() is not blocked_cursor
+    if blocked_cursor:
+        assert flush_scopes[alice_root.relative_to(root).as_posix()] == {"history": {"marker": [10, "covered"]}}
+        assert alice_graph.read_bytes() == json.dumps(legacy).encode()
+
+
 async def test_retired_private_flush_cursor_does_not_block_on_listing_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

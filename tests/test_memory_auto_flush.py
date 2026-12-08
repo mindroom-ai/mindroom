@@ -966,6 +966,34 @@ async def test_ambiguous_shared_workspace_flushes_only_the_fresh_session(
 
 
 @pytest.mark.asyncio
+async def test_legacy_flush_retries_a_sessions_directory_listing_error(tmp_path: Path, extractor: _Extractor) -> None:
+    """A transient listing failure leaves the scope dirty even without a new session write."""
+    config, clock = _config(tmp_path), _Clock()
+    worker = await _started(config, clock)
+    history, fresh = _thread("history"), _thread("fresh")
+    _seed(config, history, [_run("covered", history, T0 + 10), _run("later", history, T0 + 20)])
+    _save_released_entry(tmp_path, config, history, [T0 + 10, "covered"])
+    original = _entry(tmp_path, history)
+    _seed(config, fresh, [_run("fresh", fresh, T0 + 30)])
+    storage = create_session_storage("general", config, runtime_paths_for(config), None)
+
+    try:
+        with _deny_path_operation(storage.path.parent, "iterdir", "cannot list sessions"):
+            await worker._run_cycle()
+        assert extractor.lines() == [_lines("fresh")]
+        assert _entry(tmp_path, history) == original
+        assert _entry(tmp_path, fresh)["seq"] is not None
+
+        clock.now += config.memory.auto_flush.flush_interval_seconds
+        await worker._run_cycle()
+    finally:
+        worker._unsubscribe()
+
+    assert extractor.lines() == [_lines("fresh"), _lines("later")]
+    assert _entry(tmp_path, history)["seq"] == 2
+
+
+@pytest.mark.asyncio
 async def test_released_progress_reads_only_the_turns_after_its_marker(tmp_path: Path, extractor: _Extractor) -> None:
     """A marker past ``R`` converts to its place in the log, so ``R`` and ``P`` are not read again and later turns are."""
     config = _config(tmp_path)

@@ -295,7 +295,7 @@ def agent_instances(
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
     *,
-    on_owner_error: Callable[[Path, OSError], None] | None = None,
+    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Return ``(agent, None)`` for each shared agent and ``(agent, requester)`` for each private instance.
 
@@ -303,7 +303,7 @@ def agent_instances(
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
     """
-    return discover_agent_instances(config, runtime_paths, agent_names, on_owner_error=on_owner_error).instances
+    return discover_agent_instances(config, runtime_paths, agent_names, on_scope_error=on_scope_error).instances
 
 
 @dataclass(frozen=True)
@@ -319,9 +319,9 @@ def discover_agent_instances(
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
     *,
-    on_owner_error: Callable[[Path, OSError], None] | None = None,
+    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> AgentInstanceListing:
-    """Find verified instances; startup callers see owner I/O by root and fail on incomplete directories."""
+    """Find verified instances even when discovery is incomplete; notify interested callers of scope I/O errors."""
     instances: list[tuple[str, str | None]] = []
     incomplete_agents: set[str] = set()
     for agent_name in agent_names:
@@ -333,10 +333,8 @@ def discover_agent_instances(
             runtime_paths.storage_root,
             agent_name,
             private.per,
-            on_owner_error=on_owner_error,
+            on_scope_error=on_scope_error,
         )
-        if on_owner_error is not None and listing.directory_errors:
-            raise listing.directory_errors[0]
         if errors := listing.errors:
             incomplete_agents.add(agent_name)
             logger.warning(

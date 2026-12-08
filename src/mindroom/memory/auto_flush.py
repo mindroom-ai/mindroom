@@ -163,13 +163,13 @@ def _flush_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: list[str],
-    on_owner_error: Callable[[Path, OSError], None] | None = None,
+    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> list[FlushScope]:
     """Resolve the current scope keys for legacy cursor migration."""
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     return [
         scope
-        for target in agent_instances(config, runtime_paths, agent_names, on_owner_error=on_owner_error)
+        for target in agent_instances(config, runtime_paths, agent_names, on_scope_error=on_scope_error)
         if (scope := _flush_scope(config, runtime_paths, storage_root, target)) is not None
     ]
 
@@ -696,6 +696,9 @@ class _MemoryAutoFlushWorker:
                 agent=scope.agent_name,
                 error=str(scan.legacy_history_error),
             )
+            if isinstance(scan.legacy_history_error, OSError):
+                # Retry on the next tick even if no conversation changes before then.
+                scan.next_due_at = 0.0
         for session_id, updated_at in scan.empty:
             caught_up(conversations.setdefault(session_id, _new_conversation()), updated_at)
         for unreadable in scan.unreadable:

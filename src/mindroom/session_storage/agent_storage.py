@@ -153,7 +153,8 @@ def require_unambiguous_agent_progress_owner(
     """Refuse legacy progress translation when another configured agent shares its canonical state root."""
     state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
     # Like startup's progress scopes, use the primary state root, not the (possibly relocated) session DB path.
-    # Private roots have the exact agent name as their leaf and reject links. Only that agent can be a private peer.
+    # A shared agent's state path can resolve through a link to a private root. Only the exact leaf can be its
+    # private peer: private state roots themselves reject links.
     private_root = state_root.parent.parent == private_instances_root_path(runtime_paths.storage_root)
     candidates = (
         name

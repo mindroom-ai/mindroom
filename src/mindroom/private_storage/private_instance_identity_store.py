@@ -109,9 +109,9 @@ def scan_private_instances_for_agent(
     agent_name: str,
     worker_scope: WorkerScope,
     *,
-    on_owner_error: Callable[[Path, OSError], None] | None = None,
+    on_scope_error: Callable[[Path | None, OSError], None] | None = None,
 ) -> PrivateInstanceListing:
-    """Scan the private namespace, keeping healthy siblings when individual entries cannot be read."""
+    """Keep verified siblings and report I/O errors by candidate state root, or None for a namespace failure."""
     try:
         trusted_base_path = shared_storage_root(base_storage_path)
         instances_root = private_instances_root_path(trusted_base_path)
@@ -122,6 +122,7 @@ def scan_private_instances_for_agent(
     except (FileNotFoundError, NotADirectoryError):
         return PrivateInstanceListing(())
     except OSError as exc:
+        _notify_scope_error(on_scope_error, None, exc)
         return PrivateInstanceListing((), directory_errors=(exc,))
 
     instances: list[PrivateInstance] = []
@@ -133,13 +134,14 @@ def scan_private_instances_for_agent(
         for state_root in _instance_state_roots(scope_root, names):
             if isinstance(state_root, OSError):
                 directory_errors.append(state_root)
+                _notify_scope_error(on_scope_error, scope_root / agent_name, state_root)
                 continue
             try:
                 requester_id = _instance_requester(trusted_base_path, scope_root, worker_scope)
             except (PrivateInstanceIdentityError, OSError) as exc:
                 if _is_record_io_error(exc):
                     owner_errors.append(exc)
-                    _notify_owner_error(on_owner_error, scope_root / agent_name, exc)
+                    _notify_scope_error(on_scope_error, scope_root / agent_name, exc)
                 requester_id = None
             instances.append(PrivateInstance(state_root, requester_id))
     return PrivateInstanceListing(
@@ -149,9 +151,9 @@ def scan_private_instances_for_agent(
     )
 
 
-def _notify_owner_error(
-    callback: Callable[[Path, OSError], None] | None,
-    state_root: Path,
+def _notify_scope_error(
+    callback: Callable[[Path | None, OSError], None] | None,
+    state_root: Path | None,
     error: PrivateInstanceIdentityError | OSError,
 ) -> None:
     cause = error.__cause__ if isinstance(error, PrivateInstanceIdentityError) else error

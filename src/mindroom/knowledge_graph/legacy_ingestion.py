@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
@@ -178,13 +179,16 @@ def _migration_scopes(
 ) -> dict[str, GraphScope | OSError | None]:
     scopes: dict[str, GraphScope | OSError | None] = {}
 
-    def on_owner_error(state_root: Path, error: OSError) -> None:
-        # The hash identifies a candidate cursor without treating the failed record as proof of ownership.
-        scopes[graph_name_for_state_root(state_root, config, runtime_paths)] = error
+    def on_scope_error(agent: str, state_root: Path | None, error: OSError) -> None:
+        if state_root is None:
+            listing_failures.append(f"knowledge_graph: could not list instances of {agent}")
+        else:
+            # The hash identifies a candidate cursor without treating the failed scope as proof of ownership.
+            scopes[graph_name_for_state_root(state_root, config, runtime_paths)] = error
 
     for agent in config.agents:
         try:
-            instances = agent_instances(config, runtime_paths, [agent], on_owner_error=on_owner_error)
+            instances = agent_instances(config, runtime_paths, [agent], on_scope_error=partial(on_scope_error, agent))
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             if isinstance(exc, OSError | sqlite3.Error):
                 listing_failures.append(f"knowledge_graph: could not list instances of {agent}")
@@ -199,9 +203,8 @@ def _migration_scopes(
                 logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
                 continue
             graph = scope.graph_name
-            if graph not in scopes:
-                scopes[graph] = scope
-            elif (previous := scopes[graph]) != scope and not isinstance(previous, OSError):
+            previous = scopes.setdefault(graph, scope)
+            if previous != scope and not isinstance(previous, OSError):
                 scopes[graph] = None
     return scopes
 

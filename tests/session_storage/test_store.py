@@ -32,11 +32,14 @@ from mindroom.session_storage.activity import (
     SessionActivityScope,
     subscribe_session_activity,
 )
+from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.store import (
+    AmbiguousConversationDatabaseError,
     ConversationStore,
     ensure_session_row,
     persist_to,
+    require_unambiguous_conversation_database,
     runs_without,
     store_fold,
     watch_session_row,
@@ -265,6 +268,23 @@ def _fold(
 
 
 # --- seq ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sibling", ["windows-metadata", "sqlite", "unreadable-link"])
+def test_a_thumbs_db_sibling_is_ignored_only_when_it_is_os_metadata(tmp_path: Path, sibling: str) -> None:
+    """A real SQLite DB (or a file we cannot safely inspect) can still own a legacy cursor."""
+    storage = create_agent_state_storage("Thumbs_", tmp_path)
+    thumbs = storage.path.with_name("Thumbs.db")
+    if sibling == "windows-metadata":
+        thumbs.write_bytes(bytes.fromhex("d0cf11e0a1b11ae1") + bytes(128))  # Windows OLE2 magic.
+        require_unambiguous_conversation_database(storage.path)
+        return
+    if sibling == "sqlite":
+        create_agent_state_storage("Thumbs", tmp_path)
+    else:
+        thumbs.symlink_to(tmp_path / "missing")
+    with pytest.raises(AmbiguousConversationDatabaseError, match=r"contains a sibling \.db entry"):
+        require_unambiguous_conversation_database(storage.path)
 
 
 def test_a_first_write_takes_the_next_seq_whatever_its_status(team_store: ConversationStore) -> None:
