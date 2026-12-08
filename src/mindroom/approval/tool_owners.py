@@ -51,6 +51,7 @@ _SCOPED_CONFIG_FIELDS = frozenset({"agents", "personal_agents", "teams", "tool_a
 _NON_CATALOG_CONFIG_FIELDS = frozenset(
     {
         "calls",
+        "database",
         "debug",
         "event_journal",
         "judgments",
@@ -63,11 +64,13 @@ _NON_CATALOG_CONFIG_FIELDS = frozenset(
         "rooms",
         "scheduler_catch_up_grace_seconds",
         "server_emoji",
+        "session_storage",
         "slack",
         "tailnet_ssh",
         "timezone",
         "triggers",
         "voice",
+        "workflow_runs",
     },
 )
 

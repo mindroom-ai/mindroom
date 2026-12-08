@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import (
     PROVISIONAL_METRIC_KEYS,
-    ai_run_metrics_fields,
+    ai_run_metrics_summary,
     prepared_context_tokens_from_metadata,
     prior_usage_by_run,
 )
@@ -29,57 +29,22 @@ def _copy_provisional_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {key: dict(value) if isinstance(value, Mapping) else value for key, value in payload.items()}
 
 
-def build_provisional_ai_run_content(
-    *,
-    config: Config,
-    model_name: str,
-    model: str | None = None,
-    model_provider: str | None = None,
-    answering_model_name: str | None = None,
-    metrics: RunMetrics | None = None,
-    prior_usage: Sequence[RunMetrics] = (),
-    messages: Sequence[Message] | None = None,
-    prepared_history: PreparedHistoryState | None = None,
-    prepared_context_tokens: int | None = None,
-    tool_count: int | None = None,
-    subagents_usd: float | None = None,
-) -> dict[str, Any]:
-    """Build provisional, status-less ``io.mindroom.ai_run`` metadata carrying live usage, cost, context, and tools.
-
-    ``subagents_usd`` is passed explicitly rather than read from ContextVars because streaming delivery and terminal
-    note writers run outside ``receiving_subagent_cost``.
-    """
-    payload: dict[str, Any] = {
-        "version": AI_RUN_METADATA_VERSION,
-        **ai_run_metrics_fields(
-            config=config,
-            model_name=model_name,
-            model=model,
-            model_provider=model_provider,
-            answering_model_name=answering_model_name,
-            prices=model_prices(config),
-            metrics=metrics,
-            prior_usage=prior_usage,
-            messages=messages,
-            prepared_history=prepared_history,
-            prepared_context_tokens=prepared_context_tokens,
-            subagents_usd=subagents_usd,
-            include_duration=False,
-        ),
-    }
+def _provisional_payload(fields: dict[str, Any], *, tool_count: int | None = None) -> dict[str, Any]:
+    payload = {"version": AI_RUN_METADATA_VERSION, **fields}
     if tool_count is not None and tool_count > 0:
         payload["tools"] = {"count": tool_count}
-    return {AI_RUN_METADATA_KEY: payload}
+    return payload
 
 
 class ReplyAiRunProgress:
     """Live provisional, status-less ``io.mindroom.ai_run`` progress for one reply span."""
 
-    __slots__ = ("_base_payload", "_model", "_subagent_cost", "_version")
+    __slots__ = ("_base_payload", "_model", "_own_cost_unknown", "_subagent_cost", "_version")
 
     def __init__(self) -> None:
         self._model: dict[str, str] | None = None
         self._base_payload: dict[str, Any] | None = None
+        self._own_cost_unknown = False
         self._subagent_cost: SubagentCost | None = None
         self._version = 0
 
@@ -103,10 +68,11 @@ class ReplyAiRunProgress:
 
     def set_workflow_progress(self, payload: dict[str, Any]) -> None:
         """Keep a no-model workflow summary for a reply's terminal note, including on Stop."""
+        self._own_cost_unknown = False
         self._store_payload(payload)
 
     def bind_subagent_cost(self, cost: SubagentCost | None) -> None:
-        """Bind the live subagent cost collector whose settled receipts merge into ``cost.subagents_usd``."""
+        """Bind the live collector of settled subagent and workflow receipts."""
         self._subagent_cost = cost
 
     def set_prepared_context(
@@ -118,14 +84,14 @@ class ReplyAiRunProgress:
         prior_usage: Sequence[RunMetrics] = (),
     ) -> None:
         """Seed pre-flight context and prior-attempt spend before an attempt's first request settles."""
-        self._store_payload(
-            build_provisional_ai_run_content(
-                config=config,
-                model_name=model_name,
-                prior_usage=prior_usage,
-                prepared_history=prepared_history,
-            )[AI_RUN_METADATA_KEY],
+        fields, self._own_cost_unknown = ai_run_metrics_summary(
+            config=config,
+            model_name=model_name,
+            prices=model_prices(config),
+            prior_usage=prior_usage,
+            prepared_history=prepared_history,
         )
+        self._store_payload(_provisional_payload(fields))
 
     def update_from_run(
         self,
@@ -144,21 +110,20 @@ class ReplyAiRunProgress:
         prepared_context_tokens = (
             prepared_context_tokens_from_metadata(record.metadata) if prepared_history is None else None
         )
-        self._store_payload(
-            build_provisional_ai_run_content(
-                config=config,
-                model_name=model_name,
-                model=record.model,
-                model_provider=record.model_provider,
-                answering_model_name=record.model_name,
-                metrics=record.metrics if metrics_override is None else metrics_override,
-                prior_usage=prior_usage,
-                messages=messages,
-                prepared_history=prepared_history,
-                prepared_context_tokens=prepared_context_tokens,
-                tool_count=tool_count,
-            )[AI_RUN_METADATA_KEY],
+        fields, self._own_cost_unknown = ai_run_metrics_summary(
+            config=config,
+            model_name=model_name,
+            model=record.model,
+            model_provider=record.model_provider,
+            answering_model_name=record.model_name,
+            prices=model_prices(config),
+            metrics=record.metrics if metrics_override is None else metrics_override,
+            prior_usage=prior_usage,
+            messages=messages,
+            prepared_history=prepared_history,
+            prepared_context_tokens=prepared_context_tokens,
         )
+        self._store_payload(_provisional_payload(fields, tool_count=tool_count))
 
     def seed_from_paused(
         self,
@@ -182,20 +147,38 @@ class ReplyAiRunProgress:
 
     def has_metrics(self) -> bool:
         """Return whether live usage, cost, context, or tool counts are known beyond bare model identity."""
-        if self._subagent_cost is not None and self._subagent_cost.usd is not None:
+        subagents, workflows, unknown = self._receipt_cost()
+        if subagents is not None or workflows is not None or unknown:
             return True
         if self._base_payload is None:
             return False
-        return any(key in self._base_payload for key in PROVISIONAL_METRIC_KEYS)
+        return self._base_payload.get("cost_unknown") is True or any(
+            key in self._base_payload for key in PROVISIONAL_METRIC_KEYS
+        )
 
-    def snapshot_version(self) -> tuple[int, str | None]:
-        """Return a version key that advances on both request updates and subagent cost changes."""
-        subagents_usd = self._subagent_cost.usd if self._subagent_cost is not None else None
-        return (self._version, None if subagents_usd is None else format_cost_usd(subagents_usd))
+    def snapshot_version(self) -> tuple[int, str | None, str | None, bool]:
+        """Return a version key that changes on request updates or changes in the published receipt spend."""
+        subagents, workflows, unknown = self._receipt_cost()
+        return (
+            self._version,
+            None if subagents is None else format_cost_usd(subagents),
+            None if workflows is None else format_cost_usd(workflows),
+            unknown,
+        )
+
+    def _receipt_cost(self) -> tuple[float | None, float | None, bool]:
+        cost = self._subagent_cost
+        subagents = cost.subagents_usd if cost is not None else None
+        workflows = cost.workflows_usd if cost is not None else None
+        has_cost = "cost" in (self._base_payload or {}) or subagents is not None or workflows is not None
+        unknown = (self._own_cost_unknown and has_cost) or (
+            cost is not None and cost.reply_cost_unknown(has_cost=has_cost)
+        )
+        return subagents, workflows, unknown
 
     def payload(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any] | None:
         """Return a fresh copy of the status-less ``io.mindroom.ai_run`` dict, or ``None`` if nothing is known."""
-        subagents_usd = self._subagent_cost.usd if self._subagent_cost is not None else None
+        _, subagents, workflows, unknown = self.snapshot_version()
         if self._base_payload is not None:
             result = _copy_provisional_payload(self._base_payload)
             if "model" not in result:
@@ -204,16 +187,21 @@ class ReplyAiRunProgress:
                     result["model"] = dict(model)
         else:
             model = self._model if self._model is not None else fallback_model
-            if model is None and subagents_usd is None:
+            if model is None and subagents is None and workflows is None and not unknown:
                 return None
             result = {"version": AI_RUN_METADATA_VERSION}
             if model is not None:
                 result["model"] = dict(model)
-        if subagents_usd is not None:
-            existing_cost = result.get("cost")
-            cost = dict(existing_cost) if isinstance(existing_cost, Mapping) else {}
-            cost["subagents_usd"] = format_cost_usd(subagents_usd)
+        if subagents is not None or workflows is not None:
+            existing = result.get("cost")
+            cost = dict(existing) if isinstance(existing, Mapping) else {}
+            if subagents is not None:
+                cost["subagents_usd"] = subagents
+            if workflows is not None:
+                cost["workflows_usd"] = workflows
             result["cost"] = cost
+        if unknown:
+            result["cost_unknown"] = True
         return result
 
     def content(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -230,4 +218,4 @@ class ReplyAiRunProgress:
             self._version += 1
 
 
-__all__ = ["ReplyAiRunProgress", "build_provisional_ai_run_content"]
+__all__ = ["ReplyAiRunProgress"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sqlite3
+import threading
 import time
 from contextlib import suppress
 from contextvars import ContextVar
@@ -157,6 +158,25 @@ def _configure_mock_access(
     for agent_name, agent in config.agents.items():
         agent.rooms = []
         agent.access = ResponderAccessConfig(members_of_rooms=grants.get(agent_name, []))
+
+
+def _mock_startup_config(*, members_of_rooms: dict[str, list[str]] | None = None) -> MagicMock:
+    """Keep storage selection real while mocking the rest of the startup config."""
+    defaults = Config()
+    config = MagicMock(
+        spec=Config,
+        source_fingerprint=None,
+        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
+        database=defaults.database,
+        session_storage=defaults.session_storage,
+        workflow_runs=defaults.workflow_runs,
+        agents={"general": MagicMock()},
+        teams={},
+        mcp_servers={},
+        event_journal=MagicMock(),
+    )
+    _configure_mock_access(config, members_of_rooms=members_of_rooms)
+    return config
 
 
 class _FakeBot:
@@ -2479,16 +2499,7 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
     journal_store: EventJournalStore,
 ) -> None:
     """A hot-reload restart of the first sync task generation must not end the service."""
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config)
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config()
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     router_bot = _shutdown_bot_mock()
@@ -2555,16 +2566,7 @@ async def test_start_runtime_publishes_after_every_first_sync_without_waiting_fo
     journal_store: EventJournalStore,
 ) -> None:
     """Semantic work waits for every started bot's first sync and the grant refresh, not for startup room setup."""
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config, members_of_rooms={"general": ["grant"]})
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config(members_of_rooms={"general": ["grant"]})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
 
     router_bot = _shutdown_bot_mock()
@@ -2669,16 +2671,7 @@ def _orchestrator_with_membership_startup_bots(
 ) -> tuple[_MultiAgentOrchestrator, AsyncMock, AsyncMock]:
     """Build the narrow startup runtime used by publication-ordering tests."""
     monkeypatch.setattr("mindroom.orchestration.config_lifecycle._CONFIG_RELOAD_DEBOUNCE_SECONDS", 0.0)
-    config = MagicMock(
-        spec=Config,
-        source_fingerprint=None,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-    )
-    config.agents = {"general": MagicMock()}
-    _configure_mock_access(config, members_of_rooms={"general": ["grant"]})
-    config.teams = {}
-    config.mcp_servers = {}
-    config.event_journal = MagicMock()
+    config = _mock_startup_config(members_of_rooms={"general": ["grant"]})
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
     router_bot = _shutdown_bot_mock()
     router_bot.agent_name = "router"
@@ -2717,8 +2710,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
     setup_can_finish = asyncio.Event()
     router_sync_started = asyncio.Event()
     runtime_ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
     reload_started = asyncio.Event()
-    reload_can_finish = asyncio.Event()
+    reload_can_finish = threading.Event()
 
     async def blocked_setup(_: list[object]) -> None:
         setup_started.set()
@@ -2728,9 +2722,9 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         if any(bot.agent_name == ROUTER_AGENT_NAME for bot in bots):
             router_sync_started.set()
 
-    async def blocked_config_load(*_args: object, **_kwargs: object) -> ConfigLoad:
-        reload_started.set()
-        await reload_can_finish.wait()
+    def blocked_config_load() -> ConfigLoad:
+        loop.call_soon_threadsafe(reload_started.set)
+        assert reload_can_finish.wait(timeout=SETTLE_TIMEOUT_SECONDS)
         return published_config_load(orchestrator.config)
 
     with (
@@ -2744,7 +2738,7 @@ async def test_a_reload_during_startups_first_sync_wait_applies_without_reopenin
         patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
         patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", new=AsyncMock()),
         patch.object(orchestrator.fleet, "start_sync", side_effect=start_sync),
-        patch("mindroom.orchestration.config_lifecycle.asyncio.to_thread", side_effect=blocked_config_load),
+        patch.object(orchestrator.config_reload, "load_config", new=blocked_config_load),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=runtime_ready.set),
     ):
         runtime_task = asyncio.create_task(orchestrator._start_runtime())

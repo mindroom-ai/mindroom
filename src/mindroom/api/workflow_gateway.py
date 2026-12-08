@@ -9,7 +9,7 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
@@ -189,11 +189,18 @@ async def node_receipt(
 
 @router.get("/results/{node_id}")
 async def node_result(node_id: str, authenticated: _Attempt) -> Response:
-    """Return a node's whole result as JSON, from its row or from the file a large one was moved to."""
+    """Return a node's whole result as JSON, streaming a spilled result."""
     engine, attempt = authenticated
     with _refusals():
         node = await nodes.node_record(engine, attempt, node_id)
     if node.result_file is not None:
+        if engine.store.is_postgres:
+            # Starlette iterates the synchronous generator in its thread pool; the size is already in the row.
+            return StreamingResponse(
+                engine.store.iter_result_bytes(node),
+                media_type="application/json",
+                headers={"Content-Length": str(engine.store.result_size(node))},
+            )
         return FileResponse(engine.store.directory / node.result_file, media_type="application/json")
     return JSONResponse(node.result)
 

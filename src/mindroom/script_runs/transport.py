@@ -2,20 +2,67 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
-from http.client import HTTPException, HTTPResponse
+import socket
+import ssl
+import sys
+import time
+from http.client import BadStatusLine, HTTPException, HTTPResponse, IncompleteRead, LineTooLong, RemoteDisconnected
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from mindroom.script_runs.launch_contract import GATEWAY_URL_ENV, MAX_TOKEN_BYTES, RUN_ID_ENV, TOKEN_PATH_ENV
 
-__all__ = ["GatewayDecodeError", "GatewayHTTPError", "GatewayTransportError", "ScriptGatewayTransport"]
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+__all__ = [
+    "GatewayDecodeError",
+    "GatewayHTTPError",
+    "GatewayRetryBudget",
+    "GatewayTransportError",
+    "ScriptGatewayTransport",
+    "warn_gateway_retry",
+]
 
 _CAPABILITY_INVALID_MESSAGE = "The MindRoom script capability token is invalid."
+_GATEWAY_RETRY_GRACE_SECONDS = 300.0
+_GATEWAY_RETRY_INITIAL_DELAY_SECONDS = 1.0
+_GATEWAY_RETRY_MAX_DELAY_SECONDS = 10.0
+_GATEWAY_RETRY_LOG_INTERVAL_SECONDS = 60.0
+
+
+class GatewayRetryBudget:
+    """Bound one consecutive failure streak, including time spent on the first attempt."""
+
+    def __init__(self, *, initial_delay_seconds: float = _GATEWAY_RETRY_INITIAL_DELAY_SECONDS) -> None:
+        self._deadline = time.monotonic() + _GATEWAY_RETRY_GRACE_SECONDS
+        self._delay = min(initial_delay_seconds, _GATEWAY_RETRY_MAX_DELAY_SECONDS)
+
+    @property
+    def remaining(self) -> float:
+        """Seconds left before reconnecting must stop."""
+        return self._deadline - time.monotonic()
+
+    def pause(self, wait: Callable[[float], object]) -> None:
+        """Back off without waiting past the deadline, optionally waking early when fenced."""
+        if (delay := min(self._delay, self.remaining)) > 0:
+            wait(delay)
+        self._delay = min(2 * self._delay, _GATEWAY_RETRY_MAX_DELAY_SECONDS)
+
+
+def warn_gateway_retry(diagnostic: str, next_warning_at: float) -> float:
+    """Warn on stderr when allowed, returning the next warning's earliest time."""
+    now = time.monotonic()
+    if now >= next_warning_at:
+        print(f"Retrying script gateway: {diagnostic}", file=sys.stderr, flush=True)
+        return now + _GATEWAY_RETRY_LOG_INTERVAL_SECONDS
+    return next_warning_at
 
 
 class GatewayHTTPError(RuntimeError):
@@ -69,6 +116,7 @@ class ScriptGatewayTransport:
         body: object = None,
         *,
         headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
     ) -> object:
         """Send one authenticated JSON request to *path* and return the decoded JSON body."""
         data = None if body is None else json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -84,20 +132,47 @@ class ScriptGatewayTransport:
             headers=request_headers,
             method=method,
         )
+        timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
         try:
-            with self._open(request) as response:
+            with self._open(request, timeout_seconds=timeout) as response:
                 return json.loads(response.read())
         except HTTPError as exc:
             raise _http_error(exc, sent_bytes=sent_bytes) from exc
-        except (URLError, TimeoutError, OSError, HTTPException) as exc:
-            msg = "The script gateway transport failed."
-            raise GatewayTransportError(msg) from exc
+        except (OSError, HTTPException) as exc:
+            kind = f"URLError / {_failure_kind(exc.reason)}" if isinstance(exc, URLError) else _failure_kind(exc)
+            msg = f"Script gateway transport failed: {kind}"
+            raise GatewayTransportError(msg) from None
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             msg = "The script gateway returned invalid JSON."
             raise GatewayDecodeError(msg) from exc
 
-    def _open(self, request: Request) -> HTTPResponse:
-        return self._opener.open(request, timeout=self._timeout_seconds)
+    def _open(self, request: Request, *, timeout_seconds: float) -> HTTPResponse:
+        return self._opener.open(request, timeout=timeout_seconds)
+
+
+def _failure_kind(reason: object) -> str:
+    """Classify by known types and errno names, never by exception or server text."""
+    if isinstance(reason, TimeoutError):
+        return "TimeoutError (timed out)"
+    if isinstance(reason, socket.gaierror):
+        return "gaierror (DNS lookup failed)"
+    if isinstance(reason, ssl.SSLError):
+        return "SSLError (TLS error)"
+    for kind in (RemoteDisconnected, BadStatusLine, IncompleteRead, LineTooLong, HTTPException):
+        if isinstance(reason, kind):
+            return kind.__name__
+    if isinstance(reason, OSError):
+        label = next(
+            (
+                cls.__name__
+                for cls in (ConnectionRefusedError, ConnectionResetError, BrokenPipeError)
+                if isinstance(reason, cls)
+            ),
+            "OSError",
+        )
+        code = errno.errorcode.get(reason.errno) if isinstance(reason.errno, int) else None
+        return f"{label} ({code})" if code else label
+    return "unclassified failure"
 
 
 def _required_env(name: str) -> str:

@@ -24,6 +24,11 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
+from mindroom.constants import (
+    JOB_ACKNOWLEDGED_BY_KEY,
+    WORKFLOW_RECEIPT_PREFIX,
+    WORKFLOW_SCOPE_RECEIPT_PREFIX,
+)
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     can_wake_for_blocker,
@@ -339,6 +344,8 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
+    elif job.kind == "workflow":
+        ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
@@ -711,15 +718,30 @@ def _report_failed_drain(job_id: str, drain: asyncio.Task[BackgroundJob]) -> Non
         logger.error("Tool job cancellation drain failed", job_id=job_id, exc_info=error)
 
 
+def _partition_receipt_ids(ids: Sequence[str]) -> tuple[list[str], list[str]]:
+    delegations, workflows = [], []
+    for receipt in dict.fromkeys(ids):
+        if receipt.startswith(WORKFLOW_RECEIPT_PREFIX):
+            workflows.append(receipt.removeprefix(WORKFLOW_RECEIPT_PREFIX))
+        elif not receipt.startswith(WORKFLOW_SCOPE_RECEIPT_PREFIX):
+            delegations.append(receipt)
+    return delegations, workflows
+
+
 async def saved_jobs(
     journal: EventJournalStore,
     *,
-    delegation_ids: Sequence[str] | None = None,
+    receipt_ids: Sequence[str] | None = None,
 ) -> list[BackgroundJob]:
-    """Read the saved jobs that parse, owning none: an instance that runs no jobs keeps them for one that does."""
+    """Read the saved jobs that parse, owning none; only a receipt lookup resolves workflow IDs."""
     store = journal.tool_jobs("reader")
-    rows = await store.load_all() if delegation_ids is None else await store.load_by_delegation_ids(delegation_ids)
-    return list(_parse_saved_jobs(rows, skip_invalid=True))
+    if receipt_ids is None:
+        return list(_parse_saved_jobs(await store.load_all(), skip_invalid=True))
+    delegations, workflows = _partition_receipt_ids(receipt_ids)
+    jobs = list(_parse_saved_jobs(await store.load_by_delegation_ids(delegations), skip_invalid=True))
+    workflow_rows = [row for job_id in workflows if (row := await store.load_by_id(job_id)) is not None]
+    jobs.extend(job for job in _parse_saved_jobs(workflow_rows, skip_invalid=True) if job.kind == "workflow")
+    return jobs
 
 
 def workflow_job_standing(runtime_paths: RuntimePaths, job_id: str) -> str:
@@ -832,6 +854,7 @@ class ToolJobRuntime:
         continues: _Continues = lambda _job: False,
         source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
+        workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
         self._store = store
@@ -843,6 +866,7 @@ class ToolJobRuntime:
         self._source_turn = source_turn
         # Reads whether a job's reply recorded a Stop since the job began; the reply's record is a Stop's authority.
         self._reply_stopped = reply_stopped
+        self._workflow_cost = workflow_cost
         self._entries: dict[str, _Entry] = {}
         # Conversation lookups read this instead of scanning every entry; `_add_entry` and `_remove_entry` keep it.
         # Jobs are keyed by their recipient, room, thread, and requester.
@@ -872,6 +896,10 @@ class ToolJobRuntime:
         if self._closed or (accepting and self._shutdown_task is not None):
             msg = "Tool job runtime is closed." if self._closed else "Tool job runtime is shutting down."
             raise JobAccessError(msg)
+
+    async def workflow_job_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+        """Read priced spend and completeness for a claimed workflow result, without owning its ledger."""
+        return await self._workflow_cost(job) if self._workflow_cost is not None else None
 
     def retained_jobs(self) -> tuple[BackgroundJob, ...]:
         """Return every job this runtime retains, unfiltered by access, for the coordinator's own passes."""
@@ -918,6 +946,19 @@ class ToolJobRuntime:
                 if (entry := self._entries.get(saved.job_id)) is not None:
                     results[saved.job_id] = entry.job
         return tuple(results.values())
+
+    async def receipt_jobs(self, receipt_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
+        """Return jobs named by a reply's delegation or workflow receipts without hydrating cold rows."""
+        delegations, workflows = _partition_receipt_ids(receipt_ids)
+        jobs = list(await self.delegation_jobs(delegations))
+        for job_id in workflows:
+            job = self.retained_job(job_id)
+            if job is None and (row := await self._store.load_by_id(job_id)) is not None:
+                parsed = await self._parse_cold_rows((row,))
+                job = self.retained_job(job_id) or next(iter(parsed), None)
+            if job is not None and job.kind == "workflow":
+                jobs.append(job)
+        return tuple(jobs)
 
     def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:
         """Return the current revision for every conversation with unconsumed depth-0 terminal candidates."""

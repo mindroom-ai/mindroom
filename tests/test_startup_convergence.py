@@ -10,6 +10,7 @@ import math
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
@@ -19,6 +20,7 @@ from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
@@ -68,6 +70,7 @@ from mindroom.tool_system.worker_routing import (
     worker_dir_name,
     worker_root_path,
 )
+from tests.support.postgres import postgres_schema_target
 from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
@@ -1093,6 +1096,21 @@ async def test_os_noise_beside_the_session_database_does_not_block_startup(tmp_p
     assert noise.read_bytes() == b"OS thumbnail cache"
 
 
+def _write_background_legacy_progress(paths: RuntimePaths, config: Config) -> tuple[Path, Path]:
+    """Write released progress with the fields the runtime workers still read."""
+    flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
+
+    cursor = {"updated_at": 0, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
+    flush_state, graph_state = (json.loads(path.read_bytes()) for path in (flush, graph))
+    flush_state.update(started_at=0, agents={"demo": 0})
+    flush_state["scopes"]["agents/demo"]["history"].update(cursor)
+    graph_state["started_at"] = 0
+    graph_state["sessions"]["history"].update(cursor, bad_outputs=0, failing_piece=[])
+    _write(flush, flush_state)
+    _write(graph, graph_state)
+    return flush, graph
+
+
 @pytest.mark.parametrize("removed_owner", [True, False], ids=["sibling-db", "configured-owner"])
 async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts(
     tmp_path: Path,
@@ -1114,16 +1132,8 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
     if removed_owner:
         _seed_turns(create_session_storage("demo_", config, paths, None), "history", "covered", "later")
         del config.agents["demo_"]
-    flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
-
-    cursor = {"updated_at": 0, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
+    flush, graph = _write_background_legacy_progress(paths, config)
     flush_state, graph_state = (json.loads(path.read_bytes()) for path in (flush, graph))
-    flush_state.update(started_at=0, agents={"demo": 0})
-    flush_state["scopes"]["agents/demo"]["history"].update(cursor)
-    graph_state["started_at"] = 0
-    graph_state["sessions"]["history"].update(cursor, bad_outputs=0, failing_piece=[])
-    _write(flush, flush_state)
-    _write(graph, graph_state)
     # Compare the serialized legacy entries, not the files the fresh session should update.
     legacy_flush = json.dumps({"history": flush_state["scopes"]["agents/demo"]["history"]})[1:-1].encode()
     legacy_graph = json.dumps({"history": graph_state["sessions"]["history"]})[1:-1].encode()
@@ -1172,6 +1182,61 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
     graph_failure.assert_called_once_with(
         "Knowledge graph ingestion could not read a conversation: AmbiguousConversationDatabaseError",
     )
+
+
+async def test_postgres_workers_leave_ambiguous_sqlite_progress_for_startup(
+    tmp_path: Path,
+    postgres_journal_url: str,
+) -> None:
+    """The same session ID can advance in PostgreSQL without claiming a retained SQLite cursor."""
+    target = postgres_schema_target(postgres_journal_url, prefix="legacy_progress")
+    paths = replace(_paths(tmp_path), env_file_values={"MINDROOM_DATABASE_URL": target.database_url})
+    config = Config(
+        agents={
+            "demo": AgentConfig(display_name="Demo", knowledge_graph=True),
+            "demo_": AgentConfig(display_name="Other", memory_backend="none", knowledge_graph=False),
+        },
+        models={"default": ModelConfig(provider="openai", id="test")},
+        memory=MemoryConfig(backend="file", auto_flush=MemoryAutoFlushConfig(enabled=True)),
+        knowledge_graph=KnowledgeGraphConfig(model="default"),
+    )
+    sqlite = create_session_storage("demo", config, paths, None)
+    _seed_turns(sqlite, "history", "covered", "later")
+    create_session_storage("demo_", config, paths, None)
+    flush, graph = _write_background_legacy_progress(paths, config)
+    legacy_flush = json.loads(flush.read_bytes())["scopes"]["agents/demo"]
+    legacy_graph = json.loads(graph.read_bytes())["sessions"]
+
+    config.session_storage = StoreDatabaseConfig(backend="postgres", postgres_schema=target.schema)
+    postgres = create_session_storage("demo", config, paths, None)
+    namespace = postgres.sequence_namespace
+    assert namespace is not None
+    _seed_turns(postgres, "history", "postgres-turn")
+    now = max(updated_at for _, updated_at in postgres.list_updated_sessions(since=0)) + 300
+    redacted = AsyncMock(return_value=frozenset())
+    plan = _FlushPlan.build(config)
+    flush_worker = _MemoryAutoFlushWorker(paths, redacted, lambda: plan, clock=lambda: now)
+    graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
+    with patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract:
+        try:
+            await flush_worker._run_cycle()
+        finally:
+            flush_worker._unsubscribe()
+        assert await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
+    extract.assert_awaited_once()
+
+    flush_scopes = json.loads(flush.read_bytes())["scopes"]
+    assert flush_scopes["agents/demo"] == legacy_flush
+    assert flush_scopes[f"{namespace}/agents/demo"]["history"]["seq"] == 1
+    graph_state = json.loads(graph.read_bytes())
+    assert graph_state["sessions"] == legacy_graph
+    assert graph_state["postgres_sessions"][namespace]["history"]["markers"]["conversation"] == [1, RUN_DONE]
+    blockers = await prepare_configured_storage(paths, config)
+    assert blockers == (
+        f"auto_flush: start with session_storage.backend=sqlite to convert {flush}",
+        f"knowledge_graph: start with session_storage.backend=sqlite to convert {graph}",
+    )
+    assert not finalize_storage_format(paths, blockers=blockers)[0].stamp_path.exists()
 
 
 @pytest.mark.parametrize("bad_timestamp", [math.nan, 10**400], ids=["nan", "overflowing-int"])

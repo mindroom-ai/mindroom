@@ -20,8 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.llm.runs import RunStatus
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.store import decoded_mapping
 
 if TYPE_CHECKING:
     import sqlite3

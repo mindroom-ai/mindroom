@@ -17,8 +17,8 @@ from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.store import decoded_mapping
 
 if TYPE_CHECKING:
     import sqlite3

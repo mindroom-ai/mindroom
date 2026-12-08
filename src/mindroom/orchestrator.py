@@ -120,6 +120,7 @@ from mindroom.workers.runtime import (
 
 from . import file_watcher
 from .bot import AgentBot, create_bot_for_entity
+from .database_runtime import clear_pinned_database_settings, pin_database_settings
 from .event_journal.opening import OpenEventJournal, bind_event_journal, open_event_journal
 from .logging_config import get_logger, setup_logging
 from .orchestration.accounts import prepare_managed_accounts, prepare_owner_account, validate_entity_accounts
@@ -1698,6 +1699,13 @@ class _MultiAgentOrchestrator:
             msg = "Another MindRoom runtime is already using this event journal"
             raise PermanentStartupError(msg)
         self._journal_held = True
+        workflow_store = self.workflow_engine.store
+        if workflow_store.is_postgres and not await run_blocking_until_complete(
+            workflow_store.bind_maintenance_to_journal,
+            identity,
+        ):
+            msg = "PostgreSQL workflow schema belongs to another event journal; use a separate workflow schema."
+            raise PermanentStartupError(msg)
         await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
@@ -2372,14 +2380,16 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         runtime_paths = turn_off_unusable_default_broker(runtime_paths, api=api)
 
+        startup_config: Config | None = None
+
         # The first start after an upgrade converts every conversation database before the API binds, which can take
         # minutes, so probes meanwhile see a live process that is not ready yet instead of a closed port.
         with ExitStack() as probes:
-            pre_blockers = await prepare_runtime_storage(
-                runtime_paths,
-                before_conversion=(
-                    partial(
-                        probes.enter_context,
+
+            async def before_conversion() -> None:
+                nonlocal startup_config
+                if api:
+                    probes.enter_context(
                         serve_startup_probes(
                             api_host,
                             api_port,
@@ -2387,12 +2397,15 @@ async def _run_runtime(  # noqa: C901, PLR0915
                             socket_holder=api_socket_holder,
                         ),
                     )
-                    if api
-                    else None
-                ),
-            )
-            # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
-            startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+                startup_config = await load_startup_config(runtime_paths, api_enabled=api)
+                try:
+                    pin_database_settings(startup_config, runtime_paths)
+                except ValueError as exc:
+                    raise PermanentStartupError(str(exc)) from exc
+                runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
+
+            pre_blockers = await prepare_runtime_storage(runtime_paths, before_conversion=before_conversion)
+            assert startup_config is not None
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 
             logger.info("Starting orchestrator...")

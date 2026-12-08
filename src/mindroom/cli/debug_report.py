@@ -51,30 +51,34 @@ def _has_valid_shape(report: dict[str, Any]) -> bool:
     )
 
 
-def _read_config_source(runtime_paths: RuntimePaths) -> tuple[dict[str, Any], str | None]:
+def _read_config_source(runtime_paths: RuntimePaths, *, require_config: bool) -> tuple[dict[str, Any], str | None]:
     """Parse the config file with its includes, without validating, migrating, or writing it.
 
     Loading the full config can persist an access migration, and inspecting an install must not rewrite its config.
-    Only `event_journal` and `debug.llm_request_log_dir` are used, so a config the runtime would reject still works.
-    A missing config means default locations. A config that exists but cannot be read may select the journal, so
-    the second value is the reason it could not be read, and no default journal is chosen in its place.
+    Only settings used by the report are validated. A missing config means default locations; if it is unreadable,
+    the second value explains why there is no config from which to select a database.
     """
     import yaml  # noqa: PLC0415
 
     from mindroom.config.yaml_includes import load_yaml_config_source  # noqa: PLC0415
 
     path = runtime_paths.config_path
-    if not path.exists():
-        typer.echo(f"Note: no config at {path}; using default storage locations.", err=True)
-        return {}, None
     try:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            if require_config:
+                _fail(f"config file not found: {path}")
+            typer.echo(f"Note: no config at {path}; using default storage locations.", err=True)
+            return {}, None
         data, _files = load_yaml_config_source(path)
     except (yaml.YAMLError, OSError, UnicodeError) as exc:
-        reason = str(exc)
+        # Parser errors can include the offending config line, including connection details.
+        reason = type(exc).__name__
     else:
         if isinstance(data, dict):
             return data, None
-        reason = f"{path} is not a mapping"
+        reason = "not a mapping"
     typer.echo(f"Warning: {path} could not be read; LLM request logs use the default directory.", err=True)
     return {}, f"config could not be read: {reason}"
 
@@ -86,12 +90,19 @@ def _llm_request_log_dir(config_source: dict[str, Any], storage_root: Path) -> P
     return llm_request_log_dir(configured if isinstance(configured, str) else None, storage_root)
 
 
-def _resolve_sources(runtime_paths: RuntimePaths) -> DebugReportSources:
+def _resolve_sources(runtime_paths: RuntimePaths, *, require_config: bool = False) -> DebugReportSources:
+    from mindroom.config.database import (  # noqa: PLC0415
+        DatabaseDefaultsConfig,
+        StoreDatabaseConfig,
+        resolve_database_target,
+    )
     from mindroom.config.matrix import EventJournalConfig  # noqa: PLC0415
+    from mindroom.database_runtime import get_pinned_database_settings  # noqa: PLC0415
     from mindroom.debug_report import DebugReportSources  # noqa: PLC0415
 
     storage_root = runtime_paths.storage_root
-    config_source, journal_error = _read_config_source(runtime_paths)
+    config_source, config_error = _read_config_source(runtime_paths, require_config=require_config)
+    journal_error = config_error
     journal_postgres_url: str | None = None
     if journal_error is None:
         try:
@@ -103,12 +114,33 @@ def _resolve_sources(runtime_paths: RuntimePaths) -> DebugReportSources:
             # environment rather than this one.
             # Reading the SQLite file instead could show the wrong database, so the journal sources report the error.
             journal_error = str(exc)
+    session_storage = None
+    session_error = None
+    pinned = get_pinned_database_settings(runtime_paths)
+    if pinned is not None:
+        session_storage = pinned.session_storage
+    elif config_error is not None:
+        session_error = config_error
+    elif (raw_session := config_source.get("session_storage")) is not None:
+        raw_database = config_source.get("database")
+        try:
+            session_storage = resolve_database_target(
+                DatabaseDefaultsConfig.model_validate({} if raw_database is None else raw_database),
+                StoreDatabaseConfig.model_validate(raw_session),
+                runtime_paths,
+                "session_storage",
+            )
+        except ValueError:
+            # Validation errors can quote authored connection details. Do not include them in the report.
+            session_error = "PostgreSQL session storage configuration could not be resolved"
     return DebugReportSources(
         storage_root=storage_root,
         session_root=resolve_session_state_root(storage_root, runtime_paths),
         journal_postgres_url=journal_postgres_url,
         llm_request_log_dir=_llm_request_log_dir(config_source, storage_root),
         journal_error=journal_error,
+        session_storage=session_storage,
+        session_error=session_error,
     )
 
 
@@ -156,10 +188,8 @@ def debug_report(
     )
     if ids.is_empty():
         _fail("pass a bug report file or at least one of --event, --room, --thread.")
-    if config_path is not None and not config_path.expanduser().exists():
-        _fail(f"config file not found: {config_path}")
     runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
-    sources = _resolve_sources(runtime_paths)
+    sources = _resolve_sources(runtime_paths, require_config=config_path is not None)
     document = build_debug_report(sources, ids, generated_at=datetime.now(UTC).isoformat())
     # ASCII escaping is lossless: a stored lone surrogate stays its exact \udXXX escape instead of failing to encode.
     text = json.dumps(document, indent=2, default=str)

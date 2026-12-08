@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
-from functools import partial
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
@@ -42,31 +42,34 @@ def migrate_ingestion_progress(
     translate_markers: _MarkerTranslator,
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     pending = [] if blockers is None else blockers
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    scopes: dict[str, GraphScope | OSError | None] | None = None
+    if defer:
+        _report_deferred_graph_progress(directory, pending)
+        return 0
+
     listing_failures: list[str] = []
+
+    @cache
+    def configured_scopes() -> dict[str, GraphScope | OSError | None]:
+        return _migration_scopes(config, runtime_paths, pending, listing_failures)
+
     unresolved_history = False
-
-    def is_active(graph: str) -> bool:
-        nonlocal scopes
-        if scopes is None:
-            scopes = _migration_scopes(config, runtime_paths, pending, listing_failures)
-        return graph in scopes
-
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory, pending):
         history = sum(entry.old_marker for entry in legacy.values())
-        active = (state is None or history > 0) and is_active(path.stem)
+        scopes = configured_scopes() if state is None or history else {}
+        active = path.stem in scopes
         if state is None:
             if active:
                 pending.append(f"knowledge_graph: could not read {path}")
             else:
                 unresolved_history = True
             continue
-        scope = scopes.get(path.stem) if history and scopes is not None else None
+        scope = scopes.get(path.stem)
         history_unresolved = history > 0 and scope is None
         unresolved_history |= history_unresolved
         if isinstance(scope, OSError):
@@ -88,11 +91,20 @@ def migrate_ingestion_progress(
         changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers, pending)
         if _save_graph_progress(path, state, changed):
             migrated += len(changed)
-        elif is_active(path.stem):
+        elif path.stem in configured_scopes():
             pending.append(f"knowledge_graph: could not save {path}")
     # Graph names are opaque: a failed private listing matters if a history cursor or unreadable file has no known scope.
     pending.extend(listing_failures if unresolved_history else ())
     return migrated
+
+
+def _report_deferred_graph_progress(directory: Path, pending: list[str]) -> None:
+    pending.extend(
+        f"knowledge_graph: could not read {path}"
+        if state is None
+        else f"knowledge_graph: start with session_storage.backend=sqlite to convert {path}"
+        for path, state, _ in _legacy_graphs(directory, pending)
+    )
 
 
 def _save_graph_progress(

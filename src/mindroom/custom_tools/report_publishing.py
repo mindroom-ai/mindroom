@@ -25,6 +25,7 @@ from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
     WorkflowRunStore,
     WorkflowRunStoreError,
+    open_workflow_run_store,
     owned_run,
 )
 from mindroom.workspaces import resolve_workspace_relative_path
@@ -224,10 +225,10 @@ def _workflow_run_store(
     if control_state_root is None:
         msg = "Workflow runs are unavailable without a control state root."
         raise ReportPublishingError(msg)
-    db_path = control_state_root / "workflow_runs" / "workflow_runs.sqlite3"
-    if not db_path.is_file():
-        raise ReportPublishingError(str(WorkflowRunNotFoundError(run_id)))
-    return closing(WorkflowRunStore(db_path))
+    try:
+        return closing(open_workflow_run_store(context.runtime_paths, config=context.config, require_existing=True))
+    except FileNotFoundError:
+        raise ReportPublishingError(str(WorkflowRunNotFoundError(run_id))) from None
 
 
 def _render_report_html(*, title: str, body: str) -> str:

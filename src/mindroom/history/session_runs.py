@@ -16,10 +16,8 @@ from mindroom.requester_identity import agent_execution_instances
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.store import (
     AmbiguousConversationDatabaseError,
-    logged_runs,
     require_unambiguous_conversation_database,
 )
-from mindroom.session_storage.summary_rows import read_redaction_basis
 from mindroom.tool_system.worker_routing import private_instances_root_path
 
 if TYPE_CHECKING:
@@ -30,8 +28,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.redaction import RedactionBasis
     from mindroom.session_storage.store import ConversationStore, LoggedRun
-    from mindroom.session_storage.summary_rows import RedactionBasis
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -135,14 +133,10 @@ def _read_conversation(
     updated_at: int,
 ) -> DueConversation:
     """Read a conversation's Matrix turns and what a redaction would cut of the agent's history, in one snapshot."""
-    with storage.transaction(write=False) as connection:
-        logged = logged_runs(connection, storage.names, session_id)
-        redaction = read_redaction_basis(
-            connection,
-            storage.names,
-            session_id=session_id,
-            scope_key=HistoryScope(kind="agent", scope_id=agent_name).key,
-        )
+    logged, redaction = storage.read_runs_and_redaction_basis(
+        session_id,
+        HistoryScope(kind="agent", scope_id=agent_name).key,
+    )
     return DueConversation(session_id, updated_at, _matrix_turns(logged), redaction)
 
 
@@ -201,6 +195,9 @@ def _legacy_scan_blockers(
     needs_legacy_history: Callable[[Mapping[str, object]], bool],
     check_legacy_owner: Callable[[], None] | None,
 ) -> tuple[set[str], AmbiguousConversationDatabaseError | OSError | None]:
+    # PostgreSQL readers use only their own ledger's cursors, never unqualified SQLite progress.
+    if storage.is_postgres:
+        return set(), None
     legacy = {
         session_id for session_id, entry in cursors.items() if isinstance(entry, dict) and needs_legacy_history(entry)
     }
@@ -234,7 +231,7 @@ def due_conversations(
     Conversations ``skip`` names are left out, and ones without Matrix turns, such as conversations through the
     OpenAI-compatible API, take no place among the ``limit``. With ``track_deadline``, look past the limit to tell
     when the remaining work is ready.
-    Leave legacy conversations out without touching their progress if a sibling DB or configured peer could own
+    With SQLite, leave legacy conversations out without touching their progress if a sibling DB or peer could own
     their cursor, or if those ownership checks fail with an I/O error.
     """
     scan = _DueScan()

@@ -13,7 +13,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.automations.threads import automation_threads
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.names import EntityNames
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.knowledge_graph.store import GraphStore
-    from mindroom.session_storage.store import LoggedRun
+    from mindroom.session_storage.store import ConversationStore, LoggedRun
 
 __all__ = [
     "IngestionSessionState",
@@ -105,6 +105,7 @@ class IngestionSessionState(Cursor):
 class _GraphState(TypedDict):
     started_at: float
     sessions: dict[str, IngestionSessionState]
+    postgres_sessions: NotRequired[dict[str, dict[str, IngestionSessionState]]]
 
 
 def wake_knowledge_graph_ingestion(*, after_seconds: float = 0) -> None:
@@ -134,10 +135,11 @@ async def migrate_legacy_knowledge_graph_ingestion_state(
     config: Config,
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
-    """Convert progress for every resolvable graph, without starting ingestion or creating databases."""
+    """Convert old progress for every resolvable graph, or report pending conversions without writing."""
     return await run_blocking_until_complete(
-        partial(migrate_ingestion_progress, blockers=blockers),
+        partial(migrate_ingestion_progress, blockers=blockers, defer=defer),
         runtime_paths,
         config,
         _new_session_state,
@@ -301,11 +303,26 @@ class KnowledgeGraphIngestionWorker:
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
             state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
+            storage = await asyncio.to_thread(
+                create_session_storage,
+                scope.agent_name,
+                config,
+                self.runtime_paths,
+                execution_identity=scope.execution_identity,
+            )
+            namespace = storage.sequence_namespace
+            sessions = (
+                state["sessions"]
+                if namespace is None
+                else state.setdefault("postgres_sessions", {}).setdefault(namespace, {})
+            )
             due, changed, read_errors = await asyncio.to_thread(
                 self._due_sessions,
                 config,
                 scope,
-                state,
+                storage,
+                sessions,
+                state["started_at"],
                 now,
                 budget,
             )
@@ -319,15 +336,15 @@ class KnowledgeGraphIngestionWorker:
             for session in due:
                 if self.config_provider() is not config:
                     break
-                results.append(await self._ingest(config, scope, state, session, automation_thread_ids, names, now))
+                results.append(
+                    await self._ingest(config, scope, state, sessions, session, automation_thread_ids, names, now),
+                )
             # A conversation that added nothing, such as one whose agent is not running or whose first episode
             # failed, is looked at again later and is not counted.
             progressed = [result for result in results if result is not None]
             outcomes.extend(progressed)
             # A successful conversation must not clear another's read error or pending retry from health.
-            if read_errors or any(
-                isinstance(entry, dict) and entry.get("failures") for entry in state["sessions"].values()
-            ):
+            if read_errors or any(isinstance(entry, dict) and entry.get("failures") for entry in sessions.values()):
                 outcomes.append(False)
         except Exception as exc:
             self._hold_failure(scope, "Knowledge graph ingestion failed for an agent", exc)
@@ -348,7 +365,9 @@ class KnowledgeGraphIngestionWorker:
         self,
         config: Config,
         scope: GraphScope,
-        state: _GraphState,
+        storage: ConversationStore,
+        sessions: dict[str, IngestionSessionState],
+        started_at: float,
         now: float,
         limit: int,
     ) -> tuple[list[DueConversation], bool, list[Exception]]:
@@ -357,18 +376,11 @@ class KnowledgeGraphIngestionWorker:
         The caller reports each conversation it could not read on the event loop, where its graph's health is held.
         """
         settings = config.knowledge_graph.ingest
-        storage = create_session_storage(
-            scope.agent_name,
-            config,
-            self.runtime_paths,
-            execution_identity=scope.execution_identity,
-        )
-        sessions = state["sessions"]
         scan = due_conversations(
             storage,
             sessions,
             agent_name=scope.agent_name,
-            since=int(state["started_at"]) - settings.backfill_days * _DAY_SECONDS,
+            since=int(started_at) - settings.backfill_days * _DAY_SECONDS,
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
@@ -396,6 +408,7 @@ class KnowledgeGraphIngestionWorker:
         config: Config,
         scope: GraphScope,
         state: _GraphState,
+        sessions: dict[str, IngestionSessionState],
         session: DueConversation,
         automation_thread_ids: set[str],
         names: EntityNames,
@@ -412,13 +425,13 @@ class KnowledgeGraphIngestionWorker:
         except Exception as exc:
             # One conversation whose redactions cannot be checked must not stop the agent's others.
             self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
-            _back_off(state["sessions"].setdefault(session.session_id, _new_session_state()), now)
+            _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
             await self._persist(scope.graph_name, state)
             return None
         if kept is None:
             return None
         entry = _progress(
-            state["sessions"],
+            sessions,
             session.session_id,
             session.turns,
             cutoff=state["started_at"] - settings.backfill_days * _DAY_SECONDS,

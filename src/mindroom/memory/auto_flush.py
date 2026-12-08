@@ -58,7 +58,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import create_session_storage, session_database_settings
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -108,8 +108,17 @@ class _FlushState(TypedDict):
     # Each file-memory agent's start; in any of the agent's scopes, turns created before it that had finished when their
     # conversation was first read are never flushed.
     agents: dict[str, int]
-    # Each scope's conversations by session ID.
+    # Each scope's conversations by session ID, with PostgreSQL scopes prefixed by their log namespace.
     scopes: dict[str, dict[str, FlushConversationState]]
+
+
+def _scope_progress(
+    state: _FlushState,
+    scope: FlushScope,
+    namespace: str | None,
+) -> dict[str, FlushConversationState]:
+    key = scope.key if namespace is None else f"{namespace}/{scope.key}"
+    return state["scopes"].setdefault(key, {})
 
 
 @dataclass
@@ -184,10 +193,11 @@ async def migrate_legacy_auto_flush_state(
     config: Config,
     *,
     blockers: list[str] | None = None,
+    defer: bool = False,
 ) -> int:
-    """Convert the old progress cursors before the auto-flush worker starts, even if disabled."""
+    """Convert old progress cursors before the worker starts, or report pending conversions without writing."""
     return await run_blocking_until_complete(
-        partial(migrate_auto_flush_progress, blockers=blockers),
+        partial(migrate_auto_flush_progress, blockers=blockers, defer=defer),
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,
@@ -271,8 +281,10 @@ def _next_batch(turns: list[LoggedRun], settings: MemoryAutoFlushConfig) -> tupl
     return batch, _newest_lines(lines, **limits)
 
 
-def _flush_tag(session_id: str, seq: int) -> str:
-    return f"{_TAG_PREFIX}{session_id}@{seq}]"
+def _flush_tag_prefix(session_id: str, namespace: str | None) -> str:
+    if namespace is not None:
+        return f"[auto_flush_pg:{namespace}:{session_id}@"
+    return f"{_TAG_PREFIX}{session_id}@"
 
 
 def _unflushed_turns(
@@ -280,16 +292,17 @@ def _unflushed_turns(
     turns: list[LoggedRun],
     session_id: str,
     memories: list[MemoryResult],
+    namespace: str | None,
 ) -> list[LoggedRun]:
     """Return the pending turns no note written before its progress was saved already covers.
 
     A note covers the turns placed at or before the turn it names, its batch's last.
     """
     notes = [memory.get("memory", "") for memory in memories]
-    prefix = f"{_TAG_PREFIX}{session_id}@"
+    prefix = _flush_tag_prefix(session_id, namespace)
     places = [note[len(prefix) :].partition("]")[0] for note in notes if note.startswith(prefix)]
     through = max((int(place) for place in places if place.isdigit()), default=0)
-    named = released_note_turns(notes, session_id, turns)
+    named = released_note_turns(notes, session_id, turns) if namespace is None else []
     return [turn for turn in pending if turn.seq > through and not released_note_covers(named, turn)]
 
 
@@ -561,7 +574,7 @@ class _MemoryAutoFlushWorker:
 
     async def _load_pass_state(self, plan: _FlushPlan, now: float) -> _FlushState:
         # The load can reset and write progress, so shutdown must drain it just like a checkpoint.
-        state = await run_blocking_until_complete(self._load_state, now)
+        state = await run_blocking_until_complete(self._load_state, now, plan.config)
         # An agent first seen after the start, such as one switched to file memory, starts one pass interval before it
         # was seen, so its older history is never flushed. Its private instances share that start, so an instance keeps
         # all its turns however late it is first listed.
@@ -623,15 +636,22 @@ class _MemoryAutoFlushWorker:
             if result is None:
                 retain_at = None
                 return spent
-            scope, due, state_changed, next_due_at = result
+            scope, due, state_changed, next_due_at, namespace = result
             if state_changed:
                 await self._persist(state)
             memory_cache = _ScopeMemoryCache()
             for conversation in due:
                 if self._superseded(plan):
                     return spent
-                spent += await self._flush(plan, scope, state, conversation, memory_cache=memory_cache)
-                entry = state["scopes"][scope.key].get(conversation.session_id)
+                spent += await self._flush(
+                    plan,
+                    scope,
+                    state,
+                    conversation,
+                    namespace=namespace,
+                    memory_cache=memory_cache,
+                )
+                entry = _scope_progress(state, scope, namespace).get(conversation.session_id)
                 next_due_at = _next_recheck(next_due_at, entry, conversation.updated_at, now)
             if not self._superseded(plan):
                 retain_at = next_due_at
@@ -653,8 +673,8 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         now: float,
         limit: int,
-    ) -> tuple[FlushScope, list[DueConversation], bool, float | None] | None:
-        """Resolve the scope and list its quiet conversations, any progress change, and its next deadline."""
+    ) -> tuple[FlushScope, list[DueConversation], bool, float | None, str | None] | None:
+        """Resolve the scope and list its quiet conversations, progress changes, its deadline, and its log namespace."""
         _, requester = target
         if requester is not None and not is_private_instance_requester_id(requester, config, self.runtime_paths):
             return None
@@ -668,7 +688,8 @@ class _MemoryAutoFlushWorker:
             self.runtime_paths,
             execution_identity=scope.execution_identity,
         )
-        conversations = state["scopes"].setdefault(scope.key, {})
+        namespace = storage.sequence_namespace
+        conversations = _scope_progress(state, scope, namespace)
         in_contact_room = contact_session_check(config, self.runtime_paths, scope.agent_name)
         scan = due_conversations(
             storage,
@@ -713,7 +734,7 @@ class _MemoryAutoFlushWorker:
             entry = conversations.setdefault(unreadable.session_id, _new_conversation())
             _record_unreadable(entry, settings, unreadable.updated_at, self.clock())
             scan.next_due_at = _next_recheck(scan.next_due_at, entry, unreadable.updated_at, now)
-        return scope, scan.due, bool(scan.empty or scan.unreadable), scan.next_due_at
+        return scope, scan.due, bool(scan.empty or scan.unreadable), scan.next_due_at, namespace
 
     async def _flush(  # noqa: C901, PLR0911, PLR0912
         self,
@@ -722,13 +743,14 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         conversation: DueConversation,
         *,
+        namespace: str | None,
         memory_cache: _ScopeMemoryCache,
     ) -> int:
         """Flush the oldest new turns of one conversation and return how much of the pass budget that spent."""
         config = plan.config
         settings = config.memory.auto_flush
         session_id = conversation.session_id
-        conversations = state["scopes"][scope.key]
+        conversations = _scope_progress(state, scope, namespace)
         try:
             kept = await unredacted(conversation, scope.agent_name, self.redacted_event_ids)
         except Exception:
@@ -758,11 +780,11 @@ class _MemoryAutoFlushWorker:
                 if self._superseded(plan):
                     return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
-                fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)
+                fresh = _unflushed_turns(pending, conversation.turns, session_id, memories, namespace)
                 batch, lines = _next_batch(fresh, settings)
                 if lines:
                     with agent_ai_policy_scope(config, scope.agent_name):
-                        if not await self._write_note(plan, scope, session_id, batch[-1], lines, memories):
+                        if not await self._write_note(plan, scope, session_id, batch[-1], lines, memories, namespace):
                             return 0
         except ModelSafeguardRefusal:
             # The model refuses the same turns every time, so they are given up at once instead of retried.
@@ -805,6 +827,7 @@ class _MemoryAutoFlushWorker:
         last_turn: LoggedRun,
         lines: list[str],
         memories: list[MemoryResult],
+        namespace: str | None,
     ) -> bool:
         """Extract durable memories from the lines and append them to today's daily note, tagged with the last turn."""
         config = plan.config
@@ -821,7 +844,7 @@ class _MemoryAutoFlushWorker:
         if self._superseded(plan):
             return False
         if summary is not None:
-            note_text = f"{_flush_tag(session_id, last_turn.seq)} {summary}"
+            note_text = f"{_flush_tag_prefix(session_id, namespace)}{last_turn.seq}] {summary}"
             token = daily_memory_refresh_loop.set(asyncio.get_running_loop())
             try:
                 # Finish the append before cancellation so a new pass cannot race the write and repeat the note.
@@ -842,11 +865,12 @@ class _MemoryAutoFlushWorker:
     def _state_path(self) -> Path:
         return tracking_dir(self.runtime_paths) / _STATE_FILENAME
 
-    def _load_state(self, now: float) -> _FlushState:
+    def _load_state(self, now: float, config: Config) -> _FlushState:
         try:
             return json.loads(self._state_path().read_text(encoding="utf-8"))
         except FileNotFoundError:
-            remove_legacy_flush_queue(self.runtime_paths.storage_root)
+            if session_database_settings(self.runtime_paths, config).backend == "sqlite":
+                remove_legacy_flush_queue(self.runtime_paths.storage_root)
         except ValueError:
             # Starting over skips turns not flushed yet but never flushes earlier conversation again.
             logger.warning("Memory auto-flush progress was unreadable; starting over")
