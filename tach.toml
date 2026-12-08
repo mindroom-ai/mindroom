@@ -145,6 +145,7 @@ path = "mindroom.http_error_detail"
 depends_on = []
 visibility = [
     "mindroom.cli.connect",
+    "mindroom.cli.thread_export",
     "mindroom.matrix.provisioning",
     "mindroom.plugin_worker_services",
     "mindroom.script_runs.worker_client",
@@ -156,6 +157,7 @@ path = "mindroom.private_storage.private_instance_identity_store"
 depends_on = [
     "mindroom.json_utils",
     "mindroom.path_confinement",
+    "mindroom.session_storage.activity",
     "mindroom.tool_system.worker_routing",
     "mindroom.durable_write",
     "mindroom.file_locks",
@@ -164,6 +166,7 @@ visibility = [
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.private_storage.alias_paths",
     "mindroom.private_storage.legacy_private_storage",
+    "mindroom.memory.auto_flush",
     "mindroom.runtime_resolution",
     "mindroom.workers.backends.kubernetes_config",
     "mindroom.requester_identity",
@@ -1252,6 +1255,7 @@ depends_on = [
     "mindroom.database_runtime",
     "mindroom.history.types",
     "mindroom.runtime_resolution",
+    "mindroom.session_storage.activity",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_session_columns",
     "mindroom.session_storage.postgres_backend",
@@ -1283,6 +1287,16 @@ visibility = [
     "mindroom.automations.exploration",
     "mindroom.memory._mem0_backend",
     "mindroom.orchestration.storage_preparation",
+]
+
+[[modules]]
+path = "mindroom.session_storage.activity"
+depends_on = ["mindroom.logging_config"]
+visibility = [
+    "mindroom.memory.auto_flush",
+    "mindroom.private_storage.private_instance_identity_store",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.store",
 ]
 
 [[modules]]
@@ -1483,6 +1497,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.native_compaction",
     "mindroom.postgres_utils",
+    "mindroom.session_storage.activity",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.dialect",
     "mindroom.session_storage.lanes",
@@ -6925,11 +6940,13 @@ depends_on = [
     "mindroom.history.conversation_text",
     "mindroom.history.session_runs",
     "mindroom.llm",
+    "mindroom.session_storage.activity",
     "mindroom.session_storage.agent_storage",
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_auto_flush",
     "mindroom.memory.shared",
+    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.runtime_resolution",
@@ -12913,7 +12930,7 @@ visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.cli.thread_export"
-depends_on = ["mindroom.cli.api", "mindroom.thread_export.models"]
+depends_on = ["mindroom.cli.api", "mindroom.http_error_detail", "mindroom.thread_export.models"]
 visibility = ["mindroom.cli.main"]
 
 

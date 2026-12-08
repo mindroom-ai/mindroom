@@ -1259,7 +1259,8 @@ async def test_postgres_history_requires_explicit_storage(
     }
     model = ScriptedModel([answer("First answer"), answer("Second answer")])
     install_model_providers(monkeypatch, {"default": model})
-    storage = tmp_path / "provided" if explicit_storage else None
+    monkeypatch.setenv("HOME", str(tmp_path))
+    storage = "~/provided" if explicit_storage else None
     session_id = "headless:" + "a" * 32
 
     for prompt, text in [("Original prompt", "First answer"), ("Next prompt", "Second answer")]:

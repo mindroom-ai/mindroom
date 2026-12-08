@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import stat
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -11,6 +12,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.database_runtime import effective_store_database
 from mindroom.history.types import HistoryScope
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
+from mindroom.session_storage.activity import SessionActivityScope
 from mindroom.session_storage.legacy_agno3_conversion import (
     convert_conversation_database,
     migrate_configured_conversation_storage,
@@ -164,13 +166,24 @@ def create_session_storage(
     settings = session_database_settings(runtime_paths, config)
     # Local owner records are also needed for workspace/worker discovery; read-only probes skip this path.
     record_private_instance_owner(agent_name, resolved.execution, runtime_paths)
+    identity = resolved.execution.execution_identity
+    scope = SessionActivityScope(
+        storage_root=runtime_paths.storage_root.expanduser().resolve(),
+        owner=HistoryScope(kind="agent", scope_id=agent_name),
+        requester_id=identity.requester_id if resolved.execution.is_private and identity is not None else None,
+    )
     if settings.backend == "postgres":
-        return ConversationStore.from_database(
+        if resolved.execution.policy.private_workspace_enabled:
+            # Startup discovers private agents by their state roots, even when there is no local session database.
+            resolved.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        store = ConversationStore.from_database(
             TableNames(agent_name).database_path(resolved.session_state_root),
             settings,
             agent_store_key(agent_name, resolved.execution),
         )
-    return create_agent_state_storage(agent_name, resolved.session_state_root)
+    else:
+        store = create_agent_state_storage(agent_name, resolved.session_state_root)
+    return replace(store, activity_scope=scope)
 
 
 def probe_agent_postgres_storage(

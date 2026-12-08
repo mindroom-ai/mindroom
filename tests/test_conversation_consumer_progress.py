@@ -21,7 +21,7 @@ from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.memory.auto_flush import _MemoryAutoFlushWorker
+from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -56,7 +56,6 @@ def _append_turn(storage: ConversationStore, session_id: str, run_id: str, now: 
 async def _assert_note_prevents_duplicate_after_unsaved_cursor(
     progress: Path,
     worker: _MemoryAutoFlushWorker,
-    config: Config,
     extractor: AsyncMock,
 ) -> None:
     # Simulate the PostgreSQL note append committing while its cursor did not.
@@ -65,7 +64,7 @@ async def _assert_note_prevents_duplicate_after_unsaved_cursor(
     del state["scopes"][key]
     progress.write_text(json.dumps(state))
     before = extractor.await_count
-    await worker._run_cycle(config)
+    await worker._run_cycle()
     assert extractor.await_count == before
 
 
@@ -112,9 +111,10 @@ async def test_durable_readers_follow_each_ledger_across_back_and_forth_switches
         return frozenset()
 
     def memory_worker(config: Config) -> _MemoryAutoFlushWorker:
-        return _MemoryAutoFlushWorker(paths, lambda: config, redactions, clock=lambda: now)
+        plan = _FlushPlan.build(config)
+        return _MemoryAutoFlushWorker(paths, redactions, lambda: plan, clock=lambda: now)
 
-    await memory_worker(sqlite)._run_cycle(sqlite)
+    await memory_worker(sqlite)._run_cycle()
 
     async def consume_turn(config: Config, run_id: str, seq: int) -> None:
         nonlocal now
@@ -125,8 +125,9 @@ async def test_durable_readers_follow_each_ledger_across_back_and_forth_switches
         now += 2
 
         before = extractor.await_count
-        await memory_worker(config)._run_cycle(config)
-        await memory_worker(config)._run_cycle(config)
+        worker = memory_worker(config)
+        await worker._run_cycle()
+        await worker._run_cycle()
         assert extractor.await_count == before + 1
         assert any(f"question {run_id}" in line for line in extractor.call_args.kwargs["lines"])
 
@@ -164,7 +165,6 @@ async def test_durable_readers_follow_each_ledger_across_back_and_forth_switches
     await _assert_note_prevents_duplicate_after_unsaved_cursor(
         tracking_dir(paths) / "memory_auto_flush.json",
         memory_worker(postgres),
-        postgres,
         extractor,
     )
 

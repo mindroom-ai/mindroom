@@ -79,7 +79,15 @@ from tests.providers.golden_support import Wire
 from tests.support.plugins import publish_hook_plugin
 from tests.support.postgres import postgres_schema_target
 from tests.support.turn_mocks import install_model_providers
-from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
+from tests.test_headless import (
+    _header_config,
+    _last_tool_result,
+    _path_options,
+    _plugin,
+    _Reply,
+    _run_headers,
+    _wire_reply,
+)
 from tests.test_headless_mcp_minimal import (  # noqa: F401
     _assert_process_gone,
     _cli,
@@ -199,6 +207,37 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
         )
         with tool_execution_scope(owner.context), catalog.tool_scope():
             assert get_detached_requester_context() == rebound.authority
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["path", "absolute", "relative", "tilde", "storage", "config_dir", "workdir"])
+async def test_run_workflow_accepts_path_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """Workflow tools use the resolved workdir, config-relative plugins load, and state is stored at the given root."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    _plugin(config_dir)
+    config = _config("workflow", "shell")
+    config["plugins"] = [{"path": "./plugin", "required": True}]
+    if workflow_database.backend == "postgres":
+        assert workflow_database.database_url is not None
+        monkeypatch.setenv("MINDROOM_DATABASE_URL", workflow_database.database_url)
+        config["workflow_runs"] = {"backend": "postgres", "postgres_schema": workflow_database.postgres_schema}
+    result = await run_workflow(
+        config,
+        agent="coder",
+        source="from mindroom.workflow import shell\n\ndef main(args):\n    return shell('pwd').output.strip()\n",
+        **_path_options(tmp_path, monkeypatch, form),
+    )
+    assert (result.state, result.result, result.error) == (WorkflowRunState.COMPLETED, str(tmp_path), None)
+    database_path = tmp_path / "storage" / "control_state" / "workflow_runs" / "workflow_runs.sqlite3"
+    assert database_path.is_file() is (workflow_database.backend == "sqlite")
+    with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=database_path)) as store:
+        assert store.get_run(result.run_id).result == str(tmp_path)
 
 
 @pytest.mark.asyncio

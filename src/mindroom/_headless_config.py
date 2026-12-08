@@ -331,11 +331,11 @@ def validated_config(
     config: Mapping[str, Any],
     *,
     agent: str,
-    storage: Path,
-    config_dir: Path | None,
+    storage: str | Path,
+    config_dir: str | Path | None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]],
     hooks: Sequence[HookCallback],
-    workdir: Path | None,
+    workdir: str | Path | None,
     requester_id: str | None,
     minimal: bool,
     workflow: bool = False,
@@ -351,7 +351,9 @@ def validated_config(
         raise HeadlessConfigError(["workflow=True cannot be combined with minimal=True; select minimal on agent nodes"])
     # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
     use_library_logging()
-    storage = storage.expanduser().resolve()
+    storage = Path(storage).expanduser().resolve()
+    config_dir = None if config_dir is None else Path(config_dir).expanduser().resolve()
+    workdir = None if workdir is None else Path(workdir).expanduser().resolve()
     runtime_paths = resolve_runtime_paths(
         config_path=(storage if config_dir is None else config_dir) / "config.yaml",
         config_dir=config_dir,
@@ -389,7 +391,6 @@ def validated_config(
     ]:
         raise HeadlessConfigError(problems)
     tools = mask_runtime_unavailable_tools(tools, runtime_paths)
-    workdir = workdir.expanduser().resolve() if workdir is not None else None
     requester = requester_id if requester_id is not None else next(iter(validated.administrators), None)
     if problems := _problems(validated, runtime_paths, agent, requester, workdir, tools=tools, team=team):
         raise HeadlessConfigError(problems)
@@ -413,10 +414,10 @@ def validate_config(
     *,
     agent: str,
     storage: str | Path | None = None,
-    config_dir: Path | None = None,
+    config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
-    workdir: Path | None = None,
+    workdir: str | Path | None = None,
     requester_id: str | None = None,
     minimal: bool = False,
     workflow: bool = False,
@@ -429,7 +430,7 @@ def validate_config(
         return validated_config(
             config,
             agent=agent,
-            storage=Path(root),
+            storage=root,
             config_dir=config_dir,
             toolkits=toolkits,
             hooks=hooks,

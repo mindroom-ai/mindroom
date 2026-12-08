@@ -40,6 +40,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.postgres_utils import run_with_retry
+from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
     RunColumns,
     decode_json,
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.session_storage.activity import SessionActivityScope
     from mindroom.session_storage.postgres_backend import StoreKey
     from mindroom.session_storage.redaction import RedactionBasis
     from mindroom.session_storage.types import SessionKind
@@ -200,6 +202,7 @@ class ConversationStore:
 
     path: Path
     read_only: bool = field(default=False, kw_only=True)
+    activity_scope: SessionActivityScope | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
     store_key: StoreKey | None = field(default=None, kw_only=True, repr=False)
@@ -560,12 +563,7 @@ class ConversationStore:
                 return (*write(connection, written), written.get(run_id))
 
             created, saved, stored, current = self.write_transaction(session.session_id, attempt)
-            # Another writer may commit before this publication. Its new rev always makes an old entry miss.
-            if current is not None:
-                with _PG_WRITTEN_LOCK:
-                    if len(_PG_WRITTEN) >= _PG_WRITTEN_LIMIT:
-                        _PG_WRITTEN.pop(next(iter(_PG_WRITTEN)))
-                    _PG_WRITTEN[key] = current
+            _cache_postgres_rows(key, current)
         else:
             lock, written = _WRITTEN.setdefault(self.path.resolve(), (threading.Lock(), {}))
             with lock:
@@ -574,6 +572,8 @@ class ConversationStore:
                 except BaseException:
                     written.pop(run_id, None)
                     raise
+        if self.activity_scope is not None and saved.outcome == "written":
+            notify_session_activity(SessionActivity(self.activity_scope, session.session_id))
         _record_stored_state(session, stored)
         _mirror(session, saved)
         if created is not None:
@@ -1226,6 +1226,16 @@ def _adopt_requester(
             f"UPDATE {table(connection, names.sessions)} SET user_id = ? WHERE {store_scope(connection)}session_id = ? AND user_id IS NULL",  # noqa: S608
             (requester_id, session_id),
         )
+
+
+def _cache_postgres_rows(key: tuple[str, str], rows: _Rows | None) -> None:
+    # Another writer may commit before this publication. Its new rev always makes an old entry miss.
+    if rows is None:
+        return
+    with _PG_WRITTEN_LOCK:
+        if len(_PG_WRITTEN) >= _PG_WRITTEN_LIMIT:
+            _PG_WRITTEN.pop(next(iter(_PG_WRITTEN)))
+        _PG_WRITTEN[key] = rows
 
 
 def _record_stored_state(session: ConversationSession, state: dict[str, Any] | None) -> None:

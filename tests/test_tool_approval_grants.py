@@ -3234,7 +3234,7 @@ async def test_expiring_one_paused_replys_cards_leaves_the_others_waiting(
         ("gmail", "gmail_send", ("send", "reply")),
         ("gmail", "gmail_manage", ("star", "apply_label", "delete_custom_label")),
         ("google_calendar", "google_calendar_read", ("list_events", "check_availability")),
-        ("google_calendar", "google_calendar_write", ("create_event", "delete_event")),
+        ("google_calendar", "google_calendar_write", ("create_event", "add_attendees", "delete_event")),
         ("github", "github_read_repo", ("list_repositories", "get_file_content")),
         ("github", "github_read_issues_prs", ("list_issues", "get_pull_request")),
         ("github", "github_write_issues", ("create_issue", "close_issue")),
