@@ -1679,6 +1679,13 @@ class _MultiAgentOrchestrator:
             msg = "Another MindRoom runtime is already using this event journal"
             raise PermanentStartupError(msg)
         self._journal_held = True
+        workflow_store = self.workflow_engine.store
+        if workflow_store.is_postgres and not await run_blocking_until_complete(
+            workflow_store.bind_maintenance_to_journal,
+            identity,
+        ):
+            msg = "PostgreSQL workflow schema belongs to another event journal; use a separate workflow schema."
+            raise PermanentStartupError(msg)
         await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()

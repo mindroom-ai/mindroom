@@ -129,6 +129,17 @@ from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
 
 
+def _mock_cfg(**attributes: object) -> MagicMock:
+    """Keep the storage policy real when the test doubles the rest of the configuration."""
+    defaults = Config()
+    return MagicMock(
+        database=defaults.database,
+        session_storage=defaults.session_storage,
+        workflow_runs=defaults.workflow_runs,
+        **attributes,
+    )
+
+
 def test_running_entity_client_returns_only_running_bot_clients(tmp_path: Path) -> None:
     """Only a running bot with a live client lends that client to runtime collaborators."""
     config = _runtime_bound_config(Config(), tmp_path)
@@ -433,7 +444,7 @@ async def test_a_runtime_refuses_a_journal_another_runtime_holds(tmp_path: Path)
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=MagicMock())
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=_mock_cfg())
     journal = MagicMock()
     journal.hold_exclusively = AsyncMock(return_value=False)
 
@@ -456,7 +467,7 @@ async def test_binding_the_journal_loads_its_paused_replies_before_any_bot_follo
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=MagicMock())
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=_mock_cfg())
     journal = MagicMock()
     journal.hold_exclusively = AsyncMock(return_value=True)
     journal.load_approval_signals = AsyncMock()
@@ -3377,7 +3388,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """Startup must not swap the live hook runtime before user-account prep succeeds."""
-        config = MagicMock()
+        config = _mock_cfg()
         config.agents = {}
         config.teams = {}
         orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=config)
@@ -3403,7 +3414,7 @@ class TestMultiAgentOrchestrator:
         """Room creation/invites should happen before auxiliary runtime workers."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
 
         bot = MagicMock()
@@ -3441,7 +3452,7 @@ class TestMultiAgentOrchestrator:
     @pytest.mark.asyncio
     async def test_orchestrator_start_syncs_knowledge_watchers_after_runtime_starts(self, tmp_path: Path) -> None:
         """Normal startup should start watch-owned knowledge refresh after reply paths are live."""
-        config = MagicMock(source_fingerprint=None)
+        config = _mock_cfg(source_fingerprint=None)
         orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=config)
 
         bot = MagicMock()
@@ -3481,7 +3492,7 @@ class TestMultiAgentOrchestrator:
         """Router readiness should trigger Matrix-backed startup discard after room setup."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = [SimpleNamespace(timeout_days=10.0)]
@@ -3579,7 +3590,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """Router first sync alone must not discard startup approval cards before runtime support is ready."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = [SimpleNamespace(timeout_days=10.0)]
 
@@ -3607,7 +3618,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """Router-ready and runtime-ready races must still run startup discard once."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3635,7 +3646,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """A fresh runtime start must be able to run startup discard after the previous run did."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3671,7 +3682,7 @@ class TestMultiAgentOrchestrator:
         else will bring the sweep back for it, so an unfinished pass has to
         arrange the next one itself rather than mark the work done.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3712,7 +3723,7 @@ class TestMultiAgentOrchestrator:
         transient explains it, and the quiet warning has already been ignored
         nine times.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3774,7 +3785,7 @@ class TestMultiAgentOrchestrator:
         retry chain nobody can stop is a task that outlives the runtime, so
         both ways of standing it down are checked against the same chain.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3838,7 +3849,7 @@ class TestMultiAgentOrchestrator:
         error handling is broad. If anything swallowed it the task would
         outlive the runtime that is tearing down around it.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3896,7 +3907,7 @@ class TestMultiAgentOrchestrator:
         to do. Merely dropping the handle to it leaves a task no shutdown can
         reach, so the sweep that made it unnecessary has to stand it down.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3934,7 +3945,7 @@ class TestMultiAgentOrchestrator:
         """Matrix readiness must gate initialize(), which creates the internal Matrix user."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
         call_order: list[str] = []
 
@@ -4197,7 +4208,7 @@ class TestMultiAgentOrchestrator:
         """Startup should keep degraded agents around and retry them in the background."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
 
         router_bot = MagicMock()
@@ -4233,7 +4244,7 @@ class TestMultiAgentOrchestrator:
         """Initial startup must wait for router and responder generation first syncs."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
         orchestrator.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
         responder_started = False
@@ -4783,7 +4794,7 @@ class TestMultiAgentOrchestrator:
         """Permanent startup failures should leave bots disabled without retry loops."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
 
         router_bot = MagicMock()
@@ -4814,7 +4825,7 @@ class TestMultiAgentOrchestrator:
     @pytest.mark.asyncio
     async def test_background_bot_recovery_stops_on_permanent_room_setup_failure(self, tmp_path: Path) -> None:
         """Recovered background starts should not retry permanent room setup failures forever."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
 
         bot = MagicMock()
         bot.agent_name = "general"
@@ -5296,10 +5307,10 @@ class TestMultiAgentOrchestrator:
     async def test_update_config_uses_custom_config_path(self, tmp_path: Path) -> None:
         """Hot reload should keep reading the orchestrator's custom config path."""
         config_path = tmp_path / "custom-config.yaml"
-        current_config = MagicMock(source_fingerprint=None)
+        current_config = _mock_cfg(source_fingerprint=None)
         current_config.administrators = []
         current_config.event_journal = EventJournalConfig()
-        new_config = MagicMock(source_fingerprint=None)
+        new_config = _mock_cfg(source_fingerprint=None)
         new_config.administrators = []
         # The same journal, because a *changed* one is refused before the
         # reload reaches the support-only apply path under test here.
@@ -5368,10 +5379,10 @@ class TestMultiAgentOrchestrator:
         answer, because the field then reads as live when it is not.
         """
         runtime_paths = TestAgentBot._runtime_paths(tmp_path)
-        current_config = MagicMock(source_fingerprint=None)
+        current_config = _mock_cfg(source_fingerprint=None)
         current_config.administrators = []
         current_config.event_journal = EventJournalConfig()
-        new_config = MagicMock(source_fingerprint=None)
+        new_config = _mock_cfg(source_fingerprint=None)
         new_config.administrators = []
         new_config.event_journal = EventJournalConfig(
             backend="postgres",
@@ -5403,10 +5414,10 @@ class TestMultiAgentOrchestrator:
     @pytest.mark.asyncio
     async def test_update_config_does_not_swap_hook_runtime_on_failed_reload(self, tmp_path: Path) -> None:
         """Failed reloads must leave the active hook snapshot and scheduling registry untouched."""
-        current_config = MagicMock(source_fingerprint=None)
+        current_config = _mock_cfg(source_fingerprint=None)
         current_config.administrators = []
         current_config.event_journal = MagicMock()
-        new_config = MagicMock(source_fingerprint=None)
+        new_config = _mock_cfg(source_fingerprint=None)
         new_config.administrators = []
         # The same journal config object, because a *changed* one is refused
         # outright before the reload reaches the behaviour under test here.
@@ -6255,7 +6266,7 @@ async def test_owner_login_failure_does_not_block_agents(tmp_path: Path) -> None
     """An owner account that cannot log in is retried like any entity while agents start, and its start sets up every room."""
     orchestrator = _MultiAgentOrchestrator(
         runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-        config=MagicMock(source_fingerprint=None),
+        config=_mock_cfg(source_fingerprint=None),
     )
     owner = _startable_bot(ROUTER_AGENT_NAME, start=AsyncMock(side_effect=RuntimeError("login failed")))
     owner.running = False
@@ -6283,7 +6294,7 @@ async def test_owner_retry_runs_orphaned_bot_cleanup_even_when_room_setup_fails(
     """Owner startup via background retry still cleans orphaned bots if subsequent room setup raises."""
     orchestrator = _MultiAgentOrchestrator(
         runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-        config=MagicMock(source_fingerprint=None),
+        config=_mock_cfg(source_fingerprint=None),
     )
     owner = _startable_bot(ROUTER_AGENT_NAME)
     install_bots(orchestrator, {ROUTER_AGENT_NAME: owner})

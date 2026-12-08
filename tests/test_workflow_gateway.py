@@ -96,18 +96,30 @@ async def test_script_reads_its_run_submits_a_node_logs_and_finishes(
 
 
 @pytest.mark.asyncio
-async def test_status_route_preserves_lines_and_clears_progress(
-    stack: WorkflowStack,
-    client: httpx.AsyncClient,
+async def test_gateway_round_trips_nuls_in_progress_and_errors(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
 ) -> None:
-    """The attempt can overwrite its live status without adding log lines."""
-    reply = await client.post("status", json={"text": "  Checked \n\t samples.  " + "x" * 510})
-    assert (reply.status_code, reply.json()) == (200, {})
-    assert stack.store.get_run(stack.run_id).status_text == "Checked \n\t samples.  " + "x" * 510
-    assert (await client.post("status", json={"text": 42})).status_code == 422
-    assert (await client.post("status", json={"text": None})).status_code == 200
-    assert stack.store.get_run(stack.run_id).status_text is None
-    assert stack.store.log(stack.run_id) == []
+    """Decoded script output and errors can contain arbitrary UTF-8, including NULs."""
+    text = "Checked \n\t 雪\0 samples.  " + "x" * 510
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            await stack.start()
+            async with stack.http() as client:
+                reply = await client.post("status", json={"text": "  " + text + "  "})
+                assert (reply.status_code, reply.json()) == (200, {})
+                assert stack.store.get_run(stack.run_id).status_text == text
+                assert (await client.post("status", json={"text": 42})).status_code == 422
+                assert (await client.post("status", json={"text": None})).status_code == 200
+                assert stack.store.get_run(stack.run_id).status_text is None
+                assert stack.store.log(stack.run_id) == []
+
+                assert (await client.post("log", json={"text": text})).status_code == 200
+                assert stack.store.log(stack.run_id) == [text]
+                assert (await client.post("finish", json={"error": text})).status_code == 200
+                assert stack.store.get_run(stack.run_id).error == text
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio
@@ -386,12 +398,15 @@ async def test_spilled_result_streams_via_gateway_and_survives_generation_change
 
 
 @pytest.mark.asyncio
-async def test_postgres_spill_client_disconnect_releases_the_pool_slot(
+@pytest.mark.parametrize("disconnect", [False, True], ids=["complete", "disconnect"])
+async def test_postgres_spill_send_does_not_hold_the_pool_slot(
     tmp_path: Path,
     postgres_journal_url: str,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    disconnect: bool,
 ) -> None:
-    """An interrupted ASGI send closes the active result cursor and returns the single pool connection."""
+    """The same gateway can answer a second request while a client's first body send is stalled."""
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_stream")
     database = ResolvedStoreDatabase(
         backend="postgres",
@@ -405,6 +420,7 @@ async def test_postgres_spill_client_disconnect_releases_the_pool_slot(
         ),
     )
     monkeypatch.setattr(store_module, "_MAX_INLINE_RESULT_BYTES", 1024)
+    payload = "x" * (4 * _MEBIBYTE)  # The last part must come from a second batch.
     with workflow_stack(tmp_path, database=database) as stack:
         try:
             await stack.start()
@@ -420,30 +436,44 @@ async def test_postgres_spill_client_disconnect_releases_the_pool_slot(
                     request={},
                     attempt=run.attempt,
                     state=WorkflowNodeState.COMPLETED,
-                    result="x" * (2 * _MEBIBYTE),
+                    result=payload,
                 ),
                 run.epoch,
             )
             app = stack.app()
 
-            async def disconnected(scope: Scope, receive: Receive, send: Send) -> None:
-                async def fail_on_body(message: Message) -> None:
-                    if message["type"] == "http.response.body":
-                        raise BrokenPipeError
+            checked = False
+
+            async def interleaved(scope: Scope, receive: Receive, send: Send) -> None:
+                async def pause_on_first_chunk(message: Message) -> None:
+                    nonlocal checked
+                    if not checked and message["type"] == "http.response.body" and message.get("body"):
+                        # Pause this send until the other request has used the only pool slot.
+                        concurrent = await client.get("run")
+                        assert (concurrent.status_code, concurrent.json()["run_id"]) == (200, run.run_id)
+                        checked = True
+                        if disconnect:
+                            raise BrokenPipeError
                     await send(message)
 
-                await app({**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, fail_on_body)
+                await app({**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, pause_on_first_chunk)
 
             async with (
                 stack.http() as client,
                 httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=disconnected),
+                    transport=httpx.ASGITransport(app=interleaved),
                     base_url=client.base_url,
                     headers=client.headers,
                 ) as streaming,
             ):
-                with pytest.raises(ClientDisconnect):
-                    await streaming.get("results/n1")
+                if disconnect:
+                    with pytest.raises(ClientDisconnect):
+                        await streaming.get("results/n1")
+                else:
+                    response = await streaming.get("results/n1")
+                    assert response.json() == payload
+                    assert response.headers["Content-Length"] == str(len(response.content))
+            assert checked
             assert stack.store.get_run(run.run_id) == run
         finally:
             await stack.engine.close()

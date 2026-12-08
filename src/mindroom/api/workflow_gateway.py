@@ -8,11 +8,9 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated
 
-from anyio import CancelScope
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
-from starlette.concurrency import run_in_threadpool
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.json_utils import has_only_finite_numbers
@@ -28,9 +26,7 @@ from mindroom.workflow_runs.models import NodeRequest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator
-
-    from starlette.types import Receive, Scope, Send
+    from collections.abc import Iterator
 
 __all__ = [
     "append_log",
@@ -191,30 +187,19 @@ async def node_receipt(
         )
 
 
-class _SpilledResultResponse(StreamingResponse):
-    """Release the database cursor even when the client disconnects before the end."""
-
-    def __init__(self, chunks: Generator[bytes]) -> None:
-        super().__init__(chunks, media_type="application/json")
-        self._chunks = chunks
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            with CancelScope(shield=True):
-                await run_in_threadpool(self._chunks.close)
-
-
 @router.get("/results/{node_id}")
 async def node_result(node_id: str, authenticated: _Attempt) -> Response:
-    """Return a node's whole result as JSON, from its row or from the file a large one was moved to."""
+    """Return a node's whole result as JSON, streaming a spilled result."""
     engine, attempt = authenticated
     with _refusals():
         node = await nodes.node_record(engine, attempt, node_id)
     if node.result_file is not None:
         if engine.store.is_postgres:
-            return _SpilledResultResponse(engine.store.iter_result_bytes(node))
+            return StreamingResponse(
+                engine.store.iter_result_bytes(node),
+                media_type="application/json",
+                headers={"Content-Length": str(engine.store.result_size(node))},
+            )
         return FileResponse(engine.store.directory / node.result_file, media_type="application/json")
     return JSONResponse(node.result)
 

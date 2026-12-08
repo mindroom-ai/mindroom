@@ -29,11 +29,15 @@ from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
+from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
+from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.postgres_utils import PostgresPoolSettings
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
@@ -45,6 +49,7 @@ from mindroom.script_runs.reasons import (
     RUNTIME_SHUTDOWN,
     WORKFLOW_TOOL_REMOVED,
 )
+from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.runtime import workflow_job_standing
 from mindroom.tool_system.worker_routing import (
@@ -59,16 +64,15 @@ from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
 from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_schema_target
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import NodeFailed, WorkflowStack, owner_context, set_run, tool_args, workflow_stack
 from tests.workflow_live import kill_after_write
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.config.database import ResolvedStoreDatabase
-    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -1072,6 +1076,48 @@ async def test_call_that_may_have_run_is_not_run_because_a_call_before_it_ran_ag
     with pytest.raises(NodeFailed) as error:
         await stack.result("@1", "tool", _A)
     assert (error.value.kind, stack.counting_tool.lines) == ("indeterminate", ["b", "a", "b"])
+
+
+@pytest.mark.asyncio
+async def test_postgres_orchestrator_rejects_foreign_maintenance_with_a_live_job(
+    tmp_path: Path,
+    postgres_journal_url: str,
+) -> None:
+    """With separate control volumes and job journals, the second primary cannot start maintenance."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_journal_owner")
+    database = ResolvedStoreDatabase(
+        backend="postgres",
+        database_url=target.database_url,
+        postgres_schema=target.schema,
+        pool=PostgresPoolSettings(),
+    )
+    config = Config(workflow_runs=StoreDatabaseConfig(backend="postgres", postgres_schema=target.schema))
+
+    def primary(paths: RuntimePaths) -> _MultiAgentOrchestrator:
+        paths = replace(paths, env_file_values={config.database.database_url_env: target.database_url})
+        return _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+
+    with workflow_stack(tmp_path / "owner", database=database, extra_tools=("workflow",)) as owner:
+        local = primary(owner.context.runtime_paths)
+        foreign = primary(owner_context(tmp_path / "foreign").runtime_paths)
+        try:
+            await local._bind_event_journal()
+            await owner.open_jobs()
+            try:
+                handle = await _started(owner)
+                run = owner.store.get_run(owner.run_id)
+                assert run.job_id == handle["job_id"]
+                assert foreign.workflow_engine.store.get_run(run.run_id) == run
+                with pytest.raises(PermanentStartupError, match="belongs to another event journal"):
+                    await foreign._bind_event_journal()
+                assert owner.store.get_run(run.run_id) == run
+                await owner.finish_attempt(result="still running")
+                assert (await _ended_job(owner, handle["job_id"])).status == "completed"
+            finally:
+                await owner.close()
+        finally:
+            await foreign.stop()
+            await local.stop()
 
 
 @pytest.mark.asyncio

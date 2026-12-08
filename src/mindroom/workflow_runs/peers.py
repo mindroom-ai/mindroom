@@ -583,21 +583,25 @@ def visible_messages_with_omitted(
             return [], int(row["total"])
     ids, gens, sess_of, by_name = _message_index(nodes)
     q = (
-        "SELECT COUNT(*) OVER () AS total, "
+        # Keep the window and sort narrow: fetch message bodies only after limiting to the newest IDs.
+        f"WITH newest AS (SELECT m.run_id, m.seq, COUNT(*) OVER () AS total {_VISIBLE_FROM} "  # noqa: S608 - fixed visibility clause
+        "ORDER BY m.seq DESC LIMIT ?) "
+        "SELECT newest.total, "
         "m.seq, m.sender_key, m.sender_generation, m.sender_name, m.recipient_name, m.recipient_keys_json, "
         "CASE WHEN octet_length(m.text) <= ? THEN m.text ELSE substr(m.text, 1, ?) END AS text, "
-        f"octet_length(m.text) > ? AS truncated_text, m.created_at {_VISIBLE_FROM} "
-        "ORDER BY m.seq DESC LIMIT ?"
+        "octet_length(m.text) > ? AS truncated_text, m.created_at "
+        "FROM newest JOIN workflow_messages m ON m.run_id = newest.run_id AND m.seq = newest.seq "
+        "ORDER BY newest.seq DESC"
     )
     with store.read_connection() as conn:
         rows = conn.execute(
             q,
             (
+                run_id,
+                limit,
                 _MAX_FULL_PREVIEW_BYTES,
                 _PREVIEW_READ_CHARS * (4 if store.is_postgres else 1),
                 _MAX_FULL_PREVIEW_BYTES,
-                run_id,
-                limit,
             ),
         ).fetchall()
     omitted = int(rows[0]["total"]) - len(rows) if rows else 0

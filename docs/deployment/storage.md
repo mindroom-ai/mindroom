@@ -48,6 +48,15 @@ See [Bot Runtime Architecture](../architecture/bot-runtime.md#durable-dispatch-b
 If an upgraded MindRoom release requires session columns that an agent's or team's session database lacks, MindRoom moves that `sessions/` directory aside to `sessions.incompatible-<id>/` and starts a fresh conversation history.
 The archive is kept intact for inspection or manual recovery; back it up and delete it when you no longer need it.
 
+## Workflow runs
+
+Workflow runs use SQLite by default. With `workflow_runs.backend: postgres`, use a separate workflow schema for each orchestrator's event journal.
+On startup the first orchestrator binds the schema to its journal, which owns the jobs and replies that drive workflow recovery.
+An orchestrator with a different journal cannot start against that schema. Keep the event journal, control-state volume, and workflow database together when moving or restoring an installation.
+
+Headless workflows still keep their ownership locks under `control_state/workflow_runs/locks/` with PostgreSQL.
+If a headless pod is replaced without its control-state volume, the new pod cannot safely reclaim the old pod's abandoned runs: they remain live in the database and can count against the workflow quota.
+
 ## Event Journal
 
 The event journal records which Matrix events were already handled and delivered, so restarts do not produce duplicate replies.

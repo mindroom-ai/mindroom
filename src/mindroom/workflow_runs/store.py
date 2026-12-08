@@ -78,6 +78,7 @@ _BUSY_TIMEOUT_SECONDS = 10
 # The first SQLite release with a built-in ``octet_length``.
 _OCTET_LENGTH_VERSION = (3, 43, 0)
 _MAX_INLINE_RESULT_BYTES = 8 * 1024 * 1024
+_RESULT_READ_BATCH_PARTS = 4
 _MAX_LIGHT_MEMBERS_BYTES = 512 * 1024
 _RESULT_PREVIEW_BYTES = 64 * 1024
 _MAX_PREVIEW_JSON_BYTES = 16 * 1024
@@ -91,6 +92,8 @@ _MAX_CACHED_NODES = 64
 _MAX_CACHED_NODE_CHARS = 64 * 1024
 _MAX_CACHED_NODE_LISTS = 16
 _MAX_CACHED_NODE_LIST_CHARS = 256 * 1024
+# Arbitrary text sent by a script can contain NUL, which PostgreSQL TEXT cannot store.
+_RUN_UTF8_FIELDS = ("status_text", "error")
 _RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "turn_restrictions"})
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
@@ -226,6 +229,21 @@ class WorkflowRunStore:
         if postgres is not None:
             release_postgres_pool(postgres.pool)
 
+    def bind_maintenance_to_journal(self, generation: str) -> bool:
+        """Bind shared runs to the one exclusively held event journal that owns their jobs and replies."""
+        if not self.is_postgres:
+            return True
+        return self.write(
+            lambda db: (
+                db.execute(
+                    "UPDATE workflow_schema SET journal_generation = ? WHERE singleton = 1 "
+                    "AND (journal_generation IS NULL OR journal_generation = ?)",
+                    (generation, generation),
+                ).rowcount
+                == 1
+            ),
+        )
+
     def reserve_run(
         self,
         run: WorkflowRun,
@@ -239,7 +257,7 @@ class WorkflowRunStore:
         """
         validated_workflow_run_id(run.run_id)
         run = replace(run, turn_restrictions=run.turn_restrictions.derived())
-        values = _run_values(run)
+        values = _run_values(run, postgres=self.is_postgres)
 
         def reserve(connection: WorkflowConnection) -> tuple[WorkflowRun, bool]:
             row = None
@@ -664,19 +682,24 @@ class WorkflowRunStore:
         if node.result_file is None:
             yield _dumps(node.result).encode()
         elif self.is_postgres:
-            with self.read_connection() as connection:
-                assert isinstance(connection, PostgresConnection)
-                with connection.stream(
-                    "SELECT payload FROM workflow_result_chunks WHERE run_id = ? AND seq = ? AND generation = ? ORDER BY part",
-                    (node.run_id, node.seq, node.generation),
-                    rows_per_fetch=1,
-                ) as cursor:
-                    size = 0
-                    for row in cursor:
-                        size += len(row["payload"])
-                        yield row["payload"]
-                    if size != self.result_size(node):
-                        raise FileNotFoundError(node.result_file)
+            remaining = self.result_size(node)
+            part = 0
+            while remaining > 0:
+                # Release the pool slot before yielding to the caller (which may be a slow HTTP client).
+                with self.read_connection() as connection:
+                    rows = connection.execute(
+                        "SELECT part, payload FROM workflow_result_chunks "
+                        "WHERE run_id = ? AND seq = ? AND generation = ? AND part >= ? ORDER BY part LIMIT ?",
+                        (node.run_id, node.seq, node.generation, part, _RESULT_READ_BATCH_PARTS),
+                    ).fetchall()
+                if not rows:
+                    raise FileNotFoundError(node.result_file)
+                for row in rows:
+                    part = row["part"] + 1
+                    remaining -= len(row["payload"])
+                    yield row["payload"]
+            if remaining != 0:
+                raise FileNotFoundError(node.result_file)
         else:
             with (self.directory / node.result_file).open("rb") as file:
                 yield from iter(lambda: file.read(RESULT_CHUNK_BYTES), b"")
@@ -812,7 +835,7 @@ class WorkflowRunStore:
             connection.execute(
                 "INSERT INTO workflow_log (run_id, attempt, created_at, text) "
                 "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
-                (utc_timestamp(), text, run_id),
+                (utc_timestamp(), text.encode() if self.is_postgres else text, run_id),
             )
 
         self.write(append, run_id=run_id, changed=run_id)
@@ -822,7 +845,8 @@ class WorkflowRunStore:
 
         def stamp(connection: WorkflowConnection) -> None:
             _fenced(connection, run_id, epoch)
-            connection.execute("UPDATE workflow_runs SET status_text = ? WHERE run_id = ?", (text, run_id))
+            status = _run_row_values({"status_text": text}, postgres=self.is_postgres)["status_text"]
+            connection.execute("UPDATE workflow_runs SET status_text = ? WHERE run_id = ?", (status, run_id))
 
         self.write(stamp, run_id=run_id, changed=run_id)
 
@@ -839,7 +863,7 @@ class WorkflowRunStore:
             params = (*params, limit)
         with self.read_connection() as connection:
             rows = connection.execute(query, params).fetchall()
-        return [row["text"] for row in reversed(rows)]
+        return [row["text"].decode() if self.is_postgres else row["text"] for row in reversed(rows)]
 
     def get_source(self, run_id: str, attempt: int, name: str) -> tuple[bytes, str] | None:
         """Return the saved workflow bytes and SHA-256 snapshotted for *name* in *attempt*, if any."""
@@ -1269,8 +1293,17 @@ def _row_values(values: Mapping[str, object], json_fields: frozenset[str]) -> di
     }
 
 
-def _run_values(run: WorkflowRun) -> dict[str, object]:
-    values = _row_values({**asdict(run), "turn_restrictions": run.turn_restrictions}, _RUN_JSON_FIELDS)
+def _run_row_values(fields: Mapping[str, object], *, postgres: bool) -> dict[str, object]:
+    values = _row_values(fields, _RUN_JSON_FIELDS)
+    if postgres:
+        for field in _RUN_UTF8_FIELDS:
+            if isinstance(text := values.get(field), str):
+                values[field] = text.encode()
+    return values
+
+
+def _run_values(run: WorkflowRun, *, postgres: bool) -> dict[str, object]:
+    values = _run_row_values({**asdict(run), "turn_restrictions": run.turn_restrictions}, postgres=postgres)
     values["reservation_digest"] = _reservation_digest(run)
     return values
 
@@ -1362,6 +1395,9 @@ def _record_fields(row: WorkflowRow, *, skip: Collection[str] = ()) -> dict[str,
 
 def _run_from_row(row: WorkflowRow) -> WorkflowRun:
     values = _record_fields(row, skip={"reservation_digest", "hook_source", "turn_restrictions_json"})
+    for field in _RUN_UTF8_FIELDS:
+        if isinstance(text := values.get(field), bytes):
+            values[field] = text.decode()
     values.update(
         state=WorkflowRunState(values["state"]),
         large=bool(values["large"]),
@@ -1416,7 +1452,7 @@ def _select_run(connection: WorkflowConnection, run_id: str) -> WorkflowRun:
 def _write_run(connection: WorkflowConnection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:
     """Write *changes* to the row of *run* and return the run as stored."""
     run = replace(run, **changes)
-    values = _row_values(changes, _RUN_JSON_FIELDS)
+    values = _run_row_values(changes, postgres=isinstance(connection, PostgresConnection))
     if values:
         connection.execute(
             f"UPDATE workflow_runs SET {', '.join(f'{column} = ?' for column in values)} WHERE run_id = ?",  # noqa: S608

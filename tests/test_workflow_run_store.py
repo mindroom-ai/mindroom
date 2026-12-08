@@ -1452,7 +1452,7 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
         cols = [row[1] for row in conn.execute("PRAGMA table_info(workflow_log)")]
         assert "attempt" not in cols
         for run, line in ((_run(_RUN_A, attempt=1), "legacy attempt 1"), (_run(_RUN_B, attempt=2), "legacy multi")):
-            values = store_module._run_values(run)
+            values = store_module._run_values(run, postgres=False)
             store_module._insert(conn, "INSERT INTO workflow_runs", values)
             conn.execute(
                 "INSERT INTO workflow_log (run_id, created_at, text) VALUES (?, ?, ?)",
@@ -1929,10 +1929,12 @@ def test_peer_messages_and_state_respect_exact_utf8_limits(open_backend_store: O
     with peers.peek_unread(store, _RUN_A, peers.NodeRef("script", 1, "script"), ("script",)) as inbox:
         assert next(inbox)[1]["text"] == text
     assert [row["text"] for row in peers.all_messages(store, _RUN_A)] == [text]
-    previews, omitted = peers.visible_messages_with_omitted(store, _RUN_A, store.nodes(_RUN_A))
-    assert len(previews) == 1
-    assert omitted == 0
-    assert len(previews[0]["text"]) <= 200
+    for i in range(3):
+        assert send(op_id=f"preview-{i}", text=f"{i} {text[:-2]}")["delivered"] == 1
+    previews, omitted = peers.visible_messages_with_omitted(store, _RUN_A, store.nodes(_RUN_A), limit=2)
+    assert omitted == 2
+    assert [preview["text"][0] for preview in previews] == ["1", "2"]
+    assert all(len(preview["text"]) <= 200 for preview in previews)
     value = "a" * (peers.MAX_PEER_BYTES - 2)  # Quotes are also counted in the JSON representation.
     assert peers.set_state(store, _RUN_A, op_id="fits", key="雪", value=value)["saved"] is True
     with pytest.raises(peers.PeerTooLargeError, match="1 MiB"):
