@@ -756,9 +756,6 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "AUTHENTICATED_USER_SCOPE_KEY",
   "AuthenticatedMatrixUser",
 ]
-"mindroom.budgets" = [
-  "DEFAULT_CHILD_BUDGET_FRACTION",
-]
 "mindroom.headless" = [
   "ApprovalHandler",
   "HeadlessApprovalDecision",

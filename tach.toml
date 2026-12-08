@@ -15767,7 +15767,7 @@ expose = ["clear_stale_singleton_locks"]
 
 [[modules]]
 path = "mindroom.budgets"
-depends_on = ["mindroom.budgets.run_budget"]
+depends_on = []
 
 [[modules]]
 path = "mindroom.budgets.run_budget"
