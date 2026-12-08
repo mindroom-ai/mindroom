@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -221,7 +222,11 @@ async def test_script_resume_charges_new_spend_to_the_calling_workflow(
     await stack.finish_attempt("Resumed")
     stack.run_id = caller["run_id"]
     assert (await stack.settled(node)).state == "completed"
-    assert stack.store.get_run(original_id).parent_run_id is None
+    resumed = stack.store.get_run(original_id)
+    assert resumed.parent_run_id is None
+    assert resumed.finished_at is not None
+    cutoff = datetime.fromisoformat(resumed.finished_at) + timedelta(microseconds=1)
+    assert stack.store.prune(cutoff.isoformat(), held=set()) == 0
     await stack.finish_attempt("Caller report")
 
     for handle, usd in ((original, "0.1"), (caller, "0.25")):
@@ -231,6 +236,7 @@ async def test_script_resume_charges_new_spend_to_the_calling_workflow(
         read = tool_call("job", "read", action="wait", job_id=job_id)
         _script_turn(stack, monkeypatch, calls(read), answer("Read report"))
         assert (await _reply(stack, f"reads-{job_id}"))["cost"] == {"workflows_usd": usd}
+    assert stack.store.prune("9999-01-01T00:00:00Z", held=set()) == 2
 
 
 async def test_a_subagents_inline_workflow_rolls_into_the_child_cost(
