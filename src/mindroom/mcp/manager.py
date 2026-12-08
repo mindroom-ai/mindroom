@@ -511,7 +511,6 @@ class MCPServerManager:
                         remote_tool_name,
                         arguments,
                         timeout_seconds=timeout_seconds or request_state.config.call_timeout_seconds,
-                        auth_headers=authorization_lease.headers,
                         authorization_lease=authorization_lease,
                         include_tools=include_tools,
                         exclude_tools=exclude_tools,
@@ -964,7 +963,6 @@ class MCPServerManager:
         arguments: dict[str, object],
         *,
         timeout_seconds: float,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
         include_tools: Collection[str] | None = None,
         exclude_tools: Collection[str] | None = None,
@@ -1016,7 +1014,6 @@ class MCPServerManager:
                 state,
                 notify=True,
                 expected_refresh_revision=refresh_revision,
-                auth_headers=auth_headers,
                 authorization_lease=authorization_lease,
             )
         except _MCPAuthorizationChangedError as exc:
@@ -1150,7 +1147,6 @@ class MCPServerManager:
             await self._refresh_server_catalog(
                 state,
                 notify=False,
-                auth_headers=authorization_lease.headers if authorization_lease is not None else None,
                 authorization_lease=authorization_lease,
                 request_refresh_stale=refresh_stale,
             )
@@ -1267,7 +1263,6 @@ class MCPServerManager:
         *,
         notify: bool,
         expected_refresh_revision: int | None = None,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
         request_refresh_stale: bool | None = None,
     ) -> bool:
@@ -1311,11 +1306,7 @@ class MCPServerManager:
                     )
                 self._require_desired_oauth_lease(state, authorization_lease)
                 try:
-                    catalog = await self._connect_and_publish_catalog(
-                        state,
-                        auth_headers=auth_headers,
-                        authorization_lease=authorization_lease,
-                    )
+                    catalog = await self._connect_and_publish_catalog(state, authorization_lease=authorization_lease)
                 except _MCPAuthorizationChangedError:
                     await self._disconnect_state(state)
                     raise
@@ -1370,11 +1361,11 @@ class MCPServerManager:
         self,
         state: MCPServerState,
         *,
-        auth_headers: Mapping[str, str] | None,
         authorization_lease: _MCPAuthorizationLease | None,
     ) -> MCPServerCatalog:
         """Discover, revalidate, and atomically publish one candidate catalog."""
         await self._validate_authoritative_oauth_lease(state, authorization_lease)
+        auth_headers = authorization_lease.headers if authorization_lease is not None else None
         catalog = await self._connect_and_discover(state, auth_headers=auth_headers)
         try:
             await self._validate_authoritative_oauth_lease(state, authorization_lease)

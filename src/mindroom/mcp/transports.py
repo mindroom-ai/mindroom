@@ -222,13 +222,13 @@ async def _open_remote_transport(
     server_config: MCPServerConfig,
     runtime_paths: RuntimePaths,
     *,
-    transport: MCPTransport,
     httpx_client_factory: Callable[..., httpx2.AsyncClient],
     allow_loopback: bool,
     private_networks: tuple[_IPNetwork, ...],
     extra_headers: Mapping[str, str] | None = None,
     close_request: asyncio.Future[float] | None = None,
 ) -> AsyncIterator[_TransportStreams]:
+    transport = server_config.transport
     if server_config.url is None:
         msg = f"{transport} MCP servers require url"
         raise ValueError(msg)
@@ -286,33 +286,13 @@ def build_transport_handle(
         )
     private_networks = _PRIVATE_NETWORKS if server_config.allow_private_network else ()
     allow_loopback = server_config.allow_loopback
-    if server_config.transport == "sse":
+    if server_config.transport in ("sse", "streamable-http"):
         authorization_tracker = _MCPHTTPAuthorizationTracker()
         return _MCPTransportHandle(
-            transport="sse",
+            transport=server_config.transport,
             opener=lambda: _open_remote_transport(
                 server_config,
                 runtime_paths,
-                transport="sse",
-                httpx_client_factory=_tracked_mcp_http_client_factory(
-                    authorization_tracker,
-                    private_networks,
-                    allow_loopback=allow_loopback,
-                ),
-                allow_loopback=allow_loopback,
-                private_networks=private_networks,
-                extra_headers=extra_headers,
-            ),
-            authorization_rejected=authorization_tracker.is_rejected,
-        )
-    if server_config.transport == "streamable-http":
-        authorization_tracker = _MCPHTTPAuthorizationTracker()
-        return _MCPTransportHandle(
-            transport="streamable-http",
-            opener=lambda: _open_remote_transport(
-                server_config,
-                runtime_paths,
-                transport="streamable-http",
                 httpx_client_factory=_tracked_mcp_http_client_factory(
                     authorization_tracker,
                     private_networks,

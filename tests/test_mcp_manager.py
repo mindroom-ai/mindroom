@@ -962,7 +962,6 @@ async def test_mcp_manager_rejects_stale_oauth_session_publication_and_retries_c
         arguments: dict[str, object],
         *,
         timeout_seconds: float,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
         include_tools: Collection[str] | None = None,
         exclude_tools: Collection[str] | None = None,
@@ -975,7 +974,6 @@ async def test_mcp_manager_rejects_stale_oauth_session_publication_and_retries_c
             remote_tool_name,
             arguments,
             timeout_seconds=timeout_seconds,
-            auth_headers=auth_headers,
             authorization_lease=authorization_lease,
             include_tools=include_tools,
             exclude_tools=exclude_tools,
@@ -1038,7 +1036,6 @@ async def test_mcp_manager_does_not_replay_ambiguous_call_after_authorization_ch
         *,
         notify: bool,
         expected_refresh_revision: int | None = None,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
         request_refresh_stale: bool | None = None,
     ) -> bool:
@@ -1059,7 +1056,6 @@ async def test_mcp_manager_does_not_replay_ambiguous_call_after_authorization_ch
             state,
             notify=notify,
             expected_refresh_revision=expected_refresh_revision,
-            auth_headers=auth_headers,
             authorization_lease=authorization_lease,
             request_refresh_stale=request_refresh_stale,
         )
@@ -3042,7 +3038,6 @@ async def test_mcp_manager_retirement_fences_captured_state_and_new_requesters(
         credentials_manager=credentials_manager,
         worker_target=worker_target,
     )
-    captured_headers = {"Authorization": "Bearer alice-token"}
     credential_context = manager._oauth_credential_context(
         manager._states["demo"],
         worker_target=worker_target,
@@ -3052,12 +3047,7 @@ async def test_mcp_manager_retirement_fences_captured_state_and_new_requesters(
     async with manager.retire_oauth_scope_session(credential_context=credential_context):
         assert captured_state.retired is True
         with pytest.raises(_MCPAuthorizationChangedError):
-            await manager._refresh_server_catalog(
-                captured_state,
-                notify=False,
-                auth_headers=captured_headers,
-                authorization_lease=authorization_lease,
-            )
+            await manager._refresh_server_catalog(captured_state, notify=False, authorization_lease=authorization_lease)
         with pytest.raises(OAuthConnectionRequired):
             await manager.get_request_catalog(
                 "demo",
