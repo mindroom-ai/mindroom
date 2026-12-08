@@ -447,11 +447,19 @@ def test_proxy_http_400_budget_replies_redact_message_and_code() -> None:
         assert "Details: Bearer [redacted]: Budget exhausted for [redacted]" in text
 
 
-def test_proxy_http_400_budget_replies_redact_quoted_api_keys() -> None:
+@pytest.mark.parametrize(
+    ("separator", "quote"),
+    [
+        pytest.param(": ", '"', id="colon"),
+        pytest.param(" ", "'", id="space-single-quote"),
+        pytest.param(" ", '"', id="space-double-quote"),
+    ],
+)
+def test_proxy_http_400_budget_replies_redact_quoted_api_keys(separator: str, quote: str) -> None:
     """A quoted value is private even when it has no recognizable token prefix."""
     example_value = "example-opaque-value"
     error = classify_provider_error(
-        f'Budget exhausted for API key: "{example_value}"',
+        f"Budget exhausted for API key{separator}{quote}{example_value}{quote}",
         provider="Proxy",
         status_code=400,
         code="proxy_budget_exceeded",
@@ -460,7 +468,7 @@ def test_proxy_http_400_budget_replies_redact_quoted_api_keys() -> None:
     info = describe_reply_error(error)
     for text in (info.plain_text, json.dumps(info.to_wire())):
         assert example_value not in text
-        assert "proxy_budget_exceeded: Budget exhausted for API key:" in text
+        assert f"proxy_budget_exceeded: Budget exhausted for API key{separator}" in text
         assert "[redacted]" in text
 
 

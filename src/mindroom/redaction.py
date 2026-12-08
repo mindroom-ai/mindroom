@@ -68,12 +68,12 @@ _API_KEY_MESSAGE_PATTERN = re.compile(
     r"(?::\s*|\s+))(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
-# Spaced API-key labels use assignment rules only for quoted values. The phrase matcher
-# handles unquoted values without consuming the rest of the message.
+# Spaced API-key labels may introduce a quoted value with or without punctuation.
+# Unquoted values still use the phrase matcher so the rest of the message stays intact.
 _ASSIGNMENT_PREFIX = (
     r"(?P<open>[\"']?)(?P<key>(?P<api_key_label>api[ \t]++key(?:[ \t]++provided)?)|[A-Za-z0-9_.-]++)"
-    r"(?P<close>[\"']?)[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+"
-    r"(?(api_key_label)(?=[\"']))"
+    r"(?P<close>[\"']?)"
+    r"(?(api_key_label)(?:[^\S\r\n]*+[:=]\s*+|\s++)(?=[\"'])|[^\S\r\n]*+(?P<sep>:|=(?!=))[^\S\r\n]*+)"
 )
 _ASSIGNMENT_PREFIX_PATTERN = re.compile(rf"(?<![A-Za-z0-9_.-]){_ASSIGNMENT_PREFIX}", re.IGNORECASE)
 _NEXT_ASSIGNMENT_PATTERN = re.compile(rf"(?<!\s)[^\S\r\n]++(?:and[^\S\r\n]++)?{_ASSIGNMENT_PREFIX}", re.IGNORECASE)
@@ -591,7 +591,7 @@ def _replace_spans_with_redaction(value: str, spans: list[tuple[int, int]]) -> s
 
 def _redact_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
     """Redact shallow key assignments and report an ambiguous mask through EOF."""
-    if ":" not in value and "=" not in value:
+    if ":" not in value and "=" not in value and not (("'" in value or '"' in value) and "api" in value.lower()):
         return value, False
     spans: list[tuple[int, int]] = []
     incomplete = False
