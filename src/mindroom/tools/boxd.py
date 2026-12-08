@@ -8,7 +8,7 @@ import posixpath
 import re
 from functools import partial
 from operator import attrgetter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 from mindroom.logging_config import get_logger
@@ -43,6 +43,7 @@ logger = get_logger(__name__)
 _BoxdRunAction = Literal["code", "shell"]
 _BoxdInspectAction = Literal["read_file", "list_files"]
 _BoxdFilesAction = Literal["create_file", "delete_file", "change_directory"]
+_BoxdSize = Literal["1x4", "2x8", "4x16", "8x32"]
 # Pinned so an ambient BOXD_BASE_URL or BOXD_API_URL can never send the API key to another endpoint.
 _BASE_URL = "https://boxd.sh:9443"
 _HOME = "/home/boxd"
@@ -51,7 +52,7 @@ _CREATED_BY_LABEL = ("created-by", "mindroom")
 _REUSE_LABEL = "mindroom-worker"
 _RESERVED_LABELS = frozenset({_CREATED_BY_LABEL[0], _REUSE_LABEL})
 _LANGUAGES = {"python": "python3", "javascript": "node"}
-_SIZES: dict[str, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
+_SIZES: dict[_BoxdSize, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
 _NOT_READY_STATUSES = frozenset({"pending", "starting", "migrating"})
 _RUN_PARAMS = {"code": ("code",), "shell": ("command",)}
@@ -67,12 +68,12 @@ _optional_field = partial(ConfigField, required=False)
 _validate_params = partial(validate_action_params, reject_blank_required=True)
 
 
-def _normalize_choice(value: str | None, choices: Collection[str], field_name: str) -> str | None:
+def _normalize_choice[T: str](value: str | None, choices: Collection[T], field_name: str) -> T | None:
     normalized = (_optional_text(value) or "").lower()
     if normalized and normalized not in choices:
         msg = f"Unsupported boxd {field_name} {value!r}; expected one of: {', '.join(choices)}"
         raise ValueError(msg)
-    return normalized or None
+    return cast("T | None", normalized or None)
 
 
 def _optional_text(value: str | None) -> str | None:
@@ -91,7 +92,7 @@ class _BoxdTools(Toolkit):
         region: str | None = None,
         machine_id: str | None = None,
         from_snapshot: str | None = None,
-        size: str | None = None,
+        size: _BoxdSize | None = None,
         auto_suspend_timeout: int | None = None,
         machine_env_vars: dict[str, str] | str | None = None,
         machine_labels: dict[str, str] | str | None = None,
