@@ -33,6 +33,7 @@ from mindroom.workflow_runs.models import (
     WorkflowNodeState,
     WorkflowRun,
     WorkflowRunState,
+    nested_owner_parent,
     validated_workflow_run_id,
 )
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, parent_group, result_digest, split_key
@@ -988,9 +989,9 @@ def _usage_owner(connection: sqlite3.Connection, run_id: str) -> tuple[str, str]
         row = connection.execute(sql, (run_id,)).fetchone()
         if row is None or (owner := row["owner"]) is None:
             break
-        if not owner.startswith("nested:"):
+        if (parent := nested_owner_parent(owner, row["parent_run_id"])) is None:
             return run_id, owner
-        run_id = row["parent_run_id"]
+        run_id = parent
     return None
 
 

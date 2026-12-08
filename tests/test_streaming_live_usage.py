@@ -276,6 +276,65 @@ def test_mixed_reply_publishes_three_costs_and_preserves_unknown_on_stop(tmp_pat
         assert payload["cost_unknown"] is True
 
 
+@pytest.mark.parametrize(
+    ("unpriced_model", "receipt_field"),
+    [(True, None), (True, "workflows_usd"), (True, "subagents_usd"), (False, "workflows_usd")],
+)
+def test_unpriced_own_usage_marks_known_cost_as_a_lower_bound(
+    tmp_path: Path,
+    *,
+    unpriced_model: bool,
+    receipt_field: str | None,
+) -> None:
+    """A subtotal is marked incomplete only when the reply actually has unpriced usage."""
+    config = streaming_metadata_config(tmp_path)
+    usage = RunMetrics(tokens=TokenCounts(input_tokens=1000, total_tokens=1000))
+    metrics = usage if unpriced_model else None
+    record = RunRecord(run_id="r1", session_id="s1", model="gpt-primary", model_provider="OpenAI", metrics=metrics)
+    progress = ReplyAiRunProgress()
+    receipts = SubagentCost()
+    progress.bind_subagent_cost(receipts)
+    progress.set_prepared_context(config, "default", None, prior_usage=(usage,))
+    with receiving_subagent_cost(receipts):
+        if receipt_field is not None:
+            key = f"{WORKFLOW_RECEIPT_PREFIX}job" if receipt_field == "workflows_usd" else "child"
+            receive_subagent_cost(key, 0.25)
+        prepared = progress.payload()
+        assert prepared is not None
+        assert prepared.get("cost_unknown", False) is (receipt_field is not None)
+        if unpriced_model:
+            progress.update_from_run(config, model_name="default", record=record, messages=())
+        else:
+            progress.set_workflow_progress({"workflow_run_id": "no-model"})
+        terminal = build_ai_run_metadata_content(
+            config=config,
+            model_name="default",
+            run_id="r1",
+            session_id="s1",
+            status=RunStatus.completed,
+            model="gpt-primary" if unpriced_model else None,
+            model_provider="OpenAI" if unpriced_model else None,
+            prices=model_prices(config),
+            tool_count=0,
+            metrics=metrics,
+        )[AI_RUN_METADATA_KEY]
+    built = build_provisional_ai_run_content(
+        config=config,
+        model_name="default",
+        model=record.model if unpriced_model else None,
+        model_provider=record.model_provider if unpriced_model else None,
+        metrics=metrics,
+        subagents_usd=receipts.subagents_usd,
+        workflows_usd=receipts.workflows_usd,
+    )[AI_RUN_METADATA_KEY]
+    live = progress.payload()
+    assert live is not None
+    stopped = build_terminal_note_ai_run_metadata_content("cancelled", provisional=live)[AI_RUN_METADATA_KEY]
+    for payload in (built, live, stopped, terminal):
+        assert payload.get("cost") == ({receipt_field: "0.25"} if receipt_field else None)
+        assert payload.get("cost_unknown", False) is (unpriced_model and receipt_field is not None)
+
+
 def test_seed_from_paused_preserves_prepared_context_tokens_unit(tmp_path: Path) -> None:
     """seed_from_paused and seed_team_resume_ai_run fall back to persisted prepared_context.tokens when no input usage exists."""
     config = streaming_metadata_config(tmp_path, priced=True)

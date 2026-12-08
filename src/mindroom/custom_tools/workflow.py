@@ -69,6 +69,7 @@ from mindroom.workflow_runs.limits import (
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
+    NESTED_CALLER_OWNER_PREFIX,
     TERMINAL_RUN_STATES,
     WorkflowNodeState,
     WorkflowRun,
@@ -521,9 +522,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         nested = False
         if (outer := _outer_call()) is not None:
             target = _owned(engine.store, context, str(arguments.get("run_id")))
-            nested = _inside_workflow_tree(engine.store, target, outer[0])
-            if nested and origin not in (target.owner, *target.claims):
-                origin = f"nested:{origin}"
+            prefix = ""
+            if _inside_workflow_tree(engine.store, target, outer[0]):
+                prefix = "nested:"
+            elif running_child_run() is None and calling_node() is not None:
+                # Script tool nodes have no receipt collector; charge the caller's invocation directly.
+                prefix = f"{NESTED_CALLER_OWNER_PREFIX}{outer[0]}:"
+            nested = bool(prefix)
+            if prefix and origin not in (target.owner, *target.claims):
+                origin = f"{prefix}{origin}"
         run, request = await _resumption(engine, context, arguments, self.limits, owner=origin)
         if run.owner != origin and (report := run.claims.get(origin)) is not None:
             # This call took the run before and another has it now: it gets the report of its own attempt.

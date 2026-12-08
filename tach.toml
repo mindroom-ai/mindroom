@@ -1094,7 +1094,7 @@ from = ["mindroom.ai_run_metadata"]
 visibility = ["mindroom.reply_ai_run_progress"]
 expose = [
     "PROVISIONAL_METRIC_KEYS",
-    "ai_run_metrics_fields",
+    "ai_run_metrics_summary",
     "prepared_context_tokens_from_metadata",
 ]
 
@@ -3965,6 +3965,7 @@ expose = [
     "DispatchHandle",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",
+    "NESTED_CALLER_OWNER_PREFIX",
     "NodeReceipt",
     "NodeRequest",
     "RECHECK_SECONDS",
@@ -3976,6 +3977,7 @@ expose = [
     "WorkflowRun",
     "WorkflowRunState",
     "display_run_status",
+    "nested_owner_parent",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]

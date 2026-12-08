@@ -978,7 +978,7 @@ class WorkflowStack:
             grant=lambda _job: self.admission,
             # What the coordinator's runtime does for a job whose own handler is gone or declined.
             cancel=coordinator._interrupt,
-            workflow_cost=coordinator._workflow_cost,
+            workflow_cost=coordinator._reconcile_workflow_job_cost,
             continues=lambda job: self.continues(job),
         )
         start = self.jobs.start

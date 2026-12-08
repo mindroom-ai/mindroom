@@ -23,14 +23,14 @@ from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.store import InvocationCost
+from mindroom.workflow_runs.store import InvocationCost, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.support.turn_mocks import make_turn_context
 from tests.test_workflow_nested import _nested, _report
 from tests.test_workflow_tool import _inline, _started
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import workflow_stack
+from tests.workflow_helpers import tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -202,6 +202,37 @@ async def test_collecting_a_stopped_workflow_and_its_resume_charges_each_invocat
     assert stack.store.usage_summary(stack.run_id).totals["cost_usd"] == 0.375
 
 
+async def test_script_resume_charges_new_spend_to_the_calling_workflow(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unrelated run resumed by a script contributes only its new spend to that script's reply."""
+    original = await _started(stack)
+    _charge(stack, 0.10)
+    await stack.finish_attempt("Original")
+    await wait_for_status(stack.jobs, original["job_id"], "completed")
+    caller = await _started(stack)
+    original_id = original["run_id"]
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=original_id)
+    node = await stack.submit("@0", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(original_id).state is WorkflowRunState.RUNNING)
+    stack.run_id = original_id
+    _charge(stack, 0.25)
+    await stack.finish_attempt("Resumed")
+    stack.run_id = caller["run_id"]
+    assert (await stack.settled(node)).state == "completed"
+    assert stack.store.get_run(original_id).parent_run_id is None
+    await stack.finish_attempt("Caller report")
+
+    for handle, usd in ((original, "0.1"), (caller, "0.25")):
+        job_id, run_id = handle["job_id"], handle["run_id"]
+        await wait_for_status(stack.jobs, job_id, "completed")
+        assert stack.store.invocation_cost(run_id, job_id) == InvocationCost(float(usd), False)
+        read = tool_call("job", "read", action="wait", job_id=job_id)
+        _script_turn(stack, monkeypatch, calls(read), answer("Read report"))
+        assert (await _reply(stack, f"reads-{job_id}"))["cost"] == {"workflows_usd": usd}
+
+
 async def test_a_subagents_inline_workflow_rolls_into_the_child_cost(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -347,7 +378,7 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
     assert stack.store.invocation_cost(run_id, job_id) == InvocationCost(0.002, False)
 
 
-@pytest.mark.parametrize("ledger", ["legacy", "multi-owner", "pruned"])
+@pytest.mark.parametrize("ledger", ["legacy", "multi-owner", "pruned", "unavailable"])
 async def test_uncollected_workflow_job_reads_cost_from_its_ledger(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -370,6 +401,13 @@ async def test_uncollected_workflow_job_reads_cost_from_its_ledger(
         await stack.finish_attempt("Another report")
     if ledger == "pruned":
         assert stack.store.prune("9999-01-01T00:00:00Z") == 1
+    elif ledger == "unavailable":
+
+        def closed_store(_run_id: str, _owner: str) -> InvocationCost | None:
+            msg = "Workflow run store is closed."
+            raise WorkflowRunStoreError(msg)
+
+        monkeypatch.setattr(stack.store, "invocation_cost", closed_store)
     else:
         with stack.store.write_transaction() as connection:
             connection.execute("DROP TABLE workflow_usage_owners")

@@ -15,7 +15,7 @@ from mindroom.script_runs.reasons import (
     SUPERVISOR_UNAVAILABLE,
     WORKER_CONFIGURATION_CHANGED,
 )
-from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState, nested_owner_parent
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     """Follow nested ownership, not ancestry left by a run resumed as its own job."""
     seen = {run.run_id}
-    while (run.owner or "").startswith("nested:") and (parent := run.parent_run_id) is not None:
+    while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
         if parent in seen:
             return None
         seen.add(parent)
@@ -76,13 +76,13 @@ async def recover_runs(  # noqa: C901
             if (owner_run := _owning_run(engine, run)) is None:
                 continue
             reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
-            nested = owner_run.run_id != run.run_id
             if reply_owner is not None and not engine.attended(reply_owner):
                 reply_id, _, delivery_id = reply_owner.removeprefix("turn:").partition(":")
                 args = owner_run.agent_name, reply_id, delivery_id
                 reclaimable = await reply_open(*args) if reply_open and reply_id and delivery_id else False
-                if not reclaimable and nested and owner_run.state in LIVE_RUN_STATES:
-                    # The root will stop its nested runs.
+                in_tree = run.parent_run_id is not None and (run.owner or "").startswith("nested:")
+                if not reclaimable and in_tree and owner_run.state in LIVE_RUN_STATES:
+                    # The root stops its descendants, but not unrelated runs its script resumed.
                     continue
                 # For an open delivery, only its reply replay starts the next attempt.
                 settled = await engine.settle(run, replay=reclaimable)

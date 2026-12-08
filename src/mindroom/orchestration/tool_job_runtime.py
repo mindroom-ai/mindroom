@@ -72,7 +72,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES
 from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
-from mindroom.workflow_runs.store import WorkflowRunNotFoundError
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -337,7 +337,7 @@ class ToolJobRuntimeCoordinator:
                 continues=_continues,
                 source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
-                workflow_cost=self._workflow_cost,
+                workflow_cost=self._reconcile_workflow_job_cost,
             )
         self._initialized = True
 
@@ -349,15 +349,15 @@ class ToolJobRuntimeCoordinator:
             raise RuntimeError(msg)
         return self._runtime
 
-    async def _workflow_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+    async def _reconcile_workflow_job_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
         """Resolve this job's invocation in the workflow ledger when its result is claimed."""
         if job.kind != "workflow" or self.workflow_engine is None:
             return None
         if not isinstance(run_id := job.adapter.get("workflow"), str) or not run_id:
             return None
-        engine = self.workflow_engine()
-        # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
-        with suppress(WorkflowRunNotFoundError):
+        try:
+            engine = self.workflow_engine()
+            # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
             run = await asyncio.to_thread(engine.store.get_run, run_id)
             if run.owner == job.job_id and run.state not in TERMINAL_RUN_STATES:
                 await engine.cancel(
@@ -365,7 +365,10 @@ class ToolJobRuntimeCoordinator:
                     owner=job.job_id,
                     **engine.job_stop(run, "The run's job was stopped before its next attempt started."),
                 )
-        cost = await asyncio.to_thread(engine.store.invocation_cost, run_id, job.job_id)
+            cost = await asyncio.to_thread(engine.store.invocation_cost, run_id, job.job_id)
+        except WorkflowRunStoreError:
+            # A pruned or unavailable ledger cannot tell us the price of a saved result.
+            return None, True
         return None if cost is None else (cost.usd, cost.unknown)
 
     async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:
