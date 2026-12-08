@@ -187,10 +187,12 @@ It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...
 Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
 Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
 Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
+`created-by` and `mindroom-worker` are reserved by MindRoom and cannot be set in `machine_labels`.
 If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
 Machines created from scratch are isolated from other machines in the boxd organization and have no platform-injected credentials.
 Machines created with `from_snapshot` also have no platform-injected credentials, but can inherit named networks, files, and credentials from the snapshot itself.
 An explicit `machine_id` uses that existing machine's networking and credentials.
+The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set, otherwise in `fra`.
 The API key stays in MindRoom and is never sent to the machine.
 A machine in standby wakes on the next call; a stopped machine is started.
 The tool never deletes machines, so delete the ones you no longer need in the boxd console.

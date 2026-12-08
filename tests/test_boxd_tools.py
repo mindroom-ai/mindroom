@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
-from boxd import ExecResult, OutputChunk
+from boxd import OutputChunk
 from boxd.errors import BoxdError, ConflictError
 from boxd.resources.machines import AsyncMachines
 
@@ -41,6 +41,9 @@ class _Machine:
     status: str
     labels: dict[str, str] = field(default_factory=dict)
     os: str = "linux"
+    shared: bool = False
+    networking: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(isolated=True))
+    source: SimpleNamespace | None = None
 
 
 @dataclass(eq=False)
@@ -102,6 +105,7 @@ class _FakeMachines:
     created: builtins.list[dict[str, Any]] = field(default_factory=list)
     started: builtins.list[str] = field(default_factory=list)
     probes: builtins.list[tuple[str, str]] = field(default_factory=list)
+    probe_streams: builtins.list[_ExecStream] = field(default_factory=list)
     execs: builtins.list[dict[str, Any]] = field(default_factory=list)
     streams: builtins.list[_ExecStream] = field(default_factory=list)
     concurrent_winners: builtins.list[_Machine] = field(default_factory=list)
@@ -134,14 +138,15 @@ class _FakeMachines:
     async def start(self, machine_id: str) -> None:
         self.started.append(machine_id)
 
-    async def exec(self, machine_id: str, command: str) -> ExecResult:
-        assert next(machine for machine in self.machines if machine.id == machine_id).status == "running"
-        self.probes.append((machine_id, command))
-        return ExecResult(stdout="", stderr="", exit_code=0)
-
     def stream_exec(self, machine_id: str, **kwargs: Any) -> _ExecStream:  # noqa: ANN401
-        self.execs.append({"machine_id": machine_id, **kwargs})
-        stream = self.streams.pop(0) if self.streams else _ExecStream()
+        if isinstance(command := kwargs["command"], str):
+            assert next(machine for machine in self.machines if machine.id == machine_id).status == "running"
+            assert kwargs["close_stdin"] is True
+            self.probes.append((machine_id, command))
+            stream = self.probe_streams.pop(0) if self.probe_streams else _ExecStream(chunks=())
+        else:
+            self.execs.append({"machine_id": machine_id, **kwargs})
+            stream = self.streams.pop(0) if self.streams else _ExecStream()
         if kwargs["close_stdin"]:
             stream.stdin_closed = True
         return stream
@@ -235,6 +240,52 @@ async def test_boxd_creates_one_isolated_machine_per_worker_key_and_reuses_it() 
     assert client.machines.execs[-1]["machine_id"] == "m-2"
 
 
+@pytest.mark.parametrize("fork", [True, False])
+@pytest.mark.asyncio
+async def test_boxd_skips_forks_and_nonisolated_label_matches(*, fork: bool) -> None:
+    """A matching label alone is insufficient to adopt a VM."""
+    client = _FakeBoxd()
+    tool = _tool(client)
+    client.machines.machines.append(
+        _Machine(
+            "other",
+            "other",
+            "running",
+            tool._labels(),
+            shared=True,
+            networking=SimpleNamespace(isolated=fork),
+            source=SimpleNamespace(kind="fork") if fork else None,
+        ),
+    )
+    assert await tool.boxd_run("shell", command="true") == "ok\n"
+    assert len(client.machines.created) == 1
+    assert client.machines.execs[-1]["machine_id"] == "m-1"
+
+
+@pytest.mark.parametrize("private_available", [False, True])
+@pytest.mark.asyncio
+async def test_boxd_reuses_shared_isolated_machines_but_prefers_private(*, private_available: bool) -> None:
+    """An org service key's shared fleet is eligible, but private VMs win ties."""
+    client = _FakeBoxd()
+    tool = _tool(client, org="example")
+    labels = tool._labels()
+    client.machines.machines.append(
+        _Machine("shared", "shared", "running", labels, shared=True, source=SimpleNamespace(kind="snapshot")),
+    )
+    if private_available:
+        client.machines.machines.append(_Machine("private", "private", "running", labels))
+    assert await tool.boxd_run("shell", command="true") == "ok\n"
+    assert client.machines.created == []
+    assert client.machines.execs[-1]["machine_id"] == ("private" if private_available else "shared")
+
+
+@pytest.mark.parametrize("key", ["created-by", "mindroom-worker"])
+def test_boxd_rejects_reserved_machine_labels(key: str) -> None:
+    """The toolkit never silently overrides an operator-supplied reserved key."""
+    with pytest.raises(ValueError, match=f"reserved keys: {key}"):
+        _tool(None, machine_labels=json.dumps({key: "example"}))
+
+
 @pytest.mark.asyncio
 async def test_boxd_skips_unusable_machines_and_starts_stopped_ones() -> None:
     """Destroyed or failed machines are never reused, and a stopped one is started and awaited."""
@@ -264,39 +315,74 @@ async def test_boxd_waits_for_a_migrating_machine() -> None:
 
 
 @pytest.mark.asyncio
-async def test_boxd_retries_readiness_after_a_boxd_error(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_boxd_retries_readiness_after_a_boxd_error() -> None:
     """A transient probe failure is retried before executing the user's command."""
-    client = _FakeBoxd()
-    probe = AsyncMock(
-        side_effect=[BoxdError("machine agent unavailable"), ExecResult(stdout="", stderr="", exit_code=0)],
-    )
-    monkeypatch.setattr(client.machines, "exec", probe)
+
+    async def unavailable() -> AsyncIterator[OutputChunk]:
+        yield OutputChunk(b"", False)
+        msg = "machine agent unavailable"
+        raise BoxdError(msg)
+
+    first, retry = _ExecStream(unavailable()), _ExecStream(chunks=())
+    client = _FakeBoxd(_FakeMachines(probe_streams=[first, retry]))
     assert await _tool(client).boxd_run("shell", command="pwd") == "ok\n"
-    assert probe.await_count == 2
+    assert client.machines.probes == [("m-1", "true"), ("m-1", "true")]
+    assert first.closed
+    assert retry.closed
     assert client.machines.execs[0]["command"] == ["bash", "-c", "pwd"]
 
 
-@pytest.mark.parametrize("phase", ["list", "exec"])
+@pytest.mark.parametrize("phase", ["discovery", "readiness"])
 @pytest.mark.asyncio
 async def test_boxd_timeout_covers_discovery_and_readiness(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     """The same deadline cancels an outstanding discovery call or readiness probe before dispatch."""
     client = _FakeBoxd()
-    blocked = asyncio.Event()
 
     async def hang(*_args: object, **_kwargs: object) -> None:
-        await blocked.wait()
+        await asyncio.Future()
 
+    async def chunks() -> AsyncIterator[OutputChunk]:
+        yield OutputChunk(b"", False)
+        await hang()
+
+    stream = _ExecStream(chunks())
     rpc = AsyncMock(side_effect=hang)
-    monkeypatch.setattr(client.machines, phase, rpc)
+    if phase == "discovery":
+        monkeypatch.setattr(client.machines, "list", rpc)
+    else:
+        client.machines.probe_streams = [stream]
     tool = _tool(client, timeout=1)
     result = json.loads(await asyncio.wait_for(tool.boxd_run("shell", command="true"), timeout=3))
     assert result["status"] == "error"
     assert "timed out after 1s" in result["message"]
-    rpc.assert_awaited_once()
     assert client.machines.execs == []
-    if phase == "list":
+    if phase == "discovery":
+        rpc.assert_awaited_once()
         assert client.machines.created == []
+    else:
+        assert client.machines.probes == [("m-1", "true")]
+        assert stream.closed
     await tool.close()
+
+
+@pytest.mark.asyncio
+async def test_boxd_readiness_probe_cancels_on_combined_output_overflow() -> None:
+    """Probe output is discarded as it arrives, but too many bytes abort before the user command."""
+    data = b"x" * (MAX_READ_BYTES // 64)
+
+    def chunks() -> Iterator[OutputChunk]:
+        for index in range(65):
+            yield OutputChunk(data, index >= 40)
+        pytest.fail("readiness probe did not stop reading at the cap")
+
+    stream = _ExecStream(chunks())
+    client = _FakeBoxd(_FakeMachines(probe_streams=[stream]))
+    result = json.loads(await _tool(client).boxd_run("shell", command="pwd"))
+    assert result["status"] == "error"
+    assert "readiness probe output exceeds 64 MiB" in result["message"]
+    assert client.machines.probes == [("m-1", "true")]
+    assert stream.closed
+    assert client.machines.execs == []
 
 
 @pytest.mark.parametrize("create_raises_conflict", [False, True])
@@ -545,7 +631,17 @@ async def test_boxd_code_imports_local_modules_without_a_temp_script(
     client = _FakeBoxd()
     tool = _tool(client, language=language)
 
-    def local_stream(machine_id: str, *, command: list[str], cwd: str, **kwargs: Any) -> _ExecStream:  # noqa: ANN401
+    fake_stream = client.machines.stream_exec
+
+    def local_stream(
+        machine_id: str,
+        *,
+        command: list[str] | str,
+        cwd: str = "/",
+        **kwargs: Any,  # noqa: ANN401
+    ) -> _ExecStream:
+        if isinstance(command, str):
+            return fake_stream(machine_id, command=command, **kwargs)
         stream = _ExecStream(stdin_closed=kwargs["close_stdin"])
 
         async def local_chunks() -> AsyncIterator[OutputChunk]:
@@ -601,6 +697,7 @@ async def test_boxd_file_actions_use_the_machine_filesystem_and_cap_reads() -> N
     assert client.machines.fs.removed == [("/home/boxd/sub", True), ("/home/boxd/missing/../notes.txt", True)]
     assert await tool.boxd_inspect("list_files", path="sub/") == "Contents of /home/boxd/sub/:\nok\n"
     assert client.machines.execs[-1]["command"] == ["ls", "-la", "--", "/home/boxd/sub/"]
+    assert client.machines.execs[-1]["cwd"] == "/"
     assert client.machines.execs[-1]["env"] is None
 
     client.machines.fs.files["/big"] = b"x" * (MAX_READ_BYTES + 1)

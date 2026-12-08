@@ -9,6 +9,7 @@ import re
 import shlex
 from contextlib import suppress
 from functools import partial
+from operator import attrgetter
 from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import uuid4
 
@@ -48,7 +49,9 @@ _BoxdSize = Literal["1x4", "2x8", "4x16", "8x32"]
 _BASE_URL = "https://boxd.sh:9443"
 _HOME = "/home/boxd"
 _STDIN_CHUNK_CHARS = 1 << 16
+_CREATED_BY_LABEL = ("created-by", "mindroom")
 _REUSE_LABEL = "mindroom-worker"
+_RESERVED_LABELS = frozenset({_CREATED_BY_LABEL[0], _REUSE_LABEL})
 _LANGUAGES = {"python": "python3", "javascript": "node"}
 _SIZES: dict[str, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
@@ -142,6 +145,9 @@ class _BoxdTools(Toolkit):
         self.auto_suspend_timeout = auto_suspend_timeout
         self.machine_env_vars = parse_string_mapping(machine_env_vars, field_name="machine_env_vars")
         self.machine_labels = parse_string_mapping(machine_labels, field_name="machine_labels")
+        if reserved := _RESERVED_LABELS.intersection(self.machine_labels or {}):
+            msg = f"boxd machine_labels cannot use reserved keys: {', '.join(sorted(reserved))}"
+            raise ValueError(msg)
         self.machine_name_prefix = _optional_text(machine_name_prefix) or "mindroom"
         self.language = _normalize_choice(language, _LANGUAGES, "language") or "python"
         self.timeout = timeout
@@ -184,7 +190,7 @@ class _BoxdTools(Toolkit):
             msg = "boxd needs a resolved MindRoom worker for this agent, or a configured machine_id"
             raise ValueError(msg)
         digest = hashlib.sha256(f"{self.machine_name_prefix}\0{self._reuse_key}".encode()).hexdigest()[:16]
-        return {**(self.machine_labels or {}), "created-by": "mindroom", _REUSE_LABEL: digest}
+        return {**(self.machine_labels or {}), _CREATED_BY_LABEL[0]: _CREATED_BY_LABEL[1], _REUSE_LABEL: digest}
 
     def _machine_name(self, labels: dict[str, str]) -> str:
         agent = worker_key_agent_name(self._reuse_key) if self._reuse_key else None
@@ -194,7 +200,16 @@ class _BoxdTools(Toolkit):
 
     async def _find_machine(self, machines: AsyncMachines, labels: dict[str, str]) -> Machine | None:
         found = await machines.list(org=self.org, labels=labels, region=self.region)
-        return next((machine for machine in found if machine.status not in _UNUSABLE_STATUSES), None)
+        # Forks can inherit our labels, but MindRoom only creates isolated, non-fork machines.
+        eligible = (
+            machine
+            for machine in found
+            if machine.status not in _UNUSABLE_STATUSES
+            and machine.networking.isolated
+            and (machine.source is None or machine.source.kind != "fork")
+        )
+        # Prefer private machines, but org service keys can only use the shared fleet.
+        return min(eligible, key=attrgetter("shared"), default=None)
 
     async def _create_machine(self, machines: AsyncMachines, labels: dict[str, str]) -> Machine:
         from boxd.errors import ConflictError
@@ -260,7 +275,14 @@ class _BoxdTools(Toolkit):
         probe = "exit 0" if machine.os == "windows" else "true"
         while True:
             with suppress(BoxdError):
-                if (await machines.exec(machine.id, probe)).exit_code == 0:
+                async with machines.stream_exec(machine.id, command=probe, close_stdin=True) as stream:
+                    total = 0
+                    async for chunk in stream.iter_chunks():
+                        total += len(chunk.data)
+                        if total > MAX_READ_BYTES:
+                            msg = f"readiness probe output exceeds {MAX_READ_BYTES >> 20} MiB"
+                            raise ValueError(msg)
+                if stream.exit_code == 0:
                     return
             await asyncio.sleep(0.5)
 
@@ -354,7 +376,7 @@ class _BoxdTools(Toolkit):
                     if len(data) > MAX_READ_BYTES:
                         return status_error_json(f"Error reading file: {target} exceeds {MAX_READ_BYTES >> 20} MiB")
                     return data.decode("utf-8", errors="replace")
-                result = await self._exec(["ls", "-la", "--", target], include_env=False)
+                result = await self._exec(["ls", "-la", "--", target], cwd="/", include_env=False)
                 if result.exit_code != 0:
                     return status_error_json(f"Error listing directory: {result.display()}")
                 return f"Contents of {target}:\n{result.display()}"
