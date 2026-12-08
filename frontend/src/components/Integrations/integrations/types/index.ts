@@ -48,7 +48,7 @@ export interface IntegrationProvider {
   loadStatus(scope?: IntegrationScope): Promise<IntegrationStatus>;
 
   /** Start the provider's own connection flow; providers set up in a dialog have none. */
-  connect?(scope?: IntegrationScope): Promise<void>;
+  connect?(scope?: IntegrationScope, signal?: AbortSignal): Promise<void>;
 
   disconnect(scope?: IntegrationScope): Promise<void>;
 

@@ -339,6 +339,8 @@ export function Integrations() {
     integrations: [],
   });
   const [loading, setLoading] = useState(false);
+  const activeConnectRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => activeConnectRef.current?.abort(), []);
   const loadRequestIdRef = useRef(0);
   const currentScopeKeyRef = useRef(currentScopeKey);
   useLayoutEffect(() => {
@@ -598,21 +600,29 @@ export function Integrations() {
       }
 
       if (provider.connect) {
+        activeConnectRef.current?.abort();
+        const controller = new AbortController();
+        activeConnectRef.current = controller;
         setLoading(true);
         try {
-          await provider.connect(scope);
-          await loadIntegrations(); // Reload status
+          await provider.connect(scope, controller.signal);
+          if (!controller.signal.aborted) await loadIntegrations();
         } catch (error) {
-          toast({
-            title: "Action Failed",
-            description:
-              error instanceof Error
-                ? error.message
-                : "Failed to perform action",
-            variant: "destructive",
-          });
+          if (!controller.signal.aborted) {
+            toast({
+              title: "Action Failed",
+              description:
+                error instanceof Error
+                  ? error.message
+                  : "Failed to perform action",
+              variant: "destructive",
+            });
+          }
         } finally {
-          setLoading(false);
+          if (activeConnectRef.current === controller) {
+            activeConnectRef.current = null;
+          }
+          if (!controller.signal.aborted) setLoading(false);
         }
       }
     } else if (!openToolConfigDialog(integration)) {

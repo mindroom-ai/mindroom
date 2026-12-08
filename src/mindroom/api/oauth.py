@@ -31,8 +31,7 @@ from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.credentials_oauth_flows import (
     consume_pending_oauth_request,
     issue_pending_oauth_state,
-    pending_oauth_flow_id,
-    pending_oauth_opener_origin,
+    pending_oauth_opener_notice,
     pending_oauth_state_browser_auth_source,
 )
 from mindroom.api.credentials_target import (
@@ -894,8 +893,7 @@ def _opener_notice(request: Request, provider_id: str, *, from_state: bool = Fal
     if not from_state:
         return _OpenerNotice(provider.id)
     state = request.query_params.get("state")
-    origin = pending_oauth_opener_origin(request, provider.id, state)
-    flow_id = pending_oauth_flow_id(request, provider.id, state)
+    origin, flow_id = pending_oauth_opener_notice(request, provider.id, state)
     return _OpenerNotice(provider.id, _validated_opener_origin(origin, provider, runtime_paths), flow_id)
 
 

@@ -55,6 +55,7 @@ export function oauthIntegrationProvider(
   providerId: string,
   displayName: string,
 ) {
+  const cancellationMessage = `${displayName} authorization was cancelled`;
   const url = (
     action: "connect" | "disconnect" | "status",
     scope?: IntegrationScope,
@@ -63,8 +64,12 @@ export function oauthIntegrationProvider(
   const post = async (
     action: "connect" | "disconnect",
     scope?: IntegrationScope,
+    signal?: AbortSignal,
   ) => {
-    const response = await fetch(url(action, scope), { method: "POST" });
+    const response = await fetch(url(action, scope), {
+      method: "POST",
+      signal,
+    });
     if (!response.ok) {
       throw new Error(
         await apiErrorMessageFromResponse(
@@ -81,7 +86,9 @@ export function oauthIntegrationProvider(
     expectedCompletionOrigin: string,
     flowId: string | null,
     scope?: IntegrationScope,
+    signal?: AbortSignal,
   ): Promise<void> => {
+    if (signal?.aborted) throw new Error(cancellationMessage);
     const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
     if (!authWindow) {
       throw new Error("OAuth popup was blocked");
@@ -92,11 +99,12 @@ export function oauthIntegrationProvider(
         expectedOrigin: () => expectedCompletionOrigin,
         flowId: () => flowId,
         pollIntervalMs: 1000,
-        cancellationMessage: `${displayName} authorization was cancelled`,
+        cancellationMessage,
         confirmConnected: async () =>
           (await integration.loadStatus(scope)).status === "connected",
         onSettled: (error, popupClosesItself) => {
           window.clearTimeout(deadline);
+          signal?.removeEventListener("abort", onAbort);
           if (!authWindow.closed && !popupClosesItself) authWindow.close();
           if (error) {
             reject(error);
@@ -105,6 +113,7 @@ export function oauthIntegrationProvider(
           resolve();
         },
       });
+      const onAbort = () => completion.finish(new Error(cancellationMessage));
       const deadline = window.setTimeout(
         () =>
           completion.finish(
@@ -114,6 +123,7 @@ export function oauthIntegrationProvider(
           ),
         OAUTH_FLOW_TIMEOUT_MS,
       );
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   };
 
@@ -165,8 +175,9 @@ export function oauthIntegrationProvider(
       }
     },
 
-    async connect(scope?: IntegrationScope) {
-      const data = await (await post("connect", scope)).json();
+    async connect(scope?: IntegrationScope, signal?: AbortSignal) {
+      if (signal?.aborted) throw new Error(cancellationMessage);
+      const data = await (await post("connect", scope, signal)).json();
       if (typeof data.auth_url !== "string" || data.auth_url.length === 0) {
         throw new Error(`Failed to connect ${displayName}`);
       }
@@ -175,6 +186,7 @@ export function oauthIntegrationProvider(
         oauthCompletionOrigin(data.completion_origin),
         typeof data.flow_id === "string" ? data.flow_id : null,
         scope,
+        signal,
       );
     },
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   render,
   screen,
@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { Integrations } from "./Integrations";
+import type { IntegrationScope } from "./integrations/types";
 import { useConfigStore } from "@/store/configStore";
 import type { Agent, AgentPoliciesByAgent } from "@/types/config";
 
@@ -304,7 +305,8 @@ vi.mock("./integrations/index", async (importOriginal) => ({
   oauthIntegrationProvider: (providerId: string, displayName: string) => {
     mockOAuthProviderCreated(providerId, displayName);
     return {
-      connect: (scope?: unknown) => mockOAuthConnect(providerId, scope),
+      connect: (scope?: IntegrationScope, signal?: AbortSignal) =>
+        mockOAuthConnect(providerId, scope, signal),
       disconnect: (scope?: unknown) => mockOAuthDisconnect(providerId, scope),
       loadStatus: (scope?: unknown) => mockOAuthLoadStatus(providerId, scope),
     };
@@ -345,6 +347,10 @@ describe("Integrations", () => {
       }),
     );
     useConfigStore.setState({ agents: [], agentPoliciesByAgent: {} });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("should render integrations list", async () => {
@@ -1521,6 +1527,7 @@ describe("Integrations", () => {
       expect(mockOAuthConnect).toHaveBeenCalledExactlyOnceWith(
         "google_drive",
         privateScope,
+        expect.any(AbortSignal),
       );
     });
     expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
@@ -1532,6 +1539,45 @@ describe("Integrations", () => {
         title: "Shared-only dashboard configuration",
       }),
     );
+  });
+
+  it("cancels the pending OAuth popup when leaving Tools without reloading or showing an error", async () => {
+    const { oauthIntegrationProvider } = await vi.importActual<
+      typeof import("./integrations/index")
+    >("./integrations/index");
+    mockOAuthConnect.mockImplementationOnce(
+      (id: string, scope?: IntegrationScope, signal?: AbortSignal) =>
+        oauthIntegrationProvider(id, "Google Drive").connect(scope, signal),
+    );
+    const { unmount } = render(<Integrations />);
+    const driveCard = await findCard("Google Drive");
+    mockOAuthLoadStatus.mockClear();
+
+    vi.useFakeTimers();
+    const popup = { closed: false, close: vi.fn() };
+    const open = vi
+      .spyOn(window, "open")
+      .mockReturnValue(popup as unknown as Window);
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ auth_url: "https://accounts.example.test/auth" }),
+    );
+    await act(async () => {
+      fireEvent.click(
+        within(driveCard).getByRole("button", { name: "Connect" }),
+      );
+    });
+    expect(open).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const signal: AbortSignal = mockOAuthConnect.mock.calls[0][2];
+    expect(signal.aborted).toBe(false);
+
+    await act(async () => unmount());
+
+    expect(signal.aborted).toBe(true);
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalled();
   });
 
   it("disconnects a scoped OAuth connection for the selected agent", async () => {
@@ -1644,7 +1690,11 @@ describe("Integrations", () => {
     );
 
     await waitFor(() => {
-      expect(mockOAuthConnect).toHaveBeenCalledWith("acme_drive", sharedScope);
+      expect(mockOAuthConnect).toHaveBeenCalledWith(
+        "acme_drive",
+        sharedScope,
+        expect.any(AbortSignal),
+      );
     });
     // The card reloads its status once the connection flow finishes.
     await waitFor(() => {

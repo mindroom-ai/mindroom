@@ -25,8 +25,7 @@ if TYPE_CHECKING:
 __all__ = [
     "consume_pending_oauth_request",
     "issue_pending_oauth_state",
-    "pending_oauth_flow_id",
-    "pending_oauth_opener_origin",
+    "pending_oauth_opener_notice",
     "pending_oauth_state_browser_auth_source",
 ]
 
@@ -130,26 +129,20 @@ def pending_oauth_state_browser_auth_source(request: Request, service: str, stat
     return auth_source if isinstance(auth_source, str) else ""
 
 
-def pending_oauth_opener_origin(request: Request, service: str, state: str | None) -> str | None:
-    """Return the opener origin a pending OAuth state recorded, without consuming it; None for any unusable state."""
-    return _pending_oauth_string(request, service, state, "opener_origin")
-
-
-def pending_oauth_flow_id(request: Request, service: str, state: str | None) -> str | None:
-    """Return the UI flow ID a pending OAuth state recorded, without consuming it."""
-    return _pending_oauth_string(request, service, state, "flow_id")
-
-
-def _pending_oauth_string(request: Request, service: str, state: str | None, key: str) -> str | None:
-    """Read a nonempty string without consuming the state or failing for unusable state."""
+def pending_oauth_opener_notice(request: Request, service: str, state: str | None) -> tuple[str | None, str | None]:
+    """Read the recorded opener origin and UI flow ID without consuming the state or failing for unusable state."""
     if not state:
-        return None
+        return None, None
     try:
         data = _read_pending_oauth_request(request, service, state)
     except HTTPException:
-        return None
-    value = data.get(key)
-    return value if isinstance(value, str) and value else None
+        return None, None
+    origin = data.get("opener_origin")
+    flow_id = data.get("flow_id")
+    return (
+        origin if isinstance(origin, str) and origin else None,
+        flow_id if isinstance(flow_id, str) and flow_id else None,
+    )
 
 
 def _string_mapping(value: object) -> dict[str, str] | None:

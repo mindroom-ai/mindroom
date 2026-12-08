@@ -191,6 +191,60 @@ describe("Generic OAuth integration provider", () => {
     expect(cancelled.close).not.toHaveBeenCalled();
   });
 
+  it("does not start an already-aborted authorization", async () => {
+    await expect(drive.connect(undefined, AbortSignal.abort())).rejects.toThrow(
+      "Google Drive authorization was cancelled",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(openMock).not.toHaveBeenCalled();
+  });
+
+  it("does not open a popup if aborted before the connect response", async () => {
+    const controller = new AbortController();
+    openPopup();
+    const connecting = drive.connect(undefined, controller.signal);
+    controller.abort();
+
+    await expect(connecting).rejects.toThrow(
+      "Google Drive authorization was cancelled",
+    );
+    expect(openMock).not.toHaveBeenCalled();
+  });
+
+  it("aborts a pending connect and cleans up its popup, observers, and deadline", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abortListener = vi.spyOn(signal, "removeEventListener");
+    const windowListeners = vi.spyOn(window, "removeEventListener");
+    const documentListeners = vi.spyOn(document, "removeEventListener");
+    const broadcast = mockOAuthBroadcast();
+    const popup = openPopup();
+    const scope = { agentName: "mind", executionScope: "user" as const };
+    const cancelled = expect(drive.connect(scope, signal)).rejects.toThrow(
+      "Google Drive authorization was cancelled",
+    );
+    await vi.waitFor(() => expect(openMock).toHaveBeenCalledOnce());
+
+    controller.abort();
+
+    expect(popup.close).toHaveBeenCalledOnce();
+    await cancelled;
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/oauth/google_drive/connect?agent_name=mind&execution_scope=user",
+      { method: "POST", signal },
+    );
+    expect(abortListener).toHaveBeenCalledWith("abort", expect.any(Function));
+    expect(broadcast.close).toHaveBeenCalledOnce();
+    for (const type of ["message", "focus"])
+      expect(windowListeners).toHaveBeenCalledWith(type, expect.any(Function));
+    expect(documentListeners).toHaveBeenCalledWith(
+      "visibilitychange",
+      expect.any(Function),
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("accepts OAuth completion from the backend origin returned by connect", async () => {
     const popup = openPopup({
       auth_url: "https://accounts.example.test/auth",
