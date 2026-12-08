@@ -440,3 +440,18 @@ _clear_cache  # Reset the provider limits cache between tests.
 
 _.tool_search  # Exposed via toolkit schema registration (src/mindroom/custom_tools/dynamic_tools.py)
 _.review_interval  # Deprecated skill learning config input accepted for compatibility (src/mindroom/config/skill_learning.py)
+
+# HTTP-over-Matrix scope identity and wire fields (src/mindroom/api/client_sessions.py, src/mindroom/matrix/http_protocol.py).
+_.curve25519_key  # Part of the authenticated scope identity.
+HELLO_TIMEOUT_MS  # Shared wire contract's client timeout.
+_.max_envelope_json_bytes  # Serialized by Pydantic.
+_.max_timeout_ms  # Serialized by Pydantic.
+_.server_time_ms  # Serialized by Pydantic.
+_._omit_optional_fields  # Pydantic model validator.
+_._require_version  # Pydantic model validator.
+_._validate_key  # Pydantic model validator.
+_._validate_digest  # Pydantic field validator.
+_._validate_attachment  # Pydantic model validator.
+_._only_one_body  # Pydantic model validator.
+_._validate_error  # Pydantic model validator.
+_._validate_response  # Pydantic model validator.

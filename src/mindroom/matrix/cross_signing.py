@@ -27,10 +27,10 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-async def ensure_agent_cross_signing(client: nio.AsyncClient, agent_user: AgentMatrixUser) -> None:
-    """Bootstrap or refresh the agent's cross-signing identity, without failing startup."""
+async def ensure_agent_cross_signing(client: nio.AsyncClient, agent_user: AgentMatrixUser) -> bool:
+    """Report whether nio finished signing this device, without failing startup."""
     if not crypto.ENCRYPTION_ENABLED or client.olm is None:
-        return
+        return False
     try:
         status = await client.ensure_cross_signing(password=agent_user.password)
     except Exception as exc:
@@ -41,9 +41,9 @@ async def ensure_agent_cross_signing(client: nio.AsyncClient, agent_user: AgentM
             status = await _recover_from_server_identity_loss(client, agent_user, exc)
         except Exception as recovery_exc:
             _log_bootstrap_failed(client, agent_user, f"{exc}; recovery failed: {recovery_exc}")
-            return
+            return False
         if status is None:
-            return
+            return False
     if status != "already_signed":
         logger.info(
             "matrix_cross_signing_ready",
@@ -52,6 +52,7 @@ async def ensure_agent_cross_signing(client: nio.AsyncClient, agent_user: AgentM
             device_id=client.device_id,
             status=status,
         )
+    return True
 
 
 async def _server_master_public_key(client: nio.AsyncClient) -> str | None:

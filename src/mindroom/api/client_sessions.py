@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
 from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
@@ -21,10 +22,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = [
+    "AUTHENTICATED_USER_SCOPE_KEY",
     "SESSION_PROTOCOL",
+    "AuthenticatedMatrixUser",
     "ClientSession",
     "ClientSessionStore",
     "allowed_client_origin",
+    "authenticated_client_user_id",
     "client_session_store",
     "exchange_openid_token",
     "has_any_session_subprotocol",
@@ -126,6 +130,12 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
     if state.client_sessions is None:
         state.client_sessions = ClientSessionStore()
     return state.client_sessions
+
+
+def authenticated_client_user_id(request: Request) -> str:
+    """Resolve the internal Olm identity, or require a live direct HTTP session."""
+    internal = request.scope.get(AUTHENTICATED_USER_SCOPE_KEY)
+    return internal.user_id if isinstance(internal, AuthenticatedMatrixUser) else presented_session(request).user_id
 
 
 def presented_session(request: Request) -> ClientSession:
