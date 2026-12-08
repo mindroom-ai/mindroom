@@ -1540,7 +1540,7 @@ async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off
     runtime = _helper_runtime(
         tmp_path,
         cli_registry=registry,
-        tools=["shell", {"daytona": {"api_url": "https://fixture-user:fixture-password@daytona.example/api"}}],
+        tools=["shell", {"daytona": {"api_url": "https://daytona.example/api"}}],
     )
     runtime.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="daytona_files", action="require_approval")],
@@ -1699,7 +1699,7 @@ async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off
         return
     assert persisted.status is RunStatus.cancelled
     assert (persisted.metadata or {})[TOOLKIT_RUN_STATE_KEY] == envelope
-    for secret in ("api_key", "daytona-test-key", "fixture-user", "fixture-password"):
+    for secret in ("api_key", "daytona-test-key"):
         assert secret not in json.dumps(envelope)
     assert current.state == "waiting"
     assert len(provider.requests) == 1

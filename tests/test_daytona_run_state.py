@@ -27,8 +27,8 @@ def _sandbox(sandbox_id: str = "sandbox-123") -> SimpleNamespace:
     )
 
 
-def _checkpoint() -> dict[str, Any]:
-    original = _tool(Mock(create=Mock(return_value=_sandbox())))
+def _checkpoint(**config: object) -> dict[str, Any]:
+    original = _tool(Mock(create=Mock(return_value=_sandbox())), **config)
     assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
     state = original.snapshot_run_state()
     assert state is not None
@@ -153,18 +153,42 @@ def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[s
     _assert_latched(_checkpoint(), "config_changed", **config)
 
 
-def test_daytona_checkpoint_does_not_store_endpoint_credentials() -> None:
-    """Redact both key and URL credentials without treating different credentials as the same endpoint."""
-    url = "https://fixture-user:fixture-password@daytona.example/api?token=fixture-token"
-    original = _tool(Mock(create=Mock(return_value=_sandbox())), api_url=url)
-    assert original.daytona_files("change_directory", "project") == "Changed directory to: /home/daytona/project"
-    stored = json.dumps(checkpoint_metadata(None, {"daytona": original.snapshot_run_state()}))
-    for secret in ("api_key", "test-api-key", "fixture-user", "fixture-password", "fixture-token"):
-        assert secret not in stored
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://fixture-user:fixture-password@daytona.example/api",
+        "https://daytona.example/api?token=fixture-token",
+        "https://daytona.example/api#fixture-fragment",
+        "https://daytona.example/api?",
+        "https://daytona.example/api#",
+        "ftp://daytona.example/api",
+        "https:///api",
+        "https://[daytona.example/api",
+    ],
+    ids=["userinfo", "query", "fragment", "empty-query", "empty-fragment", "scheme", "no-host", "malformed"],
+)
+def test_daytona_rejects_unsupported_checkpoint_endpoints(url: str) -> None:
+    """Persist only a refusal marker, without any URL parts, hashes, or credentials."""
+    marker = "credential_bearing_url"
+    stored = json.dumps(checkpoint_metadata(None, {"daytona": _checkpoint(api_url=url)}))
     states = checkpoint_states(json.loads(stored))
     assert states is not None
-    for endpoint in (url.replace("fixture-password", "other"), url.replace("/api", "/different-api")):
-        _assert_latched(states["daytona"], "config_changed", api_url=endpoint)
+    assert states == {"daytona": {"version": 1, marker: True}}
+    _assert_latched(states["daytona"], marker, api_url=url)
+    _assert_latched(states["daytona"], marker)  # Changing to a clean endpoint cannot unlock it.
+    _assert_latched(_checkpoint(), marker, api_url=url)  # Nor can changing from one.
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_daytona_clean_endpoint_checkpoints_and_detects_drift(scheme: str) -> None:
+    """Clean endpoints round-trip unchanged and still bind the checkpoint to the exact endpoint."""
+    url = f"{scheme}://daytona.example/api"
+    saved = _checkpoint(api_url=url)
+    assert saved["config_binding"]["api_url"] == url
+    rebuilt = _tool(Mock(), api_url=url)
+    rebuilt.restore_run_state(saved)
+    assert rebuilt.snapshot_run_state() == saved
+    _assert_latched(saved, "config_changed", api_url=f"{url}/other")
 
 
 @pytest.mark.parametrize(

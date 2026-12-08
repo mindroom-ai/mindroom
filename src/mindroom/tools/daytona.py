@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import base64
-import json
 import posixpath
 import shlex
-from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -127,11 +126,29 @@ class _DaytonaTools(Toolkit):
             tools=[self.daytona_run, self.daytona_inspect, self.daytona_files],
         )
 
-    def _config_binding(self) -> dict[str, str | bool]:
-        # The endpoint can contain userinfo. Keep only a fingerprint of the endpoint and configured identifiers;
-        # credentials and sandbox environment are not part of this binding.
-        identity = (self.api_url or _DEFAULT_API_URL, self.organization_id, self.sandbox_target, self.sandbox_id)
-        return {"identity_sha256": sha256(json.dumps(identity).encode()).hexdigest(), "persistent": self.persistent}
+    def _config_binding(self) -> dict[str, str | bool | None] | None:
+        effective_url = self.api_url or _DEFAULT_API_URL
+        try:
+            parsed = urlsplit(effective_url)
+        except ValueError:
+            return None
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or "?" in effective_url
+            or "#" in effective_url
+        ):
+            return None
+        return {
+            "api_url": effective_url,
+            "organization_id": self.organization_id,
+            "sandbox_target": self.sandbox_target,
+            "sandbox_id": self.sandbox_id,
+            "persistent": self.persistent,
+        }
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Save the working directory and the actual remote sandbox ID, never credentials."""
@@ -139,11 +156,14 @@ class _DaytonaTools(Toolkit):
             return dict(self._latched_snapshot)
         if self._working_directory == _DEFAULT_WORKING_DIRECTORY and self._established_sandbox_id is None:
             return None
+        binding = self._config_binding()
+        if binding is None:
+            return {"version": 1, "credential_bearing_url": True}
         return {
             "version": 1,
             "working_directory": self._working_directory,
             "established_sandbox_id": self._established_sandbox_id,
-            "config_binding": self._config_binding(),
+            "config_binding": binding,
         }
 
     def _latch_restore_failure(self, marker: str, reason: str) -> None:
@@ -160,8 +180,16 @@ class _DaytonaTools(Toolkit):
             )
             return
 
+        current_binding = self._config_binding()
+        if state.get("credential_bearing_url") is True or current_binding is None:
+            self._latch_restore_failure(
+                "credential_bearing_url",
+                "Daytona api_url contains credentials or unsupported URL components and cannot be checkpointed",
+            )
+            return
+
         binding = state.get("config_binding")
-        if state.get("config_changed") is True or (isinstance(binding, dict) and binding != self._config_binding()):
+        if state.get("config_changed") is True or (isinstance(binding, dict) and binding != current_binding):
             self._latch_restore_failure("config_changed", "sandbox configuration changed")
             return
 
