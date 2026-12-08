@@ -24,7 +24,7 @@ from mindroom.history.idle_compaction import (
 )
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
-from mindroom.history.session_context import load_scope_session, scope_session_database_path
+from mindroom.history.session_context import load_scope_session, scope_session_storage_identity
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_fork import has_fork_frame, warm_frame_key
@@ -216,14 +216,14 @@ class IdleCompactionService:
         identity = bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id)
 
         def load_warm_session() -> ScopeSessionContext | None:
-            path = scope_session_database_path(
+            storage_identity = scope_session_storage_identity(
                 scope=scope,
                 config=config,
                 runtime_paths=paths,
                 execution_identity=identity,
             )
-            # No SQLite (including the journal) without a frame for this exact store and scope.
-            if not has_fork_frame(warm_frame_key(path, scope, session_id)):
+            # Don't load history or check the journal without a frame for this exact store and scope.
+            if storage_identity is None or not has_fork_frame(warm_frame_key(storage_identity, scope, session_id)):
                 return None
             return load_scope_session(scope, session_id, paths, config, identity)
 

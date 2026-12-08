@@ -128,7 +128,7 @@ def _remember_scope_frame(
         return
     session_id = scope_context.session.session_id if scope_context.session is not None else scope_context.session_id
     remember_fork_frame(
-        warm_frame_key(scope_context.storage.path, scope_context.scope, session_id),
+        warm_frame_key(scope_context.storage.identity_key, scope_context.scope, session_id),
         with_native_history(frame.template, native_history),
         frame.system_messages,
     )
@@ -309,7 +309,7 @@ async def try_tier1_prune(
         pruned_tool_output_version=pruned_tool_output_version,
     )
     try:
-        await run_session_storage_operation(lambda: storage, update)
+        await run_session_storage_operation(lambda: storage, update, session_id=session.session_id)
     except Exception:
         log_kwargs: dict[str, object] = {"scope": owner_scope(session).key, "exc_info": True}
         if run_id is not None:
@@ -394,6 +394,7 @@ async def _size_scope_replay(
                 live_ids=live_tool_output_ids(visible_runs),
                 pruned_tool_output_version=pruned_tool_output_version,
             ),
+            session_id=session.session_id,
         )
         probe_request = request(history=project(), native=native_history)
         base_request, base_size = sizing_basis
@@ -487,7 +488,7 @@ def _record_pending_idle_compaction(
 
     async def on_delivered() -> None:
         try:
-            await run_session_storage_operation(lambda: storage, clear)
+            await run_session_storage_operation(lambda: storage, clear, session_id=session.session_id)
         except Exception:
             logger.exception("Could not clear delivered idle compaction entry", session_id=session.session_id)
 
@@ -618,6 +619,7 @@ async def prepare_scope_history(
     state = await run_session_storage_operation(
         lambda: scope_context.storage,
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
+        session_id=session.session_id,
     )
     _record_pending_idle_compaction(scope_context.storage, session, state.pending_idle_compaction, compaction_lifecycle)
     visible_runs = scope_visible_runs(session)
@@ -761,6 +763,7 @@ async def _clear_manual_compaction_request(
                 expected_intent_id=state.compaction_intent_id,
                 expected_focus=state.compaction_focus,
             ),
+            session_id=session.session_id,
         )
 
 
@@ -823,7 +826,7 @@ async def scope_fork_from_warm_frame(
     session = context.session
     if session is None:
         return None
-    frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
+    frame = lookup_fork_frame(warm_frame_key(context.storage.identity_key, context.scope, session.session_id))
     if frame is None:
         return None
     template, system_messages = frame

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -26,13 +27,15 @@ from mindroom.workflow_runs.answers import (
     question_id,
     send_notice,
 )
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRun, WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRun, WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunStoreError
-from tests.workflow_helpers import StackRoom, WorkflowStack, tool_args, workflow_stack
+from tests.workflow_helpers import StackRoom, WorkflowStack, assert_workflow_store_off_loop, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from mindroom.config.database import ResolvedStoreDatabase
 
 _ROOM = "!room:example.test"
 _THREAD = "$thread:example.test"
@@ -265,6 +268,44 @@ async def test_answer_event_answers_the_card_and_a_rejected_one_gets_the_rejecti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("via_matrix", [True, False], ids=["matrix", "command"])
+async def test_question_answer_does_not_block_on_store_io(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    via_matrix: bool,
+) -> None:
+    """The Matrix answer event and !answer both reach the stored question without on-loop I/O."""
+    with workflow_stack(tmp_path, database=workflow_database) as stack:
+        try:
+            stack.show()
+            await stack.start()
+            card = await _ask(stack)
+            with assert_workflow_store_off_loop(stack.store, monkeypatch):
+                if via_matrix:
+                    outcome = await handle_workflow_answer(
+                        nio.MatrixRoom(_ROOM, "@mindroom_watcher:example.test"),
+                        _answer_event(card, {"option": "No"}),
+                        agent_name=stack.context.agent_name,
+                        engine=lambda: stack.engine,
+                    )
+                    assert outcome == "accepted"
+                else:
+                    reply = await answer_command(
+                        stack.engine,
+                        room_id=_ROOM,
+                        thread_id=_THREAD,
+                        sender=_ALICE,
+                        text="2",
+                    )
+                    assert reply == f"Answered {question_id(stack.run_id, 1, 1)}: No."
+            assert await stack.result("@0", "ask", _DEPLOY) == "No"
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
 async def test_answer_event_is_for_the_bot_that_serves_the_run(stack: WorkflowStack) -> None:
     """A run of a team's member is served by the team's bot: that bot posted the card, and acts on its answers."""
     card = await _ask(stack)
@@ -414,6 +455,30 @@ async def test_answer_command_answers_by_id_by_number_and_alone(stack: WorkflowS
     )
     assert await stack.result("@0", "ask", _DEPLOY) == "No"
     assert await stack.result("@1", "ask", _WHEN) == "after lunch"
+
+
+@pytest.mark.asyncio
+async def test_answer_command_does_not_answer_a_question_replaced_after_lookup(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ID the requester chose cannot answer a newer generation of that call."""
+    await _ask(stack)
+    run = stack.store.get_run(stack.run_id)
+    saved = stack.store.get_node(run.run_id, "@0")
+    assert saved is not None
+    qid = question_id(run.run_id, saved.seq, saved.generation)
+    replacement = replace(saved, generation=saved.generation + 1)
+
+    def replace_before_read(run_id: str, key: str) -> WorkflowNode:
+        assert (run_id, key) == (saved.run_id, saved.key)
+        return stack.store.put_node(replacement, run.epoch)
+
+    with monkeypatch.context() as patch_store:
+        patch_store.setattr(stack.store, "get_node", replace_before_read)
+        reply = await answer_command(stack.engine, room_id=_ROOM, thread_id=_THREAD, sender=_ALICE, text=f"{qid} 1")
+    assert reply == f"Question {qid} is no longer open."
+    assert _node_state(stack) == (WorkflowNodeState.WAITING, "user")
 
 
 @pytest.mark.asyncio

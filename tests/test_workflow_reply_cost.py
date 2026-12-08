@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -20,6 +21,7 @@ from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
 from mindroom.response_turn import TurnSinks
 from mindroom.script_runs import manager
+from mindroom.tool_jobs.consumption import StagedConsumptions
 from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
@@ -31,12 +33,13 @@ from tests.support.turn_mocks import make_turn_context
 from tests.test_workflow_nested import _nested, _report
 from tests.test_workflow_tool import _inline, _started
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import tool_args, workflow_stack
+from tests.workflow_helpers import assert_workflow_store_off_loop, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.tool_jobs.runtime import BackgroundJob
     from tests.fakes.scripted_model import ScriptStep
     from tests.workflow_helpers import WorkflowStack
@@ -48,11 +51,16 @@ _USAGE = usage(1000, 0)
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """Real workflow, delegation, and job runtimes with scripted models and a fake script process."""
     monkeypatch.setattr(manager, "background_script_supervision_supported", lambda: True)
     with workflow_stack(
         tmp_path,
+        database=workflow_database,
         extra_tools=("workflow",),
         other_agents=("helper",),
         delegate_to=("helper",),
@@ -145,7 +153,8 @@ async def test_background_reply_receives_nested_workflow_spend_once(
         answer("Read", _USAGE),
     )
     live = ReplyAiRunProgress()
-    read = await _reply(stack, "reads-report", live=live)
+    with assert_workflow_store_off_loop(stack.store, monkeypatch):
+        read = await _reply(stack, "reads-report", live=live)
     provisional = live.payload()
     assert provisional is not None
     for payload in (read, provisional):
@@ -331,7 +340,10 @@ async def test_a_subagents_inline_workflow_rolls_into_the_child_cost(
     assert reply.result()["cost_unknown"] is True
 
 
-async def test_cancelled_inline_workflow_keeps_accrued_spend(stack: WorkflowStack) -> None:
+async def test_cancelled_inline_workflow_keeps_accrued_spend(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A cancelled inline caller keeps the receipt under the same epoch key as the live budget."""
     cost = SubagentCost()
     with receiving_subagent_cost(cost):
@@ -339,9 +351,10 @@ async def test_cancelled_inline_workflow_keeps_accrued_spend(stack: WorkflowStac
     (run,) = stack.store.list_runs()
     stack.run_id = run.run_id
     _charge(stack, 0.25)
-    request_task_cancel(call)
-    with pytest.raises(asyncio.CancelledError):
-        await call
+    with assert_workflow_store_off_loop(stack.store, monkeypatch):
+        request_task_cancel(call)
+        with pytest.raises(asyncio.CancelledError):
+            await call
     ended = stack.store.get_run(run.run_id)
     assert ended.state is WorkflowRunState.CANCELLED
     assert cost.receipts == {ended.budget_scope_key: 0.25}
@@ -429,6 +442,9 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
             await stack.submit("@0", "agent", {"prompt": "Get a priced report."})
             await writing.wait()
             assert delegation_child(stack.node_job("@0")).cost_usd == pytest.approx(0.002)
+            # kill() restores the local journals but cannot undo writes the old engine makes to shared PostgreSQL.
+            # Model the primary dying before it stops the workflow, without suppressing cleanup on the new engine.
+            patch.setattr(stack.engine, "cancel", AsyncMock(return_value=stack.store.get_run(run_id)))
             stopped = await stack.jobs.cancel(job_id, owner=stack.context.execution_identity, depth=0)
             assert stopped.status == "cancel_requested"
             assert not stack.tree_usage_entries(run_id)
@@ -440,6 +456,14 @@ async def test_collecting_a_recovered_stop_reconciles_child_spend_before_workflo
     assert stack.store.get_run(run_id).state is WorkflowRunState.RUNNING
     assert not stack.tree_usage_entries(run_id)
 
+    waited = await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)
+    assert waited.claim is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.engine, "cancel", AsyncMock(side_effect=WorkflowRunStoreError("Could not save Stop.")))
+        with pytest.raises(WorkflowRunStoreError, match="Could not save Stop"):
+            await StagedConsumptions().stage(stack.jobs, waited.job, waited.claim)
+
+    # A failed reconciliation released the claim so the next collection can complete the Stop.
     _script_turn(stack, monkeypatch, calls(tool_call("job", "collect", action="collect")), answer("Read"))
     payload = await _reply(stack, "collected-before-recovery")
     assert payload["cost"] == {"workflows_usd": "0.002"}
@@ -493,6 +517,41 @@ async def test_uncollected_workflow_job_reads_cost_from_its_ledger(
     payload = await _reply(stack, "reads-report")
     assert payload.get("cost") == ({"workflows_usd": "0.25"} if ledger == "legacy" else None)
     assert payload.get("cost_unknown", False) is (ledger != "legacy")
+
+
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+async def test_collecting_a_workflow_report_when_the_postgres_pool_times_out(
+    stack: WorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collect the saved report from the job journal even when the workflow ledger is unreachable."""
+    from psycopg_pool import ConnectionPool  # noqa: PLC0415 - optional postgres extra
+
+    handle = await _started(stack)
+    job_id = handle["job_id"]
+    _charge(stack, 0.25)
+    await stack.finish_attempt("Saved report")
+    await wait_for_status(stack.jobs, job_id, "completed")
+
+    model = stack.child_script(calls(tool_call("job", "collect", action="collect")), answer("Read report"))
+    stack.script_agents(monkeypatch)
+    backend = stack.store._postgres
+    assert backend is not None
+    socket_dir = str(tmp_path / "absent")
+    with (
+        ConnectionPool(kwargs={"host": socket_dir}, min_size=0, max_size=1, timeout=0.05, open=True) as pool,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(stack.store, "_postgres", replace(backend, pool=pool))
+        payload = await _reply(stack, "reads-report")
+
+    assert "Saved report" in str(model.requests[-1].messages[-1].content)
+    assert "cost" not in payload
+    assert payload["cost_unknown"] is True
+    job = stack.jobs.retained_job(job_id)
+    assert job is not None
+    assert job.consumed
 
 
 async def test_fast_workflow_tool_return_includes_the_job_receipt(

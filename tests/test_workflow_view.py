@@ -478,7 +478,7 @@ async def test_progress_changes_live_frames_without_editing_the_card(
         assert body.endswith(f"\n{card['description']}")
         assert "fictionalSecret99" not in json.dumps((card, queued[-1][3], body))
 
-        stack.views.start()
+        await stack.views.start()
         assert (await client.post("status", json={"text": "Progress changed"})).status_code == 200
         await stack.until(lambda: queued[-1][3].get("status_text") == "Progress changed")
         assert (await client.post("status", json={"text": " \n "})).status_code == 200
@@ -793,7 +793,7 @@ async def test_final_card_edit_that_fails_is_sent_again_until_it_lands(
     """Nothing writes to an ended run again, so the views send the card of its end until the room took it, once."""
     monkeypatch.setattr(view_module, "_REFRESH_SECONDS", 0.02)
     monkeypatch.setattr(view_module, "_SETTLE_SECONDS", 0.005)
-    stack.views.start()
+    await stack.views.start()
     await stack.result("@0", "value", _NOW)
     await stack.until(lambda: len(_cards(stack)) == 1)
     room, sends = _room(stack), _room(stack).client.room_send
@@ -829,7 +829,7 @@ async def test_run_that_ended_while_nobody_showed_it_gets_the_card_of_its_end_at
     await stack.finish_attempt("done")
     assert stack.store.unshown_runs() == [stack.run_id]
 
-    stack.views.start()
+    await stack.views.start()
     await stack.until(lambda: stack.store.get_run(stack.run_id).card_epoch == stack.store.get_run(stack.run_id).epoch)
     await stack.views.close()
 
@@ -884,7 +884,7 @@ async def test_card_whose_post_was_never_confirmed_is_edited_to_say_the_end(stac
 @pytest.mark.asyncio
 async def test_views_follow_the_writes_of_a_run_by_themselves(stack: WorkflowStack) -> None:
     """Once started, the views show each run that is written: no caller asks for a view."""
-    stack.views.start()
+    await stack.views.start()
     await stack.result("@0", "value", _NOW)
     await stack.until(lambda: len(_cards(stack)) == 1)
     await stack.finish_attempt("done")

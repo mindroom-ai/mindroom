@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
 
-type WarmFrameKey = tuple[Path, str, str]
+type WarmFrameKey = tuple[Path | str, str, str]
 
 _MAX_WARM_FRAMES = 256
 _DEFAULT_ON_SEND = ModelRequest(messages=()).on_send
@@ -58,9 +58,9 @@ class SummaryFork:
         return fork_input_limit_tokens(self.context_window, self.reserve_tokens)
 
 
-def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> WarmFrameKey:
+def warm_frame_key(storage_identity: Path | str, scope: HistoryScope, session_id: str) -> WarmFrameKey:
     """Return the warm-frame lookup key for one scope session."""
-    return (storage_path, scope.key, session_id)
+    return (storage_identity, scope.key, session_id)
 
 
 def remember_fork_frame(

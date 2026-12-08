@@ -422,7 +422,10 @@ def validate_config(
     minimal: bool = False,
     workflow: bool = False,
 ) -> Config:
-    """Validate a turn or (with ``workflow=True``) workflow config without starting any services."""
+    """Validate a turn or (with ``workflow=True``) workflow config without starting any services.
+
+    The returned config keeps its database settings even when validation uses a temporary directory.
+    """
     with headless_storage(storage) as root:
         return validated_config(
             config,

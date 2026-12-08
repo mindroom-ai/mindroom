@@ -25,7 +25,8 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
-from mindroom.session_storage.store import source_event_ids, write_with_session_state
+from mindroom.session_storage.codec import source_event_ids
+from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
 

@@ -1676,6 +1676,7 @@ class ApprovalContinuationRunner:
                     execution_identity=continuation.execution_identity,
                 ),
                 lambda opened: (opened, _read_continuation_run(continuation, opened)),
+                session_id=continuation.session_id,
             )
             if record is not None:
                 return project_run_telemetry(

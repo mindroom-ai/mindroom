@@ -1220,7 +1220,7 @@ def prepare_child_turn(
     )
 
 
-def workflow_call_prompt(child: DelegationChild) -> str | None:
+async def workflow_call_prompt(child: DelegationChild) -> str | None:
     """Return the prompt of the workflow run's call that *child* is the agent of, None once nothing waits for it.
 
     The task of such a child is only the label of its call. The run keeps the prompt, and the run's engine, which
@@ -1229,14 +1229,14 @@ def workflow_call_prompt(child: DelegationChild) -> str | None:
     context = get_tool_runtime_context()
     if child.workflow_run_id is None or context is None or context.orchestrator is None:
         return None
-    return context.orchestrator.workflow_engine.node_prompt(
+    return await context.orchestrator.workflow_engine.node_prompt(
         child.workflow_run_id,
         child.workflow_node_key,
         child.workflow_generation,
     )
 
 
-def original_prompt(child: DelegationChild) -> str:
+async def original_prompt(child: DelegationChild) -> str:
     """Return what the child's turn was first sent: its task, or for the agent of a workflow run its call's prompt."""
-    prompt = workflow_call_prompt(child)
+    prompt = await workflow_call_prompt(child)
     return child.task if prompt is None else prompt

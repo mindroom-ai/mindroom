@@ -23,6 +23,7 @@ from mindroom.config.main import (
     Config,
     ConfigRuntimeValidationError,
 )
+from mindroom.event_journal.opening import pending_event_journal_restart
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.logging_config import get_logger
 from mindroom.startup_pinned_settings import has_pending_restart
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CONFIG_GENERATION_HEADER",
+    "CONFIG_JOURNAL_PENDING_RESTART_HEADER",
     "CONFIG_PENDING_RESTART_HEADER",
     "CONFIG_USES_INCLUDES_HEADER",
     "ApiSnapshot",
@@ -47,6 +49,7 @@ __all__ = [
     "commit_config",
     "commit_dashboard_config",
     "committed_generation",
+    "config_journal_pending_restart",
     "config_pending_restart",
     "config_uses_includes",
     "last_good_runtime_config",
@@ -66,6 +69,7 @@ _REQUEST_SNAPSHOT_SCOPE_KEY = "api_snapshot"
 CONFIG_GENERATION_HEADER = "x-mindroom-config-generation"
 CONFIG_USES_INCLUDES_HEADER = "x-mindroom-config-uses-includes"
 CONFIG_PENDING_RESTART_HEADER = "x-mindroom-config-pending-restart"
+CONFIG_JOURNAL_PENDING_RESTART_HEADER = "x-mindroom-config-journal-pending-restart"
 _REGISTERED_API_APPS: weakref.WeakSet[FastAPI] = weakref.WeakSet()
 _REGISTERED_API_APPS_LOCK = threading.Lock()
 
@@ -430,6 +434,15 @@ def config_pending_restart(request: Request) -> bool:
     if snapshot.runtime_config is None:
         return False
     return has_pending_restart(snapshot.runtime_config, snapshot.runtime_paths)
+
+
+def config_journal_pending_restart(request: Request) -> bool:
+    """Report whether the saved config points to a different event journal."""
+    snapshot = _request_or_current_snapshot(request)
+    return snapshot.runtime_config is not None and pending_event_journal_restart(
+        snapshot.runtime_config,
+        snapshot.runtime_paths,
+    )
 
 
 def config_uses_includes(request: Request) -> bool:

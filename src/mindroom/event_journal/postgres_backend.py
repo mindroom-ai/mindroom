@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 import psycopg
 from psycopg.rows import dict_row
 
+from mindroom.postgres_utils import CLIENT_KEEPALIVES
+
 from .offloading import ThreadOffload, settled
 from .schema import POSTGRES_DIALECT, SchemaDialect, render
 from .upgrades import upgrade_schema
@@ -40,16 +42,6 @@ _HOLD_SERVER_KEEPALIVES: tuple[LiteralString, ...] = (
     "SET tcp_keepalives_interval = 10",
     "SET tcp_keepalives_count = 3",
 )
-# Every connection's client side. A connection cut off without a reset fails
-# within a minute instead of blocking until TCP gives up, and the keepalive
-# traffic keeps a middlebox from expiring an idle connection.
-_CLIENT_KEEPALIVES: dict[str, Any] = {
-    "keepalives": 1,
-    "keepalives_idle": 30,
-    "keepalives_interval": 10,
-    "keepalives_count": 3,
-    "tcp_user_timeout": 60_000,
-}
 
 
 def _statement(sql: str) -> LiteralString:
@@ -173,7 +165,7 @@ class PostgresBackend:
         # The row factory is chosen per cursor rather than per connection: it
         # is the only place both psycopg and the type checker agree on the
         # resulting row type.
-        return psycopg.connect(self.database_url, autocommit=False, **_CLIENT_KEEPALIVES)
+        return psycopg.connect(self.database_url, autocommit=False, **CLIENT_KEEPALIVES)
 
     def _create_schema(self) -> None:
         with self._writer.cursor(row_factory=dict_row) as cursor:
@@ -294,7 +286,7 @@ class PostgresBackend:
         key = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big", signed=True)
 
         def take() -> psycopg.Connection[tuple[Any, ...]] | None:
-            session = psycopg.connect(self.database_url, autocommit=True, **_CLIENT_KEEPALIVES)
+            session = psycopg.connect(self.database_url, autocommit=True, **CLIENT_KEEPALIVES)
             try:
                 for statement in _HOLD_SERVER_KEEPALIVES:
                     session.execute(statement)

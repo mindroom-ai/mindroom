@@ -5,8 +5,11 @@ from __future__ import annotations
 import stat
 from contextlib import ExitStack, closing
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.database_runtime import effective_store_database
 from mindroom.history.types import HistoryScope
 from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
 from mindroom.session_storage.activity import SessionActivityScope
@@ -15,6 +18,7 @@ from mindroom.session_storage.legacy_agno3_conversion import (
     migrate_configured_conversation_storage,
 )
 from mindroom.session_storage.legacy_session_columns import upgrade_layout
+from mindroom.session_storage.postgres_backend import StoreKey, get_postgres_backend
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import (
     LOG_VERSION,
@@ -26,13 +30,16 @@ from mindroom.session_storage.schema import (
 )
 from mindroom.session_storage.store import BUSY_TIMEOUT_SECONDS, ConversationStore, connect_by_name
 from mindroom.sqlite_utils import begun
+from mindroom.usage.storage import SYSTEM_USAGE_OWNER
 
 if TYPE_CHECKING:
     import sqlite3
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.runtime_resolution import ResolvedAgentExecution
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -46,7 +53,43 @@ if TYPE_CHECKING:
 _PREPARED: dict[Path, tuple[int, int] | None] = {}
 
 
-def create_state_storage(storage_name: str, state_root: Path, owner: HistoryScope) -> ConversationStore:
+def session_database_settings(runtime_paths: RuntimePaths, config: Config | None = None) -> ResolvedStoreDatabase:
+    """Use startup's backend even when a caller only knows the runtime paths or has reloaded config."""
+    return effective_store_database(runtime_paths, "session_storage", config)
+
+
+def state_store_key(storage_name: str, owner: HistoryScope) -> StoreKey:
+    """Resolve the key of a non-private store."""
+    source = "system" if owner == SYSTEM_USAGE_OWNER else "team" if owner.kind == "team" else "shared_agent"
+    return StoreKey(f"{source}:{storage_name}", storage_name, source, owner.kind, owner.scope_id)
+
+
+def agent_store_key(agent_name: str, execution: ResolvedAgentExecution) -> StoreKey:
+    """Use the actual worker key, not the agent or requester alone, for a private execution."""
+    if not execution.is_private:
+        return state_store_key(agent_name, HistoryScope(kind="agent", scope_id=agent_name))
+    identity, worker = execution.execution_identity, execution.worker_key
+    if identity is None or identity.requester_id is None or worker is None:
+        msg = "Private conversation storage requires a resolved worker and requester"
+        raise ValueError(msg)
+    return StoreKey(
+        f"private_agent:{worker}:{agent_name}",
+        agent_name,
+        "private_agent",
+        "agent",
+        agent_name,
+        identity.requester_id,
+    )
+
+
+def create_state_storage(
+    storage_name: str,
+    state_root: Path,
+    owner: HistoryScope,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    config: Config | None = None,
+) -> ConversationStore:
     """Open the conversation database ``<state_root>/sessions/<storage_name>.db`` that ``owner`` owns, converted first.
 
     ``owner`` is the agent, team scope, or system usage ledger every session in it belongs to. The first open of the
@@ -57,6 +100,11 @@ def create_state_storage(storage_name: str, state_root: Path, owner: HistoryScop
     """
     names = TableNames(storage_name)
     db_path = names.database_path(state_root)
+    if (
+        runtime_paths is not None
+        and (settings := session_database_settings(runtime_paths, config)).backend == "postgres"
+    ):
+        return ConversationStore.from_database(db_path, settings, state_store_key(storage_name, owner))
     if (identity := _file_identity(db_path)) is not None and _PREPARED.get(db_path) == identity:
         return ConversationStore(db_path)
     with session_storage_preflight(state_root, names, timeout_seconds=BUSY_TIMEOUT_SECONDS):
@@ -78,7 +126,7 @@ def _file_identity(path: Path) -> tuple[int, int] | None:
 
 
 def create_agent_state_storage(agent_name: str, state_root: Path) -> ConversationStore:
-    """Open agent ``agent_name``'s conversation database as ``create_state_storage`` does."""
+    """Open a shared agent's local conversation store."""
     return create_state_storage(agent_name, state_root, HistoryScope(kind="agent", scope_id=agent_name))
 
 
@@ -113,17 +161,54 @@ def create_session_storage(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
 ) -> ConversationStore:
-    """Open one agent's conversation store, in the private state root its execution identity resolves to."""
-    resolved_storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
-    # A turn can read its session before it builds the agent, which is the other place this record is written.
-    record_private_instance_owner(agent_name, resolved_storage.execution, runtime_paths)
-    identity = resolved_storage.execution.execution_identity
+    """Open one agent's conversation store in its resolved shared or private scope."""
+    resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
+    settings = session_database_settings(runtime_paths, config)
+    # Local owner records are also needed for workspace/worker discovery; read-only probes skip this path.
+    record_private_instance_owner(agent_name, resolved.execution, runtime_paths)
+    identity = resolved.execution.execution_identity
     scope = SessionActivityScope(
         storage_root=runtime_paths.storage_root.expanduser().resolve(),
         owner=HistoryScope(kind="agent", scope_id=agent_name),
-        requester_id=identity.requester_id if resolved_storage.execution.is_private and identity is not None else None,
+        requester_id=identity.requester_id if resolved.execution.is_private and identity is not None else None,
     )
-    return replace(create_agent_state_storage(agent_name, resolved_storage.session_state_root), activity_scope=scope)
+    if settings.backend == "postgres":
+        if resolved.execution.policy.private_workspace_enabled:
+            # Startup discovers private agents by their state roots, even when there is no local session database.
+            resolved.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        store = ConversationStore.from_database(
+            TableNames(agent_name).database_path(resolved.session_state_root),
+            settings,
+            agent_store_key(agent_name, resolved.execution),
+        )
+    else:
+        store = create_agent_state_storage(agent_name, resolved.session_state_root)
+    return replace(store, activity_scope=scope)
+
+
+def probe_agent_postgres_storage(
+    agent_name: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> ConversationStore | None:
+    """Resolve a private or shared store without registering its owner in the catalog or on disk."""
+    resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
+    return postgres_state_storage(
+        TableNames(agent_name).database_path(resolved.session_state_root),
+        session_database_settings(runtime_paths, config),
+        agent_store_key(agent_name, resolved.execution),
+    )
+
+
+def postgres_state_storage(
+    path: Path,
+    settings: ResolvedStoreDatabase,
+    key: StoreKey,
+) -> ConversationStore | None:
+    """Open a read-only PostgreSQL store without creating its schema."""
+    backend = get_postgres_backend(settings, initialize=False)
+    return None if backend is None else ConversationStore(path, read_only=True, postgres=backend, store_key=key)
 
 
 def agent_session_database_path(
@@ -144,14 +229,28 @@ async def prepare_configured_conversation_storage(
     blockers: list[str] | None = None,
 ) -> None:
     """Prepare existing configured agent and team databases before translating older progress cursors."""
-    await migrate_configured_conversation_storage(runtime_paths, config, agent_session_database_path, blockers=blockers)
+    settings = session_database_settings(runtime_paths, config)
+    if settings.backend == "postgres":
+        await run_blocking_until_complete(partial(get_postgres_backend, settings, verify=True))
+    await migrate_configured_conversation_storage(
+        runtime_paths,
+        config,
+        agent_session_database_path,
+        blockers=blockers,
+        defer=settings.backend == "postgres",
+    )
 
 
 __all__ = [
     "agent_session_database_path",
+    "agent_store_key",
     "create_agent_state_storage",
     "create_session_storage",
     "create_state_storage",
+    "postgres_state_storage",
     "prepare_configured_conversation_storage",
     "prepare_conversation_database",
+    "probe_agent_postgres_storage",
+    "session_database_settings",
+    "state_store_key",
 ]

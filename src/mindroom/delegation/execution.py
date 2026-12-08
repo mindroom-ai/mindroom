@@ -271,7 +271,7 @@ async def _persist_delegation_state(
             for member in handed_over.member_responses:
                 opened.save_run(session, member, record_usage=False)
 
-    await run_session_storage_operation(lambda: store, persist)
+    await run_session_storage_operation(lambda: store, persist, session_id=session.session_id)
 
 
 async def _run_child(
@@ -433,6 +433,7 @@ async def _execute_child(
     store, session = await run_session_storage_operation(
         partial(create_session_storage, child.child_agent_name, config, runtime_paths, execution_identity=identity),
         lambda opened: (opened, opened.load_session(child.session_id)),
+        session_id=child.session_id,
     )
     if session is None:
         msg = "Delegated run's session is no longer available"
@@ -489,7 +490,7 @@ async def _execute_child(
     if response.status == RunStatus.completed:
         decision = continuation_decision_from_tools(
             stopped_calls(response.tools or ()),
-            original_prompt=original_prompt(child),
+            original_prompt=await original_prompt(child),
             continuation_count=0,
         )
         if decision.continuation is not None and (switched_model := decision.continuation.model_name) is not None:

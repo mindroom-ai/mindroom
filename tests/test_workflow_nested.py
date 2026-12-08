@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
 _PROMPT = {"prompt": "Run the nested workflow."}
@@ -58,20 +59,35 @@ async def _opened(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> Asyn
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime and scripted agents on a priced model; no tool asks for an approval."""
-    options = {"other_agents": ("helper",), "delegate_to": ("helper",), "pricing": ModelPricing(input=1, output=2)}
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=(), **options) as stack:
+    with workflow_stack(
+        tmp_path,
+        database=workflow_database,
+        extra_tools=("workflow",),
+        require_approval=(),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+        pricing=ModelPricing(input=1, output=2),
+    ) as stack:
         async for opened in _opened(stack, monkeypatch):
             yield opened
 
 
 @pytest_asyncio.fixture
-async def gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def gated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """The same harness, whose operator asks before an agent or a run is started, and whose owner may delegate."""
     asks = ("run_subagent", "workflow_write")
     options = {"other_agents": ("helper",), "delegate_to": ("helper",), "require_approval": asks}
-    with workflow_stack(tmp_path, extra_tools=("workflow",), **options) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), **options) as stack:
         async for opened in _opened(stack, monkeypatch):
             yield opened
 

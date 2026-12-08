@@ -8,6 +8,10 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
+from functools import partial
+from tempfile import TemporaryDirectory
+from threading import Event, get_ident
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -17,12 +21,14 @@ import nio
 import pytest
 import pytest_asyncio
 
-from mindroom import _headless_workflow, headless, logging_config
+from mindroom import _headless_config, _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools import workflow as workflow_tools
+from mindroom.custom_tools.workflow import _detached_store, _resumption
 from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessConfigError,
@@ -52,18 +58,26 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
-from mindroom.workflow_runs import agent_nodes
+from mindroom.workflow_runs import agent_nodes, nodes
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
+from mindroom.workflow_runs.models import (
+    TERMINAL_RUN_STATES,
+    NodeRequest,
+    WorkflowNodeState,
+    WorkflowRunState,
+    new_workflow_run_id,
+)
 from mindroom.workflow_runs.peers import NodeRef, peek_unread
+from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.start import reserve_workflow
-from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
+from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
 from tests.budget_helpers import COUNT_SCHEMA, budget_monitor_with_spend, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.providers.golden_support import Wire
 from tests.support.plugins import publish_hook_plugin
+from tests.support.postgres import postgres_schema_target
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import (
     _header_config,
@@ -82,6 +96,8 @@ from tests.test_headless_mcp_minimal import (  # noqa: F401
     _stdio,
     mcp_script,
 )
+from tests.test_workflow_run_store import _node
+from tests.workflow_helpers import tool_args, workflow_stack
 
 if TYPE_CHECKING:
     import socket
@@ -90,6 +106,7 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import ToolResultTransformContext
@@ -97,6 +114,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
+    from tests.workflow_helpers import WorkflowStack
 
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 
@@ -193,13 +211,22 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form", ["path", "absolute", "relative", "tilde", "storage", "config_dir", "workdir"])
-async def test_run_workflow_accepts_path_forms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str) -> None:
+async def test_run_workflow_accepts_path_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
     """Workflow tools use the resolved workdir, config-relative plugins load, and state is stored at the given root."""
     config_dir = tmp_path / "cfg"
     config_dir.mkdir()
     _plugin(config_dir)
     config = _config("workflow", "shell")
     config["plugins"] = [{"path": "./plugin", "required": True}]
+    if workflow_database.backend == "postgres":
+        assert workflow_database.database_url is not None
+        monkeypatch.setenv("MINDROOM_DATABASE_URL", workflow_database.database_url)
+        config["workflow_runs"] = {"backend": "postgres", "postgres_schema": workflow_database.postgres_schema}
     result = await run_workflow(
         config,
         agent="coder",
@@ -207,7 +234,10 @@ async def test_run_workflow_accepts_path_forms(tmp_path: Path, monkeypatch: pyte
         **_path_options(tmp_path, monkeypatch, form),
     )
     assert (result.state, result.result, result.error) == (WorkflowRunState.COMPLETED, str(tmp_path), None)
-    assert (tmp_path / "storage" / "control_state" / "workflow_runs" / "workflow_runs.sqlite3").is_file()
+    database_path = tmp_path / "storage" / "control_state" / "workflow_runs" / "workflow_runs.sqlite3"
+    assert database_path.is_file() is (workflow_database.backend == "sqlite")
+    with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=database_path)) as store:
+        assert store.get_run(result.run_id).result == str(tmp_path)
 
 
 @pytest.mark.asyncio
@@ -412,6 +442,45 @@ async def test_headless_workflow_tool_receives_the_active_send_correlation(
     [(owner_id, turn_id)] = correlations
     assert owner_id
     assert owner_id == turn_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_storage", [False, True], ids=["temporary", "explicit"])
+async def test_headless_workflow_tool_uses_postgres_only_with_explicit_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    postgres_journal_url: str,
+    *,
+    explicit_storage: bool,
+) -> None:
+    """A temporary session keeps its workflow rows beside its invocation-owned recovery markers."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_session")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    monkeypatch.setattr(_headless_config, "TemporaryDirectory", partial(TemporaryDirectory, dir=tmp_path))
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+    model = ScriptedModel(
+        [
+            calls(tool_call("workflow_write", "start", action="start", source="def main(args): return 42")),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path if explicit_storage else None) as session:
+        assert (await session.send("Start a workflow")).completed
+        outcome = json.loads(_last_tool_result(model.requests[-1]))
+        assert (outcome["status"], outcome["report"]) == ("completed", 42)
+        local_databases = list(tmp_path.rglob("workflow_runs.sqlite3"))
+        if explicit_storage:
+            assert local_databases == []
+            store = WorkflowRunStore.from_database(target.store_database(), sqlite_path=tmp_path / "unused.sqlite3")
+        else:
+            (database,) = local_databases
+            store = WorkflowRunStore(database)
+        with closing(store):
+            assert store.is_postgres is explicit_storage
+            assert store.get_run(outcome["run_id"]).result == 42
+    if not explicit_storage:
+        assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
@@ -1549,6 +1618,293 @@ async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usabl
         assert (await session.send("Continue")).text == "Still here"
 
 
+@pytest.mark.parametrize("fail_sync", [False, True], ids=["synced", "sync-failure"])
+def test_postgres_owner_marker_must_be_durable_before_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_sync: bool,
+) -> None:
+    """Commit a marker's file and pinned directory before exposing the lock to the caller."""
+    owner = f"inline:{uuid4().hex}"
+    marker = tmp_path / f"{owner}.lock"
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    real_fsync = os.fsync
+    synced: list[int] = []
+
+    def fsync(fd: int) -> None:
+        synced.append(os.fstat(fd).st_ino)
+        if fail_sync and fd == directory:
+            msg = "directory sync refused"
+            raise OSError(msg)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    admitted = False
+    try:
+        outcome = pytest.raises(OSError, match="directory sync refused") if fail_sync else nullcontext()
+        with outcome, _headless_workflow._owner_lock(directory, owner, create=True, allow_missing=False) as acquired:
+            assert acquired
+            assert synced == [marker.stat().st_ino, tmp_path.stat().st_ino]
+            admitted = True
+        assert admitted is not fail_sync
+        assert not marker.exists()
+    finally:
+        os.close(directory)
+
+
+class _StoreProgressProbe:
+    """Check that the loop runs a callback before a synchronous store operation returns."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.loop_thread = get_ident()
+        self.probed: set[str] = set()
+        self.blocked: list[str] = []
+        self.phase = "launch"
+
+    def wrap[**P, T](self, operation: Callable[P, T]) -> Callable[P, T]:
+        def delayed(*args: P.args, **kwargs: P.kwargs) -> T:
+            label = f"{self.phase}/{operation.__name__}"
+            progressed = Event()
+
+            def acknowledge() -> None:
+                self.probed.add(label)
+                progressed.set()
+
+            self.loop.call_soon_threadsafe(acknowledge)
+            if get_ident() == self.loop_thread:
+                # There can be no acknowledgement until this call unblocks the loop.
+                self.blocked.append(label)
+            else:
+                assert progressed.wait(timeout=5), label  # Deadlock guard, not a latency assertion.
+            return operation(*args, **kwargs)
+
+        return delayed
+
+
+@pytest.mark.asyncio
+async def test_postgres_workflow_reads_keep_the_event_loop_responsive(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking store calls let a scheduled event-loop callback run before they return."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_slow_reads")
+    probe = _StoreProgressProbe()
+
+    with workflow_stack(tmp_path / "engine", database=target.store_database(), require_approval=()) as stack:
+        reserved = stack.reserve(max_cost_usd=1.0, runtime_seconds_left=3600, max_concurrent=1)
+        saved = stack.store.put_node(_node(run_id=reserved.run_id, state=WorkflowNodeState.COMPLETED), reserved.epoch)
+        for method in (stack.store.get_run, stack.store.nodes, stack.store.node_by_id):
+            monkeypatch.setattr(stack.store, method.__name__, probe.wrap(method))
+
+        def owner_access(_run: WorkflowRun) -> ResumeAccess:
+            assert asyncio.get_running_loop() is probe.loop
+            return stack.context
+
+        stack.engine.owner_access = owner_access
+        try:
+            running = await stack.engine.launch(reserved.run_id)
+            assert running.state is WorkflowRunState.RUNNING
+            probe.phase = "slots"
+            await _check_queued_tools(stack, running)
+            probe.phase = "cancel"
+            assert (await stack.engine.cancel(reserved.run_id, reason="Stopped")).state is WorkflowRunState.CANCELLED
+            probe.phase = "resume"
+            arguments = {"run_id": reserved.run_id, "rerun": [f"n{saved.seq}"]}
+            _, request = await _resumption(stack.engine, stack.context, arguments, WorkflowLimits(), owner="resume")
+            reopened = await stack.engine.reopen(reserved.run_id, stack.context, owner="resume", **request)
+            assert reopened.state is WorkflowRunState.STARTING
+        finally:
+            await stack.engine.close()
+
+    probe.phase = "run_workflow"
+    monkeypatch.setattr(WorkflowRunStore, "nodes", probe.wrap(WorkflowRunStore.nodes))
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+    result = await run_workflow(config, agent="coder", storage=tmp_path, source="def main(args): return 42")
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, 42)
+    with closing(WorkflowRunStore.from_database(target.store_database(), sqlite_path=tmp_path / "unused")) as store:
+        saved_run = store.get_run(result.run_id)
+
+    probe.phase = "headless_tools"
+    monkeypatch.setattr(workflow_tools, "open_workflow_run_store", probe.wrap(open_workflow_run_store))
+    monkeypatch.setattr(WorkflowRunStore, "close", probe.wrap(WorkflowRunStore.close))
+    await _check_finished_headless_tools(config, tmp_path, saved_run, monkeypatch)
+    assert {
+        "launch/get_run",
+        "slots/get_run",
+        "cancel/get_run",
+        "resume/node_by_id",
+        "run_workflow/nodes",
+        "headless_tools/open_workflow_run_store",
+        "headless_tools/close",
+    } <= probe.probed
+    assert not probe.blocked
+
+
+async def _check_queued_tools(stack: WorkflowStack, run: WorkflowRun) -> None:
+    assert run.script_run_id is not None
+    attempt = stack.script_store.get_run(run.script_run_id)
+    release = asyncio.Event()
+    stack.counting_tool.after_effect = release.wait
+    submit = partial(nodes.submit_node, stack.engine, attempt)
+    await submit(NodeRequest("@1", "tool", tool_args("counter", "append", line="first"), {}))
+    queued = await submit(NodeRequest("@2", "tool", tool_args("counter", "append", line="second"), {}))
+    assert queued.state is WorkflowNodeState.QUEUED
+    release.set()
+    assert (await nodes.node_receipt(stack.engine, attempt, queued.id, wait=5)).result == "appended"
+    assert stack.counting_tool.lines == ["first", "second"]
+
+
+async def _check_finished_headless_tools(
+    config: dict[str, Any],
+    storage: Path,
+    run: WorkflowRun,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("workflow_read", "get", action="get", run_id=run.run_id),
+                tool_call("workflow_write", "cancel", action="cancel", run_id=run.run_id),
+            ),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(
+        config,
+        agent="coder",
+        storage=storage,
+        session_id=run.room_id,
+        requester_id=run.owner_user_id,
+    ) as session:
+        assert (await session.send("Read and cancel the workflow")).text == "Done"
+    reports = [json.loads(str(message.content)) for message in model.requests[-1].messages if message.role == "tool"]
+    assert [(report["run_id"], report["status"]) for report in reports] == [(run.run_id, "completed")] * 2
+
+
+@pytest.mark.asyncio
+async def test_postgres_headless_invalid_source_leaves_no_owner_marker(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject invalid Python before admitting a run, without leaving a marker behind."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_invalid_source")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    config = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+
+    with pytest.raises(HeadlessConfigError, match="SyntaxError"):
+        await run_workflow(config, agent="coder", storage=tmp_path, source="def main(")
+
+    assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").glob("*.lock"))
+
+
+@pytest.mark.asyncio
+async def test_postgres_headless_failure_after_reservation_keeps_owner_marker(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed run that fails before launch still has a marker for the next invocation to recover it."""
+    target = postgres_schema_target(postgres_journal_url, prefix="workflow_failed_admit")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+    config = _config_with_one_workflow() | {"workflow_runs": {"backend": "postgres", "postgres_schema": target.schema}}
+
+    async def fail_to_launch(*_args: object) -> None:
+        msg = "lost workflow launcher"
+        raise OSError(msg)
+
+    monkeypatch.setattr(_headless_workflow, "_run_root", fail_to_launch)
+    with pytest.raises(OSError, match="lost workflow launcher"):
+        await run_workflow(config, agent="coder", storage=tmp_path, source="def main(args): return 42")
+
+    directory = tmp_path / "control_state" / "workflow_runs"
+    with closing(WorkflowRunStore.from_database(target.store_database(), sqlite_path=directory / "unused")) as store:
+        (run,) = store.list_runs(include_finished=False)
+    assert run.state is WorkflowRunState.STARTING
+    assert (directory / "locks" / f"{run.owner}.lock").is_file()
+
+    # A second pod cannot recover the first one's run, so its admission is refused at the shared quota.
+    other = tmp_path / "other"
+    with pytest.raises(HeadlessConfigError, match="1 workflow runs in progress"):
+        await run_workflow(config, agent="coder", storage=other, source="def main(args): return 42")
+    assert not list((other / "control_state" / "workflow_runs" / "locks").glob("*.lock"))
+
+
+@pytest.mark.asyncio
+async def test_postgres_headless_recovery_only_reclaims_local_owner_locks(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second pod can use the same workflow store but must never cancel a run for which it has no lock file."""
+    db = postgres_schema_target(postgres_journal_url, prefix="workflow_headless")
+    monkeypatch.setenv("MINDROOM_DATABASE_URL", db.database_url)
+    authored = _config("workflow") | {"workflow_runs": {"backend": "postgres", "postgres_schema": db.schema}}
+    root_a, root_b = tmp_path / "pod-a", tmp_path / "pod-b"
+    paths_a = resolve_runtime_paths(config_path=root_a / "config.yaml", storage_path=root_a)
+    paths_b = resolve_runtime_paths(config_path=root_b / "config.yaml", storage_path=root_b)
+    assert paths_a.control_state_root is not None
+    assert paths_b.control_state_root is not None
+    config = validate_config(authored, agent="coder", storage=root_b, workflow=True)
+    identity = ToolExecutionIdentity(
+        "headless",
+        "coder",
+        "@alice:localhost",
+        None,
+        None,
+        None,
+        f"headless:{uuid4().hex}",
+    )
+    owner_id = f"inline:{uuid4().hex}"
+    plugins = config_plugins(config, paths_b)
+    async with headless._requester_context(config, paths_b, identity, plugins=plugins) as authority:
+        pod_b = DetachedToolRuntime(authority, identity)
+        pod_a = replace(pod_b, authority=replace(authority, runtime_paths=paths_a))
+        async with _detached_store(pod_a) as store_a, _detached_store(pod_b) as store_b:
+            engine = _headless_workflow._new_engine(_Owner(pod_a, store_a))
+            try:
+                run = await reserve_workflow(WorkflowLimits(), engine, pod_a, owner_id, {"source": "pass"})
+                run = store_a.update_run(run.run_id, run.epoch, state=WorkflowRunState.RUNNING, attempt=1)
+            finally:
+                await engine.close()
+            lock = paths_a.control_state_root / "workflow_runs" / "locks" / f"{owner_id}.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch(mode=0o600)
+            with advisory_file_lock(lock):
+                assert await _headless_workflow.recover_tool_workflows(pod_a, store_a, [run]) == [run]
+                assert await _headless_workflow.recover_tool_workflows(pod_b, store_b, [run]) == [run]
+                other_engine = _headless_workflow._new_engine(_Owner(pod_b, store_b))
+                try:
+                    assert await recover_runs(other_engine, lambda _job: "ended", lambda _job: asyncio.Lock()) == []
+                    assert store_b.get_run(run.run_id) == run
+                finally:
+                    await other_engine.close()
+                async with _headless_workflow.execute_workflow(
+                    pod_b,
+                    {"source": "def main(args): return 42"},
+                    workdir=None,
+                    mcp=None,
+                    headers=lambda *_: nullcontext(),
+                    wall_deadline=monotonic() + 12,
+                    recover_storage=True,
+                ) as (completed, active_store):
+                    assert (completed.state, completed.result) == (WorkflowRunState.COMPLETED, 42)
+                    assert active_store.get_run(run.run_id) == run
+                    locks_b = paths_b.control_state_root / "workflow_runs" / "locks"
+                    assert (locks_b / f"{completed.owner}.lock").is_file()
+                    assert not (locks_b / lock.name).exists()
+            assert not store_b.database_path.exists()
+            (abandoned,) = await _headless_workflow.recover_tool_workflows(pod_a, store_a, [run])
+            assert abandoned.state is WorkflowRunState.INTERRUPTED
+            assert store_b.get_run(run.run_id) == abandoned
+            assert not lock.exists()
+
+
 _BUDGET_SCHEMA_SOURCE = f"""\
 from mindroom.workflow import agent
 
@@ -1561,9 +1917,15 @@ def main(args):
 async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
 ) -> None:
     """An RPC node wraps at the workflow cap, and a resume uses only the unspent part of its new total cap."""
     config = _config("workflow", "shell")
+    if workflow_database.backend == "postgres":
+        assert workflow_database.database_url is not None
+        monkeypatch.setenv("MINDROOM_DATABASE_URL", workflow_database.database_url)
+        postgres = {"backend": "postgres", "postgres_schema": workflow_database.postgres_schema}
+        config.update(session_storage=postgres, workflow_runs=postgres)
     config["models"]["worker"] = priced_model("worker")
     lead = ScriptedModel(
         [
@@ -1624,7 +1986,8 @@ async def test_inline_workflow_tighter_live_cap_survives_rpc_and_resume(
     assert (report["status"], report["report"]) == ("completed", {"count": 3})
     assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.054)
     assert lookup_workflow_budget_binding(run_id) is None
-    with closing(WorkflowRunStore(tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3")) as store:
+    database_path = tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3"
+    with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=database_path)) as store:
         assert store.get_run(run_id).max_cost_usd == pytest.approx(0.15)
         assert [node.result for node in store.nodes(run_id) if node.kind == "agent"] == [{"count": 3}]
 

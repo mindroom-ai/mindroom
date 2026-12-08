@@ -52,7 +52,9 @@ from mindroom.credentials.manager import (
     save_scoped_credentials,
 )
 from mindroom.custom_tools.homeassistant import HomeAssistantTools
+from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
+from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import mark_matrix_sync_loop_started, mark_matrix_sync_success, reset_matrix_sync_health
@@ -73,6 +75,7 @@ from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from mindroom.workers.runtime import idle_worker_cleanup_runs, worker_cleanup_interval_seconds
 from tests.api.conftest import (
     PLATFORM_SSO_SECRET,
+    api_snapshot,
     login_with_api_key,
     publish_api_payload,
     set_platform_auth,
@@ -1284,6 +1287,37 @@ def test_load_config(test_client: TestClient) -> None:
     assert "agents" in config
     assert "models" in config
     assert "test_agent" in config["agents"]
+
+
+@pytest.mark.parametrize("section", ["event_journal", "session_storage"])
+def test_load_config_distinguishes_journal_moves_from_other_pending_restarts(
+    test_client: TestClient,
+    temp_config_file: Path,
+    section: str,
+) -> None:
+    """The aggregate flag stays compatible while the journal flag is specific to journal moves."""
+    before = api_snapshot(main.app)
+    assert before.runtime_config is not None
+    paths = before.runtime_paths
+    _record_opened_event_journal(before.runtime_config.event_journal, runtime_paths=paths)
+    pin_database_settings(before.runtime_config, paths)
+    try:
+        payload = before.runtime_config.authored_model_dump()
+        payload[section] = {"backend": "postgres"}
+        if section == "event_journal":
+            payload[section]["database_url"] = "postgresql://journal.invalid/moved"
+        temp_config_file.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        assert config_lifecycle.load_config_into_app(paths, main.app).loaded
+
+        response = test_client.post("/api/config/load")
+
+        assert response.status_code == 200, response.text
+        assert response.headers[config_lifecycle.CONFIG_PENDING_RESTART_HEADER] == "true"
+        assert response.headers[config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER] == (
+            "true" if section == "event_journal" else "false"
+        )
+    finally:
+        clear_pinned_database_settings(paths)
 
 
 def test_get_personal_agents_lists_active_pending_and_removed_template_entries(
@@ -3415,6 +3449,7 @@ def test_cors_exposes_config_generation_header_for_credentialed_origins(tmp_path
         config_lifecycle.CONFIG_GENERATION_HEADER,
         config_lifecycle.CONFIG_USES_INCLUDES_HEADER,
         config_lifecycle.CONFIG_PENDING_RESTART_HEADER,
+        config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER,
     }
 
 

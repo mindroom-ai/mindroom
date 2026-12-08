@@ -247,7 +247,7 @@ describe("App recovery mode", () => {
   });
 });
 
-describe("App tab switching", () => {
+describe("App navigation and status", () => {
   beforeEach(() => {
     mockBrowserStorageAndMedia();
     vi.mocked(useConfigStore).mockReturnValue({
@@ -267,6 +267,30 @@ describe("App tab switching", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("announces pending startup-pinned changes without journal adoption guidance", () => {
+    useConfigStore().configPendingRestart = true;
+    render(<App />);
+
+    expect(
+      screen.getByText(
+        "Some saved settings will not take effect until MindRoom restarts.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("mindroom journal adopt"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns to stop MindRoom before adopting a different journal", () => {
+    const state = useConfigStore();
+    state.configPendingRestart = true;
+    state.configJournalPendingRestart = true;
+    render(<App />);
+
+    expect(screen.getByText(/stop MindRoom first/)).toBeInTheDocument();
+    expect(screen.getByText("mindroom journal adopt")).toBeInTheDocument();
   });
 
   async function typeSkillDraft() {

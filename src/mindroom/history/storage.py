@@ -47,8 +47,9 @@ from mindroom.history.types import (
     with_pruned_tool_outputs,
 )
 from mindroom.session_storage import summary_rows
+from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.session_storage.store import ConversationStore, save_compaction_usage, seen_event_ids, source_event_ids
+from mindroom.session_storage.store import ConversationStore, save_compaction_usage
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -103,6 +104,7 @@ async def record_summary_usage(
             initial_session=initial_session,
             provider_calls=provider_calls,
         ),
+        session_id=session_id,
     )
 
 
@@ -245,7 +247,7 @@ async def remove_history_of_redacted_events(
                 event_id=event_id,
                 legacy_source_event_id=redacted[event_id],
             )
-            if await run_session_storage_operation(lambda: storage, removal):
+            if await run_session_storage_operation(lambda: storage, removal, session_id=session.session_id):
                 newly_removed.append(event_id)
         if not newly_removed:
             return removed_event_ids

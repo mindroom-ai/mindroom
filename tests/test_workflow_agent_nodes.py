@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Literal
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.recovery import ChildToolEvidence
@@ -84,11 +85,15 @@ _PROMPT: dict[str, object] = {"prompt": "Say hi"}
 
 
 @pytest_asyncio.fixture
-async def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
+async def stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
     """The harness with the real job runtime, scripted agents and one started run; no tool asks for approval."""
     monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
         await stack.open_jobs()
         stack.script_agents(monkeypatch)
         await stack.start()

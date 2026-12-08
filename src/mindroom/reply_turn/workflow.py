@@ -116,7 +116,7 @@ async def _settle_reply(
                         snapshot=snapshot,
                     )
 
-                await run_session_storage_operation(storage, save)
+                await run_session_storage_operation(storage, save, session_id=session.session_id)
     assert recorder.telemetry is not None
     assert sinks.run_metadata_collector is not None
     with _observing(run_id, status, "summary"):
@@ -213,7 +213,11 @@ async def stream_workflow_reply(
         text = _workflow_text(await engine.attend(origin, reserve, context, limits))
         record.content, record.status = text, RunStatus.completed
         record.messages = [Message(role="user", content=recorder.user_message), Message(role="assistant", content=text)]
-        await run_session_storage_operation(storage, lambda store: store.save_run(session, record, record_usage=False))
+        await run_session_storage_operation(
+            storage,
+            lambda store: store.save_run(session, record, record_usage=False),
+            session_id=session.session_id,
+        )
         recorder.record_completed(run_id=run_id, run_metadata=metadata, assistant_text=text, completed_tools=())
     except asyncio.CancelledError as error:
         record.status, record.content, call_error = RunStatus.cancelled, None, error

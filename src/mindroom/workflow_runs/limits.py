@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
@@ -11,6 +10,7 @@ from itertools import chain
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.state import SubagentPersona
@@ -144,10 +144,10 @@ async def receive_workflow_attempt_cost(
         return
     key = receipt_id or run.budget_scope_key
     if (resolved_owner := owner or run.owner) is not None:
-        if (cost := await asyncio.to_thread(store.invocation_cost, run.run_id, resolved_owner)) is not None:
+        if (cost := await run_blocking_until_complete(store.invocation_cost, run.run_id, resolved_owner)) is not None:
             receive_subagent_cost(key, cost.usd, unknown=cost.unknown)
     elif run.script_run_id is not None:
-        usage = await asyncio.to_thread(run_usage, store, run.run_id)
+        usage = await run_blocking_until_complete(run_usage, store, run.run_id)
         if usage["attempt_cost_usd"] or usage["cost_unknown"]:
             receive_subagent_cost(key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
 

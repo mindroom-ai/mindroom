@@ -722,6 +722,7 @@ class AgentApprovalExecution:
         store, session, persisted = await run_session_storage_operation(
             storage_factory,
             lambda opened: (opened, opened.load_session(continuation.session_id), opened.get_run(continuation.run_id)),
+            session_id=continuation.session_id,
         )
         set_consumption_storage(storage_factory)
         if (

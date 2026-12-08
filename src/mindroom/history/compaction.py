@@ -369,7 +369,11 @@ async def compact_scope_history(
             require_unmodified_tail=require_unmodified_tail,
         )
     except ConversationChangedError:
-        await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
+        await run_session_storage_operation(
+            lambda: storage,
+            lambda opened: opened.reload_log(session),
+            session_id=session.session_id,
+        )
         raise
     return outcome
 
@@ -378,6 +382,7 @@ async def _execute_storage_write(
     storage: ConversationStore,
     write: Callable[[ConversationStore], bool],
     *,
+    session_id: str,
     reload_session: ConversationSession | None = None,
 ) -> tuple[bool, asyncio.CancelledError | None]:
     """Run one CAS storage write, tracking whether it committed even if cancelled mid-write."""
@@ -390,10 +395,14 @@ async def _execute_storage_write(
 
     cancelled: asyncio.CancelledError | None = None
     try:
-        appended = await run_session_storage_operation(lambda: storage, persist)
+        appended = await run_session_storage_operation(lambda: storage, persist, session_id=session_id)
     except ConversationChangedError:
         if reload_session is not None:
-            await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(reload_session))
+            await run_session_storage_operation(
+                lambda: storage,
+                lambda opened: opened.reload_log(reload_session),
+                session_id=session_id,
+            )
         raise
     except asyncio.CancelledError as error:
         if not committed:
@@ -401,7 +410,11 @@ async def _execute_storage_write(
         appended, cancelled = True, error
     if not appended:
         if reload_session is not None:
-            await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(reload_session))
+            await run_session_storage_operation(
+                lambda: storage,
+                lambda opened: opened.reload_log(reload_session),
+                session_id=session_id,
+            )
         return False, None
     return True, cancelled
 
@@ -436,7 +449,12 @@ async def commit_compaction(
         before_commit()
 
     async def commit_and_report() -> CompactionOutcome:
-        appended, _ = await _execute_storage_write(storage, write, reload_session=reload_session)
+        appended, _ = await _execute_storage_write(
+            storage,
+            write,
+            session_id=outcome.session_id,
+            reload_session=reload_session,
+        )
         if not appended:
             raise ConversationChangedError
         if on_commit is not None:
@@ -538,6 +556,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 summary=chunk.summary,
                 require_unmodified_tail=require_unmodified_tail,
             ),
+            session_id=persisted_session.session_id,
         )
         if not appended:
             return False

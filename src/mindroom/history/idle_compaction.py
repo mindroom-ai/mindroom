@@ -351,7 +351,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
                 set_pending_idle_compaction(opened, session=session, pending=pending)
 
         try:
-            await run_session_storage_operation(lambda: storage, persist)
+            await run_session_storage_operation(lambda: storage, persist, session_id=session.session_id)
         except Exception:
             logger.exception("Could not persist idle compaction reply entry", session_id=session.session_id)
         tok = last_usage.tokens if last_usage is not None else None

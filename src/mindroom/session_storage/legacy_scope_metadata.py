@@ -6,8 +6,9 @@ import json
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.store import database_owner, decoded_mapping
+from mindroom.session_storage.store import database_owner
 
 if TYPE_CHECKING:
     import sqlite3

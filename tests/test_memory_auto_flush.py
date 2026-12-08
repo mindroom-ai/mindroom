@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 from mindroom import requester_identity
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import (
@@ -59,6 +60,7 @@ from tests.history_helpers import unreadable_conversations
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.gemini_ollama_support import gemini_sse
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.postgres import postgres_schema_target
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
@@ -390,6 +392,67 @@ async def test_idle_cycles_open_nothing_and_a_write_opens_only_its_private_scope
     open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
     load_state.assert_called_once()
     assert extractor.lines() == [_lines("b1")]
+
+
+@pytest.mark.asyncio
+async def test_postgres_private_scope_flushes_at_startup_and_after_committed_activity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extractor: _Extractor,
+    postgres_journal_url: str,
+) -> None:
+    """Discover a PostgreSQL-only private store once, then revisit it on the next committed turn."""
+    target = postgres_schema_target(postgres_journal_url, prefix="auto_flush")
+    config = _private_config(tmp_path)
+    paths = runtime_paths_for(config)
+    paths = replace(paths, process_env={**paths.process_env, "TEST_DATABASE_URL": target.database_url})
+    config.session_storage = StoreDatabaseConfig(
+        backend="postgres",
+        database_url_env="TEST_DATABASE_URL",
+        postgres_schema=target.schema,
+    )
+    config = bind_runtime_paths(config, paths)
+    queue = tmp_path / "memory_flush_state.json"
+    queue.write_text("{}", encoding="utf-8")
+    clock = _Clock()
+    await _worker(config, clock)._run_cycle()
+    assert queue.is_file()  # The PostgreSQL worker must not discard deferred SQLite migration inputs.
+
+    identity = _requester(config, ALICE)
+    storage = create_session_storage("mind", config, paths, identity)
+    namespace = storage.sequence_namespace
+    assert namespace is not None
+    session_id = _thread("postgres")
+    session = ConversationSession(session_id=session_id, kind="agent", owner_id="mind")
+    monkeypatch.setattr("mindroom.session_storage.store.time", clock)
+
+    def save(run_id: str) -> None:
+        clock.now += 10
+        run = _run(run_id, session_id, int(clock.now))
+        run.agent_id = "mind"
+        assert storage.save_run(session, run, record_usage=False) == "written"
+
+    save("before-restart")
+    worker = _worker(config, clock)  # No in-process notification tells this worker about the first save.
+    await worker._run_cycle()
+    assert not extractor.calls  # Still inside this turn's idle window.
+    clock.now += 1
+    await worker._run_cycle()
+    assert extractor.lines() == [_lines("before-restart")]
+
+    save("after-restart")
+    clock.now += 1
+    await worker._run_cycle()
+    await worker._run_cycle()
+    assert extractor.lines() == [_lines("before-restart"), _lines("after-restart")]
+    assert _entry(tmp_path, session_id)["seq"] == 2
+    worker_key = resolve_worker_key("user", identity, agent_name="mind")
+    assert worker_key is not None
+    notes = _notes(private_instance_scope_root_path(tmp_path, worker_key) / "mind" / "mind_data")
+    assert [note.split("] ", 1)[1] for note in notes] == [
+        f"[auto_flush_pg:{namespace}:{session_id}@{seq}] important decision" for seq in (1, 2)
+    ]
+    assert not storage.path.exists()
 
 
 @pytest.mark.asyncio
