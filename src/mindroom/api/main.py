@@ -652,9 +652,7 @@ async def load_config(
     generation = config_lifecycle.committed_generation(request)
     config, _ = config_lifecycle.read_committed_runtime_config(request)
     _set_config_generation_header(response, generation)
-    # The payload is the config itself, so the includes flag rides in a header
-    # like the generation does, and so does the notice that the saved
-    # event_journal is not the one this process has open.
+    # Keep config state metadata in headers so the payload is the config itself.
     response.headers[config_lifecycle.CONFIG_USES_INCLUDES_HEADER] = (
         "true" if config_lifecycle.config_uses_includes(request) else "false"
     )

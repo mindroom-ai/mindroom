@@ -601,10 +601,8 @@ interface ConfigState {
   // Whether the committed config is composed from multiple files via !include,
   // in which case structured saves are rejected by the backend.
   configUsesIncludes: boolean;
-  // Whether the saved event_journal names a database other than the one this
-  // process has open. Saving it is accepted and changes nothing until a
-  // restart, so the editor has to say so.
-  configJournalPendingRestart: boolean;
+  // Whether any saved setting differs from the value in use until restart.
+  configPendingRestart: boolean;
   // UI-only backup so a draft private toggle can restore the prior explicit worker_scope
   // until the draft is either saved successfully or toggled back off.
   privateWorkerScopeBackups: Record<string, Agent["worker_scope"] | null>;
@@ -734,7 +732,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   diagnostics: [],
   syncStatus: "disconnected",
   configUsesIncludes: false,
-  configJournalPendingRestart: false,
+  configPendingRestart: false,
   privateWorkerScopeBackups: {},
 
   // Load configuration from backend
@@ -793,7 +791,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
           isLoading: false,
           diagnostics: retainedDraftDiagnostics(latestState.diagnostics),
           configUsesIncludes: usesIncludes,
-          configJournalPendingRestart: pendingRestart,
+          configPendingRestart: pendingRestart,
         });
         return;
       }
@@ -819,7 +817,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         dirtyRoots: [],
         diagnostics,
         configUsesIncludes: usesIncludes,
-        configJournalPendingRestart: pendingRestart,
+        configPendingRestart: pendingRestart,
         privateWorkerScopeBackups: {},
       });
     } catch (error) {

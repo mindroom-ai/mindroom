@@ -5563,7 +5563,7 @@
         },
         "statement_timeout_ms": {
           "default": 30000,
-          "description": "Statement time limit in milliseconds; zero leaves the server default in effect.",
+          "description": "Statement time limit in milliseconds, applied per transaction; zero leaves the server default in effect.",
           "minimum": 0,
           "title": "Statement Timeout Ms",
           "type": "integer"

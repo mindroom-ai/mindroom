@@ -2363,7 +2363,10 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
             # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
-            pin_database_settings(startup_config, runtime_paths)
+            try:
+                pin_database_settings(startup_config, runtime_paths)
+            except ValueError as exc:
+                raise PermanentStartupError(str(exc)) from exc
             runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 

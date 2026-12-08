@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.commands.config_commands import apply_config_change
+from mindroom.config.commit import ConfigCommit
 from mindroom.config.database import (
     DatabaseDefaultsConfig,
     PostgresPoolConfig,
@@ -33,6 +34,7 @@ from mindroom.runtime_env_policy import (
     isolated_worker_runtime_env,
     public_worker_startup_env,
 )
+from mindroom.startup_errors import PermanentStartupError
 from mindroom.startup_pinned_settings import has_pending_restart
 
 if TYPE_CHECKING:
@@ -166,6 +168,23 @@ def test_resolve_store_inheritance_and_overrides(paths: RuntimePaths) -> None:
     )
 
 
+def test_structured_save_round_trips_expected_generation(paths: RuntimePaths) -> None:
+    """Saving an unrelated edit preserves UUIDs in YAML that the next startup can load."""
+    original = ConfigCommit.from_source(
+        f"session_storage:\n  expected_generation: {_GENERATION}\nworkflow_runs:\n  expected_generation: {_GENERATION}\n",
+        paths,
+    )
+    payload = original.config.authored_model_dump()
+    payload["timezone"] = "Europe/Amsterdam"
+
+    saved = ConfigCommit.from_payload(payload, paths)
+    loaded = ConfigCommit.from_source(saved.source, paths).config
+
+    assert loaded.timezone == "Europe/Amsterdam"
+    assert loaded.session_storage.expected_generation == UUID(_GENERATION)
+    assert loaded.workflow_runs.expected_generation == UUID(_GENERATION)
+
+
 @pytest.mark.parametrize("explicit_value", [None, "", " \t "])
 def test_missing_explicit_env_never_falls_back(paths: RuntimePaths, explicit_value: str | None) -> None:
     """An explicit but unset store DSN must not open the shared database."""
@@ -269,7 +288,20 @@ async def test_sqlite_to_postgres_reports_restart_on_saved_command(paths: Runtim
     assert "backend: postgres" in paths.config_path.read_text(encoding="utf-8")
     edited = Config(session_storage=StoreDatabaseConfig(backend="postgres"))
     assert pending_database_restart(edited, paths)
+    assert has_pending_restart(edited, paths)
     assert get_pinned_database_settings(paths) is pinned
+
+
+@pytest.mark.asyncio
+async def test_runtime_refuses_start_when_store_database_url_is_missing(paths: RuntimePaths) -> None:
+    """A missing startup DSN reaches the CLI as a permanent configuration error."""
+    paths.config_path.write_text(
+        "workflow_runs:\n  backend: postgres\n  database_url_env: MISSING_DATABASE_URL\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(PermanentStartupError, match="workflow_runs requires MISSING_DATABASE_URL"):
+        await main(log_level="ERROR", runtime_paths=paths, api=False)
+    assert get_pinned_database_settings(paths) is None
 
 
 @pytest.mark.asyncio

@@ -426,13 +426,11 @@ describe("configStore", () => {
       expect(useConfigStore.getState().configUsesIncludes).toBe(true);
     });
 
-    it("records when the saved event journal only takes effect after a restart", async () => {
-      // The backend accepts the edit and keeps using the store it opened at
-      // startup, so the editor showing the saved value without saying so would
-      // be reporting a database nothing is writing to.
+    it("records a pending restart for a session storage change alone", async () => {
       const mockConfig = {
         agents: {},
         models: { default: { provider: "ollama", id: "test-model" } },
+        session_storage: { backend: "postgres" },
       };
 
       vi.mocked(fetch).mockResolvedValueOnce(
@@ -446,7 +444,7 @@ describe("configStore", () => {
 
       await useConfigStore.getState().loadConfig();
 
-      expect(useConfigStore.getState().configJournalPendingRestart).toBe(true);
+      expect(useConfigStore.getState().configPendingRestart).toBe(true);
     });
 
     it("uses the room id fallback for blank authored room display names", async () => {

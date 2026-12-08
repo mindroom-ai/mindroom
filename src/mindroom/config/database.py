@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import UUID  # noqa: TC003 - Pydantic needs the runtime type
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, model_validator
 
 from mindroom.postgres_utils import PostgresPoolSettings, validate_postgres_schema_name
 from mindroom.runtime_env_policy import is_runtime_database_url_env_name
@@ -65,7 +65,7 @@ class PostgresPoolConfig(BaseModel):
     statement_timeout_ms: int = Field(
         _POOL_DEFAULTS.statement_timeout_ms,
         ge=0,
-        description="Statement time limit in milliseconds; zero leaves the server default in effect.",
+        description="Statement time limit in milliseconds, applied per transaction; zero leaves the server default in effect.",
     )
     prepared_statements: bool = Field(
         _POOL_DEFAULTS.prepared_statements,
@@ -130,7 +130,8 @@ class StoreDatabaseConfig(BaseModel):
         default=None,
         description="Replace the shared connection pool settings for this store.",
     )
-    expected_generation: UUID | None = Field(
+    # The authored YAML is dumped in Python mode, where UUIDs need an explicit string serializer.
+    expected_generation: Annotated[UUID, PlainSerializer(str, return_type=str)] | None = Field(
         default=None,
         description="Expected generation UUID for this PostgreSQL store.",
     )

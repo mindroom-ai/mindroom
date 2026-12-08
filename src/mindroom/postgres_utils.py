@@ -12,12 +12,13 @@ import random
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from psycopg import Connection
     from psycopg_pool import ConnectionPool
@@ -137,18 +138,37 @@ class PostgresPoolSettings:
 
 def _open_pool(dsn: str, settings: PostgresPoolSettings) -> ConnectionPool:
     try:
-        from psycopg_pool import ConnectionPool  # noqa: PLC0415 - optional postgres extra (also imports psycopg)
+        from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+        from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
+        from psycopg_pool import ConnectionPool  # noqa: PLC0415
     except ImportError:
         raise RuntimeError(_MISSING_POSTGRES_EXTRA) from None
+
+    try:
+        conninfo_to_dict(dsn)
+    except (Error, UnicodeError):
+        # Pool workers log connection failures, and libpq parse errors can quote parts of the DSN.
+        msg = "Invalid PostgreSQL connection string"
+        raise ValueError(msg) from None
 
     def configure(conn: Connection) -> None:
         if not settings.prepared_statements:
             conn.prepare_threshold = None
-        if settings.statement_timeout_ms > 0:
-            conn.execute("SELECT set_config('statement_timeout', %s, false)", (str(settings.statement_timeout_ms),))
-            conn.commit()  # Configure must hand psycopg_pool an idle connection.
 
-    return ConnectionPool(
+    class TransactionPool(ConnectionPool):
+        @contextmanager
+        def connection(self, timeout: float | None = None) -> Iterator[Connection]:
+            """Lend a connection for exactly one transaction."""
+            with super().connection(timeout=timeout) as conn, conn.transaction():
+                # A transaction pooler can assign a different backend on every BEGIN.
+                if settings.statement_timeout_ms > 0:
+                    conn.execute(
+                        "SELECT set_config('statement_timeout', %s, true)",
+                        (str(settings.statement_timeout_ms),),
+                    )
+                yield conn
+
+    return TransactionPool(
         conninfo=dsn,
         kwargs={**CLIENT_KEEPALIVES, "connect_timeout": math.ceil(settings.connect_timeout_seconds)},
         min_size=settings.min_size,
@@ -176,7 +196,7 @@ class PostgresPoolRegistry:
         self._lock = threading.Lock()
 
     def acquire(self, dsn: str, settings: PostgresPoolSettings) -> ConnectionPool:
-        """Acquire one ownership reference, creating the pool on first use."""
+        """Acquire a pool reference; use each `pool.connection()` for one timed transaction."""
         key = (dsn, settings)
         with self._lock:
             if (entry := self._pools.get(key)) is None:
@@ -212,7 +232,7 @@ _DEFAULT_REGISTRY = PostgresPoolRegistry()
 
 
 def acquire_postgres_pool(dsn: str, settings: PostgresPoolSettings) -> ConnectionPool:
-    """Acquire a pool from the process-wide registry."""
+    """Acquire a shared pool; use `pool.connection()` for each timed transaction."""
     return _DEFAULT_REGISTRY.acquire(dsn, settings)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, LiteralString, cast
 
@@ -140,6 +141,23 @@ def registry() -> Iterator[PostgresPoolRegistry]:
     registry.close()
 
 
+def test_pool_rejects_malformed_dsn_without_logging_it(
+    registry: PostgresPoolRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The libpq parse error can quote a malformed query value and must not reach pool logging."""
+    pytest.importorskip("psycopg_pool")
+    fragment = "example-fragment"
+    dsn = f"postgresql://db.test/sessions?password=example&{fragment}"
+    with (
+        caplog.at_level("WARNING", logger="psycopg.pool"),
+        pytest.raises(ValueError, match="Invalid PostgreSQL") as exc,
+    ):
+        registry.acquire(dsn, PostgresPoolSettings(min_size=1, max_size=1))
+    assert not caplog.records
+    assert fragment not in "".join(traceback.format_exception(exc.value))
+
+
 def test_schema_target_supports_explicit_and_dsn_qualification(postgres_journal_url: str) -> None:
     """An explicit schema and the fixture's default-schema DSN access the same test data."""
     psycopg = pytest.importorskip("psycopg")
@@ -153,24 +171,48 @@ def test_schema_target_supports_explicit_and_dsn_qualification(postgres_journal_
         assert conn.execute("SELECT value FROM sample").fetchone() == (42,)
 
 
-def test_pool_configures_idle_connections_with_no_prepares(
+def test_pool_can_disable_prepared_statements(
     postgres_journal_url: str,
     registry: PostgresPoolRegistry,
 ) -> None:
-    """The configure callback sets the timeout but hands out idle connections with no prepared statements."""
-    psycopg = pytest.importorskip("psycopg")
+    """Keep automatic prepared statements off for poolers that do not support them."""
     pool = registry.acquire(
         postgres_journal_url,
-        PostgresPoolSettings(min_size=1, max_size=1, statement_timeout_ms=250, prepared_statements=False),
+        PostgresPoolSettings(min_size=1, max_size=1, prepared_statements=False),
     )
     with pool.connection() as conn:
         assert conn.info.server_version // 10_000 == 16
-        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
-        assert conn.execute("SHOW statement_timeout").fetchone() == ("250ms",)
         assert conn.prepare_threshold is None
         for _ in range(7):
             assert conn.execute("SELECT %s", (1,)).fetchone() == (1,)
         assert conn.execute("SELECT count(*) FROM pg_prepared_statements").fetchone() == (0,)
+
+
+def test_pool_sets_timeout_in_each_transaction_without_leaking_session_state(
+    postgres_journal_url: str,
+    registry: PostgresPoolRegistry,
+) -> None:
+    """The timeout follows the transaction to a different backend and is cleared on commit."""
+    psycopg = pytest.importorskip("psycopg")
+    pool = registry.acquire(postgres_journal_url, PostgresPoolSettings(max_size=2, statement_timeout_ms=250))
+    with pool.connection() as conn:
+        pid = conn.info.backend_pid
+        assert conn.execute("SHOW statement_timeout").fetchone() == ("250ms",)
+
+    # Hold the first backend so the next transaction must run on a different one.
+    previous = pool.getconn()
+    try:
+        assert previous.info.backend_pid == pid
+        assert previous.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        with previous.transaction():
+            assert previous.execute("SHOW statement_timeout").fetchone() == ("0",)
+        with pool.connection() as conn:
+            assert conn.info.backend_pid != pid
+            assert conn.execute("SHOW statement_timeout").fetchone() == ("250ms",)
+        with pytest.raises(psycopg.errors.QueryCanceled), pool.connection() as conn:
+            conn.execute("SELECT pg_sleep(2)")
+    finally:
+        pool.putconn(previous)
 
 
 def test_pool_refcounts_concurrent_owners_by_dsn_and_settings(
