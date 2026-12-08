@@ -1,4 +1,4 @@
-"""Small read-only adapter for retained conversation SQLite sessions."""
+"""Small read-only adapter for retained conversation sessions."""
 
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ from mindroom.private_storage.private_instance_identity_store import (
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.session_storage.agent_storage import agent_store_key, session_database_settings
+from mindroom.session_storage.postgres_backend import get_postgres_backend
 from mindroom.session_storage.schema import LEDGER_TOTALS_VERSION, TableNames
-from mindroom.session_storage.usage_reader import read_stored_usage
+from mindroom.session_storage.usage_reader import read_postgres_usage, read_stored_usage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity, worker_dir_name
 from mindroom.usage.legacy_usage_storage import current_provider_name
 from mindroom.usage.storage import (
@@ -33,10 +35,11 @@ from mindroom.usage.storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.llm.usage import ProviderCall
+    from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
     from mindroom.session_storage.usage_reader import RecordedMeta, StoredSession, StoredUsageRead
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.usage.storage import UsageKind
@@ -73,6 +76,8 @@ class UsageStorageSource:
     allowed_agent_ids: frozenset[str]
     requester_isolated: bool
     owner_id: str | None = None
+    postgres: PostgresBackend | None = field(default=None, repr=False, compare=False)
+    store_key: str | None = None
 
     @property
     def names(self) -> TableNames:
@@ -179,6 +184,13 @@ def discover_self_usage_sources(
     else:
         relative = names.database_path(Path("agents") / agent_name)
         scope = "shared_agent"
+    settings = session_database_settings(runtime_paths, config)
+    if settings.backend == "postgres":
+        backend = get_postgres_backend(settings, initialize=False)
+        if backend is None:
+            return (UsageStorageDiagnostic(relative.as_posix(), "absent", "database absent", scope),)
+        key = agent_store_key(agent_name, resolved.execution)
+        return (_postgres_source(backend, key, session_root, relative, config),)
     candidate = _safe_candidate(session_root, relative)
     if candidate is None or candidate != database.expanduser().resolve():
         return (_discovery_unavailable("self"),)
@@ -229,9 +241,29 @@ def discover_private_usage_sources(
                         scope="private_agent",
                     )
                     sources[diagnostic.path_label] = diagnostic
-                elif source.path.is_file():
+                elif source.postgres is not None or source.path.is_file():
                     sources[source.path_label] = source
+    _discard_unowned_postgres_sources(sources, requester_ids)
     return tuple(sources[key] for key in sorted(sources))
+
+
+def _discard_unowned_postgres_sources(
+    sources: dict[str, UsageStorageSource | UsageStorageDiagnostic],
+    requester_ids: Collection[str],
+) -> None:
+    pg_sources = [s for s in sources.values() if isinstance(s, UsageStorageSource) and s.postgres is not None]
+    if not pg_sources:
+        return
+    backend = pg_sources[0].postgres
+    assert backend is not None
+    allowed = {
+        key.store_key
+        for key in backend.stores(keys=[s.store_key for s in pg_sources if s.store_key is not None])
+        if key.source_class == "private_agent" and key.private_requester in requester_ids
+    }
+    for source in pg_sources:
+        if source.store_key not in allowed:
+            del sources[source.path_label]
 
 
 def discover_admin_usage_sources(
@@ -241,6 +273,12 @@ def discover_admin_usage_sources(
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     """Find configured shared agents plus existing private and team databases."""
     root = _session_root(runtime_paths)
+    settings = session_database_settings(runtime_paths, config)
+    if settings.backend == "postgres":
+        backend = get_postgres_backend(settings, initialize=False)
+        if backend is None:
+            return ()
+        return tuple(sorted(_postgres_sources(backend, root, config), key=lambda item: item.path_label))
     sources = _shared_agent_sources(root, config)
     sources.extend(_private_agent_sources(root, config, runtime_paths.storage_root))
     sources.extend(_team_sources(root, config))
@@ -259,6 +297,61 @@ def discover_admin_usage_sources(
             ),
         )
     return tuple(sorted(sources, key=lambda item: item.path_label))
+
+
+def _postgres_sources(backend: PostgresBackend, root: Path, config: Config) -> Iterator[UsageStorageSource]:
+    """Use catalog ownership, with the same configured-agent filter as SQLite discovery."""
+    for key in backend.stores():
+        scope, name = key.source_class, key.storage_name
+        if not _IDENTIFIER.fullmatch(name):
+            continue
+        if scope in {"shared_agent", "private_agent"} and not _configured_postgres_agent(key, config):
+            continue
+        if scope == "private_agent":
+            worker = key.store_key.removeprefix("private_agent:").removesuffix(f":{name}")
+            if not worker or not key.private_requester or key.store_key != f"private_agent:{worker}:{name}":
+                continue
+            state = Path("private_instances") / worker_dir_name(worker) / name
+        elif scope == "shared_agent":
+            state = Path("agents") / name
+        elif scope == "team":
+            state = Path("teams") / name
+        elif scope == "system" and name == SYSTEM_USAGE_STORAGE_NAME:
+            state = Path(name)
+        else:
+            continue
+        yield _postgres_source(backend, key, root, TableNames(name).database_path(state), config)
+
+
+def _configured_postgres_agent(key: StoreKey, config: Config) -> bool:
+    agent = config.agents.get(key.storage_name)
+    return (
+        agent is not None
+        and (agent.private is not None) == (key.source_class == "private_agent")
+        and key.owner_kind == "agent"
+        and key.owner_id == key.storage_name
+    )
+
+
+def _postgres_source(
+    backend: PostgresBackend,
+    key: StoreKey,
+    root: Path,
+    relative: Path,
+    config: Config,
+) -> UsageStorageSource:
+    return replace(
+        _source(
+            path=root / relative,
+            root=root,
+            scope=key.source_class,
+            config=config,
+            agent_name=key.storage_name if key.source_class in {"shared_agent", "private_agent"} else None,
+            owner_id=key.private_requester,
+        ),
+        postgres=backend,
+        store_key=key.store_key,
+    )
 
 
 def _session_root(runtime_paths: RuntimePaths) -> Path:
@@ -470,7 +563,9 @@ def _load_stored_usage(
     *,
     since: float | None,
 ) -> StoredUsageRead | UsageStorageDiagnostic:
-    """Complete all SQLite reads and close the connection, or return the diagnostic explaining why reading failed."""
+    """Finish one source read before returning rows or a content-free diagnostic."""
+    if source.postgres is not None:
+        return _load_postgres_usage(source, since=since)
     if not source.path.is_file():
         return _source_diagnostic(source, "absent", "database absent")
     if _IDENTIFIER.fullmatch(source.names.sessions) is None:
@@ -480,10 +575,26 @@ def _load_stored_usage(
     except sqlite3.Error as error:
         return _sqlite_diagnostic(source, error)
     except OSError:
+        stored = None
+    if stored is None:
         return _source_diagnostic(source, "partial", "database unavailable")
-    if isinstance(stored, str):
-        return _source_diagnostic(source, "unsupported_schema", stored)
-    return stored
+    return _source_diagnostic(source, "unsupported_schema", stored) if isinstance(stored, str) else stored
+
+
+def _load_postgres_usage(
+    source: UsageStorageSource,
+    *,
+    since: float | None,
+) -> StoredUsageRead | UsageStorageDiagnostic:
+    from psycopg import Error  # noqa: PLC0415 - optional postgres extra
+
+    assert source.store_key is not None
+    assert source.postgres is not None
+    try:
+        read = read_postgres_usage(source.postgres, source.store_key, since=since)
+    except (Error, OSError):
+        return _source_diagnostic(source, "partial", "database unavailable")
+    return read if read is not None else _source_diagnostic(source, "absent", "database absent")
 
 
 def _extract_row(

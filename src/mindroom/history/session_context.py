@@ -15,6 +15,10 @@ from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
     create_session_storage,
     create_state_storage,
+    postgres_state_storage,
+    probe_agent_postgres_storage,
+    session_database_settings,
+    state_store_key,
 )
 from mindroom.session_storage.schema import TableNames
 
@@ -35,6 +39,7 @@ __all__ = [
     "load_scope_session",
     "load_scope_session_from_storage",
     "load_scrubbed_scope_session",
+    "probe_scope_postgres_storage",
     "resolve_bound_team_scope",
     "scope_session_database_path",
 ]
@@ -183,7 +188,32 @@ def create_scope_session_storage(
     if scope.kind == "agent":
         return create_session_storage(scope.scope_id, config, runtime_paths, execution_identity=execution_identity)
     storage_name = TableNames.of_team(scope).storage_name
-    return create_state_storage(storage_name, _team_session_state_root(storage_name, runtime_paths), scope)
+    return create_state_storage(
+        storage_name,
+        _team_session_state_root(storage_name, runtime_paths),
+        scope,
+        runtime_paths=runtime_paths,
+        config=config,
+    )
+
+
+def probe_scope_postgres_storage(
+    *,
+    scope: HistoryScope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> ConversationStore | None:
+    """Resolve a PostgreSQL scope for read-only inspection without publishing it."""
+    if scope.kind == "agent":
+        return probe_agent_postgres_storage(scope.scope_id, config, runtime_paths, execution_identity)
+    names = TableNames.of_team(scope)
+    return postgres_state_storage(
+        names.database_path(_team_session_state_root(names.storage_name, runtime_paths)),
+        session_database_settings(runtime_paths, config),
+        state_store_key(names.storage_name, scope),
+        read_only=True,
+    )
 
 
 def scope_session_database_path(

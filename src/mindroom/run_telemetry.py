@@ -94,6 +94,7 @@ async def prior_provider_calls(
         calls = await run_session_storage_operation(
             store,
             lambda opened: opened.run_provider_calls(session_id, tuple(spent), include_members=include_members),
+            session_id=session_id,
         )
         return tuple(sorted({call.provider_attempt_id: call for call in calls}.values(), key=_dispatch_order))
     except Exception:

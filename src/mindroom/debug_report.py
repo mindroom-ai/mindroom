@@ -24,6 +24,8 @@ else:
 if TYPE_CHECKING:
     from typing import TextIO
 
+    from mindroom.config.database import ResolvedStoreDatabase
+
 __all__ = ["DebugReportSources", "build_debug_report", "collect_ids"]
 
 _AI_RUN_KEY = "io.mindroom.ai_run"
@@ -518,6 +520,8 @@ class DebugReportSources:
     # environment).
     # It is reported instead of falling back to the SQLite path, which would read the wrong database.
     journal_error: str | None = None
+    session_storage: ResolvedStoreDatabase | None = None
+    session_error: str | None = None
 
 
 def _read_postgres_journal(database_url: str, ids: _DebugReportIds) -> dict[str, _SourceResult]:
@@ -553,6 +557,62 @@ def _read_journal_source(sources: DebugReportSources, path: Path, ids: _DebugRep
         return _journal_results("error", str(path), _describe_error(error))
 
 
+def _read_session_source(sources: DebugReportSources, ids: _DebugReportIds) -> _SourceResult:
+    if sources.session_error is not None:
+        return _SourceResult("error", ["session storage"], error=sources.session_error)
+    settings = sources.session_storage
+    if settings is None or settings.backend == "sqlite":
+        return _read_guarded(lambda: _read_runs(sources.session_root, ids), sources.session_root)
+    return _read_postgres_sessions(settings, ids)
+
+
+def _read_postgres_sessions(settings: ResolvedStoreDatabase, ids: _DebugReportIds) -> _SourceResult:
+    from mindroom.postgres_utils import describe_postgres_connection, qualify_identifier  # noqa: PLC0415
+    from mindroom.session_storage.postgres_backend import get_postgres_backend  # noqa: PLC0415
+
+    assert settings.database_url is not None
+    location = describe_postgres_connection(settings.database_url)
+    try:
+        from psycopg.rows import dict_row  # noqa: PLC0415 - optional postgres extra
+
+        backend = get_postgres_backend(settings, initialize=False)
+        if backend is None:
+            return _SourceResult("missing", [location])
+        runs, stores, messages, tools = (
+            qualify_identifier(backend.schema, name) for name in ("ss_runs", "ss_stores", "ss_messages", "ss_tools")
+        )
+        statement = (
+            f"SELECT r.*, c.store_key, COUNT(*) OVER () AS matches, "  # noqa: S608
+            f"ARRAY(SELECT m.data FROM {messages} AS m WHERE m.store_id = r.store_id AND m.run_id = r.run_id "
+            "ORDER BY m.folded_by IS NOT NULL, m.folded_by, m.ord) AS messages, "
+            f"ARRAY(SELECT t.data FROM {tools} AS t WHERE t.store_id = r.store_id AND t.run_id = r.run_id ORDER BY t.ord) AS tools "
+            f"FROM {runs} AS r JOIN {stores} AS c USING (store_id) "
+            "WHERE r.run_id = ANY(%s::text[]) OR r.session_id = ANY(%s::text[]) "
+            "ORDER BY r.created_at DESC, r.store_id DESC, r.seq DESC LIMIT %s"
+        )
+        with backend.read_transaction() as db, db.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(
+                cast("LiteralString", statement),
+                (sorted(ids.run_ids), sorted(ids.session_ids), _MAX_RUNS),
+            ).fetchall()
+    except Exception as error:
+        # Neither a driver exception nor a config parse error may disclose the connection string.
+        return _SourceResult("error", [location], error=type(error).__name__)
+    matches = rows[0]["matches"] if rows else 0
+    items = []
+    for row in reversed(rows):
+        row.pop("matches")
+        row.pop("data_hash")
+        messages = [{"data": _decode_json_columns({"data": raw})["data"]} for raw in row.pop("messages")]
+        tools = [_decode_json_columns({"data": raw})["data"] for raw in row.pop("tools")]
+        saved = _decode_json_columns(row)
+        has_tools = saved.pop("has_tools", False)
+        items.append(
+            {"database": location, "table": runs, **saved, "messages": messages, "tools": tools if has_tools else None},
+        )
+    return _SourceResult("ok", [location], items=items, dropped=matches - len(items))
+
+
 def _read_guarded(read: Callable[[], _SourceResult], location: Path) -> _SourceResult:
     """Run one file or SQLite source read; a locked or corrupt store must not abort the other sources."""
     try:
@@ -568,7 +628,7 @@ def build_debug_report(sources: DebugReportSources, ids: _DebugReportIds, *, gen
     tool_call_logs.append(tracking / "tool_calls.jsonl")
     logs_dir = sources.storage_root / "logs"
     results = _read_journal_source(sources, tracking / "event_journal.db", ids)
-    results["runs"] = _read_guarded(lambda: _read_runs(sources.session_root, ids), sources.session_root)
+    results["runs"] = _read_session_source(sources, ids)
     results["tool_calls"] = _read_guarded(
         lambda: _read_jsonl_records(tool_call_logs, ids, location=tracking / "tool_calls.jsonl"),
         tracking / "tool_calls.jsonl",

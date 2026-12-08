@@ -25,7 +25,7 @@ from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
-from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage
+from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage, session_database_settings
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import check_storage_format
@@ -33,7 +33,7 @@ from mindroom.workers.backends.docker import migrate_docker_worker_metadata
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -60,6 +60,7 @@ async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
     before_conversion: Callable[[], object] | None = None,
+    configure_sessions: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, ...]:
     """Run pre-config startup migrations in the order they depend on.
 
@@ -93,7 +94,10 @@ async def prepare_runtime_storage(
     )
     if before_conversion is not None:
         before_conversion()
-    await migrate_conversation_storage(runtime_paths, blockers=blockers)
+    if configure_sessions is not None:
+        await configure_sessions()
+    if session_database_settings(runtime_paths).backend == "sqlite":
+        await migrate_conversation_storage(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(
         partial(migrate_legacy_attachments, runtime_paths.storage_root, blockers=blockers),
     )
@@ -109,8 +113,9 @@ async def prepare_configured_storage(runtime_paths: RuntimePaths, config: Config
     await migrate_team_memory(runtime_paths, config, blockers=blockers)
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
     await prepare_configured_conversation_storage(runtime_paths, config, blockers=blockers)
-    await migrate_legacy_auto_flush_state(runtime_paths, config, blockers=blockers)
-    await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, config, blockers=blockers)
+    if session_database_settings(runtime_paths, config).backend == "sqlite":
+        await migrate_legacy_auto_flush_state(runtime_paths, config, blockers=blockers)
+        await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, config, blockers=blockers)
     await migrate_startup_slack_watches(runtime_paths, config, blockers=blockers)
     await migrate_legacy_knowledge_git_checkouts(runtime_paths, config, blockers=blockers)
     return tuple(blockers)

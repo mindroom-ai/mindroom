@@ -29,6 +29,7 @@ from mindroom.constants import resolve_session_state_root
 from mindroom.logging_config import get_logger
 from mindroom.providers.identity import model_identity
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
+from mindroom.session_storage.agent_storage import session_database_settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,10 +84,12 @@ def _scan_fingerprint(config: Config, runtime_paths: RuntimePaths) -> str:
         [provider, model_id, priced.pricing.model_dump(mode="json"), priced.input_includes_cache]
         for (provider, model_id), priced in sorted(model_prices(config).items())
     ]
+    settings = session_database_settings(runtime_paths, config)
     payload = [
         # Replies add nothing while budgets are off, so turning them back on must recount.
         config.budgets is not None,
         prices,
+        (settings.backend, settings.postgres_schema, settings.database_url, str(settings.expected_generation)),
         str(resolve_session_state_root(runtime_paths.storage_root, runtime_paths).expanduser().resolve()),
         sorted((name, agent.private is not None) for name, agent in config.agents.items()),
         sorted(config.teams),

@@ -87,7 +87,13 @@ def _llm_request_log_dir(config_source: dict[str, Any], storage_root: Path) -> P
 
 
 def _resolve_sources(runtime_paths: RuntimePaths) -> DebugReportSources:
+    from mindroom.config.database import (  # noqa: PLC0415
+        DatabaseDefaultsConfig,
+        StoreDatabaseConfig,
+        resolve_database_target,
+    )
     from mindroom.config.matrix import EventJournalConfig  # noqa: PLC0415
+    from mindroom.database_runtime import get_pinned_database_settings  # noqa: PLC0415
     from mindroom.debug_report import DebugReportSources  # noqa: PLC0415
 
     storage_root = runtime_paths.storage_root
@@ -103,12 +109,30 @@ def _resolve_sources(runtime_paths: RuntimePaths) -> DebugReportSources:
             # environment rather than this one.
             # Reading the SQLite file instead could show the wrong database, so the journal sources report the error.
             journal_error = str(exc)
+    session_storage = None
+    session_error = None
+    pinned = get_pinned_database_settings(runtime_paths)
+    if pinned is not None:
+        session_storage = pinned.session_storage
+    elif config_source.get("session_storage"):
+        try:
+            session_storage = resolve_database_target(
+                DatabaseDefaultsConfig.model_validate(config_source.get("database") or {}),
+                StoreDatabaseConfig.model_validate(config_source["session_storage"]),
+                runtime_paths,
+                "session_storage",
+            )
+        except ValueError:
+            # Validation errors can quote authored connection details. Do not include them in the report.
+            session_error = "PostgreSQL session storage configuration could not be resolved"
     return DebugReportSources(
         storage_root=storage_root,
         session_root=resolve_session_state_root(storage_root, runtime_paths),
         journal_postgres_url=journal_postgres_url,
         llm_request_log_dir=_llm_request_log_dir(config_source, storage_root),
         journal_error=journal_error,
+        session_storage=session_storage,
+        session_error=session_error,
     )
 
 

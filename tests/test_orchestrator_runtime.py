@@ -641,11 +641,12 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         async with httpx.AsyncClient(trust_env=False) as client:
             seen["health"] = await client.get(f"http://127.0.0.1:{port}/api/health")
             seen["ready"] = await client.get(f"http://127.0.0.1:{port}/api/ready")
+        raise _NextStartupStepError
 
-    async def load_config(_runtime_paths: object, **_kwargs: object) -> None:
+    async def load_config(_runtime_paths: object, **_kwargs: object) -> Config:
         async with httpx.AsyncClient(trust_env=False) as client:
             seen["health_while_loading"] = await client.get(f"http://127.0.0.1:{port}/api/health")
-        raise _NextStartupStepError
+        return Config()
 
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",

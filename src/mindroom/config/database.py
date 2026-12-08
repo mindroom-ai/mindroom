@@ -21,6 +21,7 @@ __all__ = [
     "PostgresPoolConfig",
     "ResolvedStoreDatabase",
     "StoreDatabaseConfig",
+    "resolve_database_target",
     "resolve_store_database",
 ]
 
@@ -159,9 +160,18 @@ def resolve_store_database(
 ) -> ResolvedStoreDatabase:
     """Resolve one store without opening a database or probing its schema."""
     store = config.session_storage if store_name == "session_storage" else config.workflow_runs
+    return resolve_database_target(config.database, store, runtime_paths, store_name)
+
+
+def resolve_database_target(
+    defaults: DatabaseDefaultsConfig,
+    store: StoreDatabaseConfig,
+    runtime_paths: RuntimePaths,
+    store_name: str,
+) -> ResolvedStoreDatabase:
+    """Resolve database sections without needing to instantiate the entire application config."""
     if store.backend == "sqlite":
         return ResolvedStoreDatabase(backend="sqlite")
-    defaults = config.database
     env_name = store.database_url_env or defaults.database_url_env
     database_url = (runtime_paths.env_value(env_name) or "").strip()
     if not database_url:

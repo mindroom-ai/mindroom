@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from contextlib import closing
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -22,8 +21,11 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.session_storage import summary_rows
-from mindroom.session_storage.agent_storage import create_agent_state_storage
-from mindroom.session_storage.store import watch_session_row
+from mindroom.session_storage.agent_storage import create_state_storage, state_store_key
+from mindroom.session_storage.dialect import array, relation, stamp, table
+from mindroom.session_storage.dialect import scope as store_scope
+from mindroom.session_storage.redaction import RedactionBasis, read_redaction_basis
+from mindroom.session_storage.store import ConversationStore, watch_session_row
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, _CoveredRun
 from mindroom.session_storage.types import ConversationSession
 from tests.conftest import delete_runs, seed_session_row
@@ -32,8 +34,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore, SaveOutcome
+    from mindroom.session_storage.store import SaveOutcome
     from mindroom.session_storage.types import SessionKind
 
 _AGENT = "agent:code"
@@ -149,15 +152,37 @@ def _fold(
     )
 
 
+@pytest.fixture
+def store(tmp_path: Path, conversation_database: ResolvedStoreDatabase) -> ConversationStore:
+    """Open an agent's conversation store on the backend under test."""
+    return _open(tmp_path, conversation_database, HistoryScope(kind="agent", scope_id="code"))
+
+
+@pytest.fixture
+def team_store(tmp_path: Path, conversation_database: ResolvedStoreDatabase) -> ConversationStore:
+    """Open a distinct team store with the same table vocabulary."""
+    return _open(tmp_path / "team", conversation_database, HistoryScope(kind="team", scope_id="crew"))
+
+
+def _open(path: Path, database: ResolvedStoreDatabase, owner: HistoryScope) -> ConversationStore:
+    if database.backend == "sqlite":
+        return create_state_storage("code", path, owner)
+    return ConversationStore.from_database(path / "sessions" / "code.db", database, state_store_key("code", owner))
+
+
 def _query(store: ConversationStore, sql: str, *parameters: object) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(store.path)) as connection:
-        return connection.execute(sql, parameters).fetchall()
+    with store.transaction(write=False) as connection:
+        query = re.sub(r"\bcode_sessions_log_\w+\b", lambda m: relation(connection, m[0]), sql)
+        return connection.execute(query, parameters).fetchall()
 
 
-def _execute(store: ConversationStore, sql: str, *parameters: object) -> None:
-    with closing(sqlite3.connect(store.path)) as connection, connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute(sql, parameters)
+def _seed_removed(store: ConversationStore, session_id: str, run_id: str) -> None:
+    with store.transaction(write=True, session_id=session_id) as connection:
+        column, value = stamp(connection)
+        connection.execute(
+            f"INSERT INTO {table(connection, store.names.log_removed)} ({column}session_id, run_id) VALUES ({value}?, ?)",  # noqa: S608
+            (session_id, run_id),
+        )
 
 
 def _log(store: ConversationStore, scope_key: str = _AGENT) -> list[str]:
@@ -229,15 +254,19 @@ def _removed(store: ConversationStore) -> set[str]:
 def _seed_legacy_row(store: ConversationStore, summary: str, event_ids: Sequence[str]) -> None:
     """Store a legacy summary row as a conversion adopts one, sorting before every run."""
     seed_session_row(store, _session())
-    _execute(
-        store,
-        "INSERT INTO code_sessions_log_summaries (session_id, scope_key, through, summary, legacy, event_ids, "
-        "seen_event_ids, created_at) VALUES ('s1', ?, 0, ?, 1, ?, ?, 1700000000)",
-        _AGENT,
-        summary,
-        json.dumps(list(event_ids)),
-        json.dumps(list(event_ids)),
-    )
+    with store.transaction(write=True, session_id="s1") as connection:
+        column, value = stamp(connection)
+        encoded = array(connection, event_ids)
+        connection.execute(
+            f"INSERT INTO {table(connection, store.names.log_summaries)} ({column}session_id, scope_key, through, "  # noqa: S608
+            "summary, legacy, event_ids, seen_event_ids, created_at) "
+            f"VALUES ({value}'s1', ?, 0, ?, ?, ?, ?, 1700000000)",
+            (_AGENT, summary, True, encoded, encoded),
+        )
+
+
+def _ids(raw: str | list[str] | None) -> set[str]:
+    return set(json.loads(raw) if isinstance(raw, str) else raw or [])
 
 
 def _call(call_id: str) -> Message:
@@ -251,17 +280,15 @@ def _result(call_id: str) -> Message:
 # --- Loads ---------------------------------------------------------------------------------------
 
 
-def test_fresh_storage_has_summary_tables(store: ConversationStore, tmp_path: Path) -> None:
+def test_fresh_storage_has_summary_tables(store: ConversationStore) -> None:
     """Every conversation database opens with the summary-row and removed-run tables, which cascade from the session row."""
     _save(store, _run("r0"))
     assert _chunk(store, ["r0"], "earlier") is not None
-    _execute(store, "INSERT INTO code_sessions_log_removed (session_id, run_id) VALUES ('s1', 'gone')")
-
-    _execute(store, "DELETE FROM code_sessions WHERE session_id = 's1'")
-    create_agent_state_storage("code", tmp_path)
-
-    tables = {name for (name,) in _query(store, "SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert {"code_sessions_log_summaries", "code_sessions_log_removed"} <= tables
+    _seed_removed(store, "s1", "gone")
+    with store.transaction(write=True, session_id="s1") as connection:
+        connection.execute(
+            f"DELETE FROM {table(connection, store.names.sessions)} WHERE {store_scope(connection)}session_id = 's1'",  # noqa: S608
+        )
     assert _query(store, "SELECT COUNT(*) FROM code_sessions_log_summaries") == [(0,)]
     assert _query(store, "SELECT COUNT(*) FROM code_sessions_log_removed") == [(0,)]
 
@@ -417,8 +444,8 @@ def test_the_fold_fence_checks_the_run_and_its_team_run_within_the_session(store
     """A fold whose running run or team run a cut removed writes nothing; another session's removed set does not fence."""
     seed_session_row(store, _session())
     seed_session_row(store, ConversationSession(session_id="s2", kind="agent", owner_id="code"))
-    _execute(store, "INSERT INTO code_sessions_log_removed (run_id, session_id) VALUES ('gone', 's1')")
-    _execute(store, "INSERT INTO code_sessions_log_removed (run_id, session_id) VALUES ('elsewhere', 's2')")
+    _seed_removed(store, "s1", "gone")
+    _seed_removed(store, "s2", "elsewhere")
 
     assert _fold(store, _run("gone"), "S") is None
     assert _fold(store, _run("member", parent="gone"), "S") is None
@@ -467,11 +494,11 @@ def test_a_rows_event_sets_come_from_the_stored_runs_and_the_fold(store: Convers
     )
     run_events = {"$r0", "$context-r0", "$reply-r0", "$r1"}
     live_seen = {"$live", "$context-live"}
-    assert set(json.loads(seen)) == run_events | live_seen
-    assert set(json.loads(event_ids)) == run_events | live_seen | {"$coalesced-live"}
+    assert _ids(seen) == run_events | live_seen
+    assert _ids(event_ids) == run_events | live_seen | {"$coalesced-live"}
     assert fold_run_id == "live"
-    assert set(json.loads(fold_event_ids)) == {"$live", "$coalesced-live"}
-    assert set(json.loads(fold_seen)) == live_seen
+    assert _ids(fold_event_ids) == {"$live", "$coalesced-live"}
+    assert _ids(fold_seen) == live_seen
     assert (
         summary_rows.history_event_ids(store, session_id="s1", scope_key=_AGENT, kind="seen") == run_events | live_seen
     )
@@ -488,9 +515,9 @@ def test_a_chunk_row_keeps_no_fold_provenance(store: ConversationStore) -> None:
     assert (latest.fold_run_id, latest.fold_event_ids, latest.fold_seen_event_ids) == (None, frozenset(), frozenset())
     assert not latest.legacy
     assert summary_rows.legacy_event_ids(store, session_id="s1", scope_key=_AGENT) is None
-    assert _query(store, "SELECT fold_event_ids, fold_seen_event_ids FROM code_sessions_log_summaries") == [
-        (None, None),
-    ]
+    [(answered, seen)] = _query(store, "SELECT fold_event_ids, fold_seen_event_ids FROM code_sessions_log_summaries")
+    assert not _ids(answered)
+    assert not _ids(seen)
 
 
 def test_the_latest_row_is_the_scopes_newest_barrier_included(store: ConversationStore) -> None:
@@ -534,11 +561,11 @@ def test_a_fold_without_a_stored_run_stores_it_cancelled_with_its_folded_message
 
     row_id = _fold(store, live, "S", folded=[_call("c1"), _result("c1")])
 
-    [(status, has_tools, requirements, metadata)] = _query(
+    [(status, has_tools, metadata)] = _query(
         store,
-        "SELECT status, has_tools, requirements, metadata FROM code_sessions_log_runs WHERE run_id = 'live'",
+        "SELECT status, has_tools, metadata FROM code_sessions_log_runs WHERE run_id = 'live'",
     )
-    assert (status, has_tools, requirements) == (RunStatus.cancelled.value, 0, None)
+    assert (status, has_tools) == (RunStatus.cancelled.value, False)
     assert _query(store, "SELECT COUNT(*) FROM code_sessions_log_tools") == [(0,)]
     assert json.loads(metadata) == live.metadata
     assert _query(store, "SELECT DISTINCT folded_by FROM code_sessions_log_messages") == [(row_id,)]
@@ -759,9 +786,9 @@ def test_a_pending_approval_before_the_cut_survives(store: ConversationStore) ->
     assert _keys(store)["p0"] == (1, 0)
 
 
-def _redaction_basis(store: ConversationStore) -> summary_rows.RedactionBasis:
+def _redaction_basis(store: ConversationStore) -> RedactionBasis:
     with store.transaction(write=False) as connection:
-        return summary_rows.read_redaction_basis(connection, store.names, session_id="s1", scope_key=_AGENT)
+        return read_redaction_basis(connection, store.names, session_id="s1", scope_key=_AGENT)
 
 
 def test_a_cut_takes_a_run_that_folded_on_both_sides_of_its_pause_whole(store: ConversationStore) -> None:
@@ -1076,11 +1103,13 @@ def test_a_barrier_is_a_row_without_text_events_or_provenance(
 
     summary_rows.retire(store, session=_session(), scope_key=_AGENT)
 
-    assert _query(
+    [barrier] = _query(
         store,
-        "SELECT through, summary, legacy, created_at, event_ids, seen_event_ids, fold_run_id, fold_event_ids, "
+        "SELECT through, summary, legacy, created_at, fold_run_id, event_ids, seen_event_ids, fold_event_ids, "
         "fold_seen_event_ids FROM code_sessions_log_summaries WHERE summary IS NULL",
-    ) == [(1, None, 0, 1_750_000_000, "[]", "[]", None, None, None)]
+    )
+    assert barrier[:5] == (1, None, False, 1_750_000_000, None)
+    assert all(not _ids(raw) for raw in barrier[5:])
 
 
 def test_a_barrier_hides_what_it_retired_from_replay_seen_ids_and_cuts(store: ConversationStore) -> None:

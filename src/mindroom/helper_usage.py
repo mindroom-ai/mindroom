@@ -95,6 +95,7 @@ async def record_helper_usage(
             usage=usage,
             initial_session=owner.initial_session,
         ),
+        session_id=owner.session_id,
     )
 
 
@@ -113,6 +114,7 @@ async def record_system_usage(
                 SYSTEM_USAGE_STORAGE_NAME,
                 session_root / SYSTEM_USAGE_STORAGE_NAME,
                 SYSTEM_USAGE_OWNER,
+                runtime_paths=runtime_paths,
             ),
             session_id=kind,
             initial_session=new_scope_session(session_id=kind, scope=SYSTEM_USAGE_OWNER),

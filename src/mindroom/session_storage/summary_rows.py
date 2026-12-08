@@ -29,26 +29,36 @@ from mindroom.history.types import (
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus
-from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
-from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES, quote_identifier
+from mindroom.native_compaction import replay_basis
+from mindroom.session_storage.codec import decoded_mapping, seen_event_ids, source_event_ids, summary_event_sets
+from mindroom.session_storage.dialect import Connection, array, matching, relation, stamp, table
+from mindroom.session_storage.dialect import scope as store_scope
+from mindroom.session_storage.postgres_backend import PostgresSession
+from mindroom.session_storage.redaction import (
+    SummaryRow,
+    barrier_key,
+    expand_cut,
+    first_holder,
+    read_redaction_basis,
+    scope_runs,
+    summary_rows,
+)
+from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES
 from mindroom.session_storage.store import (
-    decoded_mapping,
     delete_runs_in_transaction,
     ensure_session_row,
     is_removed,
     read_run_messages,
     report_created_row,
-    seen_event_ids,
-    source_event_ids,
+    save_native_after_checkpoint,
     store_fold,
-    summary_event_sets,
 )
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import Collection, Iterable, Mapping, Sequence
 
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.redaction import LogKey
     from mindroom.session_storage.schema import TableNames
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
@@ -56,7 +66,6 @@ if TYPE_CHECKING:
 __all__ = [
     "Fold",
     "FoldBasis",
-    "RedactionBasis",
     "StoredPrefixProof",
     "append_summary",
     "attach_native_after_checkpoint",
@@ -69,33 +78,9 @@ __all__ = [
     "legacy_event_ids",
     "read_fold_basis",
     "read_prefix_proof",
-    "read_redaction_basis",
     "retire",
     "summarized_tool_call_ids",
 ]
-
-type _Key = tuple[int, int]
-# An element of a scope's log a cut can start at, with the event ids it answered and read.
-type _Holder = tuple[_Key, frozenset[str], frozenset[str]]
-
-
-@dataclass(frozen=True, slots=True)
-class _SummaryRow:
-    """One summary row of a scope; a barrier has no text, and only a fold's row names a run and its provenance."""
-
-    id: int
-    through: int
-    summary: str | None
-    legacy: bool
-    event_ids: frozenset[str]
-    fold_run_id: str | None
-    fold_event_ids: frozenset[str]
-    fold_seen_event_ids: frozenset[str]
-
-    @property
-    def key(self) -> _Key:
-        """Where the row sorts among its scope's runs, each of which sorts at ``(seq, 0)``."""
-        return (self.through, self.id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,15 +142,15 @@ class Fold:
     member_run_ids: frozenset[str]
 
 
-def latest_row(storage: ConversationStore, *, session_id: str, scope_key: str) -> _SummaryRow | None:
+def latest_row(storage: ConversationStore, *, session_id: str, scope_key: str) -> SummaryRow | None:
     """Return the scope's latest summary row, whose text replays."""
     with storage.transaction(write=False) as connection:
-        rows = _rows(connection, storage.names, session_id=session_id, scope_key=scope_key, latest_only=True)
+        rows = summary_rows(connection, storage.names, session_id=session_id, scope_key=scope_key, latest_only=True)
     return rows[-1] if rows else None
 
 
 def _select_covered_runs(
-    connection: sqlite3.Connection,
+    connection: Connection,
     names: TableNames,
     *,
     session_id: str,
@@ -174,10 +159,11 @@ def _select_covered_runs(
 ) -> list[_CoveredRun]:
     if not run_ids:
         return []
+    selected = matching(connection, "run_id")
     rows = connection.execute(
-        f"SELECT run_id, seq, status FROM {quote_identifier(names.log_runs)} "  # noqa: S608
-        "WHERE session_id = ? AND run_id IN (SELECT value FROM json_each(?)) ORDER BY seq",
-        (session_id, json.dumps(list(run_ids))),
+        f"SELECT run_id, seq, status FROM {relation(connection, names.log_runs)} "  # noqa: S608
+        f"WHERE session_id = ? AND {selected} ORDER BY seq",
+        (session_id, array(connection, run_ids)),
     ).fetchall()
     return [_CoveredRun(run_id, seq, status, snapshots.get(run_id)) for run_id, seq, status in rows]
 
@@ -195,10 +181,10 @@ def _messages_match(expected: AnyRunRecord, stored: Sequence[Message]) -> bool:
     )
 
 
-def _has_paused_run(connection: sqlite3.Connection, names: TableNames, session_id: str) -> bool:
+def _has_paused_run(connection: Connection, names: TableNames, session_id: str) -> bool:
     return (
         connection.execute(
-            f"SELECT 1 FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND status = ? LIMIT 1",  # noqa: S608
+            f"SELECT 1 FROM {relation(connection, names.log_runs)} WHERE session_id = ? AND status = ? LIMIT 1",  # noqa: S608
             (session_id, RunStatus.paused.value),
         ).fetchone()
         is not None
@@ -206,20 +192,20 @@ def _has_paused_run(connection: sqlite3.Connection, names: TableNames, session_i
 
 
 def _latest_top_level_run(
-    connection: sqlite3.Connection,
+    connection: Connection,
     names: TableNames,
     session_id: str,
 ) -> tuple[int, str, str] | None:
     return connection.execute(
-        f"SELECT seq, run_id, status FROM {quote_identifier(names.log_runs)} "  # noqa: S608
+        f"SELECT seq, run_id, status FROM {relation(connection, names.log_runs)} "  # noqa: S608
         "WHERE session_id = ? AND parent_run_id IS NULL ORDER BY seq DESC LIMIT 1",
         (session_id,),
     ).fetchone()
 
 
-def _stored_scope_state(connection: sqlite3.Connection, names: TableNames, session_id: str) -> HistoryScopeState | None:
+def _stored_scope_state(connection: Connection, names: TableNames, session_id: str) -> HistoryScopeState | None:
     row = connection.execute(
-        f"SELECT metadata FROM {quote_identifier(names.sessions)} WHERE session_id = ?",  # noqa: S608
+        f"SELECT metadata FROM {relation(connection, names.sessions)} WHERE session_id = ?",  # noqa: S608
         (session_id,),
     ).fetchone()
     return history_scope_state_from_metadata(decoded_mapping(row[0])) if row is not None else None
@@ -238,7 +224,7 @@ def read_prefix_proof(
     snapshots = {run.run_id: run for run in runs}
     run_ids = list(snapshots)
     with storage.transaction(write=False) as connection:
-        latest = _rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
+        latest = summary_rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
         based_on = latest[-1].id if latest else None
         latest_summary = replayed_summary_text(latest[-1].summary) if latest else None
         covered = _select_covered_runs(connection, names, session_id=session_id, run_ids=run_ids, snapshots=snapshots)
@@ -275,7 +261,7 @@ def read_fold_basis(storage: ConversationStore, *, session: ConversationSession)
     """Atomically load the latest summary, visible stored runs, pruned tool outputs, and prefix proof."""
     session_id, scope, names = session.session_id, owner_scope(session), storage.names
     with storage.transaction(write=False) as connection:
-        latest = _rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
+        latest = summary_rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
         based_on = latest[-1].id if latest else None
         latest_summary = replayed_summary_text(latest[-1].summary) if latest else None
         loaded = storage.read_log(connection, session_id)
@@ -303,13 +289,13 @@ def read_fold_basis(storage: ConversationStore, *, session: ConversationSession)
 
 
 def _validate_prefix_proof(
-    connection: sqlite3.Connection,
+    connection: Connection,
     names: TableNames,
     *,
     session_id: str,
     scope_key: str,
     proof: StoredPrefixProof,
-) -> tuple[_SummaryRow | None, int, list[dict[str, Any] | None]] | None:
+) -> tuple[SummaryRow | None, int, list[dict[str, Any] | None]] | None:
     """Validate ``proof`` inside a write transaction, decoding only the included runs' unfolded messages."""
     if (
         (proof.tail is not None and _latest_top_level_run(connection, names, session_id) != proof.tail)
@@ -320,7 +306,7 @@ def _validate_prefix_proof(
         )
     ):
         return None
-    latest = _rows(connection, names, session_id=session_id, scope_key=scope_key, latest_only=True)
+    latest = summary_rows(connection, names, session_id=session_id, scope_key=scope_key, latest_only=True)
     latest_row = latest[-1] if latest else None
     through = latest_row.through if latest_row is not None else 0
     # A row never sorts behind the latest one: that would return what it folded to replay.
@@ -330,10 +316,11 @@ def _validate_prefix_proof(
         return None
     if not proof.covered:
         return latest_row, through, []
+    selected = matching(connection, "run_id")
     stored = connection.execute(
-        f"SELECT run_id, seq, status, metadata FROM {quote_identifier(names.log_runs)} "  # noqa: S608
-        "WHERE session_id = ? AND run_id IN (SELECT value FROM json_each(?))",
-        (session_id, json.dumps([run.run_id for run in proof.covered])),
+        f"SELECT run_id, seq, status, metadata FROM {relation(connection, names.log_runs)} "  # noqa: S608
+        f"WHERE session_id = ? AND {selected}",
+        (session_id, array(connection, [run.run_id for run in proof.covered])),
     ).fetchall()
     current = {run_id: (seq, status) for run_id, seq, status, _ in stored}
     if any(current.get(run.run_id) != (run.seq, run.status) for run in proof.covered):
@@ -365,7 +352,8 @@ def attach_native_after_checkpoint(
     answer = runs[-1].messages[-1] if runs[-1].messages else None
     if answer is None or answer.role != "assistant" or answer.from_history or not answer.id:
         return False
-    with storage.log_transaction(session_id, session=session) as connection:
+
+    def write(connection: Connection) -> bool:
         validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope.key, proof=proof)
         if validated is None:
             return False
@@ -373,7 +361,7 @@ def attach_native_after_checkpoint(
         visible_ids = [
             row[0]
             for row in connection.execute(
-                f"SELECT run_id FROM {quote_identifier(names.log_runs)} "  # noqa: S608
+                f"SELECT run_id FROM {relation(connection, names.log_runs)} "  # noqa: S608
                 "WHERE session_id = ? AND parent_run_id IS NULL AND scope_key = ? AND kind = ? "
                 f"AND seq > ? AND status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) ORDER BY seq",
                 (session_id, scope.key, scope.kind, through),
@@ -384,22 +372,9 @@ def attach_native_after_checkpoint(
         summary = replayed_summary_text(latest_row.summary) if latest_row is not None else None
         if replay_basis(summary, runs) != checkpoint["basis"]:
             return False
-        table = quote_identifier(names.log_messages)
-        return bool(
-            connection.execute(
-                f"UPDATE {table} SET data = json_set(data, ?, json(?)) "  # noqa: S608
-                "WHERE run_id = ? AND message_id = ? AND folded_by IS NULL "
-                "AND json_extract(data, ?) IS NOT ?",
-                (
-                    f"$.provider_data.{AFTER_CHECKPOINT_KEY}",
-                    json.dumps(checkpoint),
-                    runs[-1].run_id,
-                    answer.id,
-                    f"$.provider_data.{AFTER_CHECKPOINT_KEY}.route",
-                    checkpoint["route"],
-                ),
-            ).rowcount,
-        )
+        return save_native_after_checkpoint(connection, names, session_id, runs[-1].run_id, answer.id, checkpoint)
+
+    return storage.write_log(session_id, write, session=session)
 
 
 def append_summary(
@@ -414,44 +389,58 @@ def append_summary(
     initial_session: ConversationSession | None = None,
 ) -> int | None:
     """Append one summary row after the newest covered run, unless ``proof`` went stale; return its id."""
-    created, names = None, storage.names
-    with storage.log_transaction(session_id, session=session) as connection:
+    names = storage.names
+
+    def write(connection: Connection) -> tuple[int | None, bool]:
         validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope_key, proof=proof)
         if validated is None:
-            return None
+            return None, False
         _, through, run_metadata = validated
-        provenance: tuple[str | None, ...] = (None, None, None)
+        empty = [] if isinstance(connection, PostgresSession) else None
+        provenance = (None, empty, empty)
         if fold is not None:
             if is_removed(connection, names, session_id, fold.run.run_id, fold.run.parent_run_id):
-                return None
+                return None, False
             live = fold.run.metadata
             # The running run's events count even when it later ends paused, cancelled, or failed.
             run_metadata.append(live)
-            provenance = (fold.run.run_id, _encoded(source_event_ids(live)), _encoded(seen_event_ids(live)))
+            provenance = (
+                fold.run.run_id,
+                array(connection, sorted(source_event_ids(live))),
+                array(connection, sorted(seen_event_ids(live))),
+            )
         # The summary row references the session row, which a first turn's fold may be the first to need.
-        if initial_session is not None and ensure_session_row(connection, names, initial_session) is not None:
-            created = initial_session
+        created = initial_session is not None and ensure_session_row(connection, names, initial_session) is not None
+        column, value = stamp(connection)
         event_ids, seen = summary_event_sets(run_metadata)
-        (row_id,) = connection.execute(
-            f"INSERT INTO {quote_identifier(names.log_summaries)} (session_id, scope_key, through, summary, "  # noqa: S608
+        inserted = connection.execute(
+            f"INSERT INTO {table(connection, names.log_summaries)} ({column}session_id, scope_key, through, summary, "  # noqa: S608
             "event_ids, seen_event_ids, created_at, fold_run_id, fold_event_ids, fold_seen_event_ids) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            f"VALUES ({value}?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
             (
                 session_id,
                 scope_key,
                 # With nothing covered, the row sorts where the latest one does.
                 max((run.seq for run in proof.covered), default=through),
                 summary,
-                _encoded(event_ids),
-                _encoded(seen),
+                array(connection, sorted(event_ids)),
+                array(connection, sorted(seen)),
                 int(time()),
                 *provenance,
             ),
         ).fetchone()
+        assert inserted is not None
+        (row_id,) = inserted
         if fold is not None:
             store_fold(connection, names, session_id, fold.run, fold.messages, fold.member_run_ids, row_id)
-    if created is not None:
-        report_created_row(created)
+        return row_id, created
+
+    if initial_session is not None and initial_session.session_id != session_id:
+        msg = "Summary owner must be in the same session"
+        raise ValueError(msg)
+    row_id, created = storage.write_log(session_id, write, session=session)
+    if created and initial_session is not None:
+        report_created_row(initial_session)
     return row_id
 
 
@@ -461,14 +450,19 @@ def has_folded_wake(storage: ConversationStore, *, session_id: str, scope_key: s
         return False
     names = storage.names
     with storage.transaction(write=False) as connection:
+        pg = isinstance(connection, PostgresSession)
+        wake = "m.is_wake" if pg else "json_extract(m.data, '$.provider_data.mindroom_runtime_event') = 'wake'"
+        overlap = (
+            "s.fold_event_ids && ?::text[]"
+            if pg
+            else "EXISTS (SELECT 1 FROM json_each(s.fold_event_ids) WHERE value IN (SELECT value FROM json_each(?)))"
+        )
         row = connection.execute(
-            f"SELECT 1 FROM {quote_identifier(names.log_summaries)} AS s "  # noqa: S608
-            f"JOIN {quote_identifier(names.log_messages)} AS m ON m.run_id = s.fold_run_id AND m.folded_by = s.id "
+            f"SELECT 1 FROM {relation(connection, names.log_summaries)} AS s "  # noqa: S608
+            f"JOIN {relation(connection, names.log_messages)} AS m ON m.run_id = s.fold_run_id AND m.folded_by = s.id "
             "WHERE s.session_id = ? AND s.scope_key = ? "
-            "AND json_extract(m.data, '$.provider_data.mindroom_runtime_event') = 'wake' "
-            "AND EXISTS (SELECT 1 FROM json_each(s.fold_event_ids) WHERE value IN (SELECT value FROM json_each(?))) "
-            "LIMIT 1",
-            (session_id, scope_key, json.dumps(sorted(event_ids))),
+            f"AND {wake} AND {overlap} LIMIT 1",
+            (session_id, scope_key, array(connection, sorted(event_ids))),
         ).fetchone()
     return row is not None
 
@@ -480,15 +474,15 @@ def folded_tool_call_ids(storage: ConversationStore, *, session_id: str, run_id:
     whole delegation folds with each member run that ended before the fold.
     """
     names = storage.names
-    runs = quote_identifier(names.log_runs)
     with storage.transaction(write=False) as connection:
+        runs = relation(connection, names.log_runs)
         messages = connection.execute(
-            f"SELECT data FROM {quote_identifier(names.log_messages)} WHERE folded_by IS NOT NULL AND run_id = "  # noqa: S608
+            f"SELECT data FROM {relation(connection, names.log_messages)} WHERE folded_by IS NOT NULL AND run_id = "  # noqa: S608
             f"(SELECT run_id FROM {runs} WHERE session_id = ? AND run_id = ?)",
             (session_id, run_id),
         ).fetchall()
         member_tools = connection.execute(
-            f"SELECT tool.data FROM {quote_identifier(names.log_tools)} AS tool JOIN {runs} AS run "  # noqa: S608
+            f"SELECT tool.data FROM {relation(connection, names.log_tools)} AS tool JOIN {runs} AS run "  # noqa: S608
             "ON run.run_id = tool.run_id "
             "WHERE run.session_id = ? AND run.parent_run_id = ? AND run.folded_by IS NOT NULL",
             (session_id, run_id),
@@ -523,10 +517,15 @@ def history_event_ids(
 ) -> set[str]:
     """Return the event ids the scope's summary rows after its latest barrier fold, as seen or as redaction matches them."""
     column = "seen_event_ids" if kind == "seen" else "event_ids"
-    summaries = quote_identifier(storage.names.log_summaries)
     with storage.transaction(write=False) as connection:
+        summaries = relation(connection, storage.names.log_summaries)
+        expand = (
+            f"unnest(row.{column}) AS events(value)"
+            if isinstance(connection, PostgresSession)
+            else f"json_each(row.{column})"
+        )
         rows = connection.execute(
-            f"SELECT value FROM {summaries} AS row, json_each(row.{column}) "  # noqa: S608
+            f"SELECT value FROM {summaries} AS row, {expand} "  # noqa: S608
             "WHERE row.session_id = ? AND row.scope_key = ? AND row.id > COALESCE("
             f"(SELECT MAX(id) FROM {summaries} WHERE session_id = ? AND scope_key = ? AND summary IS NULL), 0)",
             (session_id, scope_key, session_id, scope_key),
@@ -553,59 +552,23 @@ def cut_at_event(
     and summary a load returns. No cut starts at an element that read every event of ``keeping``, when it names any.
     """
     names = storage.names
-    with storage.log_transaction(session_id, session=session) as connection:
-        basis = read_redaction_basis(connection, names, session_id=session_id, scope_key=scope_key)
+
+    def write(connection: Connection) -> bool:
+        basis = read_redaction_basis(
+            connection,
+            names,
+            session_id=session_id,
+            scope_key=scope_key,
+            event_filter=(event_id, match),
+        )
         holders = [holder for holder in basis.holders if not (keeping and holder[2].issuperset(keeping))]
-        holder = _first_holder(holders, {event_id}, match)
+        holder = first_holder(holders, {event_id}, match)
         if holder is None:
             return False
         _cut(connection, names, session_id, basis.rows, basis.runs, holder)
-    return True
+        return True
 
-
-@dataclass(frozen=True, slots=True)
-class RedactionBasis:
-    """What a redaction cut of one scope's log is decided from, read in one transaction.
-
-    A reader that asks the journal which events were redacted between reading this and deciding keeps deciding from
-    this snapshot, so a cut that removed the history meanwhile cannot hide the turns it removed.
-    """
-
-    rows: tuple[_SummaryRow, ...]
-    holders: tuple[_Holder, ...]
-    runs: tuple[tuple[str, int], ...]
-
-    def candidates(self) -> set[str]:
-        """Return every event id an element of the log holds for a redaction, so ``cut_at_event`` can cut at it."""
-        return set().union(*(answered | seen for _, answered, seen in self.holders))
-
-    def first_removed_seq(self, event_ids: Collection[str]) -> int | None:
-        """Return the ``seq`` of the first run a redaction of any of ``event_ids`` removes, or None when none is held.
-
-        The cut starts where ``cut_at_event`` starts it, so a run goes whole; a cut at a fold row keeps the run that
-        row sorts after. Runs placed from the returned ``seq`` on are removed; the scope's earlier runs stay.
-        """
-        holder = _first_holder(self.holders, event_ids, "any")
-        if holder is None:
-            return None
-        through, row_id = _expanded(self.rows, self.runs, holder).start
-        return through + 1 if row_id else through
-
-
-def read_redaction_basis(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    *,
-    session_id: str,
-    scope_key: str,
-) -> RedactionBasis:
-    """Read what a redaction cut of the scope's log is decided from, in the caller's transaction."""
-    rows = _rows(connection, names, session_id=session_id, scope_key=scope_key)
-    return RedactionBasis(
-        rows=tuple(rows),
-        holders=tuple(_holders(connection, names, session_id, scope_key, rows)),
-        runs=tuple(_scope_runs(connection, names, session_id, scope_key)),
-    )
+    return storage.write_log(session_id, write, session=session)
 
 
 # LEGACY_COMPAT: Content-free summaries of history compacted before the archive existed.
@@ -623,7 +586,7 @@ def read_redaction_basis(
 def legacy_event_ids(storage: ConversationStore, *, session_id: str, scope_key: str) -> frozenset[str] | None:
     """Return the event ids a legacy summary in force may contain, or ``None`` when none is in force."""
     with storage.transaction(write=False) as connection:
-        in_force = _legacy_in_force(_rows(connection, storage.names, session_id=session_id, scope_key=scope_key))
+        in_force = _legacy_in_force(summary_rows(connection, storage.names, session_id=session_id, scope_key=scope_key))
     return frozenset().union(*(row.event_ids for row in in_force)) if in_force else None
 
 
@@ -633,22 +596,25 @@ def cut_at_legacy_row(storage: ConversationStore, *, session: ConversationSessio
     ``session`` is the loaded session whose log is cut; it then holds the runs and summary a load returns.
     """
     session_id, names = session.session_id, storage.names
-    with storage.log_transaction(session_id, session=session) as connection:
-        rows = _rows(connection, names, session_id=session_id, scope_key=scope_key)
+
+    def write(connection: Connection) -> None:
+        rows = summary_rows(connection, names, session_id=session_id, scope_key=scope_key)
         if legacy := _legacy_in_force(rows):
             _cut(
                 connection,
                 names,
                 session_id,
                 rows,
-                _scope_runs(connection, names, session_id, scope_key),
+                scope_runs(connection, names, session_id, scope_key),
                 legacy[0].key,
             )
 
+    storage.write_log(session_id, write, session=session)
 
-def _legacy_in_force(rows: Sequence[_SummaryRow]) -> list[_SummaryRow]:
+
+def _legacy_in_force(rows: Sequence[SummaryRow]) -> list[SummaryRow]:
     """Return the legacy summary rows after the scope's latest barrier, each of which has text."""
-    _, barrier_id = _barrier_key(rows)
+    _, barrier_id = barrier_key(rows)
     return [row for row in rows if row.id > barrier_id and row.legacy]
 
 
@@ -659,169 +625,62 @@ def retire(storage: ConversationStore, *, session: ConversationSession, scope_ke
     on. ``session`` is the loaded session whose summaries retire; it then holds the runs and summary a load returns.
     """
     session_id, names = session.session_id, storage.names
-    with storage.log_transaction(session_id, session=session) as connection:
-        rows = _rows(connection, names, session_id=session_id, scope_key=scope_key)
+
+    def write(connection: Connection) -> None:
+        rows = summary_rows(connection, names, session_id=session_id, scope_key=scope_key)
+        column, value = stamp(connection)
         connection.execute(
-            f"INSERT INTO {quote_identifier(names.log_summaries)} (session_id, scope_key, through, created_at) "  # noqa: S608
-            "VALUES (?, ?, ?, ?)",
+            f"INSERT INTO {table(connection, names.log_summaries)} ({column}session_id, scope_key, through, created_at) "  # noqa: S608
+            f"VALUES ({value}?, ?, ?, ?)",
             (session_id, scope_key, rows[-1].through if rows else 0, int(time())),
         )
         _remove_runs(connection, names, session_id, {row.fold_run_id for row in rows if row.fold_run_id is not None})
 
+    storage.write_log(session_id, write, session=session)
+
 
 def _cut(
-    connection: sqlite3.Connection,
+    connection: Connection,
     names: TableNames,
     session_id: str,
-    rows: Sequence[_SummaryRow],
+    rows: Sequence[SummaryRow],
     runs: Sequence[tuple[str, int]],
-    cut: _Key,
+    cut: LogKey,
 ) -> None:
     """Delete every top-level run and non-barrier row at or after ``cut``, with member runs, and record the removed runs.
 
-    ``runs`` are the scope's top-level runs as read in the caller's transaction. A run goes whole (``_expanded``). Every
+    ``runs`` are the scope's top-level runs as read in the caller's transaction. A run goes whole (``expand_cut``). Every
     deleted run and the running run of every deleted fold row count as removed, which also fences a running run whose
     row is gone; such a run's member rows go too, as a member saved after its team run's row went may hold one.
     """
-    expanded = _expanded(rows, runs, cut)
+    expanded = expand_cut(rows, runs, cut)
     _remove_runs(connection, names, session_id, expanded.owners)
-    connection.execute(
-        f"DELETE FROM {quote_identifier(names.log_summaries)} "  # noqa: S608
-        "WHERE id IN (SELECT value FROM json_each(?))",
-        (json.dumps([row.id for row in expanded.rows]),),
-    )
+    if expanded.rows:
+        selected = matching(connection, "id", sql_type="bigint")
+        connection.execute(
+            f"DELETE FROM {table(connection, names.log_summaries)} WHERE {store_scope(connection)}{selected}",  # noqa: S608
+            (array(connection, [row.id for row in expanded.rows]),),
+        )
 
 
-@dataclass(frozen=True, slots=True)
-class _Expanded:
-    """Where a cut starts once it takes every run whole, and the rows, top-level runs, and running runs it removes."""
-
-    start: _Key
-    rows: list[_SummaryRow]
-    owners: set[str]
-
-
-def _expanded(rows: Sequence[_SummaryRow], runs: Sequence[tuple[str, int]], cut: _Key) -> _Expanded:
-    """Return the cut at ``cut`` taken back to the earliest fold row of a run it removes.
-
-    When a removed top-level run of ``runs``, or the running run of a removed fold row, owns a fold row earlier in the
-    log, the cut starts at that row instead, so no run keeps part of what it built on.
-    """
-    while True:
-        top_level = {run_id for run_id, seq in runs if (seq, 0) >= cut}
-        deleted_rows = [row for row in rows if row.summary is not None and row.key >= cut]
-        owners = top_level | {row.fold_run_id for row in deleted_rows if row.fold_run_id is not None}
-        earlier = [row.key for row in rows if row.fold_run_id in owners and row.key < cut]
-        if not earlier:
-            return _Expanded(cut, deleted_rows, owners)
-        cut = min(earlier)
-
-
-def _scope_runs(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    session_id: str,
-    scope_key: str,
-) -> list[tuple[str, int]]:
-    """Return ``(run_id, seq)`` of every top-level run of the scope."""
-    return connection.execute(
-        f"SELECT run_id, seq FROM {quote_identifier(names.log_runs)} "  # noqa: S608
-        "WHERE session_id = ? AND parent_run_id IS NULL AND scope_key = ?",
-        (session_id, scope_key),
-    ).fetchall()
-
-
-def _holders(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    session_id: str,
-    scope_key: str,
-    rows: Sequence[_SummaryRow],
-) -> list[_Holder]:
-    """Return each element of the scope's log a cut can start at, in log order, with what it answered and read.
-
-    A top-level run of any status holds events through its stored metadata unless the latest barrier retired it, and
-    a fold's row through its provenance, so the fold's summary is cut even once its run's row is gone.
-    """
-    retired_through, barrier_id = _barrier_key(rows)
-    runs = connection.execute(
-        f"SELECT seq, metadata FROM {quote_identifier(names.log_runs)} WHERE session_id = ? "  # noqa: S608
-        "AND parent_run_id IS NULL AND scope_key = ? "
-        f"AND (status IN ({NON_VISIBLE_RUN_STATUS_SQL}) OR seq > ?)",
-        (session_id, scope_key, retired_through),
-    ).fetchall()
-    holders: list[_Holder] = [
-        (row.key, row.fold_event_ids, row.fold_seen_event_ids) for row in rows if row.id > barrier_id
-    ]
-    for seq, raw_metadata in runs:
-        metadata = decoded_mapping(raw_metadata)
-        holders.append(((seq, 0), frozenset(source_event_ids(metadata)), frozenset(seen_event_ids(metadata))))
-    return sorted(holders, key=lambda holder: holder[0])
-
-
-def _first_holder(
-    holders: Iterable[_Holder],
-    event_ids: Collection[str],
-    match: Literal["answered", "any"],
-) -> _Key | None:
-    """Return the key of the first of ``holders`` that holds any of ``event_ids``, for an edit or a redaction."""
-    for key, answered, seen in holders:
-        if not answered.isdisjoint(event_ids) or (match == "any" and not seen.isdisjoint(event_ids)):
-            return key
-    return None
-
-
-def _remove_runs(connection: sqlite3.Connection, names: TableNames, session_id: str, run_ids: set[str]) -> None:
+def _remove_runs(connection: Connection, names: TableNames, session_id: str, run_ids: set[str]) -> None:
     """Delete runs ``run_ids`` with their member runs, and record them and every run deleted as removed.
 
     A run without a row is recorded too, so neither it nor a member of it writes again.
     """
+    if not run_ids:
+        return
     deleted = delete_runs_in_transaction(connection, names, run_ids, session_id=session_id)
-    connection.execute(
-        f"INSERT OR IGNORE INTO {quote_identifier(names.log_removed)} (run_id, session_id) "  # noqa: S608
-        "SELECT value, ? FROM json_each(?)",
-        (session_id, json.dumps(sorted(run_ids | deleted))),
-    )
-
-
-def _barrier_key(rows: Sequence[_SummaryRow]) -> _Key:
-    """Return the key of the scope's latest barrier, or ``(0, 0)`` without one; nothing behind it counts."""
-    return next((row.key for row in reversed(rows) if row.summary is None), (0, 0))
-
-
-def _encoded(event_ids: Collection[str]) -> str:
-    return json.dumps(sorted(event_ids))
-
-
-def _decoded(raw_event_ids: str | None) -> frozenset[str]:
-    return frozenset(json.loads(raw_event_ids)) if raw_event_ids is not None else frozenset()
-
-
-def _rows(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    *,
-    session_id: str,
-    scope_key: str,
-    latest_only: bool = False,
-) -> list[_SummaryRow]:
-    """Return the scope's summary rows, oldest first, or only its latest one."""
-    rows = [
-        _SummaryRow(
-            row_id,
-            through,
-            summary,
-            bool(legacy),
-            _decoded(ids),
-            fold_run_id,
-            _decoded(answered),
-            _decoded(seen),
+    values = array(connection, sorted(run_ids | deleted))
+    target = table(connection, names.log_removed)
+    if isinstance(connection, PostgresSession):
+        connection.execute(
+            f"INSERT INTO {target} (store_id, run_id, session_id) "  # noqa: S608
+            "SELECT ?, value, ? FROM unnest(?::text[]) AS ids(value) ON CONFLICT DO NOTHING",
+            (connection.store_id, session_id, values),
         )
-        for row_id, through, summary, legacy, ids, fold_run_id, answered, seen in connection.execute(
-            "SELECT id, through, summary, legacy, event_ids, fold_run_id, fold_event_ids, fold_seen_event_ids "  # noqa: S608
-            f"FROM {quote_identifier(names.log_summaries)} WHERE session_id = ? AND scope_key = ? "
-            f"ORDER BY id DESC{' LIMIT 1' if latest_only else ''}",
-            (session_id, scope_key),
+    else:
+        connection.execute(
+            f"INSERT OR IGNORE INTO {target} (run_id, session_id) SELECT value, ? FROM json_each(?)",  # noqa: S608
+            (session_id, values),
         )
-    ]
-    return rows[::-1]

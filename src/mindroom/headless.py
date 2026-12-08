@@ -59,7 +59,7 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
-from mindroom.history.session_context import scope_session_database_path
+from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.registry import HookRegistryState
@@ -77,6 +77,7 @@ from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
+from mindroom.session_storage.agent_storage import session_database_settings
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -593,12 +594,12 @@ class _TurnControl:
         self.steering.seal()
 
 
-_OPEN_CONVERSATIONS: set[tuple[Path, str]] = set()
+_OPEN_CONVERSATIONS: set[tuple[Path | str, str]] = set()
 _OPEN_CONVERSATIONS_LOCK = Lock()
 
 
 @contextmanager
-def _reserve_conversation(database: Path, session_id: str) -> Iterator[None]:
+def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[None]:
     """Keep one session owner per conversation, even on different event loops in this process."""
     key = database, session_id
     with _OPEN_CONVERSATIONS_LOCK:
@@ -624,13 +625,24 @@ async def _open_session(
         root = Path(stack.enter_context(headless_storage(storage)))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
         name = identity.agent_name
-        database = scope_session_database_path(
-            scope=HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name),
-            config=config,
-            runtime_paths=paths,
-            execution_identity=identity,
-        )
-        stack.enter_context(_reserve_conversation(database.resolve(), session_id))
+        scope = HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name)
+        if session_database_settings(paths, config).backend == "postgres":
+            store = await asyncio.to_thread(
+                create_scope_session_storage,
+                scope=scope,
+                config=config,
+                runtime_paths=paths,
+                execution_identity=identity,
+            )
+            database = store.identity_key
+        else:
+            database = scope_session_database_path(
+                scope=scope,
+                config=config,
+                runtime_paths=paths,
+                execution_identity=identity,
+            ).resolve()
+        stack.enter_context(_reserve_conversation(database, session_id))
         plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
         persist_offline_entity_accounts(config, paths)
         authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))

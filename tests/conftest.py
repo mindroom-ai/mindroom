@@ -1472,6 +1472,20 @@ def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaT
 
 
 @pytest.fixture(params=("sqlite", "postgres"))
+def conversation_database(request: pytest.FixtureRequest) -> ResolvedStoreDatabase:
+    """Use a separate conversation catalog for each parity case on PostgreSQL."""
+    if request.param == "sqlite":
+        return ResolvedStoreDatabase(backend="sqlite")
+    target = postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix="session")
+    return ResolvedStoreDatabase(
+        backend="postgres",
+        database_url=target.database_url,
+        postgres_schema=target.schema,
+        pool=PostgresPoolSettings(),
+    )
+
+
+@pytest.fixture(params=("sqlite", "postgres"))
 def workflow_database(request: pytest.FixtureRequest) -> ResolvedStoreDatabase:
     """Open workflow parity cases on SQLite or an isolated schema on the real PostgreSQL server."""
     if request.param == "sqlite":
@@ -4569,7 +4583,7 @@ def record_store_threads(monkeypatch: pytest.MonkeyPatch, *method_names: str) ->
 
 def seed_session_row(storage: "ConversationStore", session: "ConversationSession") -> None:
     """Create the session's row from its fields unless one exists, as the store's first write of a session does."""
-    with storage.transaction(write=True) as connection:
+    with storage.transaction(write=True, session_id=session.session_id) as connection:
         created = ensure_session_row(connection, storage.names, session)
     if created is not None:
         session.stored_session_state = created
@@ -4662,7 +4676,7 @@ def delete_runs(
     No summary row goes and no removed run is recorded, as when a run that holds a fold's row ends as no turn.
     ``session``, when given, then holds none of the runs; returns the deleted ids.
     """
-    with storage.transaction(write=True) as connection:
+    with storage.transaction(write=True, session_id=session_id) as connection:
         deleted = delete_runs_in_transaction(connection, storage.names, run_ids, session_id=session_id)
     if session is not None:
         session.runs = runs_without(session.runs, run_ids)
