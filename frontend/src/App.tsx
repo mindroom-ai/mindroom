@@ -110,6 +110,7 @@ function AppContent() {
     diagnostics,
     configUsesIncludes,
     configPendingRestart,
+    configJournalPendingRestart,
     committedGeneration,
     isLoading,
     isDirty,
@@ -420,7 +421,17 @@ function AppContent() {
 
         {configPendingRestart && (
           <div className="border-b border-amber-500/20 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100 sm:px-6">
-            Some saved settings will not take effect until MindRoom restarts.
+            {configJournalPendingRestart ? (
+              <>
+                The saved <code>event_journal</code> points to a different
+                database. MindRoom refuses to start against a journal this
+                install is not bound to. If you intend to start the journal’s
+                history fresh, stop MindRoom first, then run{" "}
+                <code>mindroom journal adopt</code> before restarting.
+              </>
+            ) : (
+              "Some saved settings will not take effect until MindRoom restarts."
+            )}
           </div>
         )}
 

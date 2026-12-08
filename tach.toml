@@ -745,6 +745,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.api.config_lifecycle",
     "mindroom.cli.main",
     "mindroom.commands.config_commands",
     "mindroom.orchestration.config_lifecycle",
@@ -2835,6 +2836,7 @@ depends_on = [
     "mindroom.config.commit",
     "mindroom.config.load_attempt",
     "mindroom.config.main",
+    "mindroom.event_journal.opening",
     "mindroom.knowledge.status",
     "mindroom.logging_config",
     "mindroom.startup_pinned_settings",

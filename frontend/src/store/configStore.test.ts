@@ -426,26 +426,38 @@ describe("configStore", () => {
       expect(useConfigStore.getState().configUsesIncludes).toBe(true);
     });
 
-    it("records a pending restart for a session storage change alone", async () => {
-      const mockConfig = {
-        agents: {},
-        models: { default: { provider: "ollama", id: "test-model" } },
-        session_storage: { backend: "postgres" },
-      };
+    it.each([
+      ["a session storage change alone", "session_storage", false],
+      ["an event journal move", "event_journal", true],
+    ])(
+      "records a pending restart for %s",
+      async (_label, section, journalMove) => {
+        const mockConfig = {
+          agents: {},
+          models: { default: { provider: "ollama", id: "test-model" } },
+          [section]: { backend: "postgres" },
+        };
 
-      vi.mocked(fetch).mockResolvedValueOnce(
-        Response.json(mockConfig, {
-          headers: { "x-mindroom-config-pending-restart": "true" },
-        }),
-      );
-      vi.mocked(fetch).mockResolvedValueOnce(
-        Response.json({ agent_policies: {} }),
-      );
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json(mockConfig, {
+            headers: {
+              "x-mindroom-config-pending-restart": "true",
+              "x-mindroom-config-journal-pending-restart": String(journalMove),
+            },
+          }),
+        );
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({ agent_policies: {} }),
+        );
 
-      await useConfigStore.getState().loadConfig();
+        await useConfigStore.getState().loadConfig();
 
-      expect(useConfigStore.getState().configPendingRestart).toBe(true);
-    });
+        expect(useConfigStore.getState().configPendingRestart).toBe(true);
+        expect(useConfigStore.getState().configJournalPendingRestart).toBe(
+          journalMove,
+        );
+      },
+    );
 
     it("uses the room id fallback for blank authored room display names", async () => {
       const mockConfig = {

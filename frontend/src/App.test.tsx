@@ -283,6 +283,16 @@ describe("App navigation and status", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("warns to stop MindRoom before adopting a different journal", () => {
+    const state = useConfigStore();
+    state.configPendingRestart = true;
+    state.configJournalPendingRestart = true;
+    render(<App />);
+
+    expect(screen.getByText(/stop MindRoom first/)).toBeInTheDocument();
+    expect(screen.getByText("mindroom journal adopt")).toBeInTheDocument();
+  });
+
   async function typeSkillDraft() {
     render(<App />);
     fireEvent.click(screen.getByRole("link", { name: "Skills" }));

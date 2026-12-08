@@ -159,6 +159,7 @@ _DASHBOARD_CORS_EXPOSE_HEADERS = (
     config_lifecycle.CONFIG_GENERATION_HEADER,
     config_lifecycle.CONFIG_USES_INCLUDES_HEADER,
     config_lifecycle.CONFIG_PENDING_RESTART_HEADER,
+    config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER,
 )
 
 
@@ -658,6 +659,9 @@ async def load_config(
     )
     response.headers[config_lifecycle.CONFIG_PENDING_RESTART_HEADER] = (
         "true" if config_lifecycle.config_pending_restart(request) else "false"
+    )
+    response.headers[config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER] = (
+        "true" if config_lifecycle.config_journal_pending_restart(request) else "false"
     )
     return config.authored_model_dump()
 

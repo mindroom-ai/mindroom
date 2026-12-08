@@ -65,7 +65,10 @@ class PostgresPoolConfig(BaseModel):
     statement_timeout_ms: int = Field(
         _POOL_DEFAULTS.statement_timeout_ms,
         ge=0,
-        description="Statement time limit in milliseconds, applied per transaction; zero leaves the server default in effect.",
+        description=(
+            "Session statement time limit in milliseconds; zero leaves the server default in effect. "
+            "For PgBouncer in transaction mode, set this to zero and configure the timeout on the PostgreSQL role."
+        ),
     )
     prepared_statements: bool = Field(
         _POOL_DEFAULTS.prepared_statements,

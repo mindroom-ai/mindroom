@@ -4,6 +4,8 @@ import { ConfigValidationIssue } from "@/lib/configValidation";
 const CONFIG_GENERATION_HEADER = "x-mindroom-config-generation";
 const CONFIG_USES_INCLUDES_HEADER = "x-mindroom-config-uses-includes";
 const CONFIG_PENDING_RESTART_HEADER = "x-mindroom-config-pending-restart";
+const CONFIG_JOURNAL_PENDING_RESTART_HEADER =
+  "x-mindroom-config-journal-pending-restart";
 const COMPOSED_FROM_INCLUDES_ERROR_CODE = "config_composed_from_includes";
 
 function isConfigValidationIssue(
@@ -110,6 +112,7 @@ export async function loadConfig(): Promise<{
   generation: number;
   usesIncludes: boolean;
   pendingRestart: boolean;
+  journalPendingRestart: boolean;
 }> {
   const response = await fetch("/api/config/load", {
     method: "POST",
@@ -142,11 +145,10 @@ export async function loadConfig(): Promise<{
     config: (await response.json()) as Config,
     generation: responseGeneration(response, 0),
     usesIncludes: response.headers.get(CONFIG_USES_INCLUDES_HEADER) === "true",
-    // The saved event_journal is read once, when the store is opened, so an edit
-    // to it is accepted and then does nothing until a restart. The editor shows
-    // the saved value either way; this is what stops that from being a lie.
     pendingRestart:
       response.headers.get(CONFIG_PENDING_RESTART_HEADER) === "true",
+    journalPendingRestart:
+      response.headers.get(CONFIG_JOURNAL_PENDING_RESTART_HEADER) === "true",
   };
 }
 

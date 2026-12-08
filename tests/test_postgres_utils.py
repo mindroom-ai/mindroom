@@ -188,31 +188,34 @@ def test_pool_can_disable_prepared_statements(
         assert conn.execute("SELECT count(*) FROM pg_prepared_statements").fetchone() == (0,)
 
 
-def test_pool_sets_timeout_in_each_transaction_without_leaking_session_state(
+@pytest.mark.parametrize(("timeout_ms", "effective_timeout"), [(250, "250ms"), (0, "750ms")])
+def test_pool_configures_timeout_without_changing_checkout_semantics(
     postgres_journal_url: str,
     registry: PostgresPoolRegistry,
+    timeout_ms: int,
+    effective_timeout: str,
 ) -> None:
-    """The timeout follows the transaction to a different backend and is cleared on commit."""
+    """Both checkout paths keep ordinary transaction semantics and honor the configured timeout or default."""
     psycopg = pytest.importorskip("psycopg")
-    pool = registry.acquire(postgres_journal_url, PostgresPoolSettings(max_size=2, statement_timeout_ms=250))
-    with pool.connection() as conn:
-        pid = conn.info.backend_pid
-        assert conn.execute("SHOW statement_timeout").fetchone() == ("250ms",)
-
-    # Hold the first backend so the next transaction must run on a different one.
-    previous = pool.getconn()
+    dsn = psycopg.conninfo.make_conninfo(postgres_journal_url, options="-c statement_timeout=750")
+    pool = registry.acquire(dsn, PostgresPoolSettings(max_size=1, statement_timeout_ms=timeout_ms))
+    raw = pool.getconn()
     try:
-        assert previous.info.backend_pid == pid
-        assert previous.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
-        with previous.transaction():
-            assert previous.execute("SHOW statement_timeout").fetchone() == ("0",)
-        with pool.connection() as conn:
-            assert conn.info.backend_pid != pid
-            assert conn.execute("SHOW statement_timeout").fetchone() == ("250ms",)
-        with pytest.raises(psycopg.errors.QueryCanceled), pool.connection() as conn:
-            conn.execute("SELECT pg_sleep(2)")
+        assert raw.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        assert raw.execute("SHOW statement_timeout").fetchone() == (effective_timeout,)
+        raw.commit()
     finally:
-        pool.putconn(previous)
+        pool.putconn(raw)
+
+    with pool.connection() as conn:
+        assert conn.execute("SHOW statement_timeout").fetchone() == (effective_timeout,)
+        conn.commit()
+        assert conn.execute("SHOW statement_timeout").fetchone() == (effective_timeout,)
+        conn.rollback()
+        assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+    with pytest.raises(psycopg.errors.QueryCanceled), pool.connection() as conn:
+        conn.execute("SELECT pg_sleep(2)")
 
 
 def test_pool_refcounts_concurrent_owners_by_dsn_and_settings(

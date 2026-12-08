@@ -603,6 +603,7 @@ interface ConfigState {
   configUsesIncludes: boolean;
   // Whether any saved setting differs from the value in use until restart.
   configPendingRestart: boolean;
+  configJournalPendingRestart: boolean;
   // UI-only backup so a draft private toggle can restore the prior explicit worker_scope
   // until the draft is either saved successfully or toggled back off.
   privateWorkerScopeBackups: Record<string, Agent["worker_scope"] | null>;
@@ -733,6 +734,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   syncStatus: "disconnected",
   configUsesIncludes: false,
   configPendingRestart: false,
+  configJournalPendingRestart: false,
   privateWorkerScopeBackups: {},
 
   // Load configuration from backend
@@ -755,6 +757,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         generation,
         usesIncludes,
         pendingRestart,
+        journalPendingRestart,
       } = await configService.loadConfig();
       const normalizedConfig: Config = {
         ...loadedConfig,
@@ -792,6 +795,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
           diagnostics: retainedDraftDiagnostics(latestState.diagnostics),
           configUsesIncludes: usesIncludes,
           configPendingRestart: pendingRestart,
+          configJournalPendingRestart: journalPendingRestart,
         });
         return;
       }
@@ -818,6 +822,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         diagnostics,
         configUsesIncludes: usesIncludes,
         configPendingRestart: pendingRestart,
+        configJournalPendingRestart: journalPendingRestart,
         privateWorkerScopeBackups: {},
       });
     } catch (error) {
