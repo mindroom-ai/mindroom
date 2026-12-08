@@ -26,8 +26,11 @@ from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
+    budget_for_child_admission,
+    child_budget_result,
     child_run_context,
     child_tool_runtime_context,
+    delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
     note_child_run_id,
@@ -310,6 +313,7 @@ async def _run_child(
                 approval_calls=approval_calls,
                 fresh=fresh,
                 prompt=prompt,
+                carried_cost=carried_cost,
             )
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
         # retained for it.
@@ -353,6 +357,7 @@ async def _execute_child(
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
     prompt: str | None,
+    carried_cost: SubagentCost | None,
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
@@ -402,6 +407,8 @@ async def _execute_child(
             else ()
         ),
     )
+    observation.running = persisted
+    observation.restore_approval_spend(carried_cost)
     await settle_child_response(
         child,
         persisted,
@@ -776,7 +783,7 @@ def _child_result_text(child: DelegationChild, receipt: str) -> str:
     result = child.result or "Agent completed the task but returned no content."
     if child.status != "completed":
         result = f"Delegation to '{child.child_agent_name}' {child.status}: {result}"
-    return f"{result}\n\n{receipt}"
+    return child_budget_result(child, result, receipt)
 
 
 def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
@@ -825,6 +832,7 @@ async def _run_job_child(  # noqa: C901
         run_child=run_child,
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
+        carried_cost=carried_cost,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
@@ -875,7 +883,6 @@ async def _run_job_child(  # noqa: C901
                 approval_calls=None,
                 fresh=True,
                 prompt=prompt,
-                carried_cost=carried_cost,
                 steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
@@ -1164,6 +1171,14 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     except ValueError as error:
         return resolve_result(str(error), failed=True)
     args = application_arguments(tool.tool_args)
+    budget, remaining = budget_for_child_admission(config, record=response)
+    budget_refusal = budget.child_refusal() if budget is not None and remaining <= 0 else None
+    if retained is None and budget_refusal is not None:
+        return resolve_result(budget_refusal, failed=True)
+    try:
+        max_cost_usd = delegation_cost_limit(args.get("max_cost_usd"))
+    except ValueError as exc:
+        return resolve_result(str(exc), failed=True)
     target = await resolve_delegation_target(
         tool,
         retained,
@@ -1193,6 +1208,9 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         depth=delegation_depth,
         model=target.model,
     )
+    # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
+    if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
+        authorization = budget_refusal
     if not isinstance(authorization, str):
         sandbox_refusal = validate_sandbox_target(
             caller_name=caller,
@@ -1306,6 +1324,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             dedicated_worker=target.dedicated_worker,
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
+            max_cost_usd=max_cost_usd,
         )
         state.children.append(child)
     channel = ParentChannelState()

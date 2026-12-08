@@ -11215,7 +11215,8 @@ A script can start agents and runs through `tool()` as well.
 Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)`.
 
 - When `cost_usd`, the sum over every attempt and every run inside the run, reaches the limit, no new work or blocking wait can start.
-  Active calls finish, and if all calls settled successfully, the script can still format and return its report.
+  In-flight model requests can finish, but active nodes cannot start another paid request at the limit.
+  If all calls settled successfully, the script can still format and return its report.
   If a call was refused at the limit or the calls did not all settle successfully, the run ends `interrupted` once its active calls have finished, with `Stopped at the cost limit ($X of $Y).` on its card and in its delivered report.
   An amount under a cent is written with up to six decimal places.
 - A nested run is under its ancestors' limits too: before starting new work, it checks every ancestor run that has a `max_cost_usd`.
@@ -11225,7 +11226,10 @@ Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)
   Calling `workflow_write(action="resume", ...)` on a run that has reached its limit without a higher `max_cost_usd` is refused with `Run <id> has already spent $<spent> (limit $<limit>). Pass max_cost_usd above $<spent> to resume it.`
   A card Resume control (`io.mindroom.workflow_control`) without `max_cost_usd` on a run stopped at its limit raises `max_cost_usd` to `spent + max_cost_usd` (one more allowance of the same size).
 - A turn on a model without a price adds nothing to `cost_usd`, so a limit cannot stop a run of unpriced models.
-- The limit is checked before starting new work and when a call ends, so the run can pass it by what the calls already running cost.
+- `agent(..., max_cost_usd=...)` caps spending for that node, including descendants and schema corrections.
+  `spawn(..., max_cost_usd=...)` applies that cap separately to each `ask()` node.
+  Below a cap, an agent near the limit can get one tool-free synthesis request; at the cap it stops.
+- The limit is checked before starting new work, between model requests, and when a call ends. Work already in flight can overshoot it.
   A further turn of a [`schema`](#structured-output) call is new spending too: at the limit it does not start, and the run ends `interrupted`.
   The check reads what the run has spent from the store, so it holds after a resume and after a restart of MindRoom.
 
@@ -25151,7 +25155,7 @@ Pass `storage` explicitly if you need to keep history or workspace files, or use
 | `failed` | Whether `stop_reason` is `"error"`. For invalid structured output, `text` is still the original reply. |
 | `tool_calls` | How many tool calls the lead and, for `run_team()`, the configured members made in the final attempt; delegated subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
-| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
+| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"max_cost_usd"`, `"interrupted"`, or `"error"`. |
 | `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
 | `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
 | `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
@@ -25293,10 +25297,14 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, goal=None, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
 `goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+`HeadlessSession(max_cost_usd=...)` caps known spend across its sends, including subagents and workflow nodes.
+`child_budget_fraction` (greater than 0 and at most 1, default `0.75`) is the share available for child work; the rest is reserved for the lead.
+An individual `send(max_cost_usd=..., child_budget_fraction=...)` can apply its own cap and child share without replenishing the session budget.
+Cost limits are checked between model requests using known prices, so an in-flight request can overshoot and unpriced requests do not count toward the limit.
 
 To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
 It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.

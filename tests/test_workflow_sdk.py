@@ -333,10 +333,18 @@ def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
     """Canonical names preserve the wire keys; a title and explicit defaults do not change replay digests."""
     canonical = {"agent_name": "coder", "system_prompt": "Be brief.", "output_path": "answer.md"}
     sdk.agent("Say hi", name="be", **canonical)
-    sdk.agent(task="Say hi", name="be", title=" Backend API ", dedicated_worker=False, minimal=False, **canonical)
+    sdk.agent(
+        task="Say hi",
+        name="be",
+        title=" Backend API ",
+        dedicated_worker=False,
+        minimal=False,
+        max_cost_usd=None,
+        **canonical,
+    )
     sdk.agent("Say hi", title="Review")
     sdk.spawn("editor", **canonical)
-    sdk.spawn(name="editor", sandbox=False, **canonical)
+    sdk.spawn(name="editor", sandbox=False, max_cost_usd=None, **canonical)
     agent_node, titled_agent, title_only, session, session_with_defaults = gateway.nodes
     wire = {"agent": "coder", "system": "Be brief.", "output_path": "answer.md"}
     assert agent_node["args"] == titled_agent["args"] == {"prompt": "Say hi", "name": "be", **wire}
@@ -347,6 +355,10 @@ def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
     assert title_only["meta"] == {"cached": True, "label": "Review"}
     for default, explicit in ((agent_node, titled_agent), (session, session_with_defaults)):
         assert node_digest(default["kind"], default["args"]) == node_digest(explicit["kind"], explicit["args"])
+    sdk.agent("Say hi", max_cost_usd=0.10)
+    sdk.spawn("priced", max_cost_usd=0.25)
+    assert gateway.nodes[-2]["args"] == {"prompt": "Say hi", "max_cost_usd": 0.10}
+    assert gateway.nodes[-1]["args"] == {"name": "priced", "max_cost_usd": 0.25}
 
 
 @pytest.mark.usefixtures("in_main")
