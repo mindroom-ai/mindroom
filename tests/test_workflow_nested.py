@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -22,6 +22,7 @@ from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
+from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import SubagentPersona
@@ -30,17 +31,20 @@ from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import ScriptCallState, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, OWNER_AGENT_REMOVED, PLUGIN_TOOLS_CHANGED
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.replay import CALLING_NODE
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
     from pathlib import Path
 
     from mindroom.config.database import ResolvedStoreDatabase
@@ -207,6 +211,66 @@ async def test_a_run_s_own_call_cannot_cancel_it_or_a_run_around_it(stack: Workf
         tool_args("workflow", "workflow_write", action="cancel", run_id=child.run_id),
     )
     assert (child.run_id in str(stopped), stack.store.get_run(child.run_id).state) == (True, WorkflowRunState.CANCELLED)
+
+
+@contextmanager
+def _script_workflow_tool(stack: WorkflowStack, run_id: str) -> Iterator[WorkflowTools]:
+    """Invoke the workflow tool with a script node's calling context."""
+    token = CALLING_NODE.set((run_id, "@0", 1))
+    try:
+        with tool_runtime_context(stack.context):
+            yield WorkflowTools(stack.context.config)
+    finally:
+        CALLING_NODE.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_surviving_nested_resume_cannot_reopen_its_owner(stack: WorkflowStack) -> None:
+    """A surviving inline resume cannot take ownership of the terminal run that called it."""
+    parent = await stack.start(_SOURCE, owner="inline:original")
+    await stack.finish_attempt("Original report")
+    ended = stack.store.get_run(parent.run_id)
+    child = await stack.start(_SOURCE, owner=f"nested-caller:{parent.run_id}:inline:child")
+
+    with _script_workflow_tool(stack, child.run_id) as tool:
+        resume = asyncio.create_task(tool.workflow_write(action="resume", run_id=parent.run_id))
+    try:
+        await stack.until(lambda: resume.done() or stack.store.get_run(parent.run_id).owner != ended.owner)
+        assert stack.store.get_run(parent.run_id) == ended
+        with pytest.raises(WorkflowRunStoreError, match="cannot resume"):
+            await resume
+    finally:
+        if not resume.done():
+            # On regression, abandon the waiter without asking it to stop the cycle it just wrote.
+            request_task_cancel(resume, process_shutdown=True)
+            with suppress(asyncio.CancelledError):
+                await resume
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_tool", [False, True], ids=["stop-cycle", "cancel-unrelated"])
+async def test_cancel_with_persisted_cyclic_owners(stack: WorkflowStack, via_tool: bool) -> None:
+    """Both cancellation paths terminate on a cycle left by an older process."""
+    first = stack.reserve()
+    second = stack.reserve(owner=f"nested-caller:{first.run_id}:inline:second")
+    set_run(stack.store, first.run_id, owner=f"nested-caller:{second.run_id}:inline:first")
+
+    if via_tool:
+        unrelated = stack.reserve()
+        with _script_workflow_tool(stack, first.run_id) as tool:
+            stopped = await asyncio.wait_for(tool.workflow_write(action="cancel", run_id=unrelated.run_id), 5)
+        assert json.loads(stopped) == {"run_id": unrelated.run_id, "status": "cancelled"}
+        expected = WorkflowRunState.STARTING
+    else:
+        stop = asyncio.create_task(stack.engine.cancel(first.run_id, reason="Stopped."))
+        done, _ = await asyncio.wait((stop,), timeout=5)
+        if not done:
+            # Sever the cycle for teardown instead of cancelling an unbounded chain of gathers.
+            set_run(stack.store, first.run_id, owner=None)
+        await stop
+        assert done, "Stopping cyclic owners did not finish."
+        expected = WorkflowRunState.CANCELLED
+    assert [stack.store.get_run(run.run_id).state for run in (first, second)] == [expected, expected]
 
 
 def _lock_at_each_stop(stack: WorkflowStack, parent: str, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:

@@ -7,7 +7,7 @@ import hashlib
 import time
 from collections import Counter, deque
 from contextlib import asynccontextmanager, suppress
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -98,6 +98,7 @@ _MAX_IDLE_RESUMES = 5
 # How long the end of a run waits for its agents' cancelled jobs, all together, before each node is settled as it
 # stands: one whose job has not ended is one nobody could read.
 _STOP_SECONDS, _STOP_POLL_SECONDS = 30.0, 0.05
+_STOPPING_RUNS: ContextVar[frozenset[str]] = ContextVar("workflow_stopping_runs", default=frozenset())
 _ERROR_TAIL_BYTES = 4096
 _NO_RETURN = "The script ended without returning from main(args)."
 _ATTEMPT_GONE = "The record of the run's attempt is gone."
@@ -1042,10 +1043,20 @@ class WorkflowEngine:
             jobs, children = await asyncio.to_thread(self._live_work, run.run_id)
         deadline = asyncio.get_running_loop().time() + _STOP_SECONDS
         runtime = self.agents()
-        await asyncio.gather(
-            *(self.cancel(child_id, owner=owner, reason=RUN_ENDED) for child_id, owner in children),
-            *(runtime.jobs.request_cancel(job) for job in jobs if runtime is not None),
-        )
+        # Ignore back-edges on this stop chain, without skipping an independent caller's stop.
+        visiting = _STOPPING_RUNS.get() | {run.run_id}
+        token = _STOPPING_RUNS.set(visiting)
+        try:
+            await asyncio.gather(
+                *(
+                    self.cancel(child_id, owner=owner, reason=RUN_ENDED)
+                    for child_id, owner in children
+                    if child_id not in visiting
+                ),
+                *(runtime.jobs.request_cancel(job) for job in jobs if runtime is not None),
+            )
+        finally:
+            _STOPPING_RUNS.reset(token)
         with suppress(TimeoutError):
             async with asyncio.timeout_at(deadline):
                 while any(works(runtime, job) for job in jobs):  # noqa: ASYNC110 - no event for job end
