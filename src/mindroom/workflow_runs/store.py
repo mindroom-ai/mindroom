@@ -278,6 +278,7 @@ class WorkflowRunStore:
         max_active: int | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         caller_run_id: str | None = None,
+        enclosing_run_id: str | None = None,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -319,7 +320,7 @@ class WorkflowRunStore:
             moves = "state" in changes and not {run.state, changes["state"]} <= SERVED_RUN_STATES
             updated = _write_run(connection, run, changes | ({"epoch": epoch + 1} if moves else {}))
             if changes.get("owner") is not None and updated.owner is not None:
-                _mark_invocation(connection, run_id, updated.owner, caller_run_id)
+                _mark_invocation(connection, run_id, updated.owner, caller_run_id, enclosing_run_id)
             return updated
 
     def list_runs(
@@ -974,29 +975,40 @@ def _dumps(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
-def _mark_invocation(connection: sqlite3.Connection, run_id: str, owner: str, caller_run_id: str | None) -> None:
+def _mark_invocation(
+    connection: sqlite3.Connection,
+    run_id: str,
+    owner: str,
+    caller_run_id: str | None,
+    enclosing_run_id: str | None = None,
+) -> None:
     connection.execute(
-        "INSERT INTO workflow_invocations (run_id, owner, caller_run_id) VALUES (?, ?, ?) "
-        "ON CONFLICT(run_id, owner) DO UPDATE SET caller_run_id = COALESCE(workflow_invocations.caller_run_id, excluded.caller_run_id)",
-        (run_id, owner, caller_run_id),
+        "INSERT INTO workflow_invocations (run_id, owner, caller_run_id, enclosing_run_id) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(run_id, owner) DO UPDATE SET "
+        "caller_run_id = COALESCE(workflow_invocations.caller_run_id, excluded.caller_run_id), "
+        "enclosing_run_id = COALESCE(workflow_invocations.enclosing_run_id, excluded.enclosing_run_id)",
+        (run_id, owner, caller_run_id, enclosing_run_id),
     )
 
 
 def _usage_owner(connection: sqlite3.Connection, run_id: str) -> tuple[str, str] | None:
-    """Follow current nested ownership, not the ancestry of a run now resumed independently."""
+    """Follow current invocation ownership, not the ancestry of a run resumed independently."""
     seen: set[str] = set()
     while run_id not in seen:
         seen.add(run_id)
         row = connection.execute(
-            "SELECT owner, parent_run_id FROM workflow_runs WHERE run_id = ?",
+            "SELECT r.owner, r.parent_run_id, i.enclosing_run_id FROM workflow_runs r "
+            "LEFT JOIN workflow_invocations i ON i.run_id = r.run_id AND i.owner = r.owner WHERE r.run_id = ?",
             (run_id,),
         ).fetchone()
         if row is None or (owner := row["owner"]) is None:
             break
-        parent = row["parent_run_id"]
-        if parent is None or not owner.startswith("nested:"):
+        enclosing = row["enclosing_run_id"]
+        if enclosing is None and owner.startswith("nested:"):
+            enclosing = row["parent_run_id"]
+        if enclosing is None:
             return run_id, owner
-        run_id = parent
+        run_id = enclosing
     return None
 
 
@@ -1298,10 +1310,13 @@ def _count_progress(connection: sqlite3.Connection, run_id: str, state: Workflow
 def _create_schema(connection: sqlite3.Connection) -> None:
     for statement in _SCHEMA_STATEMENTS:
         connection.execute(statement)
-    # LEGACY_COMPAT: Early invocation tables lack the caller link (no schema version change needed).
+    # LEGACY_COMPAT: Early invocation tables lack caller and enclosing links (no schema version change needed).
     # Coverage: tests/test_workflow_run_store.py::test_invocation_caller_link_migrates_without_a_schema_bump.
-    if "caller_run_id" not in {row[1] for row in connection.execute("PRAGMA table_info(workflow_invocations)")}:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_invocations)")}
+    if "caller_run_id" not in columns:
         connection.execute("ALTER TABLE workflow_invocations ADD COLUMN caller_run_id TEXT")
+    if "enclosing_run_id" not in columns:
+        connection.execute("ALTER TABLE workflow_invocations ADD COLUMN enclosing_run_id TEXT")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS workflow_invocations_caller_idx "
         "ON workflow_invocations(caller_run_id) WHERE caller_run_id IS NOT NULL",
@@ -1332,6 +1347,7 @@ _SCHEMA_STATEMENTS = (
         run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
         owner TEXT NOT NULL,
         caller_run_id TEXT,
+        enclosing_run_id TEXT,
         PRIMARY KEY (run_id, owner)
     )
     """,

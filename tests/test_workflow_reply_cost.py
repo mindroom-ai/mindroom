@@ -171,6 +171,35 @@ async def test_background_reply_receives_nested_workflow_spend_once(
     assert "cost_unknown" not in reread
 
 
+async def test_an_agent_nodes_resume_is_charged_to_the_outer_invocation_once(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The enclosed ledger owns resumed spend, so the agent's receipt must not also charge it."""
+    prior = await stack.start(source=_SCRIPT, origin_job_id="previous-workflow")
+    _charge(stack, 0.25)
+    await stack.finish_attempt("Previous report")
+    parent = await _started(stack)
+    _script_turn(
+        stack,
+        monkeypatch,
+        calls(tool_call("workflow_write", "resume", action="resume", run_id=prior.run_id), metrics=_USAGE),
+        answer("Read the resumed report", _USAGE),
+    )
+    node = await stack.submit("@0", "agent", {"prompt": "Resume the earlier run."})
+    await stack.until(lambda: stack.store.get_run(prior.run_id).state is WorkflowRunState.RUNNING)
+    stack.run_id = prior.run_id
+    _charge(stack, 0.125)
+    stack.run_id = parent["run_id"]
+    await _report(stack, prior.run_id, "Resumed report")
+    assert (await stack.settled(node)).result == "Read the resumed report"
+    await stack.finish_attempt("Outer report")
+    await wait_for_status(stack.jobs, parent["job_id"], "completed")
+    job = stack.jobs.retained_job(parent["job_id"])
+    assert job is not None
+    assert job.adapter[WORKFLOW_COST_KEY] == {"usd": 0.129, "unknown": False}
+
+
 @pytest.mark.parametrize("status", ["cancelled", "failed"])
 async def test_collecting_a_stopped_workflow_and_its_resume_charges_each_invocation(
     stack: WorkflowStack,

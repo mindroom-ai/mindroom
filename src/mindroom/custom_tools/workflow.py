@@ -500,14 +500,16 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     async def _resume(self, arguments: dict[str, Any]) -> str:
         engine, context = _waiting_runtime()
         origin = _inline_origin(context)
+        outer = _outer_call()
         run, request = await _resumption(engine, context, arguments, self.limits, owner=origin)
         if run.owner != origin and (report := run.claims.get(origin)) is not None:
             # This call took the run before and another has it now: it gets the report of its own attempt.
-            await _receive_workflow_cost(engine.store, run.run_id, origin)
+            if outer is None:
+                await _receive_workflow_cost(engine.store, run.run_id, origin)
             return report
         # The call owns the run it takes, as an inline start owns the run it reserves: its leaving stops that run.
         call = current_tool_call()
-        caller_run_id = (call.context.run_id or None) if call is not None else None
+        caller_run_id = (call.context.run_id or None) if call is not None and outer is None else None
         reopen = partial(
             engine.reopen,
             run.run_id,
@@ -515,10 +517,18 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             limits=self.limits,
             owner=origin,
             caller_run_id=caller_run_id,
+            enclosing_run_id=outer[0] if outer is not None else None,
             **request,
         )
-        # An explicit resume owns its ledger even if the run was originally nested.
-        return await _attend_with_cost(engine, origin, reopen, context, self.limits, run_id=run.run_id)
+        return await _attend_with_cost(
+            engine,
+            origin,
+            reopen,
+            context,
+            self.limits,
+            inside=outer is not None,
+            run_id=run.run_id,
+        )
 
     async def _reopen_headless(
         self,

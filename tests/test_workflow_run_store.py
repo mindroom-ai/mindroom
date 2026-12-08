@@ -1127,7 +1127,7 @@ def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenSt
 
 
 def test_invocation_caller_link_migrates_without_a_schema_bump(open_store: OpenStore, tmp_path: Path) -> None:
-    """Opening the older invocation table preserves its rows and adds an indexed caller association."""
+    """Opening the older invocation table preserves its rows and adds caller and enclosing links."""
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run(owner="old", origin_job_id="old"))
@@ -1135,6 +1135,7 @@ def test_invocation_caller_link_migrates_without_a_schema_bump(open_store: OpenS
     with store.write_transaction() as connection:
         connection.execute("DROP INDEX workflow_invocations_caller_idx")
         connection.execute("ALTER TABLE workflow_invocations DROP COLUMN caller_run_id")
+        connection.execute("ALTER TABLE workflow_invocations DROP COLUMN enclosing_run_id")
     version = _schema_version(path)
     store.close()
 

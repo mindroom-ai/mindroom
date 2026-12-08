@@ -65,7 +65,7 @@ from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_workflow_nested import _nested, _report
 from tests.tool_job_helpers import job_child, wait_for_status
 from tests.usage_helpers import usage_rows
-from tests.workflow_helpers import set_run, tool_args, workflow_stack
+from tests.workflow_helpers import tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -414,8 +414,10 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     assert {call.node_name for call in report.provider_calls} == {"Review api_key=***redacted***"}
 
 
-async def test_direct_reply_excludes_an_independent_nested_resume(direct: tuple[_Turn, WorkflowStack]) -> None:
-    """The reply reads only its invocation, not all subsequent work in the same tree."""
+async def test_direct_reply_includes_its_script_resume_but_not_an_independent_one(
+    direct: tuple[_Turn, WorkflowStack],
+) -> None:
+    """The reply counts its script's start and resume, but not another turn taking their run."""
     turn, stack = direct
     _, ended = _planner(turn)
     task = await _start(turn, stack)
@@ -426,15 +428,33 @@ async def test_direct_reply_excludes_an_independent_nested_resume(direct: tuple[
     await _report(stack, inner.run_id, "Nested result.")
     assert (await stack.settled(node)).state == "completed"
 
-    set_run(stack.store, inner.run_id, state=WorkflowRunState.STARTING, owner="independent-resume")
-    stack.store.add_usage(inner.run_id, "@0", 2, 1, 2, {"cost_usd": None, "tokens": {"input_tokens": 19}})
-    set_run(stack.store, inner.run_id, state=WorkflowRunState.COMPLETED)
+    resume = tool_args("workflow", "workflow_write", action="resume", run_id=inner.run_id)
+    resumed = await stack.submit("@1", "tool", resume)
+    await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.RUNNING)
+    stack.store.add_usage(inner.run_id, "@0", 2, 1, 2, {"cost_usd": 0.125, "tokens": {"input_tokens": 11}})
+    await _report(stack, inner.run_id, "Resumed by the outer script.")
+    assert (await stack.settled(resumed)).state == "completed"
+
+    async with asyncio.TaskGroup() as tasks:
+        independent = tasks.create_task(stack.call("workflow_write", action="resume", run_id=inner.run_id, depth=1))
+        await stack.until(lambda: stack.store.get_run(inner.run_id).state is WorkflowRunState.RUNNING)
+        stack.store.add_usage(
+            inner.run_id,
+            "@0",
+            3,
+            1,
+            3,
+            {"cost_usd": 0.5, "cost_unknown": True, "tokens": {"input_tokens": 19}},
+        )
+        await _report(stack, inner.run_id, "Resumed independently.")
+    assert independent.result() == "Resumed independently."
+
     report = await _finish_and_read_run(stack, task, ended)
-    assert report.subagents_cost_usd == Decimal("0.25")
-    assert report.tokens == TokenCounts(input_tokens=7)
+    assert report.subagents_cost_usd == Decimal("0.375")
+    assert report.tokens == TokenCounts(input_tokens=18)
     assert not report.cost_unknown
     payload = _payload(turn)
-    assert payload["cost"] == {"subagents_usd": "0.25"}
+    assert payload["cost"] == {"subagents_usd": "0.375"}
     assert "cost_unknown" not in payload
 
 
