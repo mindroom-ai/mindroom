@@ -1021,24 +1021,48 @@ async def test_live_graph_cursor_blocks_on_ambiguous_db_without_auto_flush_progr
     assert graph.read_bytes() == before
 
 
-async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts(tmp_path: Path) -> None:
+async def test_os_noise_beside_the_session_database_does_not_block_startup(tmp_path: Path) -> None:
+    """Thumbs.db is not a possible owner of either legacy history cursor."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"demo": AgentConfig(display_name="Demo")})
+    storage = create_session_storage("demo", config, paths, None)
+    _seed_turns(storage, "history", "covered", "later")
+    covered, _ = matrix_turns(storage, "history")
+    noise = storage.path.with_name("Thumbs.db")
+    noise.write_bytes(b"OS thumbnail cache")
+    flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
+
+    pre = await prepare_runtime_storage(paths)
+    post = await prepare_configured_storage(paths, config)
+    assert not (*pre, *post)
+    assert finalize_storage_format(paths, blockers=(*pre, *post))[0].status == "current"
+    assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["history"]["seq"] == covered.seq
+    assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
+    assert noise.read_bytes() == b"OS thumbnail cache"
+
+
+@pytest.mark.parametrize("removed_owner", [True, False], ids=["sibling-db", "configured-owner"])
+async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts(
+    tmp_path: Path,
+    removed_owner: bool,
+) -> None:
     """A runtime pass can advance a fresh cursor but must not make the next boot stamp v1."""
     paths = _paths(tmp_path)
     config = Config(
         agents={
             "demo": AgentConfig(display_name="Demo", knowledge_graph=True),
-            "demo_": AgentConfig(display_name="Old"),
+            "demo_": AgentConfig(display_name="Old", memory_backend="none", knowledge_graph=False),
         },
         models={"graph": ModelConfig(provider="openai", id="test-model")},
         knowledge_graph=KnowledgeGraphConfig(model="graph"),
         memory=MemoryConfig(backend="file", auto_flush=MemoryAutoFlushConfig(enabled=True)),
     )
     active = create_session_storage("demo", config, paths, None)
-    removed = create_session_storage("demo_", config, paths, None)
     _seed_turns(active, "history", "a-surviving-turn")
-    _seed_turns(removed, "history", "covered", "later")
-    flush, graph = _legacy_progress_files(paths, config, "demo_", history="covered")
-    del config.agents["demo_"]
+    if removed_owner:
+        _seed_turns(create_session_storage("demo_", config, paths, None), "history", "covered", "later")
+        del config.agents["demo_"]
+    flush, graph = _legacy_progress_files(paths, config, "demo", history="covered")
 
     cursor = {"updated_at": 0, "failures": 0, "failing_since": 0, "retry_at": 0, "recheck_at": 0}
     flush_state, graph_state = (json.loads(path.read_bytes()) for path in (flush, graph))
@@ -1057,8 +1081,15 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
         blockers = await prepare_configured_storage(paths, config)
         [volume] = finalize_storage_format(paths, blockers=blockers)
         assert blockers == (
-            "auto_flush: could not open the session database for agents/demo",
-            f"knowledge_graph: could not read the session database for {graph.stem}",
+            (
+                "auto_flush: could not open the session database for agents/demo",
+                f"knowledge_graph: could not read the session database for {graph.stem}",
+            )
+            if removed_owner
+            else (
+                "auto_flush: unresolved shared-workspace legacy cursors in agents/demo",
+                f"knowledge_graph: unresolved shared-workspace legacy cursors in {graph.stem}",
+            )
         )
         assert not volume.stamp_path.exists()
         assert legacy_flush in flush.read_bytes()
@@ -1066,22 +1097,24 @@ async def test_background_passes_preserve_ambiguous_legacy_cursors_across_restar
 
     await assert_blocked_boot()
     _seed_turns(active, "fresh", "fresh-turn")
-    [fresh] = matrix_turns(active, "fresh")
     now = max(updated_at for _, updated_at in active.list_updated_sessions(since=0)) + 300
     redacted = AsyncMock(return_value=frozenset())
     plan = _FlushPlan.build(config)
     flush_worker = _MemoryAutoFlushWorker(paths, redacted, lambda: plan, clock=lambda: now)
     graph_worker = KnowledgeGraphIngestionWorker(paths, lambda: config, Mock(spec=GraphStore), redacted)
-    with patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract:
+    with (
+        patch("mindroom.memory.auto_flush._extract_memory_summary", return_value=None) as extract,
+        patch("mindroom.knowledge_graph.ingestion.record_knowledge_graph_failure") as graph_failure,
+    ):
         try:
             await flush_worker._run_cycle()
         finally:
             flush_worker._unsubscribe()
-    with patch("mindroom.knowledge_graph.ingestion.record_knowledge_graph_failure") as graph_failure:
-        ingested = await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
+        assert await graph_worker._ingest_graph(config, graph_scope("demo", config, paths, None), now=now)
     await assert_blocked_boot()
     extract.assert_awaited_once()
-    assert ingested
+    assert (active.path.parent / "demo_.db").exists() is removed_owner
+    [fresh] = matrix_turns(active, "fresh")
     assert json.loads(flush.read_bytes())["scopes"]["agents/demo"]["fresh"]["seq"] == fresh.seq
     assert json.loads(graph.read_bytes())["sessions"]["fresh"]["markers"]["conversation"] == [fresh.seq, RUN_DONE]
     graph_failure.assert_called_once_with(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -30,7 +31,7 @@ from tests.history_helpers import compact_runs, unreadable_conversations
 from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 ROOM = "!room:example.test"
 SESSION = f"{ROOM}:$thread"
@@ -222,6 +223,46 @@ def test_the_due_scan_returns_quiet_conversations_with_news_and_keeps_others_out
     assert without_deadline.due == second.due
     assert without_deadline.next_due_at is None
     skip.assert_called_with(sessions["7second"])
+
+
+def test_due_scan_preserves_legacy_progress_when_sessions_directory_cannot_be_listed(
+    storage: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The DB is still readable by name: a failed sibling probe must stop only legacy translation."""
+    current, fresh = f"{ROOM}:$current", f"{ROOM}:$fresh"
+    for session_id in (SESSION, current, fresh):
+        _seed(storage, [_run(session_id, 100)], session_id=session_id)
+        _set_updated_at(storage, session_id, 1000)
+    cursors = {SESSION: _cursor(updated_at=11), current: _cursor(updated_at=22)}
+    before = {session_id: cursor.copy() for session_id, cursor in cursors.items()}
+    iterdir = Path.iterdir
+    error = PermissionError("cannot list sessions")
+
+    def deny_sessions_listing(path: Path) -> Iterator[Path]:
+        if path == storage.path.parent:
+            raise error
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_sessions_listing)
+    scan = due_conversations(
+        storage,
+        cursors,
+        agent_name="mind",
+        since=0,
+        now=2000,
+        idle_seconds=0,
+        limit=3,
+        needs_legacy_history=lambda entry: entry.get("updated_at") == 11,
+        track_deadline=True,
+    )
+
+    assert scan.legacy_history_error is error
+    assert {conversation.session_id for conversation in scan.due} == {current, fresh}
+    assert not scan.empty
+    assert not scan.unreadable
+    assert scan.next_due_at is None
+    assert cursors == before
 
 
 @pytest.mark.parametrize(("retry_at", "expected"), [(0, 1010), (1009, 1010), (1020, 1020)])

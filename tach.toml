@@ -1249,6 +1249,7 @@ depends_on = [
 path = "mindroom.session_storage.agent_storage"
 depends_on = [
     "mindroom.history.types",
+    "mindroom.requester_identity",
     "mindroom.runtime_resolution",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.legacy_agno3_conversion",
@@ -1257,6 +1258,7 @@ depends_on = [
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
     "mindroom.sqlite_utils",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = [
     "mindroom.knowledge_graph.legacy_ingestion",
@@ -1462,6 +1464,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.path_confinement",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.lanes",
@@ -5517,6 +5520,7 @@ visibility = [
     "mindroom.history.session_runs",
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",
+    "mindroom.session_storage.agent_storage",
 ]
 
 [[modules]]
@@ -11716,6 +11720,11 @@ expose = [
     "prepare_conversation_database",
 ]
 from = ["mindroom.session_storage.agent_storage"]
+
+[[interfaces]]
+from = ["mindroom.session_storage.agent_storage"]
+expose = ["require_unambiguous_agent_progress_owner"]
+visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.memory.auto_flush"]
 
 [[interfaces]]
 expose = [

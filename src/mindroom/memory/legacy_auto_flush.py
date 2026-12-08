@@ -280,7 +280,8 @@ def remove_legacy_flush_queue(storage_root: Path) -> None:
 # cannot tell it from one flushed normally. A flushed turn is read once more when an unflushed one precedes it in the
 # log, between turns created in the same second, so one extraction can repeat facts. An entry
 # held back for an approval is read again once that turn's approval ends and saves it, which updates the conversation.
-# A sibling database prevents both startup and the worker from guessing which log the cursor names.
+# A configured peer sharing the state root or a sibling database prevents startup and the worker from guessing
+# which log the cursor names. If the worker cannot check for siblings, the cursor also stays unchanged.
 # Coverage: tests/test_memory_auto_flush.py::test_released_progress_reads_only_the_turns_after_its_marker,
 # tests/test_memory_auto_flush.py::test_released_progress_that_never_flushed_starts_like_a_conversation_first_seen, and
 # tests/test_startup_convergence.py::test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts.

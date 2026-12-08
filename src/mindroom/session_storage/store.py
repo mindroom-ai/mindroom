@@ -45,6 +45,7 @@ from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -171,7 +172,8 @@ def require_unambiguous_conversation_database(path: Path) -> None:
     """Refuse to translate legacy progress when a sibling database could own the cursor."""
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
     if path.parent.is_dir(follow_symlinks=False) and any(
-        sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
+        sibling.suffix == ".db" and sibling.name != path.name and sibling.name not in OS_NOISE_ENTRY_NAMES
+        for sibling in path.parent.iterdir()
     ):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise AmbiguousConversationDatabaseError(msg)

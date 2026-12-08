@@ -47,7 +47,7 @@ from mindroom.knowledge_graph.scope import graph_scopes
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import create_session_storage, require_unambiguous_agent_progress_owner
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -372,6 +372,13 @@ class KnowledgeGraphIngestionWorker:
             idle_seconds=settings.idle_seconds,
             limit=limit,
             needs_legacy_history=lambda entry: has_legacy_ingestion_markers(entry.get("markers")),
+            check_legacy_owner=partial(
+                require_unambiguous_agent_progress_owner,
+                scope.agent_name,
+                config,
+                self.runtime_paths,
+                scope.execution_identity,
+            ),
             skip=contact_session_check(config, self.runtime_paths, scope.agent_name),
         )
         for session_id, updated_at in scan.empty:
@@ -379,8 +386,8 @@ class KnowledgeGraphIngestionWorker:
         for unreadable in scan.unreadable:
             _back_off(sessions.setdefault(unreadable.session_id, _new_session_state()), now)
         read_errors = [unreadable.error for unreadable in scan.unreadable]
-        if scan.legacy_ambiguity is not None:
-            read_errors.append(scan.legacy_ambiguity)
+        if scan.legacy_history_error is not None:
+            read_errors.append(scan.legacy_history_error)
         return scan.due, bool(scan.empty or scan.unreadable), read_errors
 
     async def _ingest(

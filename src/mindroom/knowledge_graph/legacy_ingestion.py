@@ -278,7 +278,8 @@ def _convert_graph_progress(
 # had not ingested is lost. A turn it skipped, one that sorted before an ingested turn created in the same second, is
 # not guaranteed to be recovered. An ingested turn is rendered again when an uningested one precedes it in the log,
 # which repeats its extraction cost and can add provenance, since episodes carry no stable id.
-# A sibling database prevents both startup and the worker from guessing which log the cursor names.
+# A configured peer sharing the state root or a sibling database prevents startup and the worker from guessing
+# which log the cursor names. If the worker cannot check for siblings, the cursor also stays unchanged.
 # Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers,
 # tests/test_knowledge_graph_ingestion.py::test_released_progress_part_way_through_a_run_renders_it_again, and
 # tests/test_startup_convergence.py::test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts.

@@ -97,7 +97,7 @@ class _DueScan:
     # ``(session_id, updated_at)`` of due conversations without Matrix turns, which the reader records as caught up.
     empty: list[tuple[str, int]] = field(default_factory=list)
     unreadable: list[_UnreadableConversation] = field(default_factory=list)
-    legacy_ambiguity: AmbiguousConversationDatabaseError | None = None
+    legacy_history_error: AmbiguousConversationDatabaseError | OSError | None = None
     # Earliest deferred conversation, or 0.0 when this listing hit the limit and has more ready work.
     next_due_at: float | None = None
 
@@ -164,14 +164,17 @@ def _legacy_scan_blockers(
     storage: ConversationStore,
     cursors: Mapping[str, Cursor],
     needs_legacy_history: Callable[[Mapping[str, object]], bool],
-) -> tuple[set[str], AmbiguousConversationDatabaseError | None]:
+    check_legacy_owner: Callable[[], None] | None,
+) -> tuple[set[str], AmbiguousConversationDatabaseError | OSError | None]:
     legacy = {
         session_id for session_id, entry in cursors.items() if isinstance(entry, dict) and needs_legacy_history(entry)
     }
     if legacy:
         try:
             require_unambiguous_conversation_database(storage.path)
-        except AmbiguousConversationDatabaseError as exc:
+            if check_legacy_owner is not None:
+                check_legacy_owner()
+        except (AmbiguousConversationDatabaseError, OSError) as exc:
             return legacy, exc
     return set(), None
 
@@ -186,6 +189,7 @@ def due_conversations(
     idle_seconds: float,
     limit: int,
     needs_legacy_history: Callable[[Mapping[str, object]], bool] = lambda _entry: False,
+    check_legacy_owner: Callable[[], None] | None = None,
     track_deadline: bool = False,
     skip: Callable[[str], bool] = lambda _session_id: False,
 ) -> _DueScan:
@@ -195,10 +199,16 @@ def due_conversations(
     Conversations ``skip`` names are left out, and ones without Matrix turns, such as conversations through the
     OpenAI-compatible API, take no place among the ``limit``. With ``track_deadline``, look past the limit to tell
     when the remaining work is ready.
-    When a sibling database could own a legacy cursor, leave those conversations out without touching their progress.
+    Leave legacy conversations out without touching their progress if a sibling DB or configured peer could own
+    their cursor, or if those ownership checks fail with an I/O error.
     """
     scan = _DueScan()
-    blocked, scan.legacy_ambiguity = _legacy_scan_blockers(storage, cursors, needs_legacy_history)
+    blocked, scan.legacy_history_error = _legacy_scan_blockers(
+        storage,
+        cursors,
+        needs_legacy_history,
+        check_legacy_owner,
+    )
     # At least a second, so a conversation updated after a pass always carries a later update time than it had then.
     idle_seconds = max(idle_seconds, 1)
     for session_id, updated_at in updated_sessions(storage, since=since):

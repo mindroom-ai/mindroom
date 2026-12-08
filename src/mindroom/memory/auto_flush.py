@@ -57,7 +57,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import create_session_storage, require_unambiguous_agent_progress_owner
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -679,15 +679,22 @@ class _MemoryAutoFlushWorker:
             idle_seconds=settings.idle_seconds,
             limit=limit,
             needs_legacy_history=needs_legacy_flush_history,
+            check_legacy_owner=partial(
+                require_unambiguous_agent_progress_owner,
+                scope.agent_name,
+                config,
+                self.runtime_paths,
+                scope.execution_identity,
+            ),
             track_deadline=True,
             # A delegated task's prompt comes from another agent, so it is not the delegate's conversation.
             skip=lambda session_id: session_id.startswith(DELEGATION_SESSION_PREFIX) or in_contact_room(session_id),
         )
-        if scan.legacy_ambiguity is not None:
+        if scan.legacy_history_error is not None:
             logger.warning(
-                "Memory auto-flush skipped ambiguous legacy conversations",
+                "Memory auto-flush could not verify ownership of legacy conversations",
                 agent=scope.agent_name,
-                error=str(scan.legacy_ambiguity),
+                error=str(scan.legacy_history_error),
             )
         for session_id, updated_at in scan.empty:
             caught_up(conversations.setdefault(session_id, _new_conversation()), updated_at)
