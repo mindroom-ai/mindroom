@@ -320,26 +320,37 @@ async def test_boxd_detects_a_destroyed_cached_machine(
     explicit: bool,
     not_found: bool,
 ) -> None:
-    """Replace a destroyed auto-managed VM, but never fall back from an explicit VM ID."""
+    """Losing a VM never redirects a write; an auto-managed replacement is used only on retry."""
     client = _FakeBoxd()
     tool = _tool(client, machine_id="gone" if explicit else None)
     machine = _Machine("gone", "gone", "running", tool._labels())
     client.machines.machines = [machine]
-    assert await tool.boxd_run("shell", command="echo first") == "ok\n"
+    client.machines.streams = [_ExecStream([OutputChunk(b"/home/boxd/project\n", False)])]
+    assert await tool.boxd_files("change_directory", path="project") == "Changed directory to: /home/boxd/project"
     machine.status = "destroyed"
     expected = "machine gone is 'destroyed'"
     if not_found:
         expected = "boxd cannot find machine gone"
         monkeypatch.setattr(client.machines, "get", AsyncMock(side_effect=NotFoundError(expected)))
-    result = await tool.boxd_run("shell", command="echo second")
+    write = AsyncMock(wraps=client.machines.fs.write)
+    monkeypatch.setattr(client.machines.fs, "write", write)
+    result = json.loads(await tool.boxd_files("create_file", path="note.txt", content="fresh"))
+    assert result["status"] == "error"
+    assert client.machines.created == []
+    write.assert_not_awaited()
     if explicit:
-        assert expected in json.loads(result)["message"]
-        assert client.machines.created == []
-        assert len(client.machines.execs) == 1
-    else:
-        assert result == "ok\n"
-        assert len(client.machines.created) == 1
-        assert client.machines.execs[-1]["machine_id"] == "m-1"
+        assert expected in result["message"]
+        assert tool._working_directory == "/home/boxd/project"
+        return
+    assert result["message"].endswith(
+        "boxd machine gone is no longer available; working directory reset to /home/boxd. Retry to use a fresh machine.",
+    )
+    assert tool._working_directory == "/home/boxd"
+    retry = await tool.boxd_files("create_file", path="note.txt", content="fresh")
+    assert retry == "File created/updated: /home/boxd/note.txt"
+    assert len(client.machines.created) == 1
+    write.assert_awaited_once_with("m-1", "/home/boxd/note.txt", b"fresh")
+    assert tool._working_directory == "/home/boxd"
 
 
 @pytest.mark.asyncio

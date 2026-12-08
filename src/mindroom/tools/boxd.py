@@ -232,7 +232,12 @@ class _BoxdTools(Toolkit):
             # A deleted VM can return either a terminal status or NotFoundError.
             if self.machine_id is None and (machine is None or machine.status in _UNUSABLE_STATUSES):
                 self._machine_id = self._probed_machine_id = None
-                machine = None
+                self._working_directory = _HOME
+                msg = (
+                    f"boxd machine {machine_id} is no longer available; working directory reset to {_HOME}. "
+                    "Retry to use a fresh machine."
+                )
+                raise RuntimeError(msg)
         machine = machine or await self._find_machine(machines, labels)
         created = machine is None
         machine = machine or await self._create_machine(machines, labels)
@@ -277,13 +282,13 @@ class _BoxdTools(Toolkit):
 
     async def _exec(
         self,
+        machine_id: str,
         command: list[str],
         *,
         cwd: str | None = None,
         source: str | None = None,
         include_env: bool = True,
     ) -> CommandResult:
-        machine_id = await self._get_machine_id()
         # The stream cancels the remote process group when we leave early, including on output overflow.
         async with self._get_client().machines.stream_exec(
             machine_id,
@@ -305,10 +310,10 @@ class _BoxdTools(Toolkit):
     def _resolve_path(self, raw_path: str) -> str:
         return posixpath.join(self._working_directory, raw_path)
 
-    async def _change_dir(self, raw_dir: str) -> str:
+    async def _change_dir(self, machine_id: str, raw_dir: str) -> str:
         target = self._resolve_path(raw_dir)
         command = ["/bin/sh", "-c", 'cd -P -- "$1" && pwd -P', "mindroom", target]
-        result = await self._exec(command, cwd="/", include_env=False)
+        result = await self._exec(machine_id, command, cwd="/", include_env=False)
         if result.exit_code != 0:
             return f"Error: Directory {target} not found"
         directory = result.stdout.removesuffix("\n")
@@ -329,14 +334,15 @@ class _BoxdTools(Toolkit):
             return status_error_json(error)
         try:
             async with asyncio.timeout(self.timeout):
+                machine_id = await self._get_machine_id()
                 if action == "code":
                     assert code is not None
                     # Stdin resolves imports from cwd without leaving a script behind on cancellation.
-                    return (await self._exec([_LANGUAGES[self.language], "-"], source=code)).display()
+                    return (await self._exec(machine_id, [_LANGUAGES[self.language], "-"], source=code)).display()
                 assert command is not None
                 if target := standalone_cd(command.strip()):
-                    return await self._change_dir(target)
-                return (await self._exec(["bash", "-c", command])).display()
+                    return await self._change_dir(machine_id, target)
+                return (await self._exec(machine_id, ["bash", "-c", command])).display()
         except Exception as exc:
             return self._operation_error("boxd_run", action, exc)
 
@@ -352,14 +358,14 @@ class _BoxdTools(Toolkit):
             return status_error_json(error)
         try:
             async with asyncio.timeout(self.timeout):
+                machine_id = await self._get_machine_id()
                 target = self._resolve_path(path) if path else self._working_directory
                 if action == "read_file":
-                    machine_id = await self._get_machine_id()
                     data = await self._get_client().machines.fs.read(machine_id, target, length=MAX_READ_BYTES + 1)
                     if len(data) > MAX_READ_BYTES:
                         return status_error_json(f"Error reading file: {target} exceeds {MAX_READ_BYTES >> 20} MiB")
                     return data.decode("utf-8", errors="replace")
-                result = await self._exec(["ls", "-la", "--", target], cwd="/", include_env=False)
+                result = await self._exec(machine_id, ["ls", "-la", "--", target], cwd="/", include_env=False)
                 if result.exit_code != 0:
                     return status_error_json(f"Error listing directory: {result.display()}")
                 return f"Contents of {target}:\n{result.display()}"
@@ -381,10 +387,10 @@ class _BoxdTools(Toolkit):
             return status_error_json("Error creating file: content is required")
         try:
             async with asyncio.timeout(self.timeout):
-                if action == "change_directory":
-                    return await self._change_dir(path)
-                target = self._resolve_path(path)
                 machine_id = await self._get_machine_id()
+                if action == "change_directory":
+                    return await self._change_dir(machine_id, path)
+                target = self._resolve_path(path)
                 fs = self._get_client().machines.fs
                 if action == "create_file":
                     assert content is not None
