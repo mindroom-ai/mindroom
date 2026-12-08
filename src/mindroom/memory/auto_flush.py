@@ -691,7 +691,7 @@ class _MemoryAutoFlushWorker:
             scan.next_due_at = _next_recheck(scan.next_due_at, entry, unreadable.updated_at, now)
         return scope, scan.due, bool(scan.empty or scan.unreadable), scan.next_due_at
 
-    async def _flush(  # noqa: C901
+    async def _flush(  # noqa: C901, PLR0911, PLR0912
         self,
         plan: _FlushPlan,
         scope: FlushScope,
@@ -738,7 +738,8 @@ class _MemoryAutoFlushWorker:
                 batch, lines = _next_batch(fresh, settings)
                 if lines:
                     with agent_ai_policy_scope(config, scope.agent_name):
-                        await self._write_note(config, scope, session_id, batch[-1], lines, memories)
+                        if not await self._write_note(plan, scope, session_id, batch[-1], lines, memories):
+                            return 0
         except ModelSafeguardRefusal:
             # The model refuses the same turns every time, so they are given up at once instead of retried.
             logger.warning(
@@ -774,14 +775,15 @@ class _MemoryAutoFlushWorker:
 
     async def _write_note(
         self,
-        config: Config,
+        plan: _FlushPlan,
         scope: FlushScope,
         session_id: str,
         last_turn: LoggedRun,
         lines: list[str],
         memories: list[MemoryResult],
-    ) -> None:
+    ) -> bool:
         """Extract durable memories from the lines and append them to today's daily note, tagged with the last turn."""
+        config = plan.config
         async with asyncio.timeout(config.memory.auto_flush.extractor.max_extraction_seconds):
             summary = await _extract_memory_summary(
                 config=config,
@@ -792,6 +794,8 @@ class _MemoryAutoFlushWorker:
                 existing_context=_existing_memory_context(memories, config),
                 execution_identity=scope.execution_identity,
             )
+        if self._superseded(plan):
+            return False
         if summary is not None:
             note_text = f"{_flush_tag(session_id, last_turn.seq)} {summary}"
             token = daily_memory_refresh_loop.set(asyncio.get_running_loop())
@@ -809,6 +813,7 @@ class _MemoryAutoFlushWorker:
                 daily_memory_refresh_loop.reset(token)
             # The append belongs after this file's structured entries, not after the unstructured tail.
             insort_right(memories, note, key=_file_memory_list_order)
+        return True
 
     def _state_path(self) -> Path:
         return tracking_dir(self.runtime_paths) / _STATE_FILENAME

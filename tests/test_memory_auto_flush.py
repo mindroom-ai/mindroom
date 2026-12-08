@@ -1395,13 +1395,13 @@ async def test_budgets_cap_each_pass_and_each_agent_and_passes_take_turns(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_place", [False, True], ids=["new-config", "in-place-sync"])
-async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
+async def test_a_policy_reload_leaves_the_flush_pass_due(
     tmp_path: Path,
     extractor: _Extractor,
     monkeypatch: pytest.MonkeyPatch,
     in_place: bool,
 ) -> None:
-    """A new memory denial leaves the next conversation untouched until a later permitted pass."""
+    """A reload leaves both the in-flight and unattempted turns due until a later permitted pass."""
     config = _config(tmp_path, batch={"max_sessions_per_agent_per_cycle": 2, "max_sessions_per_cycle": 2})
     worker = await _started(config)
     first, second = _thread("first"), _thread("second")
@@ -1422,15 +1422,15 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
     await worker._run_cycle()
 
     assert extractor.lines() == [_lines("r1")]
-    assert _entry(tmp_path, first)["seq"] == 1
-    with pytest.raises(StopIteration):
-        _entry(tmp_path, second)
+    for session in (first, second):
+        with pytest.raises(StopIteration):
+            _entry(tmp_path, session)
 
     if in_place:
         config.ai_policy = None
     _publish_worker_config(worker, config)
     await worker._run_cycle()
-    assert extractor.lines() == [_lines("r1"), _lines("r2")]
+    assert extractor.lines() == [_lines("r1"), _lines("r1"), _lines("r2")]
 
 
 @pytest.mark.asyncio
@@ -2025,6 +2025,54 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
     assert not worker._pending  # The stopped service unsubscribed while the test still owns the worker.
     assert worker.redacted_event_ids is _no_redactions
     assert not service._loop.running
+
+
+@pytest.mark.asyncio
+async def test_service_discards_in_flight_private_summary_when_agent_becomes_shared(
+    tmp_path: Path,
+    extractor: _Extractor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-place reload during extraction neither writes the private summary nor consumes the turn."""
+    config, clock = _private_config(tmp_path), _Clock()
+    service = MemoryAutoFlushService(runtime_paths_for(config), lambda: config, _no_redactions)
+    session = _thread("private")
+    alice = _requester(config, ALICE)
+    extracting, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run_passes(worker: _MemoryAutoFlushWorker) -> None:
+        worker.clock = clock
+        await worker._run_cycle()
+        _seed(config, session, [_run("r1", session, T0 + 10)], agent="mind", identity=alice)
+        clock.now = T0 + 1000
+        await worker._run_cycle()
+        finished.set()
+        await asyncio.Event().wait()
+
+    async def paused_extraction(**kwargs: object) -> str | None:
+        extracting.set()
+        await resume.wait()
+        return await extractor(**kwargs)
+
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", paused_extraction)
+    with (
+        patch.object(_MemoryAutoFlushWorker, "run", run_passes),
+        patch.object(auto_flush, "append_agent_daily_memory", wraps=append_agent_daily_memory) as append,
+    ):
+        await service.sync(config)
+        try:
+            await asyncio.wait_for(extracting.wait(), timeout=5)
+            config.agents["mind"].private = None
+            await service.sync(config)
+            resume.set()
+            await asyncio.wait_for(finished.wait(), timeout=5)
+        finally:
+            await service.stop()
+
+    assert extractor.lines() == [_lines("r1")]
+    append.assert_not_called()
+    with pytest.raises(StopIteration):
+        _entry(tmp_path, session)
 
 
 @pytest.mark.asyncio
