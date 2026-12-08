@@ -1352,6 +1352,132 @@ def test_consolidation_compares_approval_filters_for_the_mapped_action(
         validate_config_with_runtime(data, runtime_paths)
 
 
+@pytest.mark.parametrize(
+    ("notes_tools", "include_defaults", "reject"),
+    [
+        pytest.param(["memory"], False, False, id="other-agent-only"),
+        pytest.param(["memory", {"slack": {"include_tools": ["slack_read"]}}], False, False, id="filtered"),
+        pytest.param(["memory"], True, True, id="inherited-default"),
+    ],
+)
+def test_consolidation_checks_only_agents_with_the_replacement_function(
+    tmp_path: Path,
+    notes_tools: list[object],
+    include_defaults: bool,
+    reject: bool,
+) -> None:
+    """An action-specific wildcard matters only if its agent can call the replacement."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "defaults": {"tools": ["slack"]},
+        "agents": {
+            "notes": {"display_name": "Notes", "tools": notes_tools, "include_default_tools": include_defaults},
+            "chat": {"display_name": "Chat", "tools": ["slack"], "include_default_tools": False},
+        },
+        "tool_approval": {
+            "rules": [
+                {
+                    "agents": ["notes"],
+                    "match": "*",
+                    "arguments": {"action": "delete"},
+                    "action": "require_approval",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"slack_manage.*slack_delete"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
+def test_consolidation_checks_personal_agent_probe_tools(tmp_path: Path) -> None:
+    """A personal-agent template is checked under its generated agent name, even before onboarding."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "personal_agents": {
+            "mind": {"agent": {"display_name": "Mind", "tools": ["thread_snooze"], "include_default_tools": False}},
+        },
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {
+                    "agents": "mind_*",
+                    "match": "*snooze*",
+                    "arguments": {"action": "unsnooze"},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    with pytest.raises(ConfigRuntimeValidationError, match=r"personal_agents.*thread_snooze.*unsnooze_thread"):
+        validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+def test_consolidation_allows_explicit_override_before_unreachable_wildcard(tmp_path: Path) -> None:
+    """The exact Jira rule decides OPS updates before the wildcard sees them."""
+    arguments = {"action": "update", "issue_key": "OPS-*"}
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {"a": {"display_name": "A", "tools": ["atlassian"], "include_default_tools": False}},
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "jira_write", "arguments": arguments, "action": "auto_approve"},
+                {"match": "*", "arguments": arguments, "action": "require_approval"},
+            ],
+        },
+    }
+    validate_config_with_runtime(data, test_runtime_paths(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("later_key", "reject"),
+    [pytest.param("OPS-*", False, id="string-glob"), pytest.param(["OPS-*", 7], True, id="includes-number")],
+)
+def test_consolidation_prunes_narrower_glob_after_universal_string_glob(
+    tmp_path: Path,
+    later_key: str | list[str | int],
+    reject: bool,
+) -> None:
+    """An earlier string wildcard decides every issue matched by OPS-*, but never a number."""
+    from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
+
+    data = {
+        "models": {"default": {"provider": "openai", "id": "x"}},
+        "agents": {
+            "a": {
+                "display_name": "A",
+                "tools": [{"atlassian": {"include_tools": ["jira_write"]}}],
+                "include_default_tools": False,
+            },
+        },
+        "tool_approval": {
+            "default": "require_approval",
+            "rules": [
+                {"match": "jira_*", "arguments": {"issue_key": "*"}, "action": "require_approval"},
+                {
+                    "match": "*",
+                    "arguments": {"action": "update", "issue_key": later_key},
+                    "action": "auto_approve",
+                },
+            ],
+        },
+    }
+    runtime_paths = test_runtime_paths(tmp_path)
+    if reject:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"jira_write.*jira_update_issue"):
+            validate_config_with_runtime(data, runtime_paths)
+    else:
+        validate_config_with_runtime(data, runtime_paths)
+
+
 def test_consolidation_preserves_the_remaining_approval_conditions(tmp_path: Path) -> None:
     """Projecting a known action must leave thread_id conditional, not make the rule unconditional."""
     data = {

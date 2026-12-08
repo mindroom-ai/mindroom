@@ -49,7 +49,11 @@ from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.registry import ToolMetadataValidationError
-from mindroom.tool_system.settings import ToolConfigOverrideError, validate_authored_tool_entry_overrides
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    offered_functions,
+    validate_authored_tool_entry_overrides,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -317,12 +321,14 @@ def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
     _validate_listen_tools(config, tools)
     _validate_tailnet_ssh_tools(config, tools)
 
-    enabled_toolkits = (
-        _enabled_approval_toolkits(config, {entry.name for _, entry in entries}, tools)
-        if config.tool_approval.rules
-        else set()
+    if not config.tool_approval.rules:
+        return
+    enabled_toolkits, agents_by_function = _approval_tool_availability(
+        config,
+        {entry.name for _, entry in entries},
+        tools,
     )
-    if config.tool_approval.rules and "filesystem" in enabled_toolkits:
+    if "filesystem" in enabled_toolkits:
         elsewhere = {
             function
             for name in tools
@@ -338,26 +344,33 @@ def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
         ) is not None:
             msg = f"{escaped}, which another rule or the default now decides; rewrite the rules for the new names."
             raise ToolConfigOverrideError(msg)
-    if config.tool_approval.rules:
-        _validate_retired_consolidated_approval_rules(config, enabled_toolkits, tools)
+    _validate_retired_consolidated_approval_rules(config, enabled_toolkits, agents_by_function, tools)
 
 
-def _enabled_approval_toolkits(
+def _approval_tool_availability(
     config: Config,
     authored_tool_names: set[str],
     tools: ToolRegistry,
-) -> set[str]:
-    """Return toolkits enabled across authored entries, personal-agent templates, and resolved agent tools."""
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Return the legacy toolkit union and per-function agents for action projections."""
     enabled_toolkits = set(config.expand_tool_names(list(authored_tool_names)))
     if config.personal_agents:
         enabled_toolkits.add("agent_manager")
     for template in config.personal_agents.values():
         enabled_toolkits.update(_template_approval_toolkits(config, template))
+    # Teams call tools as their members, personal/generated agents expand into config.agents, and worker_tools
+    # controls placement, not grants. Use resolved entries and authored filters, independent of saved credentials.
+    agents_by_function: dict[str, set[str]] = {}
     for agent_name in config.agents:
-        enabled_toolkits.update(entry.name for entry in resolve_agent_tools(config, agent_name, tools).candidates())
+        for entry in resolve_agent_tools(config, agent_name, tools).candidates():
+            enabled_toolkits.add(entry.name)
+            if (metadata := tools.get(entry.name)) is not None:
+                functions, _ = offered_functions(metadata, entry.tool_config_overrides)
+                for function in functions or ():
+                    agents_by_function.setdefault(function, set()).add(agent_name)
     if config.defaults.desktop_pairing == "self_service" and tools.available("desktop"):
         enabled_toolkits.add("desktop")
-    return enabled_toolkits
+    return enabled_toolkits, agents_by_function
 
 
 def _template_approval_toolkits(config: Config, template: PersonalAgentTemplateConfig) -> set[str]:
@@ -396,6 +409,7 @@ def _template_approval_toolkits(config: Config, template: PersonalAgentTemplateC
 def _validate_retired_consolidated_approval_rules(
     config: Config,
     enabled_toolkits: set[str],
+    agents_by_function: dict[str, set[str]],
     tools: ToolRegistry,
 ) -> None:
     """Fail closed when approval rules target retired function names of enabled consolidated toolkits."""
@@ -455,6 +469,7 @@ def _validate_retired_consolidated_approval_rules(
             config.tool_approval.default,
             config.tool_approval.timeout_days,
             agent_names=config.agents.keys(),
+            projected_agents_by_function=agents_by_function,
         )
     ) is not None:
         raise ToolConfigOverrideError(consolidated_error)

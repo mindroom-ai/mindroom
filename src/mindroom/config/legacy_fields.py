@@ -409,6 +409,8 @@ def _probe_agents(rules: Sequence[_ApprovalRule], agent_names: Collection[str] =
 
 def _approval_scalar_covers(earlier: object, later: object) -> bool:
     if isinstance(earlier, str) and isinstance(later, str):
+        if earlier == "*":
+            return True
         return earlier == later if any(char in later for char in "*?[") else fnmatchcase(later, earlier)
     # Runtime scalar equality does not equate booleans and numbers.
     return later == earlier and isinstance(later, bool) == isinstance(earlier, bool)
@@ -458,6 +460,20 @@ def _agent_rule_filters(
         if arguments is None:
             break
     return filters
+
+
+def _projected_first_match(
+    filters: Mapping[int, Mapping[str, Any] | None],
+) -> tuple[dict[int, Mapping[str, Any] | None], set[int]]:
+    """Keep reachable predicates in rule order and record which indices were shadowed, not lost."""
+    reachable: dict[int, Mapping[str, Any] | None] = {}
+    shadowed: set[int] = set()
+    for index, arguments in filters.items():
+        if arguments is not None and any(_approval_filter_covers(earlier, arguments) for earlier in reachable.values()):
+            shadowed.add(index)
+        else:
+            reachable[index] = arguments
+    return reachable, shadowed
 
 
 def approval_rule_a_file_rename_escapes(
@@ -513,15 +529,6 @@ def _effective_approval_chain(
     default_timeout_days: float,
     simplify_projected: bool = False,
 ) -> tuple[tuple[str, tuple[str | None, str | None, float | None]], ...]:
-    if simplify_projected:
-        # Prune only for comparison; explicit overrides need the full projected rule order.
-        reachable: dict[int, Mapping[str, Any] | None] = {}
-        for index, arguments in filters.items():
-            if arguments is None or not any(
-                _approval_filter_covers(earlier, arguments) for earlier in reachable.values()
-            ):
-                reachable[index] = arguments
-        filters = reachable
     chain = [
         (
             json.dumps(arguments, sort_keys=True, separators=(",", ":")),
@@ -730,6 +737,10 @@ def _retired_approval_pair_failure_for_agent(
         action_absent=introduced_action is not None,
     )
     new_filters = _agent_rule_filters(rules, new, agent, moved_actions=moved_actions, fixed_action=introduced_action)
+    shadowed_new: set[int] = set()
+    if introduced_action is not None:
+        old_filters, _ = _projected_first_match(old_filters)
+        new_filters, shadowed_new = _projected_first_match(new_filters)
     old_indices, new_indices = tuple(old_filters), tuple(new_filters)
     shared_prefix_len = 0
     for old_index, new_index in zip(old_indices, new_indices, strict=False):
@@ -780,7 +791,8 @@ def _retired_approval_pair_failure_for_agent(
     explicit_new_override = rem_new_explicit_unconditional or (
         bool(extra_new)
         and all(new in rules[index].match_patterns() for index in extra_new)
-        and set(rem_old) <= set(rem_new)
+        # An old rule still matching the replacement may be deliberately shadowed by the explicit override.
+        and all(index in new_filters or index in shadowed_new for index in rem_old)
     )
     if explicit_new_override:
         conflict_index = (
@@ -1063,6 +1075,7 @@ def retired_consolidated_approval_error(
     agent_names: Collection[str] = (),
     *,
     reject_wildcard_scripts: bool | None = None,
+    projected_agents_by_function: Mapping[str, Collection[str]] | None = None,
 ) -> str | None:
     """Return a migration error when a tool consolidation or split changes approval decisions.
 
@@ -1070,7 +1083,7 @@ def retired_consolidated_approval_error(
     plugins) or a sequence of ``(toolkit_name, renames, reject_wildcard_scripts)`` checks grouped across enabled
     toolkits so shared bare names (such as ``run_query`` across ``postgres`` and ``redshift``) name every failing
     replacement at once, and also validates 1-to-N split toolkits from ``RETIRED_SPLIT_FUNCTIONS`` and
-    ``SPLIT_APPROVAL_ONLY_FUNCTIONS``.
+    ``SPLIT_APPROVAL_ONLY_FUNCTIONS``. When given, action projections only check agents offering each replacement.
     """
     toolkit_checks = _normalize_consolidated_toolkit_checks(toolkit_name, renames, reject_wildcard_scripts)
     targets_by_old, split_checks, split_only_checks = _collect_consolidated_approval_targets(toolkit_checks)
@@ -1080,7 +1093,15 @@ def retired_consolidated_approval_error(
         first_failure: tuple[_RetiredApprovalFailureKind, int] | None = None
         failing_news: list[str] = []
         for new, (reject_wildcards, introduced_action) in targets.items():
-            for agent in probes:
+            target_agents = probes
+            if introduced_action is not None and projected_agents_by_function is not None:
+                available_agents = projected_agents_by_function.get(new, ())
+                target_agents = (
+                    probes
+                    if available_agents and probes == (_UNMATCHED_AGENT_PROBE,)
+                    else tuple(sorted(available_agents))
+                )
+            for agent in target_agents:
                 failure = _retired_approval_pair_failure_for_agent(
                     rules,
                     old=old,
