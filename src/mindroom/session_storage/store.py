@@ -87,6 +87,7 @@ if TYPE_CHECKING:
 BUSY_TIMEOUT_SECONDS = 30.0
 _PREPARED_READ_TIMEOUT_SECONDS = 1.0
 _NON_VISIBLE = frozenset(NON_VISIBLE_RUN_STATUS_VALUES)
+_RUN_ID_CONFLICT = "Run ID already belongs to another session in this conversation store"
 # The run-row columns a run's stored dict fills: ``RunColumns``' fields, in their order.
 _RECORD_COLUMNS = tuple(field.name for field in fields(RunColumns))
 
@@ -411,10 +412,9 @@ class ConversationStore:
             assert self.store_key is not None
             with self.postgres.read_connection(self.names, self.store_key) as connection:
                 raw = connection.raw
-                with raw.pipeline():
+                with connection.commit_pipeline():
                     raw.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", prepare=False)
                     header, entries = _select_pg_log(connection, self.names, session_id)
-                    raw.execute("COMMIT", prepare=False)
                 return _decode_pg_log(header, entries)
         with self.transaction(write=False) as connection:
             return self.read_log(connection, session_id)
@@ -559,13 +559,28 @@ class ConversationStore:
             with _PG_WRITTEN_LOCK:
                 known = _PG_WRITTEN.get(key)
 
-            def attempt(
-                connection: Connection,
-            ) -> tuple[dict[str, Any] | None, _Saved, dict[str, Any] | None, _Rows | None]:
+            def attempt() -> tuple[bool, _Saved, dict[str, Any] | None, _Rows | None]:
+                fast = (
+                    None
+                    if self.read_only
+                    else self._save_pipelined(
+                        session,
+                        data,
+                        kind,
+                        usage,
+                        state,
+                        interrupted=interrupted,
+                        known=known,
+                    )
+                )
+                if fast is not None:
+                    return fast
                 written = {run_id: known} if known is not None else {}
-                return (*write(connection, written), written.get(run_id))
+                with self.transaction(write=True, session_id=session.session_id) as connection:
+                    created, saved, stored = write(connection, written)
+                return created is not None, saved, stored, written.get(run_id)
 
-            created, saved, stored, current = self.write_transaction(session.session_id, attempt)
+            made_row, saved, stored, current = run_with_retry(attempt)
             _cache_postgres_rows(key, current)
         else:
             lock, written = _WRITTEN.setdefault(self.path.resolve(), (threading.Lock(), {}))
@@ -575,13 +590,118 @@ class ConversationStore:
                 except BaseException:
                     written.pop(run_id, None)
                     raise
+            made_row = created is not None
         if self.activity_scope is not None and saved.outcome == "written":
             notify_session_activity(SessionActivity(self.activity_scope, session.session_id))
         _record_stored_state(session, stored)
         _mirror(session, saved)
-        if created is not None:
+        if made_row:
             report_created_row(session)
         return saved.outcome
+
+    def _save_pipelined(
+        self,
+        session: ConversationSession,
+        data: dict[str, Any],
+        kind: SessionKind,
+        usage: dict[str, object] | None,
+        state: dict[str, Any] | None,
+        *,
+        interrupted: bool,
+        known: _Rows | None,
+    ) -> tuple[bool, _Saved, dict[str, Any] | None, _Rows | None] | None:
+        from psycopg.errors import NotNullViolation, UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+        postgres, key, names = self.postgres, self.store_key, self.names
+        assert postgres is not None
+        assert key is not None
+        session_id, run_id, parent = session.session_id, data["run_id"], data.get("parent_run_id")
+        paused_team = kind == "team" and data["status"] == RunStatus.paused.value
+
+        def read(db: PostgresSession) -> tuple[_PgRows, _PgRows, _PgRows, Iterable[tuple[Any, ...]]]:
+            scope = store_scope(db)
+            sessions = db.table(names.sessions)
+            exists = db.execute(
+                f"SELECT EXISTS(SELECT 1 FROM {sessions} WHERE {scope}session_id = ?), "  # noqa: S608
+                f"EXISTS(SELECT 1 FROM {db.table(names.log_removed)} WHERE {scope}session_id = ? AND run_id IN (?, ?)), "
+                f"EXISTS(SELECT 1 FROM {sessions} WHERE {scope}session_id = ? AND user_id IS NOT NULL)",
+                (session_id, session_id, run_id, parent, session_id),
+            )
+            records = db.execute(
+                "SELECT run_id, session_id, parent_run_id, status, seq, created_at, metadata, CASE WHEN ? THEN record END, rev "  # noqa: S608
+                f"FROM {db.table(names.log_runs)} WHERE {scope}run_id IN (?, ?)",
+                (interrupted, run_id, parent),
+            )
+            folded = db.execute(
+                f"SELECT message_id FROM {db.table(names.log_messages)} WHERE {scope}run_id = ? AND folded_by IS NOT NULL",  # noqa: S608
+                (run_id,),
+            )
+            members = (
+                _select_pg_runs(
+                    db,
+                    names,
+                    "run.parent_run_id = ? AND run.status = ? ORDER BY run.seq",
+                    (run_id, RunStatus.paused.value),
+                )
+                if paused_team
+                else ()
+            )
+            return exists, records, folded, members
+
+        with postgres.pipelined_write(names, key, session_id, read) as locked:
+            if locked is None:
+                return None
+            db, (exists, records, folded, members) = locked
+            flags = exists.fetchone()
+            assert flags is not None
+            session_exists, removed, has_requester = flags
+            seen = records.fetchall()
+            if any(row_id == run_id and sid != session_id for row_id, sid, *_ in seen):
+                raise ValueError(_RUN_ID_CONFLICT)
+            rows = {row_id: _StoredRow(*row) for row_id, sid, *row in seen if sid == session_id}
+            now, stored = int(time()), rows.get(run_id)
+            if removed:
+                saved = _Saved(run_id, "removed", data.get("created_at") or now, now)
+            else:
+                saved, data, known = _prepare_run(data, stored, rows.get(parent), known, now, interrupted=interrupted)
+            usage = None if saved.outcome == "final" else usage
+            touched = usage is not None or (saved.moved and data["status"] not in _NON_VISIBLE)
+            updated_at = saved.updated_at if touched else None
+            requester = data.get("user_id") if saved.outcome == "written" and not has_requester else None
+
+            def write_session() -> dict[str, Any] | None:
+                mirrored = _save_pg_session(db, names, session, session_exists, requester, state, updated_at)
+                if usage is not None:
+                    snapshot = {**usage, "created_at": saved.created_at, "updated_at": saved.updated_at}
+                    _upsert_usage(db, names, session_id, run_id, snapshot)
+                return mirrored
+
+            try:
+                saved, mirrored, current = _commit_pg_save(
+                    db,
+                    names,
+                    session_id,
+                    data,
+                    kind,
+                    saved,
+                    stored,
+                    known,
+                    folded,
+                    members,
+                    write_session,
+                )
+            except (UniqueViolation, NotNullViolation) as exc:
+                if isinstance(exc, UniqueViolation) and exc.diag.constraint_name == "ss_runs_pkey":
+                    raise ValueError(_RUN_ID_CONFLICT) from exc
+                if (
+                    isinstance(exc, NotNullViolation)
+                    and exc.diag.table_name == "ss_runs"
+                    and exc.diag.column_name == "seq"
+                ):
+                    assert db.store_id is not None
+                    postgres._forget_store_id(key, db.store_id)
+                raise
+            return not session_exists, saved, mirrored, current
 
     def _save_usage(
         self,
@@ -790,26 +910,50 @@ class ConversationStore:
         and returns the metadata to store, so a change never restores what another writer dropped. Only a change
         writes, creating the row if needed. Once it commits, ``session.metadata`` is what the row holds.
         """
+        names, session_id = self.names, session.session_id
 
-        def write(connection: Connection) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-            sessions = table(connection, self.names.sessions)
-            where = store_scope(connection)
-            created = None
-            stored = connection.execute(
-                f"SELECT metadata FROM {sessions} WHERE {where}session_id = ?",  # noqa: S608
-                (session.session_id,),
-            ).fetchone()
-            current = decoded_mapping(stored[0]) if stored is not None else session.metadata
+        def read(connection: Connection) -> sqlite3.Cursor | _PgRows:
+            return connection.execute(
+                f"SELECT metadata FROM {table(connection, names.sessions)} "  # noqa: S608
+                f"WHERE {store_scope(connection)}session_id = ?",
+                (session_id,),
+            )
+
+        def write(
+            connection: Connection,
+            row: tuple[Any, ...] | None,
+            *,
+            pipelined: bool = False,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            current = decoded_mapping(row[0]) if row is not None else session.metadata
             updated = update(copy.deepcopy(current))
-            if updated != current:
-                created = ensure_session_row(connection, self.names, session)
-                connection.execute(
-                    f"UPDATE {sessions} SET metadata = ?, updated_at = ? WHERE {where}session_id = ?",  # noqa: S608
-                    (json.dumps(updated), int(time()), session.session_id),
-                )
+            created = None
+            pg = connection if pipelined and isinstance(connection, PostgresSession) else None
+            with pg.commit_pipeline() if pg is not None else nullcontext():
+                if updated != current:
+                    if pg is not None and row is None:
+                        created = _insert_pg_session(pg, names, session, updated, session.session_state, int(time()))
+                    else:
+                        if pg is None:
+                            created = ensure_session_row(connection, names, session)
+                        connection.execute(
+                            f"UPDATE {table(connection, names.sessions)} SET metadata = ?, updated_at = ? "  # noqa: S608
+                            f"WHERE {store_scope(connection)}session_id = ?",
+                            (json.dumps(updated), int(time()), session_id),
+                        )
             return created, updated
 
-        created, updated = self.write_transaction(session.session_id, write)
+        def attempt() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            if self.postgres is not None and not self.read_only:
+                assert self.store_key is not None
+                with self.postgres.pipelined_write(names, self.store_key, session_id, read) as locked:
+                    if locked is not None:
+                        pg, cursor = locked
+                        return write(pg, cursor.fetchone(), pipelined=True)
+            with self.transaction(write=True, session_id=session_id) as connection:
+                return write(connection, read(connection).fetchone())
+
+        created, updated = run_with_retry(attempt) if self.is_postgres else attempt()
         _record_stored_state(session, created)
         session.metadata = updated
         if created is not None:
@@ -913,6 +1057,9 @@ class _Load:
     summary: ScopeSummary | None
 
 
+type _PgRows = Cursor[tuple[Any, ...]]
+
+
 def _load_condition(connection: Connection, names: TableNames) -> str:
     runs, summaries = relation(connection, names.log_runs), relation(connection, names.log_summaries)
     return (
@@ -988,6 +1135,15 @@ class _Rows:
     messages: dict[str, tuple[int, bytes]]
     tools: list[bytes]
     rev: int | None
+
+
+def _saved_rows(seq: int, messages: _MessageRows, tools: list[tuple[str, bytes]], rev: int | None) -> _Rows:
+    return _Rows(
+        seq,
+        {key: (place, digest) for key, (place, _, digest) in messages.items()},
+        [digest for _, digest in tools],
+        rev,
+    )
 
 
 def _digest(text: str) -> bytes:
@@ -1226,6 +1382,73 @@ def ensure_session_row(
     return json.loads(session_state) if cursor.rowcount else None
 
 
+def _insert_pg_session(
+    db: PostgresSession,
+    names: TableNames,
+    session: ConversationSession,
+    metadata: dict[str, Any] | None,
+    state: dict[str, Any],
+    updated_at: int,
+    *,
+    requester: str | None = None,
+    state_rev: int = 0,
+) -> dict[str, Any]:
+    encoded = json.dumps(state)
+    db.execute(
+        f"INSERT INTO {db.table(names.sessions)} "  # noqa: S608
+        "(store_id, session_id, user_id, session_state, metadata, created_at, updated_at, state_rev) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            db.store_id,
+            session.session_id,
+            requester,
+            encoded,
+            json.dumps(metadata),
+            session.created_at,
+            updated_at,
+            state_rev,
+        ),
+    )
+    return json.loads(encoded)
+
+
+def _save_pg_session(
+    db: PostgresSession,
+    names: TableNames,
+    session: ConversationSession,
+    exists: bool,
+    requester: str | None,
+    state: dict[str, Any] | None,
+    updated_at: int | None,
+) -> dict[str, Any] | None:
+    held = session.stored_session_state if exists else session.session_state
+    override = state is not None and state != held
+    now = int(time()) if override else None
+    if not exists:
+        return _insert_pg_session(
+            db,
+            names,
+            session,
+            session.metadata,
+            state if override else session.session_state,
+            now if now is not None else (updated_at if updated_at is not None else session.created_at),
+            requester=requester or None,
+            state_rev=int(override),
+        )
+    if requester or override or updated_at is not None:
+        changed = "(edits.state IS NOT NULL AND s.session_state IS DISTINCT FROM edits.state)"
+        db.execute(
+            f"WITH edits AS (SELECT ?::text AS requester, ?::text AS state, ?::bigint AS state_at, ?::bigint AS at) "  # noqa: S608
+            f"UPDATE {db.table(names.sessions)} AS s SET user_id = COALESCE(s.user_id, edits.requester), "
+            f"session_state = COALESCE(edits.state, s.session_state), state_rev = s.state_rev + {changed}::int, "
+            f"updated_at = CASE WHEN {changed} THEN edits.state_at ELSE COALESCE(edits.at, s.updated_at) END "
+            f"FROM edits WHERE {store_scope(db)}session_id = ? "
+            f"AND (edits.at IS NOT NULL OR (s.user_id IS NULL AND edits.requester IS NOT NULL) OR {changed})",
+            (requester or None, json.dumps(state) if override else None, now, updated_at, session.session_id),
+        )
+    return state if override else None
+
+
 @dataclass(slots=True)
 class _SessionRowWatch:
     """Whether a write ``watch_session_row`` watched created the row of session ``session_id`` in ``scope``."""
@@ -1362,29 +1585,15 @@ def _write_run(
             (interrupted, session_id, run_id, parent_run_id),
         )
     }
-    stored, team_run = rows.get(run_id), rows.get(parent_run_id)
-    if team_run is not None and team_run.parent_run_id is not None:
-        msg = f"Run {run_id!r} names member run {parent_run_id!r} as its team run; team members have no members"
-        raise ValueError(msg)
-    # A top-level run, or a member's team run, whose stored status is visible is final; a member's own is not.
-    judged = team_run if parent_run_id is not None else stored
-    if not interrupted and judged is not None and judged.status not in _NON_VISIBLE:
-        return _Saved(run_id, "final")
-    if stored is None:
-        moved, created_at, seq = True, data.get("created_at") or now, _next_seq(connection, names)
+    stored = rows.get(run_id)
+    saved, data, known = _prepare_run(data, stored, rows.get(parent_run_id), known, now, interrupted=interrupted)
+    if saved.outcome != "written":
+        return saved
+    if saved.moved:
+        seq = _next_seq(connection, names)
     else:
-        # A top-level run saved visible over its paused, cancelled, or errored row finished after the turns it awaited.
-        moved = parent_run_id is None and stored.status in _NON_VISIBLE and data["status"] not in _NON_VISIBLE
-        created_at, seq = stored.created_at, _next_seq(connection, names) if moved else stored.seq
-        # An interrupted replay replaces the presentation, not the same run's provider attempts.
-        calls = (decoded_mapping(stored.interrupted_record) or {}).get("provider_calls")
-        data = {"provider_calls": calls, **data} if calls else data
-    # Every save of a run stores what its turn's subagents cost so far: the record's, its stored row's, the context's.
-    kept = decoded_mapping(stored.metadata) if stored is not None else None
-    if cost := subagent_cost_metadata(data.get("metadata"), kept):
-        data = {**data, "metadata": {**(data.get("metadata") or {}), **cost}}
-    if stored is None or known is None or known.seq != stored.seq or known.rev != stored.rev:
-        known = None
+        assert stored is not None
+        seq = stored.seq
     columns, tools = upsert_run(
         connection,
         names,
@@ -1392,7 +1601,7 @@ def _write_run(
         data,
         kind,
         seq=seq,
-        created_at=created_at,
+        created_at=saved.created_at,
         updated_at=now,
         known=known,
     )
@@ -1407,10 +1616,121 @@ def _write_run(
     if data["status"] in _NON_VISIBLE:
         if len(written) >= _WRITTEN_PER_DATABASE:
             written.pop(next(iter(written)))
-        digests = {message_id: (place, digest) for message_id, (place, _, digest) in messages.items()}
         rev_number = ((stored.rev or 0) + 1 if stored is not None else 1) if rev == "rev" else None
-        written[run_id] = _Rows(seq, digests, [digest for _, digest in tools], rev_number)
-    return _Saved(run_id, "written", created_at, now, moved, copied)
+        written[run_id] = _saved_rows(seq, messages, tools, rev_number)
+    return replace(saved, stored=copied)
+
+
+def _prepare_run(
+    data: dict[str, Any],
+    stored: _StoredRow | None,
+    team_run: _StoredRow | None,
+    known: _Rows | None,
+    now: int,
+    *,
+    interrupted: bool,
+) -> tuple[_Saved, dict[str, Any], _Rows | None]:
+    run_id, parent_run_id = data["run_id"], data.get("parent_run_id")
+    if team_run is not None and team_run.parent_run_id is not None:
+        msg = f"Run {run_id!r} names member run {parent_run_id!r} as its team run; team members have no members"
+        raise ValueError(msg)
+    # A top-level run, or a member's team run, whose stored status is visible is final; a member's own is not.
+    judged = team_run if parent_run_id is not None else stored
+    if not interrupted and judged is not None and judged.status not in _NON_VISIBLE:
+        return _Saved(run_id, "final"), data, None
+    if stored is None:
+        moved, created_at = True, data.get("created_at") or now
+    else:
+        # A top-level run saved visible over its paused, cancelled, or errored row finished after the turns it awaited.
+        moved = parent_run_id is None and stored.status in _NON_VISIBLE and data["status"] not in _NON_VISIBLE
+        created_at = stored.created_at
+        # An interrupted replay replaces the presentation, not the same run's provider attempts.
+        calls = (decoded_mapping(stored.interrupted_record) or {}).get("provider_calls")
+        data = {"provider_calls": calls, **data} if calls else data
+    # Every save of a run stores what its turn's subagents cost so far: the record's, its stored row's, the context's.
+    kept = decoded_mapping(stored.metadata) if stored is not None else None
+    if cost := subagent_cost_metadata(data.get("metadata"), kept):
+        data = {**data, "metadata": {**(data.get("metadata") or {}), **cost}}
+    if stored is None or known is None or known.seq != stored.seq or known.rev != stored.rev:
+        known = None
+    return _Saved(run_id, "written", created_at, now, moved), data, known
+
+
+def _commit_pg_save(
+    db: PostgresSession,
+    names: TableNames,
+    session_id: str,
+    data: dict[str, Any],
+    kind: SessionKind,
+    saved: _Saved,
+    stored: _StoredRow | None,
+    known: _Rows | None,
+    folded: Iterable[tuple[Any, ...]],
+    members: Iterable[tuple[Any, ...]],
+    write_session: Callable[[], dict[str, Any] | None],
+) -> tuple[_Saved, dict[str, Any] | None, _Rows | None]:
+    if saved.outcome != "written":
+        with db.commit_pipeline():
+            mirrored = write_session()
+        return saved, mirrored, None
+
+    run_id, columns = saved.run_id, run_columns(data, kind)
+    raw_tools = data.get("tools") or []
+    tools, changed_tools, trim_tools = _encode_tools(raw_tools, known)
+    messages, changed_messages, trim_messages = _encode_messages(run_id, data["messages"], data["status"], known)
+    copied = _run_copy(session_id, data, columns, messages, tools, {row[0] for row in folded})
+    _with_members([LoggedRun(0, copied)], _decode_pg_runs(members))
+    run_args = (data.get("parent_run_id"), *astuple(columns), saved.updated_at, _digest(columns.record))
+
+    with db.commit_pipeline():
+        # Lock or insert the session before touching the store's sequence counter. Existing children go first too.
+        mirrored = write_session()
+        if stored is None:
+            sequence = _queue_pg_run(db, names, session_id, saved, run_args, new=True)
+        _write_tools(db, names, run_id, raw_tools, changed_tools, len(tools), trim=stored is not None and trim_tools)
+        _write_messages(db, names, run_id, messages, changed_messages, trim=stored is not None and trim_messages)
+        if stored is not None:
+            sequence = _queue_pg_run(db, names, session_id, saved, run_args, new=False)
+
+    row = sequence.fetchone()
+    assert row is not None
+    rev = 1 if stored is None else (stored.rev or 0) + 1
+    cached = _saved_rows(row[0], messages, tools, rev) if data["status"] in _NON_VISIBLE else None
+    return replace(saved, stored=copied), mirrored, cached
+
+
+def _queue_pg_run(
+    db: PostgresSession,
+    names: TableNames,
+    session_id: str,
+    saved: _Saved,
+    run_args: tuple[object, ...],
+    *,
+    new: bool,
+) -> _PgRows:
+    runs = db.table(names.log_runs)
+    columns = ("parent_run_id", *_RECORD_COLUMNS, "updated_at", "data_hash")
+    alloc, alloc_args = "", ()
+    if saved.moved:
+        alloc = (
+            f"WITH alloc AS (UPDATE {db.table(names.log_meta)} SET next_seq = next_seq + 1 "  # noqa: S608
+            "WHERE store_id = ? RETURNING next_seq - 1 AS seq) "
+        )
+        alloc_args = (db.store_id,)
+    if new:
+        # Do not upsert: another session can race this run ID. The PK error aborts the batch and rolls back alloc.
+        return db.execute(
+            f"{alloc}INSERT INTO {runs} (store_id, run_id, session_id, created_at, {', '.join(columns)}, seq) "  # noqa: S608
+            f"VALUES (?, ?, ?, ?, {', '.join('?' * len(columns))}, (SELECT seq FROM alloc)) RETURNING seq",
+            (*alloc_args, db.store_id, saved.run_id, session_id, saved.created_at, *run_args),
+        )
+    assignments = ", ".join(f"{column} = ?" for column in columns)
+    seq = ", seq = (SELECT seq FROM alloc)" if saved.moved else ""
+    return db.execute(
+        f"{alloc}UPDATE {runs} SET {assignments}, rev = rev + 1{seq} "  # noqa: S608
+        f"WHERE {store_scope(db)}run_id = ? AND session_id = ? RETURNING seq",
+        (*alloc_args, *run_args, saved.run_id, session_id),
+    )
 
 
 def _written_copy(
@@ -1429,7 +1749,18 @@ def _written_copy(
     run_id, messages_table = data["run_id"], relation(connection, names.log_messages)
     folded_sql = f"SELECT message_id FROM {messages_table} WHERE run_id = ? AND folded_by IS NOT NULL"  # noqa: S608
     folded = {message_id for (message_id,) in connection.execute(folded_sql, (run_id,))}
-    record = run_record(run_id, session_id, data.get("parent_run_id"), columns, [], [])
+    return _run_copy(session_id, data, columns, messages, tools, folded)
+
+
+def _run_copy(
+    session_id: str,
+    data: Mapping[str, Any],
+    columns: RunColumns,
+    messages: _MessageRows,
+    tools: list[tuple[str, bytes]],
+    folded: set[str],
+) -> AnyRunRecord:
+    record = run_record(data["run_id"], session_id, data.get("parent_run_id"), columns, [], [])
     record.messages = [
         Message.from_dict(json.loads(text)) for message_id, (_, text, _) in messages.items() if message_id not in folded
     ]
@@ -1472,14 +1803,35 @@ def upsert_run(
         (run_id, session_id, created_at, parent_run_id, *astuple(columns), seq, updated_at, *extra),
     )
     if not cursor.rowcount:
-        msg = "Run ID already belongs to another session in this conversation store"
-        raise ValueError(msg)
+        raise ValueError(_RUN_ID_CONFLICT)
     raw_tools = data.get("tools") or []
+    tools, changed, trim = _encode_tools(raw_tools, known)
+    _write_tools(connection, names, run_id, raw_tools, changed, len(tools), trim=trim)
+    return columns, tools
+
+
+def _encode_tools(
+    raw_tools: Sequence[Mapping[str, Any]],
+    known: _Rows | None,
+) -> tuple[list[tuple[str, bytes]], list[tuple[int, str, bytes]], bool]:
     tools = [(text, _digest(text)) for text in map(json.dumps, raw_tools)]
     stored = known.tools if known is not None else []
     changed = [(i, text, digest) for i, (text, digest) in enumerate(tools) if i >= len(stored) or stored[i] != digest]
+    return tools, changed, known is None or len(tools) < len(stored)
+
+
+def _write_tools(
+    connection: Connection,
+    names: TableNames,
+    run_id: str,
+    raw_tools: Sequence[Mapping[str, Any]],
+    changed: list[tuple[int, str, bytes]],
+    count: int,
+    *,
+    trim: bool,
+) -> None:
     target = table(connection, names.log_tools)
-    if pg and changed:
+    if isinstance(connection, PostgresSession) and changed:
         connection.execute(
             f"INSERT INTO {target} AS target (store_id, run_id, ord, data, data_hash, tool_call_id) "  # noqa: S608
             "SELECT ?, ?, batch.* FROM unnest(?::int[], ?::text[], ?::bytea[], ?::text[]) AS batch "
@@ -1492,18 +1844,17 @@ def upsert_run(
                 [raw_tools[i].get("tool_call_id") for i, *_ in changed],
             ),
         )
-    elif not pg:
+    elif not isinstance(connection, PostgresSession):
         connection.executemany(
             f"INSERT INTO {target} (run_id, ord, data) VALUES (?, ?, ?) ON CONFLICT(run_id, ord) "  # noqa: S608
             "DO UPDATE SET data = excluded.data WHERE data IS NOT excluded.data",
             [(run_id, i, text) for i, text, _ in changed],
         )
-    if known is None or len(tools) < len(stored):
+    if trim:
         connection.execute(
             f"DELETE FROM {target} WHERE {store_scope(connection)}run_id = ? AND ord >= ?",  # noqa: S608
-            (run_id, len(tools)),
+            (run_id, count),
         )
-    return columns, tools
 
 
 def _join_covering_row(
@@ -1558,6 +1909,21 @@ def set_visible_messages(
     list holding one message id twice raises rather than keeping one copy. A row whose place and data digest ``known``,
     what the run's previous save left, holds is not sent. Returns each stored message's place, JSON, and digest by id.
     """
+    rows, changed, trim = _encode_messages(run_id, messages, status, known)
+    _write_messages(connection, names, run_id, rows, changed, trim=trim)
+    return rows
+
+
+type _MessageRows = dict[str, tuple[int, str, bytes]]
+type _MessageChange = tuple[Mapping[str, Any], int, str, bytes]
+
+
+def _encode_messages(
+    run_id: str,
+    messages: Sequence[Mapping[str, Any]],
+    status: str,
+    known: _Rows | None,
+) -> tuple[_MessageRows, list[_MessageChange], bool]:
     paused = status == RunStatus.paused.value
     kept = [
         message for message in messages if not message.get("from_history") and (paused or message["role"] != "system")
@@ -1571,25 +1937,36 @@ def set_visible_messages(
         for position, (message, text) in enumerate(zip(kept, map(json.dumps, kept), strict=True))
     }
     stored = known.messages if known is not None else {}
+    changed = [(m, *rows[m["id"]]) for m in kept if stored.get(m["id"]) != (rows[m["id"]][0], rows[m["id"]][2])]
+    # The previous save's unfolded rows are all the run's unfolded rows; when the list still holds each, none goes.
+    return rows, changed, known is None or not stored.keys() <= rows.keys()
+
+
+def _write_messages(
+    connection: Connection,
+    names: TableNames,
+    run_id: str,
+    rows: _MessageRows,
+    changed: list[_MessageChange],
+    *,
+    trim: bool,
+) -> None:
     target = table(connection, names.log_messages)
-    changed = [m for m in kept if stored.get(m["id"]) != (rows[m["id"]][0], rows[m["id"]][2])]
     if isinstance(connection, PostgresSession):
-        _pg_messages(connection, target, run_id, [(m, *rows[m["id"]]) for m in changed])
+        _pg_messages(connection, target, run_id, changed)
     else:
         connection.executemany(
             f"INSERT INTO {target} (run_id, message_id, ord, data) VALUES (?, ?, ?, ?) ON CONFLICT(run_id, message_id) "  # noqa: S608
             "DO UPDATE SET ord = excluded.ord, data = excluded.data "
             "WHERE folded_by IS NULL AND (ord, data) IS NOT (excluded.ord, excluded.data)",
-            [(run_id, m["id"], *rows[m["id"]][:2]) for m in changed],
+            [(run_id, m["id"], position, text) for m, position, text, _ in changed],
         )
-    # The previous save's unfolded rows are all the run's unfolded rows; when the list still holds each, none goes.
-    if known is None or not stored.keys() <= rows.keys():
+    if trim:
         predicate = matching(connection, "message_id", negate=True)
         connection.execute(
             f"DELETE FROM {target} WHERE {store_scope(connection)}run_id = ? AND folded_by IS NULL AND {predicate}",  # noqa: S608
-            (run_id, array(connection, ids)),
+            (run_id, array(connection, list(rows))),
         )
-    return rows
 
 
 def save_native_after_checkpoint(

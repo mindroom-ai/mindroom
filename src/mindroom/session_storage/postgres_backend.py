@@ -19,7 +19,7 @@ from mindroom.postgres_utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from uuid import UUID
 
     from psycopg import Connection, Cursor
@@ -79,6 +79,13 @@ class PostgresSession:
             statement = f"WITH target_store AS (SELECT * FROM {target} WHERE store_key = ?) {statement}"  # noqa: S608
             params = (self.store_key, *params)
         return _execute(self.raw, statement, params)
+
+    @contextmanager
+    def commit_pipeline(self) -> Iterator[None]:
+        """End an explicitly begun transaction in the same batch as its last statements."""
+        with self.raw.pipeline():
+            yield
+            self.raw.execute("COMMIT", prepare=False)
 
 
 def _execute(
@@ -260,6 +267,29 @@ class PostgresBackend:
         """Borrow an autocommit connection whose SELECTs scope themselves by catalog key."""
         with _borrow(self.pool, write=None) as raw:
             yield PostgresSession(raw, self.schema, names, None, key.store_key)
+
+    @contextmanager
+    def pipelined_write[T](
+        self,
+        names: TableNames,
+        key: StoreKey,
+        session_id: str,
+        read: Callable[[PostgresSession], T],
+    ) -> Iterator[tuple[PostgresSession, T] | None]:
+        """Batch the verified lock and reads. The caller finishes with commit_pipeline()."""
+        if (hint := self._store_id_hint(key)) is not None and self.pipeline_supported():
+            with _borrow(self.pool, write=None) as raw:
+                connection = PostgresSession(raw, self.schema, names, hint)
+                with raw.pipeline():
+                    raw.execute("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", prepare=False)
+                    locked = self._verified_lock(raw, key, hint, session_id)
+                    rows = read(connection)
+                if locked.fetchone() is not None:
+                    yield connection, rows
+                    return
+                self._forget_store_id(key, hint)
+        # Roll back and return the connection before the caller tries the ordinary write path.
+        yield None
 
     @contextmanager
     def read_transaction(self) -> Iterator[Connection[tuple[Any, ...]]]:

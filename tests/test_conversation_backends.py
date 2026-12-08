@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from time import time
@@ -31,7 +31,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
 from mindroom.postgres_utils import PostgresPoolSettings, close_all_postgres_pools
@@ -289,12 +289,18 @@ def test_postgres_read_round_trips(tmp_path: Path, pg_database: ResolvedStoreDat
     db = replace(pg_database, pool=PostgresPoolSettings(max_size=1, prepared_statements=False))
     with closing(_store(tmp_path, db, explicit=True)) as store:
         assert store.postgres is not None
-        store.save_run(_session(), _run("record"), record_usage=False)
+        session = _session()
+        paused = _run("member", status=RunStatus.paused, parent_run_id="team")
+        team = TeamRunRecord(run_id="team", team_id="crew", session_id="s", status=RunStatus.paused)
+        store.save_run(session, paused, record_usage=False)
+        store.save_run(session, team, record_usage=False)
+        assert isinstance(session.runs[-1], TeamRunRecord)
+        assert session.runs[-1].member_responses == [paused]
         with store.postgres.pool.connection() as raw:
             pass
         for read in (
             lambda: store.read_session_metadata("s"),
-            lambda: store.get_run("record"),
+            lambda: store.get_run("team"),
             lambda: store.load_session("s"),
         ):
             path = tmp_path / "wire"
@@ -303,6 +309,23 @@ def test_postgres_read_round_trips(tmp_path: Path, pg_database: ResolvedStoreDat
             wire = path.read_bytes()
             assert wire.count(b"ReadyForQuery") == 1, wire
         assert b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" in wire
+        loaded_team = store.get_run("team")
+        assert isinstance(loaded_team, TeamRunRecord)
+        assert loaded_team.member_responses == [paused]
+        for operation, allocates in (
+            (lambda: store.update_metadata(session, lambda _: {"updated": True}), False),
+            (lambda: store.save_run(session, _run("new", status=RunStatus.paused), record_usage=True), True),
+            (lambda: store.save_run(session, _run("new", status=RunStatus.paused), record_usage=False), False),
+            (lambda: store.save_run(session, _run("new"), record_usage=False), True),
+        ):
+            with trace_protocol(raw, path):
+                operation()
+            wire = path.read_bytes()
+            assert wire.count(b"ReadyForQuery") == 2, wire
+            assert (b"SET next_seq = next_seq + 1" in wire) is allocates
+            if allocates:
+                allocation_batch = wire.split(b"SET next_seq = next_seq + 1", 1)[1]
+                assert b"ReadyForQuery" not in allocation_batch.split(b"COMMIT", 1)[0]
         with store.postgres.pool.connection() as raw:
             assert not raw.autocommit
             assert raw.execute("SELECT name FROM pg_prepared_statements").fetchall() == []
@@ -336,6 +359,97 @@ def test_store_id_hint_survives_catalog_reset(tmp_path: Path, pg_database: Resol
     assert store.postgres._store_id_hint(store.store_key) != hint
     assert store.read_session_metadata("s") == {"new": True}
     assert sibling.read_session_metadata("s") == {"sibling": True}
+
+
+def test_pipelined_cross_session_collision_rolls_back_sequence_and_children(
+    tmp_path: Path,
+    pg_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path, pg_database)
+    store.update_metadata(_session("warmup"), lambda _: {"warm": True})
+    phase_two = PostgresSession.commit_pipeline
+    barrier = threading.Barrier(2, timeout=5)
+
+    @contextmanager
+    def race(db: PostgresSession) -> Iterator[None]:
+        barrier.wait()  # Both sessions saw the run ID as absent before either tried its INSERT.
+        with phase_two(db):
+            yield
+
+    def save(session_id: str) -> None:
+        run = _run(
+            "same",
+            session_id,
+            messages=[Message(role="assistant", content=session_id)],
+            tools=[ToolExecution(tool_call_id="tool", tool_name="search", result=session_id)],
+        )
+        assert store.save_run(_session(session_id), run, record_usage=True) == "written"
+
+    with monkeypatch.context() as patcher, ThreadPoolExecutor(max_workers=2) as workers:
+        patcher.setattr(PostgresSession, "commit_pipeline", race)
+        one, two = workers.submit(save, "one"), workers.submit(save, "two")
+    first, second = one.exception(), two.exception()
+    assert (first is None) != (second is None)
+    error = first or second
+    assert isinstance(error, ValueError)
+    msg = "Run ID already belongs to another session in this conversation store"
+    assert str(error) == msg
+    winner, loser = ("one", "two") if first is None else ("two", "one")
+    run = store.get_run("same")
+    assert run is not None
+    assert run.session_id == winner
+    assert [message.content for message in run.messages] == [winner]
+    assert run.tools == [ToolExecution(tool_call_id="tool", tool_name="search", result=winner)]
+    assert not store.has_session(loser)
+    assert store.log_end() == 1
+    with pytest.raises(ValueError, match=msg):
+        save(loser)  # The immediate Phase 1 conflict uses the same error.
+    assert store.save_run(_session(loser), _run("next", loser), record_usage=False) == "written"
+    assert store.logged_runs(loser)[0].seq == 2
+
+
+@pytest.mark.parametrize("sqlstate", ["23514", "40P01", "40001"])
+def test_phase_two_error_does_not_poison_next_save(
+    tmp_path: Path,
+    pg_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlstate: str,
+) -> None:
+    from psycopg import Error  # noqa: PLC0415
+
+    db = replace(pg_database, pool=PostgresPoolSettings(max_size=1))
+    store = _store(tmp_path, db)
+    store.update_metadata(_session("warmup"), lambda _: {"warm": True})
+    phase_two = PostgresSession.commit_pipeline
+    attempts = 0
+
+    @contextmanager
+    def fail_once(connection: PostgresSession) -> Iterator[None]:
+        nonlocal attempts
+        attempts += 1
+        with phase_two(connection):
+            yield
+            if attempts == 1:
+                connection.execute("SELECT set_config('mindroom_test.sqlstate', ?, true)", (sqlstate,))
+                connection.execute(
+                    "DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = current_setting('mindroom_test.sqlstate'); END $$",
+                )
+
+    monkeypatch.setattr(PostgresSession, "commit_pipeline", fail_once)
+    session, run = _session(), _run("test")
+    if sqlstate == "23514":
+        with pytest.raises(Error, match="injected") as failed:
+            store.save_run(session, run, record_usage=True)
+        assert failed.value.sqlstate == sqlstate
+        assert attempts == 1
+        assert session.runs == []
+        assert store.log_end() == 0
+        assert not store.has_session("s")
+    assert store.save_run(session, run, record_usage=True) == "written"
+    assert attempts == 2
+    assert store.log_end() == 1
+    assert store.logged_runs("s")[0].run == session.runs[0]
 
 
 def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedStoreDatabase) -> None:
