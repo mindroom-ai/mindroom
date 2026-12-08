@@ -9,14 +9,14 @@ import shlex
 import signal
 import sys
 import threading
-from collections import UserList
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from collections import UserDict, UserList
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock
 
 import nio
@@ -26,8 +26,12 @@ from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
 from mindroom.browser import cdp_targeting, page_act, page_snapshot
-from mindroom.browser.input_authority import mark_browser_dispatch
-from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog
+from mindroom.browser.input_authority import (
+    dispatch_atomic_browser_gesture,
+    dispatch_browser_input,
+    mark_browser_dispatch,
+)
+from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog, run_interruptible_by_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop import local_browser as local_browser_module
 from mindroom.desktop.accessibility import (
@@ -60,6 +64,7 @@ from mindroom.desktop.browser_contract import (
 )
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
+    DesktopCommandJournalFullError,
     check_controller_binding,
     controller_journal_key,
     desktop_journal_path,
@@ -126,7 +131,7 @@ from tests.test_desktop_local_browser import (
     _install_fake_extension_start,
     _install_public_url_validator,
 )
-from tests.test_olm_to_device import olm_transport
+from tests.test_olm_to_device import decrypt_peer_put, olm_transport, pin_for, wire_puts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -2568,7 +2573,15 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("path", "fence"),
-    [("locator", "stop"), ("cdp", "stop"), ("locator", "none"), ("locator", "ttl"), ("locator", "regrant")],
+    [
+        ("locator", "stop"),
+        ("cdp", "stop"),
+        ("locator", "none"),
+        ("locator", "ttl"),
+        ("locator", "regrant"),
+        ("locator", "reobserve"),
+        ("cdp", "escape"),
+    ],
 )
 async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
     transport: AsyncMock,
@@ -2579,7 +2592,7 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
     fence: str,
 ) -> None:
     """Parked input needs the original unexpired command and grant, not unrelated bridge authority."""
-    resume, draining, finish_stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    resume = asyncio.Event()
     page = _FakePage()
     dialog = SimpleNamespace(
         type="alert",
@@ -2590,19 +2603,15 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
     )
     browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
     now = NOW_SECONDS
-    bridge = browser_bridge(browser, clock=lambda: now)
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    monitor.start.return_value = True
+    bridge = browser_bridge(browser, clock=lambda: now, monitor=lambda _: monitor)
 
     async def fill_and_open_dialog(*_args: object, **_kwargs: object) -> None:
         page.actions.append(("fill",))  # Already sent before the browser opens its modal.
         page.emit("dialog", dialog)
         await resume.wait()
 
-    async def drain_reply() -> bool:
-        draining.set()
-        await finish_stop.wait()
-        return True
-
-    stop = None
     try:
         async with asyncio.timeout(4):
             (entry,) = (await browser.execute("start", {})).payload["tabs"]
@@ -2628,30 +2637,164 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
             parked = tab.active_dialog.interrupted_task
             assert parked is not None
             assert page.actions == [("fill",)]
+            assert not bridge._active_controls
+            assert bridge._escape_kill_switch_armed
+            monitor.stop.assert_not_called()
             if fence == "stop":
-                monkeypatch.setattr(bridge, "_deliver_pending", drain_reply)
-                stop = asyncio.create_task(bridge.stop())
-                await draining.wait()
-                assert not stop.done()
+                await bridge.stop()
+                assert parked.cancelling() or parked.done()
             elif fence == "ttl":
                 now = command.expires_at_ms / 1000
             elif fence == "regrant":
                 bridge.revoke_local_control()
+                assert not bridge._escape_kill_switch_armed
                 bridge.grant_local_control(60)
-                other = browser_bridge(FakeBrowserProvider())
-                await _handle(other, _event(_browser_action("navigate", targetId=target)))
-                assert _response(transport).ok
+            elif fence in {"reobserve", "escape"}:
+                key = controller_journal_key(CONTROLLER)
+                await asyncio.to_thread(bridge._on_physical_escape)
+                assert not bridge._user_interrupted_event.is_set()
+                monitor.stop.assert_called_once_with(wait=False)
+                assert bridge._is_controller_interrupted(key, "browser")
+                assert not parked.cancelling()
+                if fence == "reobserve":
+                    await _handle(bridge, _event(_browser_action("snapshot", 2, targetId=target)))
+                    assert _response(transport).ok
+                    assert not bridge._is_controller_interrupted(key, "browser")
+                    await _send(bridge, "launch_app", 3, app=APP_ID, observation="none")
+                    assert _response(transport).ok
+                    assert not parked.done()
             page.emit("dialogclosed", dialog)
             resume.set()
             await asyncio.gather(parked, return_exceptions=True)
             assert page.actions == ([("fill",), submit] if fence == "none" else [("fill",)])
+            if fence != "stop":
+                assert not bridge._escape_kill_switch_armed
             dialog.accept.assert_not_awaited()
             dialog.dismiss.assert_not_awaited()
     finally:
         resume.set()
-        finish_stop.set()
-        if stop is not None:
-            await stop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["command", "lease", "removed", "done", "handoff"])
+async def test_parked_control_only_keeps_escape_armed_while_live(
+    browser_bridge: partial[DesktopBridge],
+    ending: str,
+) -> None:
+    """Expiry or removal disarms without Esc, and a done child is stale before its cleanup callback."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    clock = (lambda: NOW_SECONDS + loop.time() - start) if ending == "command" else lambda: NOW_SECONDS
+    stopped, resume = asyncio.Event(), asyncio.Event()
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    monitor.start.return_value = True
+    monitor.stop.side_effect = lambda **_: stopped.set()
+    bridge = browser_bridge(FakeBrowserProvider(), clock=clock, monitor=lambda _: monitor)
+    key = controller_journal_key(CONTROLLER)
+    command = _browser_action("act")
+    if ending == "command":
+        command = replace(command, expires_at_ms=round(NOW_SECONDS * 1000) + 100)
+    if ending == "lease":
+        bridge._control_grants[key] = replace(bridge._control_grants[key], deadline=bridge.monotonic_clock() + 0.1)
+    if ending == "removed":
+        # The grant is still live even when rounding would say it expired.
+        bridge.clock = lambda: NOW_SECONDS - 0.00025
+        bridge._control_grants[key] = replace(bridge._control_grants[key], expires_at_ms=round(NOW_SECONDS * 1000))
+    child = asyncio.create_task(resume.wait())
+    if ending == "done":
+        child.add_done_callback(lambda _: bridge._on_physical_escape())
+    try:
+        with bridge._active_control_scope(key):
+            bridge._browser_input_guard(command, key, control=True).park(child)
+        assert bridge._escape_kill_switch_armed
+        if ending == "removed":
+            bridge.update_controllers(())
+        elif ending in {"done", "handoff"}:
+            with bridge._active_control_scope(key) if ending == "handoff" else nullcontext():
+                resume.set()
+                await child
+                if ending == "handoff":
+                    monitor.start.assert_called_once_with()
+                    monitor.stop.assert_not_called()
+        await asyncio.wait_for(stopped.wait(), 2)
+        assert not bridge._escape_kill_switch_armed
+        assert not bridge._user_interrupted
+        if ending in {"command", "lease", "removed"}:
+            assert not child.done()
+            assert child in bridge._parked_browser_input
+    finally:
+        resume.set()
+        await child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_failed_escape_start_is_cleaned_up_before_overlapping_scope_exits(
+    browser_bridge: partial[DesktopBridge],
+    raises: bool,
+) -> None:
+    """A failed start must not leave cleanup to the last scope, which did not start the tap."""
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    bridge = browser_bridge(FakeBrowserProvider(), monitor=lambda _: monitor)
+    key = controller_journal_key(CONTROLLER)
+    with ExitStack() as overlapping:
+
+        def start() -> bool:
+            overlapping.enter_context(bridge._active_control_scope(key, "browser_setup"))
+            if raises:
+                msg = "tap start failed"
+                raise RuntimeError(msg)
+            return False
+
+        monitor.start.side_effect = start
+        expectation = pytest.raises(RuntimeError, match="tap start failed") if raises else nullcontext()
+        with expectation, bridge._active_control_scope(key):
+            monitor.stop.assert_called_once_with(wait=False)
+        monitor.stop.assert_called_once_with(wait=False)
+    monitor.stop.assert_called_once_with(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_escape_while_parked_finishes_atomic_release_but_denies_fresh_input(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+) -> None:
+    """Esc invalidates the parked guard without cancelling the already authorized press/release."""
+    tab = BrowserTabState("tab", _FakePage())
+    resume = asyncio.Event()
+    actions: list[str] = []
+    fresh = AsyncMock()
+
+    async def gesture() -> None:
+        actions.append("press")
+        record_active_dialog(tab, SimpleNamespace(type="alert", message="Fixture dialog", default_value=""))
+        await resume.wait()
+        actions.append("release")
+
+    async def input_action() -> None:
+        await dispatch_atomic_browser_gesture(gesture)
+        await dispatch_browser_input(fresh)
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            del action, parameters
+            _, dialog = await run_interruptible_by_dialog(tab, input_action())
+            return BrowserProviderResult({"status": "ok", "interruptedByDialog": dialog is not None})
+
+    bridge = browser_bridge(Browser())
+    try:
+        await _handle(bridge, _event(_browser_command("act", 1, "tab")))
+        assert _response(transport).result["interruptedByDialog"] is True
+        parked = tab.active_dialog.interrupted_task
+        bridge._on_physical_escape()
+        assert not parked.cancelling()
+        assert actions == ["press"]
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(parked, return_exceptions=True), 2)
+        assert actions == ["press", "release"]
+        fresh.assert_not_awaited()
+    finally:
+        resume.set()
 
 
 @pytest.mark.asyncio
@@ -4071,6 +4214,7 @@ def _two_controller_bridge(
     *,
     provider: FakeProvider,
     shell: DesktopShell | None = None,
+    journal_path: Path | None = None,
 ) -> tuple[DesktopBridge, PinnedMatrixDevice, PinnedMatrixDevice, DesktopControllerPolicy, DesktopControllerPolicy]:
     ctrl_a = PinnedMatrixDevice("@ctrl-a:example.org", "DEV_A", "key-a")
     ctrl_b = PinnedMatrixDevice("@ctrl-b:example.org", "DEV_B", "key-b")
@@ -4090,8 +4234,148 @@ def _two_controller_bridge(
         shell=shell,
         clock=lambda: NOW_SECONDS,
         monotonic_clock=lambda: NOW_SECONDS,
+        journal_path=journal_path,
     )
     return bridge, ctrl_a, ctrl_b, policy_a, policy_b
+
+
+def test_controller_removal_revokes_shell_even_if_journal_retirement_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed journal write must not leave a removed controller with local shell authority."""
+    shell = Mock(spec=DesktopShell)
+    bridge, removed, _, _, remaining = _two_controller_bridge(provider=FakeProvider(), shell=shell)
+    retire = Mock(side_effect=DesktopCommandJournalError("Journal write failed."))
+    monkeypatch.setattr(bridge._journal, "retire_controller", retire)
+    try:
+        with pytest.raises(DesktopCommandJournalError, match="Journal write failed"):
+            bridge.update_controllers((remaining,))
+        shell.cancel_disallowed_pending.assert_called_once()
+        shell.revoke.assert_called_once_with(controller_key=controller_journal_key(removed))
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drain_allows_removal_but_not_new_pairing(transport: AsyncMock) -> None:
+    """Removal during shutdown retires only that controller's work."""
+    bridge, a, b, policy_a, _ = _two_controller_bridge(provider=FakeProvider())
+    a_key, b_key = map(controller_journal_key, (a, b))
+    try:
+        for key in (a_key, b_key):
+            bridge._journal.queue_response(DesktopResponse("status", "session", True, {}), key)
+        bridge.fence()
+        with pytest.raises(ValueError, match="stopping"):
+            bridge.update_controllers((replace(policy_a, pairing_id="new"),))
+        bridge.update_controllers((policy_a,))
+        with pytest.raises(ValueError, match="stopping"):
+            bridge.update_controllers((policy_a, replace(policy_a, controller=b)))
+        assert all(key == a_key for _, key, _ in bridge._journal.pending_responses_with_controller())
+        await bridge.stop()
+        transport.assert_awaited_once()
+        assert transport.await_args.args[1] == a
+        assert not bridge._journal.pending_responses_with_controller()
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True], ids=["selected", "started"])
+async def test_removed_pairing_retires_unsent_work_and_never_delivers_old_outcome(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    started: bool,
+) -> None:
+    """Selection doesn't cross a removal; a started executor records its actual outcome privately."""
+    monkeypatch.setattr(desktop_bridge_module, "authenticated_sender_matches", _match_pinned)
+    provider = FakeProvider()
+    bridge, a, _, policy_a, policy_b = _two_controller_bridge(provider=provider)
+    key = controller_journal_key(a)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    execute = bridge._execute_safely
+
+    async def hold(*args: Any) -> object:  # noqa: ANN401 - share the async gate across verification and execution
+        result = await execute(*args) if started else None
+        entered.set()
+        await resume.wait()
+        return result
+
+    if started:
+        monkeypatch.setattr(bridge, "_execute_safely", hold)
+    else:
+        monkeypatch.setattr(desktop_bridge_module, "resolve_pinned_device", hold)
+    command = _command("status", requester_id=ALICE, agent_name="agent_a")
+    await bridge.on_to_device_event(_event(command, a))
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(_execute(bridge))
+            await entered.wait()
+            bridge.update_controllers((policy_b,))
+            retired = bridge._journal.get(command.request_id, key)
+            assert retired.state == ("started" if started else "completed")
+            bridge.update_controllers((policy_b, replace(policy_a, pairing_id="repaired")))
+            resume.set()
+        receipt = bridge._journal.get(command.request_id, key)
+        assert receipt.state == "completed"
+        assert receipt.response.ok is started
+        if not started:
+            assert receipt == retired
+            assert receipt.response.result["action_outcome"] == "not_sent"
+        assert provider.calls == ([("status", None)] if started else [])
+        await bridge._deliver_pending()
+        transport.assert_not_awaited()
+        await _handle(bridge, _event(command, a))
+        assert _response(transport) == receipt.response
+    finally:
+        resume.set()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True], ids=["blocked-admission", "orphan-outbox"])
+async def test_removed_controller_releases_shared_journal_capacity(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reopen: bool,
+) -> None:
+    """Live retirement and a reopened orphan outbox both wake blocked admission."""
+    monkeypatch.setattr(desktop_bridge_module, "authenticated_sender_matches", _match_pinned)
+    path = tmp_path / "journal.sqlite3"
+    provider = FakeProvider()
+    bridge, a, b, _, policy_b = _two_controller_bridge(provider=provider, journal_path=path)
+    a_key = controller_journal_key(a)
+    old = _command("status", requester_id=ALICE, agent_name="agent_a")
+    remaining = _command("status", request_id="new", requester_id=BOB, agent_name="agent_b")
+    bridge._journal.admit(old, "old", a_key)
+    if reopen:
+        bridge._journal.remember_response(old, "old", DesktopResponse(old.request_id, old.session_id, True), a_key)
+        policy = DesktopBridgePolicy(
+            b,
+            policy_b.allowed_requester_ids,
+            policy_b.allowed_agent_names,
+            frozenset({APP_ID}),
+        )
+        bridge.close()
+        bridge = DesktopBridge(object(), provider, policy, journal_path=path, clock=lambda: NOW_SECONDS)
+    bridge._journal._max_entries = 1
+    try:
+        with pytest.raises(DesktopCommandJournalFullError):
+            await bridge.on_to_device_event(_event(remaining, b))
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            waiting = group.create_task(bridge.wait_for_capacity())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            if reopen:
+                await bridge._deliver_pending()
+            else:
+                bridge.update_controllers((policy_b,))
+            await waiting
+        assert not bridge._journal.has_pending_responses()
+        assert bridge._journal.get(old.request_id, a_key).response.ok is reopen
+        transport.assert_not_awaited()
+        await bridge.on_to_device_event(_event(remaining, b))
+        assert bridge._journal.get(old.request_id, a_key) is None
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -4787,6 +5071,96 @@ async def test_pending_app_inventory_and_recovered_receipt_use_live_scope(transp
         assert retained.response.result["metrics"]["structured_bytes"] == original_size
     finally:
         bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_late_ack_does_not_ack_explicit_replay_after_repair() -> None:
+    """The old HTTP success cannot consume a requeued receipt or mark its diff base delivered."""
+
+    def replay_before_ack(path: str) -> None:
+        if "/sendToDevice/" in path and len(wire_puts(requests)) == 1:
+            bridge.update_controllers(())
+            bridge.update_controllers((replace(pairing, pairing_id="repaired"),))
+            assert bridge._replay_cached(command, "fingerprint", key)
+
+    async with olm_transport(on_request=replay_before_ack) as (client, peer, requests, _):
+        target = pin_for(peer)
+        key = controller_journal_key(target)
+        bridge = DesktopBridge(client, FakeProvider(), replace(_policy(), controller=target), clock=lambda: NOW_SECONDS)
+        pairing = bridge._controllers[key]
+        command = _command("get_app_state")
+        receipt = DesktopResponse(command.request_id, command.session_id, True, {"state": STATE.to_result()})
+        try:
+            bridge._observations.remember(STATE, command, controller_key=key)
+            bridge._journal.remember_response(command, "fingerprint", receipt, key)
+            await bridge._deliver_pending()
+            assert bridge._journal.has_pending_responses()
+            assert not bridge._observations._states[STATE.state_id].delivered
+            await bridge._deliver_pending()
+            old, replay = wire_puts(requests)
+            assert old["path"] != replay["path"]
+            assert not bridge._journal.has_pending_responses()
+            assert bridge._observations._states[STATE.state_id].delivered
+        finally:
+            bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ordinary-revoke", "durable-revoke", "remove-during-claim"])
+async def test_screenshot_scope_is_rechecked_during_real_encrypted_delivery(tmp_path: Path, case: str) -> None:
+    """Revoking media scope or removing a pin cannot send the stale ciphertext."""
+    changed = False
+    remove = case == "remove-during-claim"
+
+    def change_policy() -> None:
+        nonlocal changed
+        assert not wire_puts(requests)
+        changed = True
+        if remove:
+            bridge.update_controllers(())
+        else:
+            bridge.revoke_local_control()
+
+    def on_request(path: str) -> None:
+        if remove and path.endswith("/keys/claim"):
+            change_policy()
+
+    class Headers(UserDict[str, str]):
+        async def prepare(self) -> None:
+            if not remove and not changed and requests and requests[-1]["path"].endswith("/keys/claim"):
+                await asyncio.sleep(0)
+                change_policy()
+
+    async with olm_transport(
+        durable_path=tmp_path / "crypto" if case == "durable-revoke" else None,
+        on_request=on_request,
+    ) as (client, peer, requests, _):
+        target = pin_for(peer)
+        key = controller_journal_key(target)
+        client.config = replace(client.config, custom_headers=Headers())
+        bridge = DesktopBridge(client, FakeProvider(), replace(_policy(), controller=target), clock=lambda: NOW_SECONDS)
+        bridge.grant_local_control(computer=True)
+        screenshot = DesktopResponse("capture", "session", True, {"screenshot_app_id": OTHER_APP_ID}, screenshot=MEDIA)
+        try:
+            assert bridge._scope_observation_reply(screenshot, key)[0].screenshot == MEDIA
+            pairing = bridge._controllers[key]
+            bridge._journal.queue_response(screenshot, key)
+            assert await bridge._deliver_pending()
+            assert changed
+            assert not wire_puts(requests)
+            assert bridge._journal.has_pending_responses() is not remove
+            if remove:
+                bridge.update_controllers((replace(pairing, pairing_id="repaired"),))
+                bridge._journal.queue_response(DesktopResponse("next", "session", True, {}), key)
+            await bridge._deliver_pending()
+            assert not bridge._journal.has_pending_responses()
+            (put,) = wire_puts(requests)
+            assert sum(req["path"].endswith("/keys/claim") for req in requests) == 1
+            reply = await decrypt_peer_put(client, peer, put)
+            assert "screenshot" not in reply.source["content"]
+            assert reply.source["content"]["request_id"] == ("next" if remove else "capture")
+        finally:
+            bridge.close()
 
 
 @pytest.mark.asyncio
@@ -6675,8 +7049,16 @@ async def test_wait_for_does_not_repoll_for_a_stale_pairing_or_caller(
         sleep=reload_on_backoff,
     )
     try:
-        await _send(bridge, "wait_for", 1, app=APP_ID, text="Never", timeout_ms=500, observation="tree")
-        response = _response(transport)
+        command = _command(
+            "wait_for",
+            parameters={"app": APP_ID, "text": "Never", "timeout_ms": 500, "observation": "tree"},
+        )
+        await _handle(bridge, _event(command))
+        response = bridge._journal.get(command.request_id).response
+        if pairing_id == original.pairing_id:
+            assert _response(transport) == response
+        else:
+            transport.assert_not_awaited()
         assert response.ok
         assert response.result["matched"] is False
         assert response.result["warning"] == "Desktop command requester or agent is no longer allowed by local policy."

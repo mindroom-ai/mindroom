@@ -12,9 +12,11 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, Literal, cast
+from uuid import uuid4
 
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.desktop.accessibility import (
@@ -113,6 +115,7 @@ from mindroom.desktop.shell_actions import caller_shell_status, execute_shell, s
 from mindroom.logging_config import get_logger
 from mindroom.matrix.olm_to_device import (
     OlmToDeviceError,
+    OlmToDeviceSendAbortedError,
     authenticated_sender_matches,
     resolve_pinned_device,
     send_encrypted_to_device,
@@ -299,6 +302,13 @@ class _ControlGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class _ParkedInput:
+    controller_key: str
+    grant: _ControlGrant | None
+    expires_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class _PreparedCommand:
     command: DesktopCommand
     mode: DesktopObservationMode
@@ -386,6 +396,7 @@ class DesktopBridge:
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     journal_path: Path | None = None
     legacy_journal_path: Path | None = None
+    preserved_controller_keys: frozenset[str] = frozenset()  # Saved pins excluded for this temporary run.
     display_sleep_assertion: DisplaySleepAssertion = field(default_factory=DisplaySleepAssertion)
     escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = None
     _journal: DesktopCommandJournal = field(init=False)
@@ -399,6 +410,7 @@ class DesktopBridge:
     _work_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _shell_work_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _response_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _delivery_keys: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
     _capacity_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _accepting: bool = field(default=True, init=False)
@@ -415,7 +427,11 @@ class DesktopBridge:
         init=False,
         repr=False,
     )
-    _parked_browser_input: set[asyncio.Task[object]] = field(default_factory=set, init=False, repr=False)
+    _parked_browser_input: dict[asyncio.Task[object], _ParkedInput] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
     _escape_kill_switch_armed: bool = field(default=False, init=False)
     _hinted_app_sessions: OrderedDict[tuple[str, str, str], None] = field(
         default_factory=OrderedDict,
@@ -486,17 +502,14 @@ class DesktopBridge:
                 return
             self._escape_pending = False
         try:
-            for entry in self._journal.queued(all_controllers=True):
+            for entry in self._queued_commands():
                 command = entry.command
                 assert command is not None
                 if (domain := _interruption_domain(command)) is not None:
                     response = self._user_interrupted_response(command, extra={"action_outcome": "not_sent"})
-                    self._journal.remember_response(command, entry.command_fingerprint, response, entry.controller_key)
+                    self._remember_response(command, entry.command_fingerprint, response, entry.controller_key)
                     with self._control_lock:
                         self._interrupted_controllers.setdefault(entry.controller_key, set()).add(domain)
-                        # A selected entry may still be awaiting preflight, but no longer owns this row.
-                        self._in_flight.pop((entry.controller_key, command.request_id), None)
-                    self._response_available.set()
         except Exception:
             with self._control_lock:
                 self._escape_pending = True
@@ -525,55 +538,82 @@ class DesktopBridge:
     def _disarm_safety_guards(self) -> None:
         with self._control_lock:
             self._escape_kill_switch_armed = False
+            self._user_interrupted_event.clear()
             self._active_controls.clear()
         try:
             self._escape_monitor.stop(wait=True)
         finally:
             self.display_sleep_assertion.release(force_all=True)
 
+    def _active_parked_controller_keys(self) -> set[str]:
+        now_ms = round(self.clock() * 1000)
+        return {
+            parked.controller_key
+            for task, parked in self._parked_browser_input.items()
+            if not task.done()
+            and (grant := parked.grant) is not None
+            and self._control_grants.get(parked.controller_key) is grant
+            and self._grant_active(grant)
+            and parked.expires_at_ms > now_ms
+        }
+
+    def _stop_idle_escape_monitor(self) -> None:
+        # Called with the control lock: a later scope must not start before this nonjoining stop.
+        if self._escape_kill_switch_armed and not self._active_controls and not self._active_parked_controller_keys():
+            self._escape_kill_switch_armed = False
+            self._escape_monitor.stop(wait=False)
+
     @contextmanager
-    def _active_control_scope(
-        self,
-        controller_key: str,
-        operation: _ActiveControl = None,
-    ) -> Iterator[None]:
-        first = not self._active_controls
-        armed = self._escape_monitor.start() if first else False
+    def _active_control_scope(self, controller_key: str, operation: _ActiveControl = None) -> Iterator[None]:
         with self._control_lock:
+            need_start = not self._active_controls and not self._escape_kill_switch_armed
             self._active_controls[operation] = controller_key
-            if first:
-                self._escape_kill_switch_armed = armed
         try:
+            if need_start:
+                # start() waits for the tap thread; its callback takes the control lock.
+                armed = False
+                try:
+                    armed = self._escape_monitor.start()
+                finally:
+                    with self._control_lock:
+                        self._escape_kill_switch_armed = armed
+                        if not armed:
+                            self._escape_monitor.stop(wait=False)
             with self.display_sleep_assertion:
                 yield
         finally:
             with self._control_lock:
-                del self._active_controls[operation]
-                idle = not self._active_controls
-                if idle:
+                self._active_controls.pop(operation, None)
+                if not self._active_controls:
                     self._user_interrupted_event.clear()
-                    self._escape_kill_switch_armed = False
-            if idle:
-                self._escape_monitor.stop(wait=False)
+                self._stop_idle_escape_monitor()
 
     def _on_physical_escape(self) -> None:
         with self._control_lock:
             if not self._escape_kill_switch_armed:
                 return
-            self._user_interrupted_event.set()
-            if (sleeper := self._batch_sleep_task) is not None:
-                sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
+            parked_keys = self._active_parked_controller_keys()
+            if not self._active_controls and not parked_keys:
+                self._stop_idle_escape_monitor()
+                return
             self._escape_pending = True
             # Keep the leases but invalidate dialog consent, even after re-observation clears the latch.
             self._control_grants = {key: replace(grant) for key, grant in self._control_grants.items()}
+            if self._active_controls:
+                self._user_interrupted_event.set()
+            if (sleeper := self._batch_sleep_task) is not None:
+                sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
+            already_interrupted = set(self._interrupted_controllers)
             for operation, key in self._active_controls.items():
-                if isinstance(operation, asyncio.Task) and self._accepting and key not in self._interrupted_controllers:
+                if isinstance(operation, asyncio.Task) and self._accepting and key not in already_interrupted:
                     operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
-            for operation, key in self._active_controls.items():
                 self._interrupted_controllers.setdefault(key, set()).add("native" if operation is None else "browser")
+            for key in parked_keys:
+                self._interrupted_controllers.setdefault(key, set()).add("browser")
             for (key, _), command in self._in_flight.items():
                 if (domain := _interruption_domain(command)) is not None:
                     self._interrupted_controllers.setdefault(key, set()).add(domain)
+            self._stop_idle_escape_monitor()
         logger.info("desktop_control_interrupted_by_user_escape")
 
     def _match_controller(self, event: AuthenticatedToDeviceEvent) -> str | None:
@@ -623,8 +663,7 @@ class DesktopBridge:
         elif cached.response is not None:
             self._queue_response(cached.response, controller_key)
         elif cached.state == "started" and (controller_key, command.request_id) not in self._in_flight:
-            self._journal.remember_response(command, fingerprint, self._interrupted_response(command), controller_key)
-            self._response_available.set()
+            self._remember_response(command, fingerprint, self._interrupted_response(command), controller_key)
         return True
 
     def _request_status_response(self, command: DesktopCommand, controller_key: str) -> DesktopResponse:
@@ -661,18 +700,29 @@ class DesktopBridge:
         self._journal.queue_response(response, controller_key)
         self._response_available.set()
 
+    def _remember_response(
+        self,
+        command: DesktopCommand,
+        fingerprint: str,
+        response: DesktopResponse,
+        controller_key: str,
+        *,
+        retired: bool = False,
+    ) -> None:
+        retired = retired or controller_key not in self._controllers
+        self._journal.remember_response(command, fingerprint, response, controller_key, delivered=retired)
+        (self._capacity_available if retired else self._response_available).set()
+
     def _recover_interrupted(self) -> None:
         """Record uncertain outcomes for started work without an active executor."""
-        for entry in self._journal.started(all_controllers=True):
+        for entry in self._journal.started(all_controllers=True, exclude_controllers=self.preserved_controller_keys):
             command = entry.command
             if command is not None and (entry.controller_key, command.request_id) not in self._in_flight:
-                self._journal.remember_response(
-                    command,
-                    entry.command_fingerprint,
-                    self._interrupted_response(command),
-                    entry.controller_key,
-                )
-                self._response_available.set()
+                response = self._interrupted_response(command)
+                self._remember_response(command, entry.command_fingerprint, response, entry.controller_key)
+
+    def _queued_commands(self) -> list[DesktopCommandJournalEntry]:
+        return self._journal.queued(all_controllers=True, exclude_controllers=self.preserved_controller_keys)
 
     async def _execute_pending(self, *, shell_starts: bool) -> None:
         """Drain admitted work, with shell approval independent of the desktop executor."""
@@ -681,7 +731,7 @@ class DesktopBridge:
             return
         async with lock:
             if shell_starts:
-                for entry in self._journal.queued(all_controllers=True):
+                for entry in self._queued_commands():
                     if not self._accepting:
                         break
                     if entry.command is not None and entry.command.action == "run_shell":
@@ -704,7 +754,7 @@ class DesktopBridge:
             while True:
                 self._work_available.clear()
                 self._settle_pending_escape()
-                for entry in self._journal.queued(all_controllers=True):
+                for entry in self._queued_commands():
                     if not self._accepting:
                         break
                     command = entry.command
@@ -736,15 +786,12 @@ class DesktopBridge:
         controller_key = entry.controller_key
         in_flight_key = (controller_key, command.request_id)
         with self._interruption_boundary():
-            if not self._accepting:
+            if not self._accepting or not self._command_still_queued(entry):
                 return
-            current = self._journal.get(command.request_id, controller_key)
-            if current is None or current.state != "queued" or current.command_fingerprint != entry.command_fingerprint:
-                return
-            self._in_flight[in_flight_key] = command
+            controller = self._controllers.get(controller_key)
         started_at = self.monotonic_clock()
         try:
-            response = await self._process(command, entry.command_fingerprint, controller_key)
+            response = await self._process(entry, controller)
             if response is None:
                 return
             wire_result = _without_screenshot_scope(response.result)
@@ -760,11 +807,10 @@ class DesktopBridge:
                 },
             )
             with self._interruption_boundary():
-                if self._in_flight.get(in_flight_key) is not command:
+                if in_flight_key not in self._in_flight and not self._command_still_queued(entry):
                     return
-                self._journal.remember_response(command, entry.command_fingerprint, response, controller_key)
-                del self._in_flight[in_flight_key]
-                self._response_available.set()
+                retired = self._pairing_changed(controller, self._controllers.get(controller_key))
+                self._remember_response(command, entry.command_fingerprint, response, controller_key, retired=retired)
             logger.info(
                 "desktop_command_completed",
                 request_id=command.request_id,
@@ -773,32 +819,43 @@ class DesktopBridge:
             )
         finally:
             with self._control_lock:
-                if self._in_flight.get(in_flight_key) is command:
-                    del self._in_flight[in_flight_key]
+                self._in_flight.pop(in_flight_key, None)
                 if controller_key in self._retired_interruptions and self._clear_interruption(controller_key):
                     self._retired_interruptions.remove(controller_key)
 
-    async def _deliver_pending(self) -> bool:
-        """Retry recorded results without rerunning desktop work or disclosing out-of-scope observations."""
-        progressed = False
+    async def _deliver_pending(self, failed_controllers: set[str] | None = None) -> bool:
+        """Make one delivery pass and report whether authorization changed, requiring a fresh snapshot."""
+        rescope = False
+        failed_controllers = set() if failed_controllers is None else failed_controllers
         async with self._delivery_lock:
-            failed_controllers: set[str] = set()
             for delivery_id, controller_key, response in self._journal.pending_responses_with_controller():
-                if controller_key in failed_controllers:
+                if (
+                    controller_key in self.preserved_controller_keys
+                    or controller_key in failed_controllers
+                    or not self._journal.response_is_pending(delivery_id)
+                ):
                     continue
-                entry = self._controllers.get(controller_key)
-                if entry is None:
-                    continue
-                scoped_response, state_id = self._scope_observation_reply(response, controller_key)
-                if not await self._send_response(scoped_response, entry.controller):
-                    failed_controllers.add(controller_key)
-                    continue
-                if state_id is not None:
-                    self._observations.mark_delivered(state_id, controller_key=controller_key)
+                if (entry := self._controllers.get(controller_key)) is not None:
+                    # An explicit replay after acknowledgment or removal needs a fresh wire transaction.
+                    nonce = self._delivery_keys.setdefault(controller_key, {}).setdefault(delivery_id, uuid4().hex)
+                    try:
+                        state_id = await self._send_response(response, delivery_id, controller_key, entry, nonce)
+                    except OlmToDeviceSendAbortedError:
+                        self._response_available.set()
+                        rescope = True
+                        continue
+                    except OlmToDeviceError:
+                        logger.exception("desktop_response_delivery_failed", request_id=response.request_id)
+                        failed_controllers.add(controller_key)
+                        continue
+                    if self._delivery_keys.get(controller_key, {}).get(delivery_id) != nonce:
+                        continue
+                    if state_id is not None:
+                        self._observations.mark_delivered(state_id, controller_key=controller_key)
                 self._journal.mark_delivered(delivery_id)
+                self._delivery_keys.get(controller_key, {}).pop(delivery_id, None)
                 self._capacity_available.set()
-                progressed = True
-        return progressed
+        return rescope
 
     async def wait_for_capacity(self) -> None:
         """Wait until response delivery frees admission capacity."""
@@ -839,10 +896,7 @@ class DesktopBridge:
             await self._response_available.wait()
             self._response_available.clear()
             await self._deliver_pending()
-            if any(
-                controller_key in self._controllers
-                for _, controller_key, _ in self._journal.pending_responses_with_controller()
-            ):
+            if self._journal.has_pending_responses(exclude_controllers=self.preserved_controller_keys):
                 await asyncio.sleep(1)
                 self._response_available.set()
 
@@ -963,6 +1017,7 @@ class DesktopBridge:
                 expires_at_ms=None if duration_seconds is None else round((self.clock() + duration_seconds) * 1000),
                 computer=computer,
             )
+            self._stop_idle_escape_monitor()
         return self.local_status()
 
     def grant_control(
@@ -989,33 +1044,41 @@ class DesktopBridge:
             else:
                 self._revoked_computer_controllers.discard(controller_key)
                 self._control_grants.pop(controller_key, None)
+            self._stop_idle_escape_monitor()
         return self.local_status()
 
     def revoke_control(self, controller_key: str | None = None) -> dict[str, object]:
         """Revoke live GUI control for one controller or all configured controllers."""
         return self.revoke_local_control(controller_key=controller_key)
 
-    def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
-        """Hot-reload controllers; revoke authority only for removed or replaced pairings."""
+    @staticmethod
+    def _pairing_changed(source: DesktopControllerPolicy | None, target: DesktopControllerPolicy | None) -> bool:
+        return source is None or target is None or source.pairing_id != target.pairing_id
+
+    def require_controller_upsert_allowed(self) -> None:
+        """Reject adding or replacing a pairing after admission has been fenced."""
         if not self._accepting:
             msg = "The desktop bridge is stopping."
             raise ValueError(msg)
-        if not controllers:
-            msg = "Desktop bridge requires at least one controller."
-            raise ValueError(msg)
-        next_policy = replace(
-            self.policy,
-            controller=controllers[0].controller,
-            allowed_requester_ids=controllers[0].allowed_requester_ids,
-            allowed_agent_names=controllers[0].allowed_agent_names,
-            controllers=controllers,
-        )
+
+    def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
+        """Replace live pairings, including clearing them all before unpaired shutdown."""
+        new_map = {controller_journal_key(entry.controller): entry for entry in controllers}
+        if any(self._pairing_changed(self._controllers.get(key), entry) for key, entry in new_map.items()):
+            self.require_controller_upsert_allowed()
+        # The policy requires a primary controller; an empty live map is used only before unpaired shutdown.
+        next_policy = self.policy
+        if controllers:
+            next_policy = replace(
+                self.policy,
+                controller=controllers[0].controller,
+                allowed_requester_ids=controllers[0].allowed_requester_ids,
+                allowed_agent_names=controllers[0].allowed_agent_names,
+                controllers=controllers,
+            )
         # Replay protection follows the pinned device; live grants follow the pairing.
-        new_map = {controller_journal_key(entry.controller): entry for entry in next_policy._effective_controllers}
         invalidated_keys = [
-            key
-            for key, old_entry in self._controllers.items()
-            if key not in new_map or new_map[key].pairing_id != old_entry.pairing_id
+            key for key, entry in self._controllers.items() if self._pairing_changed(entry, new_map.get(key))
         ]
         with self._interruption_boundary():
             self._controllers = new_map
@@ -1027,6 +1090,7 @@ class DesktopBridge:
                 self._retired_interruptions.add(key)
                 if self._clear_interruption(key):
                     self._retired_interruptions.remove(key)
+            self._stop_idle_escape_monitor()
 
         def caller_allowed(request: DesktopShellRequest) -> bool:
             entry = new_map.get(request.controller_key)
@@ -1036,7 +1100,17 @@ class DesktopBridge:
             self.shell.cancel_disallowed_pending(caller_allowed)
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)
+        # A journal write failure must not prevent revoking live shell authority.
+        for key in invalidated_keys:
+            if key not in new_map:
+                self.retire_controller(key)
         return self.local_status()
+
+    def retire_controller(self, controller_key: str) -> None:
+        """Retire a pin's queued work and invalidate any ongoing outbox delivery."""
+        self._journal.retire_controller(controller_key)
+        self._delivery_keys.pop(controller_key, None)
+        self._capacity_available.set()
 
     def fence(self) -> None:
         """Synchronously end admission, control and shell access before teardown waits."""
@@ -1051,9 +1125,9 @@ class DesktopBridge:
                     and key not in self._interrupted_controllers
                 ):
                     operation.cancel()
-        for parked in self._parked_browser_input:
-            if not parked.cancelling():
-                parked.cancel()
+            for parked in self._parked_browser_input:
+                if not parked.cancelling():
+                    parked.cancel()
         self.revoke_local_control()
         if self.shell is not None:
             self.shell.fence()
@@ -1071,7 +1145,9 @@ class DesktopBridge:
                     # Native/CLI shutdown closes transport immediately after this method returns.
                     # Include an already-busy sender in the bound; undelivered receipts stay durable.
                     async with asyncio.timeout(_STOP_DELIVERY_TIMEOUT_SECONDS):
-                        await self._deliver_pending()
+                        failed_controllers: set[str] = set()
+                        if await self._deliver_pending(failed_controllers):
+                            await self._deliver_pending(failed_controllers)
                 except TimeoutError:
                     logger.warning("desktop_stop_response_delivery_timed_out")
                 except Exception:
@@ -1106,25 +1182,28 @@ class DesktopBridge:
 
     async def _process(
         self,
-        command: DesktopCommand,
-        command_fingerprint: str,
-        controller_key: str | None = None,
+        entry: DesktopCommandJournalEntry,
+        controller: DesktopControllerPolicy | None,
     ) -> DesktopResponse | None:
-        key = controller_journal_key(self.policy.controller) if controller_key is None else controller_key
-        controller_key = key
-        policy_error = self._policy_error(command, controller_key)
-        if policy_error is not None:
-            return self._error_response(command, policy_error)
-        pin_error: str | None = None
-        controller = self._controllers[controller_key]
+        command, controller_key = entry.command, entry.controller_key
+        assert command is not None
+        if error := self._policy_error(command, controller_key):
+            return self._error_response(command, error)
+        pin_error = None
+        assert controller is not None
         try:
             await resolve_pinned_device(self.client, controller.controller)
         except OlmToDeviceError as exc:
             pin_error = str(exc)
-        # The other lane can cancel this start while pin verification yields.
-        if command.action == "run_shell" and not self._shell_start_queued(command, controller_key):
+        # Removal or Esc settlement can retire a selected command during pin verification.
+        if not self._command_still_queued(entry):
             return None
-        policy_error = pin_error if pin_error is not None else self._policy_error(command, controller_key)
+        current = self._controllers.get(controller_key)
+        policy_error = (
+            "Desktop controller pairing changed before execution."
+            if current is not None and current.pairing_id != controller.pairing_id
+            else pin_error or self._policy_error(command, controller_key)
+        )
         if policy_error is not None:
             return self._error_response(command, policy_error)
         try:
@@ -1135,17 +1214,14 @@ class DesktopBridge:
         with self._interruption_boundary():
             # Stop new app observations, but let the file lane drain and the fenced shell return its refusal.
             fenced = uses_app_scope and not self._accepting
-            if fenced or self._in_flight.get((controller_key, command.request_id)) is not command:
+            if fenced or not self._command_still_queued(entry):
                 return None
-            self._journal.remember_started(command, command_fingerprint, controller_key)
-        execution_command = replace(
-            prepared.command,
-            parameters={
-                key: value
-                for key, value in prepared.command.parameters.items()
-                if key not in {"observation", "settle_ms"}
-            },
-        )
+            self._journal.remember_started(command, entry.command_fingerprint, controller_key)
+            self._in_flight[controller_key, command.request_id] = command
+        params = {
+            key: value for key, value in prepared.command.parameters.items() if key not in {"observation", "settle_ms"}
+        }
+        prepared = replace(prepared, command=replace(prepared.command, parameters=params))
         scope = (
             desktop_app_scope(
                 lambda: self._command_app_scope(command, controller_key, controller.pairing_id),
@@ -1155,7 +1231,7 @@ class DesktopBridge:
             else nullcontext()
         )
         with scope:
-            execution = await self._execute_safely(replace(prepared, command=execution_command), controller_key)
+            execution = await self._execute_safely(prepared, controller_key)
             return await self._execution_response(
                 command,
                 execution,
@@ -1165,9 +1241,14 @@ class DesktopBridge:
                 settle_ms_supplied=prepared.settle_ms_supplied,
             )
 
-    def _shell_start_queued(self, command: DesktopCommand, controller_key: str) -> bool:
-        entry = self._journal.get(command.request_id, controller_key)
-        return entry is not None and entry.state == "queued"
+    def _command_still_queued(self, selected: DesktopCommandJournalEntry) -> bool:
+        assert selected.command is not None
+        current = self._journal.get(selected.command.request_id, selected.controller_key)
+        return (
+            current is not None
+            and current.state == "queued"
+            and current.command_fingerprint == selected.command_fingerprint
+        )
 
     def _prepare_command(self, command: DesktopCommand, controller_key: str) -> _PreparedCommand:
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
@@ -1810,8 +1891,7 @@ class DesktopBridge:
         ):
             return False
         response = self._error_response(start, "The queued local shell request was cancelled; the command did not run.")
-        self._journal.remember_response(start, entry.command_fingerprint, response, controller_key)
-        self._response_available.set()
+        self._remember_response(start, entry.command_fingerprint, response, controller_key)
         return True
 
     async def _execute_browser(self, command: DesktopCommand, controller_key: str) -> _Execution | DesktopResponse:
@@ -1845,14 +1925,35 @@ class DesktopBridge:
             browser_image=result.image,
         )
 
-    def _park_browser_input(self, task: asyncio.Task[object]) -> None:
-        self._parked_browser_input.add(task)
-        task.add_done_callback(self._parked_browser_input.discard)
-        if not self._accepting:
-            task.cancel()
+    def _park_browser_input(self, parked: _ParkedInput, task: asyncio.Task[object]) -> None:
+        timer: asyncio.TimerHandle | None = None
+        grant = parked.grant
 
-    def _browser_input_check(self, command: DesktopCommand, controller_key: str) -> Callable[[], None]:
-        control = command.action == "browser_control"
+        def reevaluate(child: asyncio.Task[object] | None = None) -> None:
+            nonlocal timer
+            with self._control_lock:
+                if child is not None:
+                    self._parked_browser_input.pop(child, None)
+                    if timer is not None:
+                        timer.cancel()
+                elif grant is not None and not task.done():
+                    expires = min(parked.expires_at_ms, grant.expires_at_ms or math.inf)
+                    remaining = min(expires / 1000 - self.clock(), grant.deadline - self.monotonic_clock())
+                    if remaining > 0:
+                        timer = task.get_loop().call_later(remaining, reevaluate)
+                self._stop_idle_escape_monitor()
+
+        with self._control_lock:
+            if task.done():
+                return
+            if not self._accepting:
+                task.cancel()
+                return
+            self._parked_browser_input[task] = parked
+            reevaluate()
+            task.add_done_callback(reevaluate)
+
+    def _browser_input_guard(self, command: DesktopCommand, controller_key: str, *, control: bool) -> BrowserInputGuard:
         with self._control_lock:
             pairing = self._controllers[controller_key].pairing_id
             grant = self._control_grants.get(controller_key)
@@ -1874,7 +1975,18 @@ class DesktopBridge:
                     return
             raise BrowserInputDeniedError(msg)
 
-        return check
+        def check_deadline() -> None:
+            if command.expires_at_ms <= round(self.clock() * 1000):
+                msg = "Desktop command expired before local execution."
+                raise BrowserInputDeniedError(msg)
+
+        parked = _ParkedInput(controller_key, grant if control else None, command.expires_at_ms)
+        return BrowserInputGuard(
+            check,
+            lambda: not self._accepting,
+            partial(self._park_browser_input, parked),
+            check_deadline=check_deadline,
+        )
 
     async def _run_browser_action(  # noqa: C901 - classify refusals, dry cancellation, and in-flight interruption
         self,
@@ -1888,17 +2000,7 @@ class DesktopBridge:
         control = command.action == "browser_control"
         may_mutate = control and action != "pdf"
 
-        def check_deadline() -> None:
-            if command.expires_at_ms <= round(self.clock() * 1000):
-                msg = "Desktop command expired before local execution."
-                raise BrowserInputDeniedError(msg)
-
-        guard = BrowserInputGuard(
-            self._browser_input_check(command, controller_key),
-            lambda: not self._accepting,
-            self._park_browser_input,
-            check_deadline=check_deadline,
-        )
+        guard = self._browser_input_guard(command, controller_key, control=control)
 
         async def run() -> BrowserProviderResult:
             guard.check()
@@ -3147,18 +3249,38 @@ class DesktopBridge:
             "Desktop observation was interrupted before its outcome was recorded; retry with a new request.",
         )
 
-    async def _send_response(self, response: DesktopResponse, controller: PinnedMatrixDevice) -> bool:
-        try:
-            await send_encrypted_to_device(
-                self.client,
-                controller,
-                event_type=DESKTOP_RESPONSE_EVENT_TYPE,
-                content=response.to_content(),
-            )
-        except OlmToDeviceError:
-            logger.exception("desktop_response_delivery_failed", request_id=response.request_id)
-            return False
-        return True
+    async def _send_response(
+        self,
+        response: DesktopResponse,
+        delivery_id: str,
+        controller_key: str,
+        entry: DesktopControllerPolicy,
+        nonce: str,
+    ) -> str | None:
+        with self._control_lock:
+            scoped, state_id = self._scope_observation_reply(response, controller_key)
+            content = scoped.to_content()
+
+        def authorize() -> bool:
+            with self._control_lock:
+                current = self._controllers.get(controller_key)
+                return (
+                    current is not None
+                    and current.pairing_id == entry.pairing_id
+                    and self._delivery_keys.get(controller_key, {}).get(delivery_id) == nonce
+                    and self._journal.response_is_pending(delivery_id)
+                    and self._scope_observation_reply(response, controller_key)[0].to_content() == content
+                )
+
+        await send_encrypted_to_device(
+            self.client,
+            entry.controller,
+            event_type=DESKTOP_RESPONSE_EVENT_TYPE,
+            content=content,
+            authorize=authorize,
+            delivery_key=nonce,
+        )
+        return state_id
 
     @staticmethod
     def _user_interrupted_response(
