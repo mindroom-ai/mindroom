@@ -4150,13 +4150,12 @@ path = "mindroom.workflow_runs.recovery"
 depends_on = [
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
-    "mindroom.script_runs.reasons",
     "mindroom.logging_config",
 ]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.recovery"]
-expose = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
+expose = ["NO_ACCESS", "recover_runs"]
 
 [[modules]]
 path = "mindroom.workflow_runs.agent_nodes"

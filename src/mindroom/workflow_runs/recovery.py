@@ -6,7 +6,6 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
-from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState, nested_owner_parent
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -16,11 +15,10 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowRun
 
-__all__ = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
+__all__ = ["NO_ACCESS", "recover_runs"]
 
 logger = get_logger(__name__)
 
-AUTO_RESUME_REASONS = WORKFLOW_AUTO_RESUME_REASONS
 NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
@@ -28,7 +26,7 @@ _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 async def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     """Follow nested ownership, not ancestry left by a run resumed as its own job."""
     seen = {run.run_id}
-    while run.owner and (parent := nested_owner_parent(run.owner, getattr(run, "parent_run_id", None))) is not None:
+    while (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
         if parent in seen:
             return None
         seen.add(parent)
