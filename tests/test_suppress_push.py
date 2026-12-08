@@ -638,6 +638,7 @@ async def test_silent_workflow_child_approval_preserves_source_kind_and_isolates
         engine = cast(
             "WorkflowEngine",
             SimpleNamespace(
+                ensure_run_budget=AsyncMock(),
                 authorize=lambda _run: context,
                 agents=lambda: AgentRuntime(runtime, context.config, context.runtime_paths),
                 store=store,

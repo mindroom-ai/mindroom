@@ -97,17 +97,12 @@ def _render_collected(
     return content
 
 
-async def _claimed_result(
-    runtime: ToolJobRuntime,
-    job: BackgroundJob,
-    claim: JobClaim,
-    paths: RuntimePaths,
-) -> Any:  # noqa: ANN401 - Tool value.
+async def _claimed_result(runtime: ToolJobRuntime, job: BackgroundJob, claim: JobClaim) -> Any:  # noqa: ANN401 - Tool value.
     """Return a completed job's outcome as this call's own result; every other outcome returns a failed ToolOutcome.
 
     The call that started the job fails the same way (``job_outcome``).
     """
-    staging = StagedConsumptions(runtime_paths=paths)
+    staging = StagedConsumptions()
     try:
         await staging.stage(runtime, job, claim)
         (prepared,) = staging.prepare_values()
@@ -117,10 +112,10 @@ async def _claimed_result(
         raise
 
 
-async def _collect(runtime: ToolJobRuntime, owner: ToolExecutionIdentity, paths: RuntimePaths) -> Any:  # noqa: ANN401 - Tool value.
+async def _collect(runtime: ToolJobRuntime, owner: ToolExecutionIdentity) -> Any:  # noqa: ANN401 - Tool value.
     """Return every ended, unacknowledged job of this caller with its result, acknowledging each once this call saves."""
     entries: list[tuple[BackgroundJob, int | None]] = []
-    staging = StagedConsumptions(runtime_paths=paths)
+    staging = StagedConsumptions()
     try:
         for job in await current_ended_jobs():
             try:
@@ -229,7 +224,7 @@ class JobTools(Toolkit):
                     ],
                 )
             if action == "collect":
-                return await _collect(runtime, owner, self._runtime_paths)
+                return await _collect(runtime, owner)
             if job_id is None:
                 return "job_id is required for this action."
             if action == "wait":
@@ -245,7 +240,7 @@ class JobTools(Toolkit):
                         pause_on_human_wait=pause_current_active_run,
                     )
                 if waited.claim is not None:
-                    return await _claimed_result(runtime, waited.job, waited.claim, self._runtime_paths)
+                    return await _claimed_result(runtime, waited.job, waited.claim)
                 return waited.handle()
             # The job stops on its own time; the next notice reports how it ended.
             return format_job_handle(await runtime.cancel(job_id, owner=owner, depth=0))

@@ -1,4 +1,4 @@
-"""The built-in client-session HTTP surface shared by direct HTTPS and Matrix Olm."""
+"""The client HTTP surface for direct HTTPS and Matrix Olm."""
 
 from __future__ import annotations
 
@@ -12,15 +12,24 @@ from starlette.datastructures import MutableHeaders
 from mindroom.api.agent_profiles import router as agent_profiles_router
 from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import share_app_state
+from mindroom.api.auth import verify_user
 from mindroom.api.composer import router as composer_router
 from mindroom.api.dictation import router as dictation_router
-from mindroom.api.plugin_routes import register_plugin_list_route
+from mindroom.api.github_requests import client_router as github_client_router
+from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.room_triggers import client_router as client_triggers_router
 from mindroom.api.room_triggers import router as room_triggers_router
 from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.http_validation import validation_error_response
+from mindroom.plugin_http import (
+    require_client_user,
+    require_platform_administrator,
+    require_room_member,
+    require_room_messenger,
+    require_room_reader,
+)
 from mindroom.voice_calls import router as voice_calls_router
 
 if TYPE_CHECKING:
@@ -41,13 +50,35 @@ CLIENT_API_ROUTERS = (
 )
 
 
+_MATRIX_PLUGIN_AUTH = (require_client_user, require_room_member, require_room_reader, require_room_messenger)
+
+
+def _allows_matrix_http(route: APIRoute) -> bool:
+    """Require a standard client/room guard and reject dashboard or platform admin guards anywhere in the tree."""
+    pending = [route.dependant]
+    visited: set[int] = set()
+    has_client_auth = False
+    while pending:
+        dependency = pending.pop()
+        if id(dependency) in visited:
+            continue
+        visited.add(id(dependency))
+        call = dependency.call
+        if call is require_platform_administrator or call is verify_user:
+            return False
+        # Compare identities: a plugin dependency can be an unhashable callable object.
+        has_client_auth = has_client_auth or any(call is guard for guard in _MATRIX_PLUGIN_AUTH)
+        pending.extend(dependency.dependencies)
+    return has_client_auth
+
+
 class _ClientNoStoreHeaderMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def no_store(message: Message) -> None:
-            if message["type"] == "http.response.start":
+            if message["type"] in {"http.response.start", "websocket.http.response.start"}:
                 MutableHeaders(scope=message)["cache-control"] = "no-store"
             await send(message)
 
@@ -61,14 +92,12 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
 
 
 def install_client_api_routes(target_app: FastAPI, *, include_websockets: bool) -> None:
-    """Install the built-in routers, restricting the standalone view to HTTP routes and the plugin list."""
+    """Install the shared built-in routers, omitting WebSockets from the Matrix view."""
     for router in CLIENT_API_ROUTERS:
         if include_websockets:
             target_app.include_router(router)
         else:
             _include_http_only_routes(target_app, router)
-    if not include_websockets:
-        register_plugin_list_route(target_app)
 
 
 def create_client_api_app(main_app: FastAPI) -> FastAPI:
@@ -84,4 +113,6 @@ def create_client_api_app(main_app: FastAPI) -> FastAPI:
     client_app.add_middleware(RequestBodyLimitMiddleware, knowledge_uploads=False)
     client_app.add_middleware(_ClientNoStoreHeaderMiddleware)
     install_client_api_routes(client_app, include_websockets=False)
+    client_app.include_router(github_client_router)
+    mount_plugin_routes(client_app, http_route_filter=_allows_matrix_http)
     return client_app

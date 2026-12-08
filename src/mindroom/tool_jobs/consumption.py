@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from contextlib import contextmanager, nullcontext, suppress
+from collections.abc import Mapping
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.parent_updates import grant_parent_attachments, parent_channel_result
@@ -20,22 +20,17 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.execution_authority import current_job_call
 from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import AcknowledgeWait, parent_channel
-from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.output_files import saved_output_envelope
 from mindroom.tool_system.tool_function import ToolValue, tool_outcome
-from mindroom.workflow_runs.store import WorkflowRunStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
-    from contextlib import AbstractContextManager
 
-    from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.execution_authority import JobCall
     from mindroom.tool_jobs.results import ToolResultPayload
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, ToolJobRuntime
-    from mindroom.workflow_runs.store import InvocationCost
 
 __all__ = [
     "ConsumptionOwner",
@@ -198,16 +193,13 @@ async def _acknowledge_batch(runtime: ToolJobRuntime, batch: Sequence[_Consumpti
             consumption.claim,
             returned_inline=consumption.returned_inline,
             # A tool's job keeps the adapter it was admitted with, which a call that reattaches to it matches.
-            adapter={JOB_ACKNOWLEDGED_BY_KEY: consumption.run_id} if consumption.job.kind == "delegation" else None,
+            adapter={JOB_ACKNOWLEDGED_BY_KEY: consumption.run_id}
+            if consumption.job.kind in ("delegation", "workflow")
+            else None,
         )
         for consumption in batch
     ]
     try:
-        # The exact parent call is saved. Persist its ledger acknowledgement before marking the job consumed,
-        # so a crash can never leave a consumed workflow job without its acknowledging run.
-        for consumption in batch:
-            if consumption.workflow is not None:
-                await asyncio.to_thread(consumption.workflow.acknowledge, consumption.run_id)
         errors = await runtime.acknowledge_waits(waits)
     except Exception as error:
         for consumption in batch:
@@ -229,7 +221,6 @@ class _Consumption:
     team: bool
     call_id: str
     returned_inline: bool
-    workflow: _WorkflowInvocation | None
 
 
 @dataclass
@@ -249,10 +240,9 @@ class ConsumptionOwner:
         team: bool,
         call_id: str,
         returned_inline: bool,
-        workflow: _WorkflowInvocation | None = None,
     ) -> None:
         """Keep a claim until the parent run ``run_id`` is saved with its tool call ``call_id`` finished."""
-        self._claims.append(_Consumption(runtime, job, claim, run_id, team, call_id, returned_inline, workflow))
+        self._claims.append(_Consumption(runtime, job, claim, run_id, team, call_id, returned_inline))
         if returned_inline:
             runtime.hold_inline(job.job_id, claim)
 
@@ -412,47 +402,13 @@ class PreparedConsumption:
 
 
 @dataclass(frozen=True, slots=True)
-class _WorkflowInvocation:
-    run_id: str
-    owner: str
-    paths: RuntimePaths
-    store: WorkflowRunStore | None
-
-    @classmethod
-    def for_job(cls, job: BackgroundJob, paths: RuntimePaths | None) -> _WorkflowInvocation | None:
-        run_id = job.adapter.get("workflow")
-        if not isinstance(run_id, str):
-            return None
-        context = get_tool_runtime_context()
-        if context is not None and (paths is None or context.runtime_paths == paths):
-            store = context.orchestrator.workflow_engine.store if context.orchestrator is not None else None
-            return cls(run_id, job.job_id, context.runtime_paths, store)
-        return None if paths is None else cls(run_id, job.job_id, paths, None)
-
-    def _ledger(self, *, read_only: bool) -> AbstractContextManager[WorkflowRunStore | None]:
-        if self.store is not None:
-            return nullcontext(self.store)
-        return WorkflowRunStore.open_existing(self.paths, read_only=read_only)
-
-    def cost(self) -> InvocationCost | None:
-        with self._ledger(read_only=True) as store:
-            return None if store is None else store.invocation_cost(self.run_id, self.owner, include_live=True)
-
-    def acknowledge(self, caller_run_id: str) -> None:
-        with self._ledger(read_only=False) as store:
-            if store is not None:
-                store.acknowledge_invocation(self.run_id, self.owner, caller_run_id)
-
-
-@dataclass(frozen=True, slots=True)
 class _StagedPayload:
     runtime: ToolJobRuntime
     job: BackgroundJob
     claim: JobClaim
     payload: ToolResultPayload
     returned_inline: bool
-    subagent_cost: tuple[str, float | None, bool, bool] | None
-    workflow: _WorkflowInvocation | None
+    subagent_cost: tuple[str, float | None, bool] | None
 
 
 @dataclass
@@ -460,7 +416,6 @@ class StagedConsumptions:
     """Payloads read by one tool call whose session state, cost, and claims commit only if the call returns them."""
 
     job_call: JobCall | None = None
-    runtime_paths: RuntimePaths | None = None
     _items: list[_StagedPayload] = field(default_factory=list, init=False)
     _prepared_changes: dict[str, dict[str, Any]] | None = field(default=None, init=False)
 
@@ -484,7 +439,7 @@ class StagedConsumptions:
             if self.job_call is not None and owner is not None:
                 _require_call_identity(self.job_call)
             subagent_cost = (
-                (child.delegation_id, child.cost_usd, child.cost_unknown, child.subagents_cost_unknown)
+                (child.delegation_id, child.cost_usd, child.cost_unknown)
                 if job.kind == "delegation"
                 and not job.consumed
                 and (child := delegation_child(job))
@@ -496,18 +451,20 @@ class StagedConsumptions:
                 )
                 else None
             )
-            workflow = (
-                _WorkflowInvocation.for_job(job, self.runtime_paths)
-                if job.kind == "workflow" and not job.consumed
-                else None
-            )
-            if workflow is not None and (cost := await asyncio.to_thread(workflow.cost)) is not None:
-                subagent_cost = (f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}", cost.usd, cost.unknown, False)
+            if job.kind == "workflow" and not job.consumed:
+                raw_cost = job.adapter.get(WORKFLOW_COST_KEY)
+                if isinstance(raw_cost, Mapping):
+                    usd = raw_cost.get("usd")
+                    subagent_cost = (
+                        f"{WORKFLOW_RECEIPT_PREFIX}{job.job_id}",
+                        float(usd) if type(usd) in (int, float) else None,
+                        bool(raw_cost.get("unknown", False)),
+                    )
         except BaseException:
             await runtime.release_wait(job.job_id, claim)
             raise
         self._prepared_changes = None
-        self._items.append(_StagedPayload(runtime, job, claim, payload, returned_inline, subagent_cost, workflow))
+        self._items.append(_StagedPayload(runtime, job, claim, payload, returned_inline, subagent_cost))
         return len(self._items) - 1
 
     def prepare_values(self) -> list[PreparedConsumption]:
@@ -574,7 +531,6 @@ class StagedConsumptions:
                 team=call.team,
                 call_id=call_id,
                 returned_inline=item.returned_inline,
-                workflow=item.workflow,
             )
 
     async def release(self) -> None:

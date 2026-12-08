@@ -24,7 +24,12 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
-from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
+from mindroom.constants import (
+    JOB_ACKNOWLEDGED_BY_KEY,
+    WORKFLOW_COST_KEY,
+    WORKFLOW_RECEIPT_PREFIX,
+    WORKFLOW_SCOPE_RECEIPT_PREFIX,
+)
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     can_wake_for_blocker,
@@ -99,7 +104,6 @@ __all__ = [
     "call_job_id",
     "describe_job",
     "format_job_handle",
-    "held_workflow_jobs",
     "is_workflow_node_job",
     "job_summary",
     "job_turn_restrictions",
@@ -107,6 +111,7 @@ __all__ = [
     "parent_channel",
     "register_background_runtime",
     "saved_jobs",
+    "undelivered_workflow_jobs",
     "validate_source_turn",
     "waited_for_approval",
     "waited_for_user",
@@ -204,6 +209,7 @@ class BackgroundOutcome:
     result: str | None = None
     # The adapter's full result, saved beside the job; the job keeps only a summary of `result`.
     result_payload: EncodedResultPayload | None = None
+    adapter_patch: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -340,6 +346,8 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
+    elif job.kind == "workflow":
+        ignored.update((JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_COST_KEY))
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
@@ -717,7 +725,7 @@ def _partition_receipt_ids(ids: Sequence[str]) -> tuple[list[str], list[str]]:
     for receipt in dict.fromkeys(ids):
         if receipt.startswith(WORKFLOW_RECEIPT_PREFIX):
             workflows.append(receipt.removeprefix(WORKFLOW_RECEIPT_PREFIX))
-        else:
+        elif not receipt.startswith(WORKFLOW_SCOPE_RECEIPT_PREFIX):
             delegations.append(receipt)
     return delegations, workflows
 
@@ -725,23 +733,14 @@ def _partition_receipt_ids(ids: Sequence[str]) -> tuple[list[str], list[str]]:
 async def saved_jobs(
     journal: EventJournalStore,
     *,
-    delegation_ids: Sequence[str] | None = None,
     receipt_ids: Sequence[str] | None = None,
 ) -> list[BackgroundJob]:
     """Read the saved jobs that parse, owning none; only a receipt lookup resolves workflow IDs."""
     store = journal.tool_jobs("reader")
     if receipt_ids is None:
-        rows = await store.load_all() if delegation_ids is None else await store.load_by_delegation_ids(delegation_ids)
-        return list(_parse_saved_jobs(rows, skip_invalid=True))
-    if delegation_ids is not None:
-        msg = "Choose either delegation_ids or receipt_ids."
-        raise ValueError(msg)
+        return list(_parse_saved_jobs(await store.load_all(), skip_invalid=True))
     delegations, workflows = _partition_receipt_ids(receipt_ids)
-    jobs = (
-        list(_parse_saved_jobs(await store.load_by_delegation_ids(delegations), skip_invalid=True))
-        if delegations
-        else []
-    )
+    jobs = list(_parse_saved_jobs(await store.load_by_delegation_ids(delegations), skip_invalid=True))
     workflow_rows = [row for job_id in workflows if (row := await store.load_by_id(job_id)) is not None]
     jobs.extend(job for job in _parse_saved_jobs(workflow_rows, skip_invalid=True) if job.kind == "workflow")
     return jobs
@@ -760,10 +759,10 @@ def workflow_job_admission(runtime_paths: RuntimePaths, job_id: str) -> asyncio.
     return runtime.admission(job_id)
 
 
-def held_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | None:
-    """Return IDs of retained workflow jobs, or None without a job runtime."""
+def undelivered_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | None:
+    """Return job IDs whose terminal outcome is unsaved, or None while no runtime exists."""
     runtime = get_background_runtime(runtime_paths)
-    return None if runtime is None else runtime._held_workflow_jobs()
+    return None if runtime is None else runtime._undelivered_jobs()
 
 
 def register_background_runtime(runtime_paths: RuntimePaths, runtime: ToolJobRuntime) -> None:
@@ -948,17 +947,12 @@ class ToolJobRuntime:
         """Return jobs named by a reply's delegation or workflow receipts without hydrating cold rows."""
         delegations, workflows = _partition_receipt_ids(receipt_ids)
         jobs = list(await self.delegation_jobs(delegations))
-        rows: list[SavedToolJob] = []
         for job_id in workflows:
-            if (entry := self._entries.get(job_id)) is not None:
-                if entry.job.kind == "workflow":
-                    jobs.append(entry.job)
-            elif (row := await self._store.load_by_id(job_id)) is not None:
-                rows.append(row)
-        for saved in await self._parse_cold_rows(rows):
-            current = self._entries.get(saved.job_id)
-            job = current.job if current is not None else saved
-            if job.kind == "workflow":
+            job = self.retained_job(job_id)
+            if job is None and (row := await self._store.load_by_id(job_id)) is not None:
+                parsed = await self._parse_cold_rows((row,))
+                job = self.retained_job(job_id) or next(iter(parsed), None)
+            if job is not None and job.kind == "workflow":
                 jobs.append(job)
         return tuple(jobs)
 
@@ -1243,7 +1237,7 @@ class ToolJobRuntime:
         path that ends such a job instead of continuing it publishes here.
         """
         if outcome.status == "interrupted" and entry.control.reply_stopped and self._continues(entry.job):
-            outcome = BackgroundOutcome("interrupted", _REPLY_STOPPED_REASON)
+            outcome = BackgroundOutcome("interrupted", _REPLY_STOPPED_REASON, adapter_patch=outcome.adapter_patch)
         text = outcome.result
         job = _updated(
             entry.job,
@@ -1253,8 +1247,10 @@ class ToolJobRuntime:
             has_result_payload=outcome.result_payload is not None,
         )
         try:
-            await self._publish(entry, job, outcome.result_payload)
+            await self._publish(entry, job, outcome.result_payload, adapter_patch=outcome.adapter_patch)
         except Exception:
+            if outcome.adapter_patch:
+                job = replace(job, adapter={**job.adapter, **outcome.adapter_patch})
             self._apply_published(entry, job, saved=False, payload=outcome.result_payload)
             self.changed.set()
             raise
@@ -1404,10 +1400,9 @@ class ToolJobRuntime:
             return "stopped" if job.status in ("cancelled", "denied") else "ended"
         return "held"
 
-    def _held_workflow_jobs(self) -> frozenset[str]:
-        """Hold the ledger until expiry, including acknowledgements a restarted reply still needs."""
-        # Workflow jobs are never cold, and recovery loads all hot rows before registering the runtime.
-        return frozenset(job.job_id for job in self.retained_jobs() if job.kind == "workflow")
+    def _undelivered_jobs(self) -> frozenset[str]:
+        """Return the job IDs whose terminal outcome has not been saved yet."""
+        return frozenset(job.job_id for job in self.retained_jobs() if not self._job_delivered(job))
 
     async def start_spec(
         self,

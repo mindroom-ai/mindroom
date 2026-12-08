@@ -487,38 +487,6 @@ def test_prune_keeps_a_run_inside_a_run_for_as_long_as_the_run_around_it(open_st
     assert store.prune("2002-01-01T00:00:00Z") == 1
 
 
-@pytest.mark.parametrize("with_usage", [False, True], ids=["invocation-link-only", "with-owned-usage"])
-def test_prune_keeps_unrelated_runs_resumed_by_a_live_workflow(
-    open_store: OpenStore,
-    tmp_path: Path,
-    with_usage: bool,
-) -> None:
-    """The report and spend from an unrelated resume belong to the workflow still waiting for it."""
-    store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(_RUN_A, owner="outer", state=WorkflowRunState.WAITING))
-    store.reserve_run(_run(_RUN_B, owner="previous"))
-    old = {"state": WorkflowRunState.COMPLETED, "finished_at": "2000-01-01T00:00:00Z"}
-    ended = store.update_run(_RUN_B, 0, **old)
-    resumed = store.update_run(
-        _RUN_B,
-        ended.epoch,
-        when=TERMINAL_RUN_STATES,
-        owner="inline:resume",
-        state=WorkflowRunState.STARTING,
-        enclosing_run_id=_RUN_A,
-    )
-    if with_usage:
-        store.add_usage(_RUN_B, "@0", 1, 1, 2, {"cost_usd": 0.375})
-    store.update_run(_RUN_B, resumed.epoch, **old)
-
-    assert store.prune("2001-01-01T00:00:00Z") == 0
-    assert store.get_run(_RUN_B).parent_run_id is None
-    assert store.invocation_cost(_RUN_A, "outer") == (InvocationCost(0.375, False) if with_usage else None)
-
-    store.update_run(_RUN_A, 0, **old)
-    assert store.prune("2001-01-01T00:00:00Z") == 2
-
-
 @pytest.mark.parametrize(
     "changes",
     [
@@ -951,6 +919,28 @@ def test_unknown_price_marks_totals_unknown(open_store: OpenStore, tmp_path: Pat
     }
 
 
+def test_legacy_spend_is_charged_only_to_the_sole_original_owner(open_store: OpenStore, tmp_path: Path) -> None:
+    """An existing store gains attribution on upgrade; legacy usage is withheld when ownership is ambiguous."""
+    path = tmp_path / "w.sqlite3"
+    store = open_store(path)
+    store.reserve_run(_run(owner="first", origin_job_id="first"))
+    store.reserve_run(_run(_RUN_B, owner="nested:child", origin_job_id="nested:child", parent_run_id=_RUN_A))
+    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.125})
+    with store.write_transaction() as connection:
+        connection.execute("DROP TABLE workflow_usage_owners")
+    store.close()
+    store = open_store(path)
+    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, False)
+
+    store.add_usage(_RUN_A, "@0", 1, 2, 1, {"cost_usd": 0.5})
+    set_run(store, _RUN_A, state=WorkflowRunState.FAILED)
+    set_run(store, _RUN_A, owner="resume", state=WorkflowRunState.STARTING)
+    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.0625})
+    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.5, True)
+    assert store.invocation_cost(_RUN_A, "resume") == InvocationCost(0.0625, True)
+
+
 def test_large_result_spills_to_a_file_and_prune_removes_it(open_store: OpenStore, tmp_path: Path) -> None:
     """A result over 8 MiB lives in a file; the row keeps its path and a 64 KiB preview."""
     store, node = _store_with_node(open_store, tmp_path)
@@ -1068,18 +1058,6 @@ def test_prune_compares_instants_at_an_exact_second_cutoff(open_store: OpenStore
     assert store.prune("2026-11-05T00:00:00.500001Z") == 2
 
 
-def test_pruned_parent_does_not_borrow_usage_from_a_retained_descendant(open_store: OpenStore, tmp_path: Path) -> None:
-    """A surviving descendant does not make a pruned run's invocation readable again."""
-    store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(_RUN_A, owner="outer"))
-    store.reserve_run(_run(_RUN_B, parent_run_id=_RUN_A))
-    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.5})
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
-    assert store.prune("2026-11-05T00:00:00Z") == 1
-    assert store.usage_summary(_RUN_B).totals["cost_usd"] == 0.5
-    assert store.invocation_cost(_RUN_A, "outer") is None
-
-
 def test_log_returns_the_last_lines_in_order(open_store: OpenStore, tmp_path: Path) -> None:
     """The log is per run and reads back oldest first, capped to the newest lines."""
     store = open_store(tmp_path / "w.sqlite3")
@@ -1095,208 +1073,6 @@ def test_log_returns_the_last_lines_in_order(open_store: OpenStore, tmp_path: Pa
 def _schema_version(path: Path) -> int:
     with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]
-
-
-def test_independent_resume_of_a_nested_run_does_not_charge_its_ancestor(open_store: OpenStore, tmp_path: Path) -> None:
-    """Ownership follows the active nested chain, not the ancestry retained by an independent resume."""
-    store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(owner="outer", origin_job_id="outer"))
-    store.reserve_run(_run(_RUN_B, owner="nested:child", origin_job_id="nested:child", parent_run_id=_RUN_A))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.5})
-    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25, "cost_unknown": True})
-    set_run(store, _RUN_B, state=WorkflowRunState.FAILED)
-    set_run(store, _RUN_B, state=WorkflowRunState.STARTING, owner="independent")
-    assert not store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    store.add_usage(_RUN_B, "@0", 2, 1, 2, {"cost_usd": 0.125})
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED)
-    assert store.invocation_cost(_RUN_A, "outer") == InvocationCost(0.75, True)
-    assert store.invocation_cost(_RUN_B, "independent") == InvocationCost(0.125, False)
-    assert store.invocation_cost(_RUN_B, "nested:child") is None
-
-
-def test_preupgrade_live_resume_keeps_new_spend_as_a_lower_bound(open_store: OpenStore, tmp_path: Path) -> None:
-    """An upgraded live resume retains new spend without claiming any undifferentiated legacy spend."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(owner="first", origin_job_id="first"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    set_run(store, _RUN_A, state=WorkflowRunState.FAILED)
-    prior_resume = set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="preupgrade-resume")
-    with store.write_transaction() as connection:
-        connection.execute("DROP TABLE workflow_usage_owners")
-        connection.execute("DROP TABLE workflow_invocations")
-    store.close()
-
-    upgraded = open_store(path)
-    # Without a modern admission marker for the resume, we cannot assign the older rows to either owner.
-    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(None, True)
-    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(None, True)
-    assert upgraded.invocation_cost(_RUN_A, "unrelated") is None
-    upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
-    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(0.125, True)
-    ended = upgraded.update_run(_RUN_A, prior_resume.epoch, state=WorkflowRunState.FAILED)
-    latest = upgraded.update_run(
-        _RUN_A,
-        ended.epoch,
-        when=TERMINAL_RUN_STATES,
-        state=WorkflowRunState.STARTING,
-        owner="new",
-    )
-    assert upgraded.invocation_cost(_RUN_A, "new") is None
-    upgraded.add_usage(_RUN_A, "@0", 3, 1, 3, {"cost_usd": 0.0})
-    assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(0.0, False)
-    upgraded.add_usage(_RUN_A, "@0", 3, 2, 3, {"cost_usd": None})
-    upgraded.update_run(_RUN_A, latest.epoch, state=WorkflowRunState.COMPLETED)
-    assert upgraded.invocation_cost(_RUN_A, "new") == InvocationCost(0.0, True)
-    assert upgraded.invocation_cost(_RUN_A, "preupgrade-resume") == InvocationCost(0.125, True)
-
-
-def test_preupgrade_start_combines_legacy_and_new_owned_usage(open_store: OpenStore, tmp_path: Path) -> None:
-    """An original legacy invocation can recover all of its own spend, but none of a later invocation's."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(owner="first", origin_job_id="first"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25, "cost_unknown": True})
-    with store.write_transaction() as connection:
-        connection.execute("DROP TABLE workflow_usage_owners")
-        connection.execute("DROP TABLE workflow_invocations")
-    store.close()
-
-    with closing(WorkflowRunStore(path, read_only=True)) as reader:
-        assert reader.invocation_cost(_RUN_A, "first") == InvocationCost(0.25, True)
-        assert not reader.caller_invocation_costs(("caller",))
-
-    upgraded = open_store(path)
-    upgraded.add_usage(_RUN_A, "@0", 1, 2, 1, {"cost_usd": 0.5})
-    set_run(upgraded, _RUN_A, state=WorkflowRunState.FAILED)
-    set_run(upgraded, _RUN_A, owner="resume", state=WorkflowRunState.STARTING)
-    upgraded.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
-    upgraded.acknowledge_invocation(_RUN_A, "first", "first-caller")
-    upgraded.acknowledge_invocation(_RUN_A, "first", "second-caller")
-    assert upgraded.invocation_acknowledger(_RUN_A, "first") == "first-caller"
-    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.75, True)
-    assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, False)
-
-
-def test_two_preupgrade_invocations_cannot_claim_the_combined_spend(open_store: OpenStore, tmp_path: Path) -> None:
-    """Spend from two legacy owners cannot be separated, even after upgrading and acknowledging a receipt."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(owner="first", origin_job_id="first"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    set_run(store, _RUN_A, state=WorkflowRunState.FAILED, attempt=1)
-    set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="resume")
-    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, attempt=2)
-    with store.write_transaction() as connection:
-        connection.execute("DROP TABLE workflow_usage_owners")
-        connection.execute("DROP TABLE workflow_invocations")
-    store.close()
-
-    with closing(WorkflowRunStore(path, read_only=True)) as reader:
-        assert reader.invocation_cost(_RUN_A, "first") == InvocationCost(None, True)
-        assert reader.invocation_cost(_RUN_A, "resume") == InvocationCost(None, True)
-
-    upgraded = open_store(path)
-    upgraded.acknowledge_invocation(_RUN_A, "resume", "resume-caller")
-    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(None, True)
-    assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(None, True)
-    assert upgraded.usage_summary(_RUN_A).totals["cost_usd"] == 0.375
-
-
-def test_legacy_parent_cannot_claim_an_independently_resumed_descendants_spend(
-    open_store: OpenStore,
-    tmp_path: Path,
-) -> None:
-    """Retain the parent's own spend and unchanged nested spend, but not the ambiguous descendant rows."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(_RUN_A, owner="parent", origin_job_id="parent"))
-    store.reserve_run(_run(_RUN_B, owner="nested:first", origin_job_id="nested:first", parent_run_id=_RUN_A))
-    store.reserve_run(_run(_RUN_C, owner="nested:sibling", origin_job_id="nested:sibling", parent_run_id=_RUN_A))
-    grandchild = new_workflow_run_id()
-    store.reserve_run(_run(grandchild, owner="nested:grandchild", parent_run_id=_RUN_B))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.125})
-    store.add_usage(_RUN_B, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    store.add_usage(_RUN_C, "@0", 1, 1, 1, {"cost_usd": 0.0625})
-    set_run(store, _RUN_B, state=WorkflowRunState.COMPLETED)
-    set_run(store, _RUN_B, state=WorkflowRunState.STARTING, owner="independent", job_id="independent")
-    store.add_usage(_RUN_B, "@0", 2, 1, 2, {"cost_usd": 0.5})
-    store.add_usage(grandchild, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    with store.write_transaction() as connection:
-        connection.execute("DROP TABLE workflow_usage_owners")
-        connection.execute("DROP TABLE workflow_invocations")
-    store.close()
-
-    with closing(WorkflowRunStore(path, read_only=True)) as reader:
-        assert reader.invocation_cost(_RUN_A, "parent") == InvocationCost(0.1875, True)
-    assert open_store(path).invocation_cost(_RUN_A, "parent") == InvocationCost(0.1875, True)
-
-
-@pytest.mark.parametrize(
-    ("call", "settled", "unknown"),
-    [
-        ({}, {}, True),
-        ({"cost_usd": 0.125, "cost_unknown": True}, {}, True),
-        ({"cost_usd": 0.125}, {}, False),
-        ({}, {"cost_unknown": False}, False),
-    ],
-)
-def test_legacy_provider_attempt_can_make_an_invocation_cost_incomplete(
-    open_store: OpenStore,
-    tmp_path: Path,
-    call: dict[str, object],
-    settled: dict[str, bool],
-    *,
-    unknown: bool,
-) -> None:
-    """A legacy numeric subtotal is incomplete if one provider attempt lacks a price."""
-    store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(owner="first", origin_job_id="first"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.375, "provider_calls": [call], **settled})
-    assert store.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, unknown)
-
-
-def _write_rollback_usage(path: Path, run_id: str, *, attempt: int = 1) -> None:
-    # a2032626's add_usage writes only the usage row; the new tables survive the rollback untouched.
-    with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute(
-            "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) VALUES (?, ?, ?, ?, ?, ?)",
-            (run_id, "@1", 1, "1", attempt, json.dumps({"cost_usd": 0.5})),
-        )
-
-
-def test_rollback_writer_adds_usage_to_an_unchanged_invocation(open_store: OpenStore, tmp_path: Path) -> None:
-    """Both a writable and a read-only upgrade recover spend the rollback wrote without ownership links."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(owner="first", origin_job_id="first"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.375})
-    store.close()
-    _write_rollback_usage(path, _RUN_A)
-
-    with closing(WorkflowRunStore(path, read_only=True)) as reader:
-        assert reader.invocation_cost(_RUN_A, "first") == InvocationCost(0.875, False)
-    assert open_store(path).invocation_cost(_RUN_A, "first") == InvocationCost(0.875, False)
-    assert _schema_version(path) == store_module.SCHEMA_VERSION
-
-
-def test_rollback_writer_with_multiple_invocations_reports_a_lower_bound(open_store: OpenStore, tmp_path: Path) -> None:
-    """A rollback write can report spend for an older attempt; don't guess which invocation owns it."""
-    path = tmp_path / "w.sqlite3"
-    store = open_store(path)
-    store.reserve_run(_run(owner="first", origin_job_id="first"))
-    store.add_usage(_RUN_A, "@0", 1, 1, 1, {"cost_usd": 0.375})
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, attempt=1)
-    set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="resume")
-    store.add_usage(_RUN_A, "@0", 2, 1, 2, {"cost_usd": 0.125})
-    store.close()
-    _write_rollback_usage(path, _RUN_A, attempt=1)
-
-    upgraded = open_store(path)
-    assert upgraded.invocation_cost(_RUN_A, "first") == InvocationCost(0.375, True)
-    assert upgraded.invocation_cost(_RUN_A, "resume") == InvocationCost(0.125, True)
-    assert upgraded.usage_summary(_RUN_A).totals["cost_usd"] == 1.0
 
 
 def test_open_waits_for_another_opener_that_holds_the_new_database(open_store: OpenStore, tmp_path: Path) -> None:
@@ -1566,36 +1342,6 @@ def test_prune_keeps_the_run_of_a_job_that_has_not_saved_its_report(open_store: 
     assert store.prune("2026-11-05T00:00:00Z", None) == 1
     assert store.prune("2026-11-05T00:00:00Z", {"job-a"}) == 1
     assert [run.run_id for run in store.list_runs()] == [_RUN_A]
-    assert store.prune("2026-11-05T00:00:00Z", set()) == 1
-
-
-@pytest.mark.parametrize("first", ["inline:first", "nested:first", "turn:reply:delivery", None, "earlier-job"])
-def test_prune_without_job_runtime_keeps_only_runs_that_may_have_jobs(
-    open_store: OpenStore,
-    tmp_path: Path,
-    first: str | None,
-) -> None:
-    """An inline resume is retained only if a previous owner could have been a job."""
-    store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(owner=first, origin_job_id=first))
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED)
-    set_run(store, _RUN_A, state=WorkflowRunState.STARTING, owner="inline:resume")
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
-    assert store.prune("2026-11-05T00:00:00Z", None) == (0 if first == "earlier-job" else 1)
-
-
-@pytest.mark.parametrize("job_id", ["later-job", None])
-def test_prune_keeps_a_run_named_by_a_held_invocations_owner(
-    open_store: OpenStore,
-    tmp_path: Path,
-    job_id: str | None,
-) -> None:
-    """The invocation is retained even if the run's current job ID points elsewhere."""
-    store = open_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(owner="earlier-job", job_id=job_id))
-    set_run(store, _RUN_A, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
-    assert store.prune("2026-11-05T00:00:00Z", None) == 0
-    assert store.prune("2026-11-05T00:00:00Z", {"earlier-job"}) == 0
     assert store.prune("2026-11-05T00:00:00Z", set()) == 1
 
 

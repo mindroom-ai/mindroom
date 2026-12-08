@@ -11215,7 +11215,8 @@ A script can start agents and runs through `tool()` as well.
 Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)`.
 
 - When `cost_usd`, the sum over every attempt and every run inside the run, reaches the limit, no new work or blocking wait can start.
-  Active calls finish, and if all calls settled successfully, the script can still format and return its report.
+  In-flight model requests can finish, but active nodes cannot start another paid request at the limit.
+  If all calls settled successfully, the script can still format and return its report.
   If a call was refused at the limit or the calls did not all settle successfully, the run ends `interrupted` once its active calls have finished, with `Stopped at the cost limit ($X of $Y).` on its card and in its delivered report.
   An amount under a cent is written with up to six decimal places.
 - A nested run is under its ancestors' limits too: before starting new work, it checks every ancestor run that has a `max_cost_usd`.
@@ -11225,7 +11226,10 @@ Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)
   Calling `workflow_write(action="resume", ...)` on a run that has reached its limit without a higher `max_cost_usd` is refused with `Run <id> has already spent $<spent> (limit $<limit>). Pass max_cost_usd above $<spent> to resume it.`
   A card Resume control (`io.mindroom.workflow_control`) without `max_cost_usd` on a run stopped at its limit raises `max_cost_usd` to `spent + max_cost_usd` (one more allowance of the same size).
 - A turn on a model without a price adds nothing to `cost_usd`, so a limit cannot stop a run of unpriced models.
-- The limit is checked before starting new work and when a call ends, so the run can pass it by what the calls already running cost.
+- `agent(..., max_cost_usd=...)` caps spending for that node, including descendants and schema corrections.
+  `spawn(..., max_cost_usd=...)` applies that cap separately to each `ask()` node.
+  Below a cap, an agent near the limit can get one tool-free synthesis request; at the cap it stops.
+- The limit is checked before starting new work, between model requests, and when a call ends. Work already in flight can overshoot it.
   A further turn of a [`schema`](#structured-output) call is new spending too: at the limit it does not start, and the run ends `interrupted`.
   The check reads what the run has spent from the store, so it holds after a resume and after a restart of MindRoom.
 
@@ -20352,10 +20356,14 @@ It answers with a random session token that lives only in the backend's memory a
 `POST /api/computers/sessions` requires the same OpenID audience binding checks before it authorizes access to a worker Computer, and does not accept dashboard API keys or client-session bearers.
 Plugin HTTP routes check the session only when a request arrives, so a response already streaming outlives the session's expiry or revocation; a websocket signed in with `client_stream` closes at either.
 The store keeps at most 8 sessions per user, evicting that user's oldest past it, and 10,000 in all, evicting the oldest of anyone's past that, so it never refuses a sign-in and, below 10,000 sessions, one user's sign-ins never sign another user out.
-A plugin's `routes_module` router is served under `/api/plugins/<plugin>/` by the primary, which adds no authentication of its own, so a route that does not depend on `require_client_user`, `require_room_member`, `require_room_reader`, `require_room_messenger`, or `require_platform_administrator` is public; plugin code already runs with the primary's full trust.
+A plugin's `routes_module` router is served under `/api/plugins/<plugin>/` by the primary, which adds no authentication to direct HTTP requests, so a route with no authentication of its own is public; plugin code already runs with the primary's full trust.
+Over Olm-encrypted Matrix HTTP, plugin HTTP routes are admitted automatically if their FastAPI dependency tree includes `require_client_user`, `require_room_member`, `require_room_reader`, or `require_room_messenger`, and neither `require_platform_administrator` nor dashboard `verify_user`.
+The verified Olm identity takes the place of the bearer session without bypassing the route's room checks.
+Unauthenticated and custom-auth-only routes, excluded admin and dashboard routes, WebSockets, mounted sub-apps, and plugin origin apps are not exposed over Matrix HTTP.
+If the first matching HTTP route is excluded, the request returns 404 without falling through to another handler.
 Workers never import a routes module, as long as it is its own file that the plugin's tools and hooks modules do not import.
 Plugin routes share the dashboard's origin, so a route that returned `text/html` or other content a browser renders, built from untrusted input, could run script with the dashboard's signed-in session.
-MindRoom does not filter what plugin routes return, so they must answer with JSON; as a backstop, every response under `/api/plugins/` carries `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, replacing whatever the route set.
+MindRoom does not filter what plugin routes return, so they must answer with JSON; as a backstop, direct HTTP responses under `/api/plugins/` carry `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, replacing whatever the route set.
 A plugin route that raises answers 500 without the error's detail, except that one using its plugin context while the current config does not load the plugin answers 503 naming only the plugin.
 Plugin routes under `/api/plugins/` call `require_client_user` from `mindroom.plugin_http`, which accepts `Authorization: Bearer <session_token>` and answers 401 for a missing, unknown, or expired token.
 `GET /api/plugins` checks the session the same way and answers any session, whatever its user's rooms, with this MindRoom's plugin API version and the manifest `name` and `mindroom_plugin_api` of each enabled plugin that loaded, never a plugin's path, settings, or load error.
@@ -20378,7 +20386,8 @@ The workspace is the agent's `HOME`, so they hide the credentials that page list
 The agent profile route `GET /api/rooms/<room_id>/agents/<agent_user_id>/profile` takes the same sessions and admits through `RoomReader.agent()` on every request, so a contact room opens none; it answers the agent's role, the model its turns in the room run, and a catalog of the toolkits its config gives its Matrix turns there, leaving out one whose authored settings switch off every function. The catalog is not what a turn for the caller would build: the route builds no toolkit and asks no MCP server, so approval rules, stored settings and construction may still hide functions. Every admitted caller sees each toolkit's registry name, display name, description and category and an MCP server's configured ID, text an operator may write for display, never a toolkit's settings, credentials or environment, or an MCP server's address or headers.
 The [secret request route](https://docs.mindroom.chat/deployment/egress-broker/#asking-in-chat) `POST /api/rooms/<room_id>/secret-requests/<request_id>` takes the same sessions through `require_room_member` and answers only the person the agent asked, for a request registered in that room, once, while it is pending; under the config the API serves when the answer arrives, it checks again that the caller may manage the agent's Agent Keys, that the agent still keeps the caller's keys in the store the card was made for, and that the service still takes a user's key and has the hosts the card showed, and it writes the key only into that store, never into a scope the agent moved to.
 The key never appears in a response, a log line, or a Matrix event.
-Secret submission and GitHub credential routes are direct HTTP only.
+Secret submission and `PUT`/`DELETE /api/github/token` are direct HTTPS only; the GitHub token routes require a live bearer session even if an Olm identity is present.
+`GET /api/github/status` and `POST /api/github/request` also accept the verified Olm identity over Matrix HTTP and use only that user's stored GitHub connection or token.
 The Matrix HTTP carrier dispatches decrypted Olm requests in memory after the crypto commit, without journaling the clear envelope, so dictation and call-speech audio and sidecar keys are not written to disk by MindRoom.
 The homeserver may retain encrypted audio sidecars.
 The change stream rechecks `agent()` every 15 seconds under the config served then, closing once the workspace is no longer open to the caller or its `root` moved; it registers no watch by path, but scans the workspace by opening every folder from the root without following a link, as the file routes do, and reports only what those scans saw, so a link planted or swapped in the workspace never makes the primary look at or report anything outside it.
@@ -21889,7 +21898,7 @@ async def hello(user: Annotated[ClientUser, Depends(require_room_member)]) -> di
     MindRoom serves plugin routes from the same origin as its dashboard, so script in a page a plugin route returns would run with the dashboard's signed-in session.
     Never return `text/html`, or any other content a browser would render, such as SVG, built from untrusted input such as Matrix messages, room names, or request parameters.
     Return JSON, and serve pages from [origins of your own](#origins-of-your-own).
-    MindRoom answers every response under `/api/plugins/` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, whatever the route sets, so a browser neither guesses another type nor runs script or loads anything in a page a route returns; that is a backstop, not a licence to return pages.
+    MindRoom answers direct HTTP requests under `/api/plugins/` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, whatever the route sets, so a browser neither guesses another type nor runs script or loads anything in a page a route returns; that is a backstop, not a licence to return pages.
 
 MindRoom builds each plugin's app from its router as the plugin loads, and a reload builds a new one.
 A routes module that raises as it loads, has no `router` (`Plugin routes module must define router: APIRouter`), or has a router FastAPI refuses to serve (`Plugin router cannot be served: ...`), such as one with a route at `""` rather than `"/"`, costs the plugin only its routes: MindRoom logs `Plugin routes failed to load; serving none` with the reason, its paths answer 404, and its tools and hooks keep working, after a reload too.
@@ -21901,7 +21910,12 @@ A route that raises answers 500 with no detail of the error, and the other route
 A route that uses its [plugin context](#plugin-context) after a config reload disabled or removed its plugin answers 503 instead.
 Only the primary serves plugin routes, and workers never import a routes module, so it may import packages that workers lack.
 That holds only while the routes module is its own file that the tools and hooks modules do not import, because workers load those.
-MindRoom adds no authentication of its own to these routes, so a route without `require_client_user`, `require_room_member`, `require_room_reader`, `require_room_messenger`, or [`require_platform_administrator`](#people-agents-and-administrators) is public.
+MindRoom adds no authentication of its own to direct HTTP requests, so a route with no authentication of its own is public.
+Over Olm-encrypted Matrix HTTP, HTTP routes work automatically when their FastAPI dependencies include `require_client_user`, `require_room_member`, `require_room_reader`, or `require_room_messenger`, including router-level guards and dependencies that compose them with `Depends`.
+The verified Matrix user replaces the bearer session; the room checks still run. No manifest setting is needed.
+Routes whose dependency tree includes [`require_platform_administrator`](#people-agents-and-administrators) or dashboard `verify_user` are excluded even if they also require a client user.
+Unauthenticated or custom-auth-only routes, WebSockets, mounts, and plugin origin apps are not exposed over Matrix HTTP. Excluded routes return `404 Not Found`.
+Use the exact route path, including any trailing slash, because plugin routes do not redirect slash variants over Matrix HTTP.
 
 Each plugin's router runs in that FastAPI app of its own, served under `/api/plugins/<name>/`:
 
@@ -21909,16 +21923,17 @@ Each plugin's router runs in that FastAPI app of its own, served under `/api/plu
 - A `GET` route answers `HEAD` with 405, as in any FastAPI app; list both in `@router.api_route(path, methods=["GET", "HEAD"])` if a client needs `HEAD`.
 - The `dependency_overrides` of MindRoom's main app do not reach plugin routes, so a test that overrides a dependency there does not change a plugin route.
 - `request.url_for` finds only the plugin's own route names, and `request.base_url` is the plugin's `/api/plugins/<name>/`.
+  Over Matrix HTTP, return `request.url_for(...).path` for Matrix links; the generated host is an internal placeholder, not a direct HTTPS or WebSocket endpoint.
 
 A plugin route that serves a Matrix web client authenticates its caller with `require_client_user` from `mindroom.plugin_http`, as a FastAPI dependency: `user: ClientUser = Depends(require_client_user)`.
 `ClientUser.user_id` is the caller's Matrix user ID.
-The client signs in by posting a Matrix OpenID token to `POST /api/client-sessions`, which returns `session_token`, `user_id`, and `expires_at` in Unix seconds, and then sends `Authorization: Bearer <session_token>`.
+For direct HTTPS, the client signs in by posting a Matrix OpenID token to `POST /api/client-sessions`, which returns `session_token`, `user_id`, and `expires_at` in Unix seconds, and then sends `Authorization: Bearer <session_token>`.
 Sign-in needs a homeserver that binds OpenID tokens to this deployment, MindRoom's Tuwunel fork with `mindroom_openid_audience` on (see [Token Binding](https://docs.mindroom.chat/connections-portal/#token-binding)); on any other homeserver `POST /api/client-sessions` answers 403, with no setting to allow it, because another backend the user opens could replay their token here.
 Sessions last one hour, and the route answers 401 for a missing, unknown, or expired token; the client then signs in again.
 To end its session at once, as at sign-out, the client sends `DELETE /api/client-sessions` with the same header, which answers 204; from then on that token answers 401 like an expired one.
 A response a route is already streaming continues after its session expires or is revoked; a [websocket](#websocket-routes) instead closes.
 Browser origins that may call these routes and `/api/client-sessions` come from `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the same list that lets MindRoom Chat open [worker computers](https://docs.mindroom.chat/tools/worker-computer/); there is no separate setting for plugin routes.
-Every response under `/api/plugins/` carries `Cache-Control: no-store`, whatever the route sets, besides the two headers above, and of the headers beyond those every browser lets pages read, such as `Content-Type`, other origins can read only `WWW-Authenticate`, so a client on another origin cannot read `ETag`, `Content-Disposition`, or `Retry-After`.
+Every response under `/api/plugins/` carries `Cache-Control: no-store`, whatever the route sets. Over direct HTTPS it also carries the two browser security headers above, and of the headers beyond those every browser lets pages read, such as `Content-Type`, other origins can read only `WWW-Authenticate`, so a client on another origin cannot read `ETag`, `Content-Disposition`, or `Retry-After`.
 A route that acts on one room depends on `require_room_member` instead, as in the example above: `user: ClientUser = Depends(require_room_member)`.
 It authenticates the caller as `require_client_user` does and takes the room from the route's `{room_id}` path parameter, and it returns the same `ClientUser` once that user is joined to the room.
 It never takes the room from the query string: as a dependency of a route without `{room_id}` in its path, it answers 422.
@@ -25151,7 +25166,7 @@ Pass `storage` explicitly if you need to keep history or workspace files, or use
 | `failed` | Whether `stop_reason` is `"error"`. For invalid structured output, `text` is still the original reply. |
 | `tool_calls` | How many tool calls the lead and, for `run_team()`, the configured members made in the final attempt; delegated subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
-| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
+| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"max_cost_usd"`, `"interrupted"`, or `"error"`. |
 | `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
 | `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
 | `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
@@ -25293,10 +25308,14 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, goal=None, max_model_calls=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
 `goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+`HeadlessSession(max_cost_usd=...)` caps known spend across its sends, including subagents and workflow nodes.
+`child_budget_fraction` (greater than 0 and at most 1, default `0.75`) is the share available for child work; the rest is reserved for the lead.
+An individual `send(max_cost_usd=..., child_budget_fraction=...)` can apply its own cap and child share without replenishing the session budget.
+Cost limits are checked between model requests using known prices, so an in-flight request can overshoot and unpriced requests do not count toward the limit.
 
 To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
 It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.

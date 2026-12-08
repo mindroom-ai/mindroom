@@ -205,17 +205,12 @@ class ReplyAiRunProgress:
         cost = self._subagent_cost
         if cost is None:
             return None, None, False
-        return (
-            cost.subagents_usd,
-            cost.workflows_usd,
-            cost.reply_cost_unknown(
-                has_cost="cost" in (self._base_payload or {}),
-            ),
-        )
+        unknown = cost.reply_cost_unknown(has_cost="cost" in (self._base_payload or {}))
+        return cost.subagents_usd, cost.workflows_usd, unknown
 
     def payload(self, *, fallback_model: Mapping[str, str] | None = None) -> dict[str, Any] | None:
         """Return a fresh copy of the status-less ``io.mindroom.ai_run`` dict, or ``None`` if nothing is known."""
-        subagents, workflows, unknown = self._receipt_cost()
+        _, subagents, workflows, unknown = self.snapshot_version()
         if self._base_payload is not None:
             result = _copy_provisional_payload(self._base_payload)
             if "model" not in result:
@@ -233,9 +228,9 @@ class ReplyAiRunProgress:
             existing = result.get("cost")
             cost = dict(existing) if isinstance(existing, Mapping) else {}
             if subagents is not None:
-                cost["subagents_usd"] = format_cost_usd(subagents)
+                cost["subagents_usd"] = subagents
             if workflows is not None:
-                cost["workflows_usd"] = format_cost_usd(workflows)
+                cost["workflows_usd"] = workflows
             result["cost"] = cost
         if unknown:
             result["cost_unknown"] = True

@@ -18,6 +18,7 @@ from mindroom.constants import (
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
     WORKFLOW_RECEIPT_PREFIX,
+    WORKFLOW_SCOPE_RECEIPT_PREFIX,
 )
 
 if TYPE_CHECKING:
@@ -82,6 +83,11 @@ class DirectChildRun(TypedDict):
     storage_bindings: dict[str, dict[str, object]]
 
 
+def _is_workflow_receipt(key: str) -> bool:
+    """Distinguish managed job receipts and inline workflow budget scopes from child runs."""
+    return key.startswith((WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX))
+
+
 @dataclass
 class SubagentCost:
     """Cost one turn received, keyed by receipt ID so a repeated receipt counts once.
@@ -93,8 +99,6 @@ class SubagentCost:
     unknown: bool = False
     received: set[str] = field(default_factory=set)
     direct: dict[str, DirectChildRun] = field(default_factory=dict)
-    # A wholly unpriced child can carry unknown spend beyond its own provider calls.
-    nested_unknown: bool = False
 
     @property
     def usd(self) -> float | None:
@@ -104,22 +108,18 @@ class SubagentCost:
     @property
     def subagents_usd(self) -> float | None:
         """Return the priced receipts from subagents, if any."""
-        costs = [usd for key, usd in self.receipts.items() if not key.startswith(WORKFLOW_RECEIPT_PREFIX)]
+        costs = [usd for key, usd in self.receipts.items() if not _is_workflow_receipt(key)]
         return sum(costs) if costs else None
 
     @property
     def workflows_usd(self) -> float | None:
         """Return the priced receipts from workflows, if any."""
-        costs = [usd for key, usd in self.receipts.items() if key.startswith(WORKFLOW_RECEIPT_PREFIX)]
+        costs = [usd for key, usd in self.receipts.items() if _is_workflow_receipt(key)]
         return sum(costs) if costs else None
 
     def reply_cost_unknown(self, *, has_cost: bool) -> bool:
         """Flag an incomplete subtotal or workflow, but not a bare unpriced model on its own."""
-        return (
-            (self.unknown and (has_cost or bool(self.receipts)))
-            or self.nested_unknown
-            or any(key.startswith(WORKFLOW_RECEIPT_PREFIX) for key in self.received)
-        )
+        return (self.unknown and (has_cost or bool(self.receipts))) or any(map(_is_workflow_receipt, self.received))
 
     @classmethod
     def from_metadata(cls, *stored: Mapping[str, Any] | None) -> SubagentCost:
@@ -143,7 +143,7 @@ class SubagentCost:
         """Merge another view of what the turn received into this one."""
         self.receipts.update({key: max(usd, self.receipts.get(key, usd)) for key, usd in receipts.items()})
 
-    def record_receipt(self, receipt_id: str, usd: float | None, *, unknown: bool = False) -> None:
+    def _record_receipt(self, receipt_id: str, usd: float | None, *, unknown: bool = False) -> None:
         """Keep the largest known amount for this receipt and remember if it is incomplete."""
         if usd is not None:
             self.add({receipt_id: usd})
@@ -169,7 +169,6 @@ def receive_subagent_cost(
     delegation_id: str,
     usd: float | None,
     unknown: bool = False,
-    nested_unknown: bool = False,
     *,
     direct: DelegationChild | None = None,
 ) -> None:
@@ -182,8 +181,7 @@ def receive_subagent_cost(
                 execution_identity=direct.execution_identity,
                 storage_bindings=direct.storage_bindings,
             )
-        cost.record_receipt(delegation_id, usd, unknown=unknown)
-        cost.nested_unknown |= nested_unknown
+        cost._record_receipt(delegation_id, usd, unknown=unknown)
 
 
 def received_subagent_cost_usd() -> float | None:

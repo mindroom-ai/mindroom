@@ -25,7 +25,8 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation import lifecycle
 from mindroom.delegation.state import SubagentPersona
@@ -2174,7 +2175,6 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         "args",
         "title",
         "max_concurrent",
-        "resource_profile",
         "max_cost_usd",
         "rerun",
         "description",
@@ -2370,3 +2370,24 @@ def test_workflow_default_wait_only_backgrounds_workflow_jobs_immediately(stack:
     assert _default_wait(write_fn, job_kind="workflow") == 0.0
     assert _default_wait(write_fn, job_kind="tool") is None
     assert _default_wait(read_fn, job_kind="workflow") is None
+
+
+@pytest.mark.parametrize("with_models", [False, True])
+@pytest.mark.parametrize("backend", [None, "docker", "kubernetes"])
+def test_workflow_offers_resource_profile_only_for_supported_workers(
+    tmp_path: Path,
+    backend: str | None,
+    *,
+    with_models: bool,
+) -> None:
+    """Only supported workers advertise profiles, with or without a model catalog."""
+    process = {} if backend is None else {"MINDROOM_WORKER_BACKEND": backend}
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=process)
+    models = {"default": ModelConfig(provider="openai", id="test-model")} if with_models else {}
+    config = Config(defaults=DefaultsConfig(allow_shell_without_worker=True), models=models)
+    function = toolkit_offers(WorkflowTools(config, runtime_paths=paths), "workflow_write")
+    assert ("resource_profile" in function.parameters["properties"]) == (backend == "kubernetes")
+    assert ("resource_profile" in (function.description or "")) == (backend == "kubernetes")
+    assert function.parameters["required"] == ["action"]
+    if backend != "kubernetes":
+        assert function.parameters["additionalProperties"] is False

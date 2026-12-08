@@ -16,7 +16,6 @@ import sqlite3
 import sys
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -31,8 +30,6 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
@@ -50,7 +47,6 @@ from mindroom.script_runs.reasons import (
 )
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.runtime import workflow_job_standing
-from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
@@ -1307,7 +1303,6 @@ async def test_run_whose_job_was_stopped_for_the_access_its_owner_lost_ends_inte
 async def test_run_that_waits_for_an_attempt_when_its_job_is_stopped_is_ended_too(stack: WorkflowStack) -> None:
     """A run with no process and no job would wait for ever and count against its owner's limit."""
     handle = await _started(stack)
-    assert stack.store.add_usage(stack.run_id, "@0", 1, 1, 1, {"cost_usd": 0.375})
     await _interrupt(stack, RUNTIME_RESTARTED)
     stack.scripts.refuse_launch = RuntimeError("Background script runtime reconciliation is in progress.")
     assert await stack.maintain() == []
@@ -1315,23 +1310,7 @@ async def test_run_that_waits_for_an_attempt_when_its_job_is_stopped_is_ended_to
     await stack.jobs.cancel(handle["job_id"], owner=stack.context.execution_identity, depth=0)
     await wait_for_status(stack.jobs, handle["job_id"], "cancelled")
 
-    async def read_cost(context: ToolRuntimeContext) -> SubagentCost:
-        cost = SubagentCost()
-        with tool_runtime_context(context), receiving_subagent_cost(cost):
-            await JobTools(context.runtime_paths).job(action="wait", job_id=handle["job_id"])
-        return cost
-
-    # Tool-job recovery may publish a result before the workflow pass has made its run terminal. The result
-    # still carries committed spend as a lower bound, including when only the read-only ledger is available.
-    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
-    early = await read_cost(replace(stack.context, orchestrator=None))
-    assert early.workflows_usd == 0.375
-    assert early.unknown
-
     assert await stack.recover() == []
-    settled = await read_cost(stack.context)
-    assert settled.workflows_usd == 0.375
-    assert not settled.unknown
 
     run = stack.store.get_run(stack.run_id)
     assert (run.state, run.error) == (
@@ -1626,9 +1605,9 @@ async def test_attempt_asked_for_in_the_runs_own_conversation_needs_the_owners_l
 
 
 @pytest.mark.asyncio
-async def test_pass_keeps_an_old_report_until_its_job_expires(stack: WorkflowStack) -> None:
-    """An old report stays through delivery and consumption, until its retained job expires."""
-    job_id = (await _started(stack))["job_id"]
+async def test_pass_keeps_an_old_report_until_its_job_has_delivered_it(stack: WorkflowStack) -> None:
+    """A report that was stored before a long stop is older than the retention, and still the job's to deliver."""
+    handle = await _started(stack)
     await nodes_module.finish(stack.engine, stack.attempt, result="the report", error=None)
     set_run(stack.store, stack.run_id, finished_at="2026-01-01T00:00:00Z")
     await stack.restart(kill=True)
@@ -1645,24 +1624,10 @@ async def test_pass_keeps_an_old_report_until_its_job_expires(stack: WorkflowSta
         "2026-01-01T00:00:00Z",
     )
     await stack.continue_jobs()
-    owner = stack.context.execution_identity
-    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        waited = await stack.jobs.wait(job_id, owner=owner, depth=0)
-    assert (waited.job.status, await stack.collect(waited.job)) == ("completed", "the report")
+    job = await _ended_job(stack, handle["job_id"])
+    assert (job.status, await stack.collect(job)) == ("completed", "the report")
 
-    # A saved report is not consumption: the caller still needs the ledger to collect its receipt.
-    await script_runtime.after_reconcile()
-    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED
-
-    await stack.jobs.acknowledge_wait(job_id, waited.claim)
-    await script_runtime.after_reconcile()
-    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED
-
-    async def finished(_job: BackgroundJob) -> bool:
-        return True
-
-    expired = await stack.jobs.expire_ended(now=datetime.now(UTC) + timedelta(days=365), source_finished=finished)
-    assert [job.job_id for job in expired] == [job_id]
+    # The report is saved as the job's end now, so the run is as old as it is.
     await script_runtime.after_reconcile()
     with pytest.raises(WorkflowRunNotFoundError):
         stack.store.get_run(stack.run_id)

@@ -18,7 +18,7 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
-from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, WORKFLOW_RECEIPT_PREFIX
+from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
@@ -2998,33 +2998,6 @@ async def _finish_and_ack(
     )
     waited = await runtime.wait(job_id, owner=owner, depth=0)
     await runtime.acknowledge_wait(job_id, waited.claim, returned_inline=returned_inline, adapter=ack_adapter)
-
-
-@pytest.mark.asyncio
-async def test_receipt_lookup_loads_workflow_jobs_without_exposing_them_as_delegations(tmp_path: Path) -> None:
-    """Agent-node accounting gets only delegation jobs, while restart attribution resolves both kinds."""
-    owner = job_owner()
-    receipt_ids = ("child", f"{WORKFLOW_RECEIPT_PREFIX}workflow-job")
-    async with _open_runtime(tmp_path) as runtime:
-        await _finish_and_ack(
-            runtime,
-            "delegation-job",
-            owner=owner,
-            kind="delegation",
-            adapter={"child": asdict(job_child(job_id="child"))},
-        )
-        await _finish_and_ack(runtime, "workflow-job", owner=owner, kind="workflow")
-        assert [job.kind for job in await runtime.delegation_jobs(receipt_ids)] == ["delegation"]
-        assert [job.kind for job in await runtime.receipt_jobs(receipt_ids)] == ["delegation", "workflow"]
-
-    async with _open_runtime(tmp_path) as restored:
-        assert [job.kind for job in await restored.receipt_jobs(receipt_ids)] == ["delegation", "workflow"]
-        saved_delegations = await runtime_module.saved_jobs(restored.journal, delegation_ids=receipt_ids)
-        assert [job.kind for job in saved_delegations] == ["delegation"]
-        assert [job.kind for job in await runtime_module.saved_jobs(restored.journal, receipt_ids=receipt_ids)] == [
-            "delegation",
-            "workflow",
-        ]
 
 
 @pytest.mark.asyncio

@@ -274,7 +274,7 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     payload = _payload(turn)
     assert not telemetry.cost_unknown
     assert "cost_unknown" not in payload
-    assert "usd" not in payload["cost"]
+    assert payload["cost"] == {"workflows_usd": "0.000028"}
     assert "model" not in payload
     storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity)
     assert telemetry.run_id is not None
@@ -360,7 +360,7 @@ async def test_workflow_settles_attempt_cost_once(
     stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": "draft"}) == "Done."
-    [entry] = stack.run_usage_entries()
+    [entry] = stack.store.tree_usage_entries(stack.run_id)
     [attempt] = entry["provider_calls"]
     cost = input_tokens / 1_000_000
     assert attempt.get("cost_usd") == (cost if input_tokens else None)
@@ -404,7 +404,7 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     label = f"Review api_key={sample}"
     key, meta = ("@0", {"name": label}) if named else (f"{label}@0", {})
     assert await stack.result(key, "agent", {"prompt": "Work."}, meta) == "Done."
-    [entry] = stack.run_usage_entries()
+    [entry] = stack.store.tree_usage_entries(stack.run_id)
     assert entry["cost_usd"] == pytest.approx(0.12)
     assert entry["tool_calls"] == 1
     assert entry["cost_unknown"] is True
@@ -664,7 +664,7 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     [call] = delegated.provider_calls
     assert call.workflow_run_id is None
     expected = {call.provider_attempt_id, *(item.provider_attempt_id for item in record.provider_calls)}
-    [usage_entry] = [entry for entry in stack.run_usage_entries() if "provider_calls" in entry]
+    [usage_entry] = [entry for entry in stack.store.tree_usage_entries(stack.run_id) if "provider_calls" in entry]
     assert {item["provider_attempt_id"] for item in usage_entry["provider_calls"]} == expected
     assert usage_entry["tokens"]["input_tokens"] == 13
     report = await _finish_and_read_run(stack, task, ended)

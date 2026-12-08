@@ -64,8 +64,6 @@ from mindroom.hooks.context import AgentLifecycleContext, ConfigReloadedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_BOT_READY
-from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord
 from mindroom.matrix import client_session
 from mindroom.matrix.client_session import PermanentMatrixStartupError
 from mindroom.matrix.invited_rooms_store import invited_rooms_path
@@ -102,18 +100,10 @@ from mindroom.runtime_state import (
 )
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.tailnet_ssh.links import GatewayStatus
-from mindroom.tool_jobs.consumption import (
-    ConsumptionOwner,
-    _WorkflowInvocation,
-    acknowledge_saved_run,
-    consumption_context,
-)
 from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
-from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
 from mindroom.workers.backend import WorkerBackendError
-from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -129,8 +119,6 @@ from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
 from tests.support.plugins import cached_plugin_module
-from tests.test_workflow_run_store import _run as workflow_run
-from tests.tool_job_helpers import job_owner, start_job, tool_job_runtime
 
 
 def test_running_entity_client_returns_only_running_bot_clients(tmp_path: Path) -> None:
@@ -6118,71 +6106,6 @@ async def test_dashboard_departure_uses_live_membership_owner(tmp_path: Path) ->
     with pytest.raises(RuntimeError, match="No running Matrix owner"):
         await orchestrator.leave_matrix_room("general", "!room:localhost")
     assert gate.in_flight_response_count == 0
-
-
-@pytest.mark.asyncio
-async def test_shutdown_keeps_the_workflow_ledger_open_for_reply_acknowledgements(tmp_path: Path) -> None:
-    """Draining a bot's saved result must acknowledge both the workflow ledger and the job before teardown."""
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
-    paths = orchestrator.runtime_paths
-    store = orchestrator.workflow_engine.store
-    job_id = "workflow-job"
-    run, _ = store.reserve_run(workflow_run(owner=job_id, origin_job_id=job_id, job_id=job_id))
-    jobs = await tool_job_runtime(paths.storage_root)
-
-    async def report() -> BackgroundOutcome:
-        return BackgroundOutcome("completed", "The report")
-
-    try:
-        await start_job(
-            jobs,
-            job_id,
-            tool_name="workflow_write",
-            kind="workflow",
-            owner=job_owner(),
-            depth=0,
-            adapter={"workflow": run.run_id},
-            operation=report,
-        )
-        waited = await jobs.wait(job_id, owner=job_owner(), depth=0, timeout=SETTLE_TIMEOUT_SECONDS)
-        assert waited.claim is not None
-        assert waited.job.status == "completed"
-        consumption = ConsumptionOwner()
-        consumption.register(
-            jobs,
-            waited.job,
-            waited.claim,
-            run_id="reader",
-            team=False,
-            call_id="wait",
-            returned_inline=False,
-            workflow=_WorkflowInvocation(run.run_id, job_id, paths, store),
-        )
-        checkpoint = RunRecord(
-            run_id="reader",
-            messages=[Message(role="tool", content="The report", tool_call_id="wait")],
-        )
-
-        async def drain_reply(**_kwargs: object) -> None:
-            with consumption_context(consumption):
-                await acknowledge_saved_run(checkpoint)
-
-        bot = MagicMock()
-        _bind_orderly_shutdown(bot)
-        bot.stop.side_effect = drain_reply
-        install_bots(orchestrator, {"parent": bot})
-        await orchestrator.stop()
-        job = jobs.retained_job(job_id)
-        assert job is not None
-        assert job.consumed
-    finally:
-        await jobs.shutdown()
-
-    with pytest.raises(WorkflowRunStoreError, match="closed"):
-        store.get_run(run.run_id)
-    with WorkflowRunStore.open_existing(paths) as reopened:
-        assert reopened is not None
-        assert reopened.invocation_acknowledger(run.run_id, job_id) == "reader"
 
 
 @pytest.mark.asyncio

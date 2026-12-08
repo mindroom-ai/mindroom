@@ -511,7 +511,7 @@ async def test_job_that_was_never_started_ends_its_call_as_safe_to_run_again(
     )
     assert "A resume runs it again" in str(stopped.value)
     assert _node_jobs(stack) == []
-    assert stack.run_usage_entries() == []
+    assert stack.store.tree_usage_entries(stack.run_id) == []
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("second try"))
@@ -636,12 +636,12 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
     unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
-    assert stack.run_usage_entries() == unknown_spend
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     again = await stack.submit("@0", "agent", _PROMPT)
     assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
-    assert stack.run_usage_entries() == unknown_spend
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
 
 
 @pytest.mark.asyncio
@@ -716,7 +716,7 @@ async def test_veto_before_a_workflow_child_starts_records_no_spend(
     with pytest.raises(NodeFailed, match="Blocked by policy"):
         await stack.result("@0", "agent", _PROMPT)
     assert not model.requests
-    assert not stack.run_usage_entries()
+    assert not stack.store.tree_usage_entries(stack.run_id)
 
 
 @pytest.mark.asyncio
@@ -739,7 +739,7 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
     assert "job record is no longer retained" in str(receipt.error["message"])
     assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
-    assert stack.run_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+    assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": None, "cost_unknown": True}]
 
 
 @pytest.mark.asyncio
@@ -1117,14 +1117,14 @@ async def test_agent_whose_job_wrote_before_its_handle_was_stamped_is_not_run_ag
 
     assert _node(stack).state is WorkflowNodeState.INDETERMINATE
     unknown_spend = [{"cost_usd": None, "cost_unknown": True}]
-    assert stack.run_usage_entries() == unknown_spend
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     monkeypatch.undo()
     await stack.resume(stack.run_id)
     stack.child_script(calls(tool_call("append", "two", line="once")), answer("recorded"))
     with pytest.raises(NodeFailed):
         await stack.result("@0", "agent", request)
     assert stack.counting_tool.lines == ["once"]
-    assert stack.run_usage_entries() == unknown_spend
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
 
 
 @pytest.mark.asyncio

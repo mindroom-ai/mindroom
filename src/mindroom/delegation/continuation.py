@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
+from mindroom.budgets.limits import remaining_cost_usd
 from mindroom.constants import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.background import carried_job_cost, delegation_child
 from mindroom.delegation.cost import SubagentCost
@@ -46,7 +46,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, JobSpec, ToolJobRuntime
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["continued_subagent_job"]
@@ -65,7 +64,7 @@ _RESTART_CONTINUATION_LIMIT = 2
 _MAX_TASK_CHARACTERS = 8_000
 
 
-async def continued_subagent_job(
+async def continued_subagent_job(  # noqa: C901 - one restart decision from recovery through job creation
     job: BackgroundJob,
     runtime: ToolJobRuntime,
     *,
@@ -114,10 +113,14 @@ async def continued_subagent_job(
     )
     if isinstance(authorized, str):
         return authorized
-    follow_up = (
-        child
-        if paused
-        else prepare_child_turn(
+    carried_cost = await _continued_cost(job, child, run, config, runtime)
+    if paused is not None:
+        follow_up = child
+    else:
+        cap = _remaining_restart_cap(job, child, carried_cost)
+        if cap == 0:
+            return "its child already reached max_cost_usd before the restart"
+        follow_up = prepare_child_turn(
             owner.agent_name,
             child.child_agent_name,
             child.task,
@@ -131,15 +134,12 @@ async def continued_subagent_job(
             previous=child,
             persona=child.persona,
             parent_tool_call_id=child.parent_tool_call_id,
+            max_cost_usd=cap,
         )
-    )
-    # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
-    follow_up.workflow_run_id, follow_up.workflow_node_key, follow_up.workflow_generation = (
-        child.workflow_run_id,
-        child.workflow_node_key,
-        child.workflow_generation,
-    )
-    carried_cost = await _continued_cost(job, child, run, config, runtime, context)
+        # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
+        follow_up.workflow_run_id = child.workflow_run_id
+        follow_up.workflow_node_key = child.workflow_node_key
+        follow_up.workflow_generation = child.workflow_generation
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
         follow_up.subagents_cost_unknown = carried_cost.unknown
@@ -174,6 +174,23 @@ async def continued_subagent_job(
             carried_cost=carried_cost,
         )
     return spec
+
+
+def _remaining_restart_cap(
+    job: BackgroundJob,
+    child: DelegationChild,
+    carried_cost: SubagentCost | None,
+) -> float | None:
+    """Deduct only the work since this job last saved its remaining cap."""
+    saved = delegation_child(job)
+    cap = saved.max_cost_usd
+    if cap is None or saved.delegation_id != child.delegation_id:
+        # A continuation saved but never reserved its turn still has its full saved remainder.
+        return cap
+    previous = _retained_restart_cost(job).usd or 0.0
+    recovered = carried_cost.usd if carried_cost is not None else None
+    spent = max(0.0, max(child.cost_usd or 0.0, recovered or 0.0) - previous)
+    return remaining_cost_usd(spent, cap)
 
 
 def _authorize_continuation(
@@ -242,34 +259,31 @@ async def _continued_cost(
     run: RunRecord | None,
     config: Config,
     runtime: ToolJobRuntime,
-    context: ToolRuntimeContext,
 ) -> SubagentCost | None:
     """Return what a non-workflow continuation carries; workflow calls track spent runs by attempt."""
     if child.workflow_run_id is not None:
         return None
-    cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
-    cost.add_stored(job.adapter)
+    cost = _retained_restart_cost(job)
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
-    caller_run_ids = (child.run_id,)
-    workflow_store = context.orchestrator.workflow_engine.store if context.orchestrator is not None else None
     if run is not None:
         _, own_usd, usage_unknown = child_own_usage(run, config)
         own_unknown |= usage_unknown
         ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
-        caller_run_ids = tuple(ran)
-        received = await carried_job_cost(ran, runtime.receipt_jobs, workflow_store=workflow_store)
+        received = await carried_job_cost(ran, runtime.receipt_jobs)
         cost.add(received.receipts)
         cost.received.update(received.received)
         if own_usd is not None:
             cost.add({child.delegation_id: own_usd})
-    if workflow_store is not None:
-        inline_costs = await asyncio.to_thread(workflow_store.caller_invocation_costs, caller_run_ids)
-        for receipt_id, inv in inline_costs.items():
-            cost.record_receipt(receipt_id, inv.usd, unknown=inv.unknown)
     if own_unknown:
         cost.received.add(child.delegation_id)
     cost.unknown |= bool(cost.received)
+    return cost
+
+
+def _retained_restart_cost(job: BackgroundJob) -> SubagentCost:
+    cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
+    cost.add_stored(job.adapter)
     return cost
 
 

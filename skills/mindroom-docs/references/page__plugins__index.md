@@ -1139,7 +1139,7 @@ async def hello(user: Annotated[ClientUser, Depends(require_room_member)]) -> di
     MindRoom serves plugin routes from the same origin as its dashboard, so script in a page a plugin route returns would run with the dashboard's signed-in session.
     Never return `text/html`, or any other content a browser would render, such as SVG, built from untrusted input such as Matrix messages, room names, or request parameters.
     Return JSON, and serve pages from [origins of your own](#origins-of-your-own).
-    MindRoom answers every response under `/api/plugins/` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, whatever the route sets, so a browser neither guesses another type nor runs script or loads anything in a page a route returns; that is a backstop, not a licence to return pages.
+    MindRoom answers direct HTTP requests under `/api/plugins/` with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`, whatever the route sets, so a browser neither guesses another type nor runs script or loads anything in a page a route returns; that is a backstop, not a licence to return pages.
 
 MindRoom builds each plugin's app from its router as the plugin loads, and a reload builds a new one.
 A routes module that raises as it loads, has no `router` (`Plugin routes module must define router: APIRouter`), or has a router FastAPI refuses to serve (`Plugin router cannot be served: ...`), such as one with a route at `""` rather than `"/"`, costs the plugin only its routes: MindRoom logs `Plugin routes failed to load; serving none` with the reason, its paths answer 404, and its tools and hooks keep working, after a reload too.
@@ -1151,7 +1151,12 @@ A route that raises answers 500 with no detail of the error, and the other route
 A route that uses its [plugin context](#plugin-context) after a config reload disabled or removed its plugin answers 503 instead.
 Only the primary serves plugin routes, and workers never import a routes module, so it may import packages that workers lack.
 That holds only while the routes module is its own file that the tools and hooks modules do not import, because workers load those.
-MindRoom adds no authentication of its own to these routes, so a route without `require_client_user`, `require_room_member`, `require_room_reader`, `require_room_messenger`, or [`require_platform_administrator`](#people-agents-and-administrators) is public.
+MindRoom adds no authentication of its own to direct HTTP requests, so a route with no authentication of its own is public.
+Over Olm-encrypted Matrix HTTP, HTTP routes work automatically when their FastAPI dependencies include `require_client_user`, `require_room_member`, `require_room_reader`, or `require_room_messenger`, including router-level guards and dependencies that compose them with `Depends`.
+The verified Matrix user replaces the bearer session; the room checks still run. No manifest setting is needed.
+Routes whose dependency tree includes [`require_platform_administrator`](#people-agents-and-administrators) or dashboard `verify_user` are excluded even if they also require a client user.
+Unauthenticated or custom-auth-only routes, WebSockets, mounts, and plugin origin apps are not exposed over Matrix HTTP. Excluded routes return `404 Not Found`.
+Use the exact route path, including any trailing slash, because plugin routes do not redirect slash variants over Matrix HTTP.
 
 Each plugin's router runs in that FastAPI app of its own, served under `/api/plugins/<name>/`:
 
@@ -1159,16 +1164,17 @@ Each plugin's router runs in that FastAPI app of its own, served under `/api/plu
 - A `GET` route answers `HEAD` with 405, as in any FastAPI app; list both in `@router.api_route(path, methods=["GET", "HEAD"])` if a client needs `HEAD`.
 - The `dependency_overrides` of MindRoom's main app do not reach plugin routes, so a test that overrides a dependency there does not change a plugin route.
 - `request.url_for` finds only the plugin's own route names, and `request.base_url` is the plugin's `/api/plugins/<name>/`.
+  Over Matrix HTTP, return `request.url_for(...).path` for Matrix links; the generated host is an internal placeholder, not a direct HTTPS or WebSocket endpoint.
 
 A plugin route that serves a Matrix web client authenticates its caller with `require_client_user` from `mindroom.plugin_http`, as a FastAPI dependency: `user: ClientUser = Depends(require_client_user)`.
 `ClientUser.user_id` is the caller's Matrix user ID.
-The client signs in by posting a Matrix OpenID token to `POST /api/client-sessions`, which returns `session_token`, `user_id`, and `expires_at` in Unix seconds, and then sends `Authorization: Bearer <session_token>`.
+For direct HTTPS, the client signs in by posting a Matrix OpenID token to `POST /api/client-sessions`, which returns `session_token`, `user_id`, and `expires_at` in Unix seconds, and then sends `Authorization: Bearer <session_token>`.
 Sign-in needs a homeserver that binds OpenID tokens to this deployment, MindRoom's Tuwunel fork with `mindroom_openid_audience` on (see [Token Binding](https://docs.mindroom.chat/connections-portal/#token-binding)); on any other homeserver `POST /api/client-sessions` answers 403, with no setting to allow it, because another backend the user opens could replay their token here.
 Sessions last one hour, and the route answers 401 for a missing, unknown, or expired token; the client then signs in again.
 To end its session at once, as at sign-out, the client sends `DELETE /api/client-sessions` with the same header, which answers 204; from then on that token answers 401 like an expired one.
 A response a route is already streaming continues after its session expires or is revoked; a [websocket](#websocket-routes) instead closes.
 Browser origins that may call these routes and `/api/client-sessions` come from `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the same list that lets MindRoom Chat open [worker computers](https://docs.mindroom.chat/tools/worker-computer/); there is no separate setting for plugin routes.
-Every response under `/api/plugins/` carries `Cache-Control: no-store`, whatever the route sets, besides the two headers above, and of the headers beyond those every browser lets pages read, such as `Content-Type`, other origins can read only `WWW-Authenticate`, so a client on another origin cannot read `ETag`, `Content-Disposition`, or `Retry-After`.
+Every response under `/api/plugins/` carries `Cache-Control: no-store`, whatever the route sets. Over direct HTTPS it also carries the two browser security headers above, and of the headers beyond those every browser lets pages read, such as `Content-Type`, other origins can read only `WWW-Authenticate`, so a client on another origin cannot read `ETag`, `Content-Disposition`, or `Retry-After`.
 A route that acts on one room depends on `require_room_member` instead, as in the example above: `user: ClientUser = Depends(require_room_member)`.
 It authenticates the caller as `require_client_user` does and takes the room from the route's `{room_id}` path parameter, and it returns the same `ClientUser` once that user is joined to the room.
 It never takes the room from the query string: as a dependency of a route without `{room_id}` in its path, it answers 422.

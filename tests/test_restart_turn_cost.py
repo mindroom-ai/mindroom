@@ -30,7 +30,6 @@ from mindroom.constants import (
     PRIOR_USAGE_RUN_METADATA_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
-    WORKFLOW_RECEIPT_PREFIX,
 )
 from mindroom.delegation import hooks as delegation_hooks
 from mindroom.delegation.background import _job_acknowledgers, delegation_child
@@ -70,8 +69,6 @@ from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
-from mindroom.workflow_runs.models import WorkflowRunState, new_workflow_run_id
-from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.delegation_helpers import CostProbeTools, replay_run_metadata
@@ -89,7 +86,6 @@ from tests.support.turn_deps import (
 )
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_turn_lifecycle_events import _publish_hooks
-from tests.test_workflow_run_store import _run as workflow_run
 from tests.tool_job_helpers import (
     JobApprovalCards,
     continue_stopped_jobs,
@@ -101,7 +97,6 @@ from tests.tool_job_helpers import (
     wait_for_status,
     write_saved_job,
 )
-from tests.workflow_helpers import set_run
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterator
@@ -367,43 +362,6 @@ async def test_restart_recovered_turn_includes_prior_attempt_own_and_subagent_co
     # Usage ledger records each attempt's own tokens once — no double counting.
     ledger = _recorded_usage_tokens(bot)
     assert [(inp, out) for _, inp, out in ledger] == [(200_000, 20_000), (200_000, 20_000)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("orderly", [False, True], ids=["crash", "orderly-shutdown"])
-async def test_takeover_recovers_inline_workflow_spend_from_the_ledger(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    orderly: bool,
-) -> None:
-    """Takeover finds a ledger-only receipt, or refreshes the smaller receipt that shutdown saved."""
-    bot = _priced_bot(tmp_path)
-    await bot._take_over_replies()
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    source = "$interrupted-inline"
-    await _admit_user_message(bot, source_event_id=source)
-    request = _user_request(source_event_id=source)
-    session_id = request.response_envelope.target.session_id
-    await _run_turn(monkeypatch, bot, runner.generate_response(request), _stall("pending"), cut_short=True)
-    (caller,) = _stored_runs(runner, session_id)
-    assert not _receipts(caller)
-
-    store = bot.orchestrator.workflow_engine.store
-    origin = "inline:interrupted-workflow"
-    run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=caller.run_id)
-    store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
-    if orderly:
-        saved = runner.deps.state_writer.create_storage(None)
-        assert saved.patch_run_metadata(session_id, caller.run_id, receipts_metadata({f"wf:{origin}": 0.25}))
-        store.add_usage(run.run_id, "@0", 1, 2, 1, {"cost_usd": 0.125})
-    else:
-        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
-
-    await _simulate_restart(bot, "gen-2")
-    await _run_turn(monkeypatch, bot, runner.generate_response(request), answer("Done.", metrics=_REQ_USAGE))
-    reply = _final_ai_run_metadata(bot)[1]
-    assert reply["cost"] == {"usd": "2.4", "workflows_usd": "0.375" if orderly else "0.25"}
-    assert reply.get("cost_unknown", False) is orderly
 
 
 @pytest.mark.asyncio
@@ -1220,6 +1178,7 @@ async def _run_subagent_job_with_restarts(
     worker_tools: tuple[str, ...] = (),
     while_stopped: Callable[[AgentBot], None] | None = None,
     while_stalled: Callable[[AgentBot, ToolJobRuntime], Awaitable[None]] | None = None,
+    max_cost_usd: float | None = None,
 ) -> tuple[AgentBot, Any, dict[str, Any]]:
     """Run one background subagent job through ``restarts`` restarts, wait for ``expected_status``, and collect it.
 
@@ -1251,7 +1210,14 @@ async def _run_subagent_job_with_restarts(
             bot,
             [
                 calls(
-                    tool_call("run_subagent", "deleg-1", agent_name="worker", task="Investigate", background_after=0),
+                    tool_call(
+                        "run_subagent",
+                        "deleg-1",
+                        agent_name="worker",
+                        task="Investigate",
+                        background_after=0,
+                        max_cost_usd=max_cost_usd,
+                    ),
                     metrics=_REQ_USAGE,
                 ),
                 answer("Started worker.", metrics=_REQ_USAGE),
@@ -1506,38 +1472,79 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ledger", ["empty", "with-receipts", "unavailable"])
+@pytest.mark.parametrize(("cap", "status"), [(3.0, "completed"), (1.2, "interrupted")])
+async def test_restart_preserves_the_remaining_explicit_child_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: float,
+    status: str,
+) -> None:
+    """Automatic continuation debits the initial spend once and won't restart an exhausted child."""
+    turns = [calls(tool_call("stall", "first"), metrics=_REQ_USAGE)]
+    if status == "completed":
+        turns.extend([calls(tool_call("stall", "second"), metrics=_REQ_USAGE), answer("Worker finished.")])
+    else:
+        turns.append(answer("This request must not start."))
+    _, ended, _ = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_turns=turns,
+        restarts=2 if status == "completed" else 1,
+        expected_status=status,
+        start_source="$start-cost-capped-subagent",
+        collect_source="$collect-cost-capped-subagent",
+        max_cost_usd=cap,
+    )
+    child = delegation_child(ended)
+    if status == "interrupted":
+        assert len(turns) == 1
+        assert child.previous_delegation_id is None
+    else:
+        assert child.max_cost_usd == pytest.approx(0.6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("new_receipt", "status"), [(0.25, "completed"), (0.65, "failed")])
+async def test_restarted_subagent_approval_only_charges_receipts_from_the_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    new_receipt: float,
+    status: str,
+) -> None:
+    """The restarted job's $1.80 remaining cap excludes the original $1.20 request."""
+    turns = [
+        calls(tool_call("stall", "first"), metrics=_REQ_USAGE),
+        calls(tool_call("charge_subagent", "new", usd=new_receipt)),
+        calls(tool_call("checked", "approve"), metrics=_REQ_USAGE),
+        answer("Worker finished.", metrics=usage(20_000, 0)),
+    ]
+    _, ended, _ = await _run_subagent_job_with_restarts(
+        tmp_path,
+        monkeypatch,
+        worker_turns=turns,
+        restarts=1,
+        expected_status=status,
+        start_source="$start-cost-capped-approved-subagent",
+        collect_source="$collect-cost-capped-approved-subagent",
+        max_cost_usd=3.0,
+    )
+    assert CostProbeTools.received_when_checked == pytest.approx(1.2 + new_receipt)
+    child = delegation_child(ended)
+    assert child.max_cost_usd == pytest.approx(1.8)
+    if status == "completed":
+        assert not turns
+        assert child.cost_usd == pytest.approx(2.6 + new_receipt)
+    else:
+        assert len(turns) == 1
+        assert child.budget_stopped
+
+
+@pytest.mark.asyncio
 async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost_to_parent_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    ledger: str,
 ) -> None:
     """When a subagent job hits the restart continuation cap and ends interrupted, its spent cost still reaches the parent."""
-    attempts = 0
-
-    def unavailable(*_args: object, **_kwargs: object) -> None:
-        msg = "Workflow database is unavailable."
-        raise WorkflowRunStoreError(msg)
-
-    async def prepare_ledger(bot: AgentBot, runtime: ToolJobRuntime) -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts != 3:
-            return
-        if ledger == "unavailable":
-            monkeypatch.setattr(WorkflowRunStore, "open_existing", unavailable)
-            return
-        child = delegation_child(*runtime.retained_jobs())
-        storage = create_session_storage("worker", bot.config, bot.runtime_paths, execution_identity=None)
-        *_, caller = storage.list_runs(child.session_id)
-        assert caller.run_id == child.run_id
-        assert not any(receipt.startswith(WORKFLOW_RECEIPT_PREFIX) for receipt in _receipts(caller))
-        store = bot.orchestrator.workflow_engine.store
-        origin = "inline:interrupted-before-saving-receipt"
-        run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=caller.run_id)
-        store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.375, "cost_unknown": True})
-        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
-
     _, stopped, ai_run = await _run_subagent_job_with_restarts(
         tmp_path,
         monkeypatch,
@@ -1552,13 +1559,9 @@ async def test_subagent_job_refused_at_continuation_cap_still_reports_known_cost
         expected_status="interrupted",
         start_source="$start-cap-subagent",
         collect_source="$collect-cap-subagent",
-        while_stalled=prepare_ledger if ledger != "empty" else None,
     )
-    ledger_only = ledger == "with-receipts"
-    child = delegation_child(stopped)
-    assert child.cost_usd == pytest.approx(7.175 if ledger_only else 6.8)
-    assert child.subagents_cost_unknown is ledger_only
-    assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "7.175" if ledger_only else "6.8"}
+    assert delegation_child(stopped).cost_usd == pytest.approx(6.8)
+    assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "6.8"}
 
 
 @pytest.mark.asyncio
@@ -1714,11 +1717,8 @@ async def test_a_continuation_starts_from_the_nested_jobs_its_cut_short_turn_s_r
         before_switch, _cut_short = worker_storage.list_runs(child.session_id)
         await _completed_research_job(runtime, nested_owner, "acknowledged")
         waited = await runtime.wait("acknowledged", owner=nested_owner, depth=0)
-        await runtime.acknowledge_wait(
-            "acknowledged",
-            waited.claim,
-            adapter={JOB_ACKNOWLEDGED_BY_KEY: before_switch.run_id},
-        )
+        ack = {JOB_ACKNOWLEDGED_BY_KEY: before_switch.run_id}
+        await runtime.acknowledge_wait("acknowledged", waited.claim, adapter=ack)
         await _completed_research_job(runtime, nested_owner, "unacknowledged")
 
     switch = tool_call("thread_model", "sw", action="switch", model_name="worker_model", when="after-toolcall")
@@ -1742,63 +1742,6 @@ async def test_a_continuation_starts_from_the_nested_jobs_its_cut_short_turn_s_r
     # The worker's five requests ($6.00) and the first job's $0.70, without the second job's $0.60.
     assert delegation_child(done).cost_usd == pytest.approx(6.7)
     assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "6.7"}
-
-
-@pytest.mark.asyncio
-async def test_subagent_takeover_recovers_managed_and_inline_workflow_receipts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A restarted child rolls both workflow receipts into its parent's subagent spend."""
-    job_id = "child-workflow"
-    receipt = f"{WORKFLOW_RECEIPT_PREFIX}{job_id}"
-
-    async def settle_workflows(bot: AgentBot, runtime: ToolJobRuntime) -> None:
-        child = delegation_child(*runtime.retained_jobs())
-        owner = replace(job_owner(), agent_name="worker", session_id=child.session_id)
-
-        store = bot.orchestrator.workflow_engine.store
-        managed, _ = store.reserve_run(workflow_run(new_workflow_run_id(), owner=job_id, origin_job_id=job_id))
-        store.add_usage(managed.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
-        set_run(store, managed.run_id, state=WorkflowRunState.COMPLETED)
-
-        async def finish() -> BackgroundOutcome:
-            return BackgroundOutcome("completed", "Workflow complete.")
-
-        await start_job(
-            runtime,
-            job_id,
-            tool_name="workflow",
-            depth=1,
-            kind="workflow",
-            adapter={"workflow": managed.run_id},
-            owner=owner,
-            operation=finish,
-        )
-        waited = await runtime.wait(job_id, owner=owner, depth=1)
-        store.acknowledge_invocation(managed.run_id, job_id, child.run_id)
-        await runtime.acknowledge_wait(job_id, waited.claim)
-        origin = "inline:worker-workflow"
-        run, _ = store.reserve_run(workflow_run(owner=origin, origin_job_id=origin), caller_run_id=child.run_id)
-        store.add_usage(run.run_id, "@0", 1, 1, 1, {"cost_usd": 0.125})
-        set_run(store, run.run_id, state=WorkflowRunState.COMPLETED)
-
-    _, done, ai_run = await _run_subagent_job_with_restarts(
-        tmp_path,
-        monkeypatch,
-        worker_turns=[
-            calls(tool_call("charge_subagent", "w1", usd=0.25, child=receipt), metrics=_REQ_USAGE),
-            _stall("pending"),
-            answer("Worker finished.", metrics=_REQ_USAGE),
-        ],
-        restarts=1,
-        expected_status="completed",
-        start_source="$start-worker-with-workflows",
-        collect_source="$collect-worker-with-workflows",
-        while_stalled=settle_workflows,
-    )
-    assert delegation_child(done).cost_usd == pytest.approx(3.975)
-    assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "3.975"}
 
 
 @pytest.mark.asyncio

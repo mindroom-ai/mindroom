@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
 
+from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
 from mindroom.config.models import ModelPricing
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import (
+    budget_for_child_admission,
+    child_run_context,
+    detached_child_run_scope,
+    prepare_child_turn,
+    running_child_id,
+    start_child_turn,
+)
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
@@ -22,6 +33,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.start import reserve_workflow
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
 from tests.workflow_helpers import CallFailed, NodeFailed, WorkflowStack, tool_args, workflow_stack
@@ -93,13 +105,89 @@ async def _over_the_limit(stack: WorkflowStack, later: asyncio.Event | None = No
     The two that wait spend nothing before *later* is set, when it is given.
     """
     await stack.start(**_LIMIT)
-    gate = asyncio.Event()
+    first, gate = asyncio.Event(), asyncio.Event()
     held = [] if later is None else [Await(later.wait)]
-    model = stack.child_script(_turn(1.2), [Await(gate.wait), *_turn()], [*held, *_turn()], [*held, *_turn()])
-    assert [await _agent(stack, index) for index in range(4)] == ["running", "running", "queued", "queued"]
+    model = stack.child_script(
+        [Await(first.wait), *_turn(1.2)],
+        [Await(gate.wait), *_turn()],
+        [*held, *_turn()],
+        [*held, *_turn()],
+    )
+    assert await _agent(stack, 0) == "running"
+    await stack.until(lambda: len(model.requests) == 1)
+    assert await _agent(stack, 1) == "running"
+    await stack.until(lambda: len(model.requests) == 2)
+    assert [await _agent(stack, index) for index in (2, 3)] == ["queued", "queued"]
+    first.set()
     await stack.until(lambda: "completed" in _states(stack).values() and len(model.requests) >= 2)
     assert len(model.requests) == 2
     return gate
+
+
+@pytest.mark.asyncio
+async def test_standalone_parallel_nodes_share_one_workflow_cap(stack: WorkflowStack) -> None:
+    """Four standalone nodes share the cap, not four equal slices; at the cap no further request starts."""
+    await stack.start(max_cost_usd=1, max_concurrent=4)
+    first, next_request, siblings = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    model = stack.child_script(
+        [Await(first.wait), *calls(tool_call("read_peer_messages", "first"), metrics=_usd(0.26))],
+        [Await(siblings.wait), *_turn(0.10)],
+        [Await(siblings.wait), *_turn(0.10)],
+        [Await(siblings.wait), *_turn(0.34)],
+        [Await(next_request.wait), *calls(tool_call("read_peer_messages", "second"), metrics=_usd(0.20))],
+        answer("No further request"),
+    )
+    receipt = await stack.submit("@0", "agent", {"prompt": "Continue after the first quarter"})
+    await stack.until(lambda: len(model.requests) == 1)
+    for i in range(1, 4):
+        assert await _agent(stack, i) == "running"
+        await stack.until(lambda count=i + 1: len(model.requests) == count)
+    first.set()
+    await stack.until(lambda: len(model.requests) == 5)
+    assert model.requests[-1].tools  # Alone at $0.26, this is not a tool-free wrap-up.
+
+    siblings.set()
+    await _settled(stack, "@1", "@2", "@3")
+    next_request.set()
+    await stack.settled(receipt)
+    assert len(model.requests) == 5
+    assert run_usage(stack.store, stack.run_id)["cost_usd"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_spend", [0.10, 0.20], ids=["at-cap", "in-flight-overshoot"])
+async def test_recovered_workflow_enforces_remaining_cap_between_requests(
+    stack: WorkflowStack,
+    second_spend: float,
+) -> None:
+    """A continued job subtracts prior durable spend and stops at the first request boundary at or above its cap."""
+    stack.continues = lambda job: job.kind == "workflow"
+    await stack.call("workflow_write", action="start", source="def main(args): return 1", max_cost_usd=0.50)
+    await stack.until(lambda: any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()))
+    (run,) = stack.store.list_runs()
+    stack.run_id = run.run_id
+    assert run.job_id is not None
+    stack.child_script(_turn(0.20))
+    assert await stack.result("@0", "agent", {"prompt": "Prior spend"}) == "done"
+    assert lookup_workflow_budget_binding(run.run_id) is not None
+
+    await stack.restart()
+    assert lookup_workflow_budget_binding(run.run_id) is None
+    await stack.next_primary()
+    assert stack.store.get_run(run.run_id).attempt == 2
+    binding = lookup_workflow_budget_binding(run.run_id)
+    assert binding is not None
+    assert binding.budget.remaining_child_usd == pytest.approx(0.30)
+    model = stack.child_script(
+        calls(tool_call("read_peer_messages", "first"), metrics=_usd(0.20)),
+        calls(tool_call("read_peer_messages", "second"), metrics=_usd(second_spend)),
+        answer("Must not start", _usd(0.20)),
+    )
+    receipt = await stack.submit("@1", "agent", {"prompt": "Use remaining allowance"})
+    await stack.settled(receipt)
+
+    assert [bool(request.tools) for request in model.requests] == [True, True]
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.40 + second_spend)
 
 
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
@@ -208,6 +296,56 @@ async def test_call_after_clean_over_budget_drain_is_refused(
     assert _questions(stack) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_spend", [0.10, 0.04], ids=["exhausted", "headroom"])
+async def test_schema_retries_share_explicit_node_cap(stack: WorkflowStack, first_spend: float) -> None:
+    """Settled usage from the first answer reduces or forbids a schema correction's own cap."""
+    await stack.start()
+    model = stack.child_script(answer("wrong", _usd(first_spend)), answer('{"ok": true}', _usd(0.01)))
+    request = {"prompt": "Answer with JSON", "schema": {"type": "object"}, "max_cost_usd": 0.10}
+    if first_spend == 0.10:
+        with pytest.raises(NodeFailed, match="cost-limited agent") as failure:
+            await stack.result("@0", "agent", request)
+        assert failure.value.kind == "schema"
+        assert len(model.requests) == 1
+    else:
+        assert await stack.result("@0", "agent", request) == {"ok": True}
+        assert len(model.requests) == 2
+        assert delegation_child(stack.node_job("@0")).max_cost_usd == pytest.approx(0.06)
+
+
+@pytest.mark.asyncio
+async def test_inline_workflow_reports_budget_stop_between_nodes(stack: WorkflowStack) -> None:
+    """A durable refusal from the script's next call reports a stop across the budget binding."""
+    model = stack.child_script(_turn(0.10))
+    budget = RunCostBudget(1)
+    async with asyncio.TaskGroup() as tasks:
+        with run_cost_budget_scope(budget):
+            tool_result = tasks.create_task(
+                stack.call(
+                    "workflow_write",
+                    depth=1,
+                    action="start",
+                    source="def main(args): return 1",
+                    max_cost_usd=0.10,
+                ),
+            )
+        await stack.until(
+            lambda: tool_result.done() or any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()),
+        )
+        (run,) = stack.store.list_runs()
+        assert run.job_id is None
+        stack.run_id = run.run_id
+        assert await stack.result("@0", "agent", {"prompt": "First"}) == "done"
+        await stack.submit("@1", "agent", {"prompt": "Second"})
+
+    report = json.loads(tool_result.result())
+    assert len(model.requests) == 1
+    assert report["status"] == "interrupted"
+    assert report["budget_stopped"]["child_spend_usd"] == pytest.approx(0.10)
+    assert "synthesize now" in report["budget_stopped"]["guidance"]
+
+
 @pytest.mark.parametrize(
     ("kind", "args"),
     [pytest.param("ask", {"question": "Continue?"}, id="ask"), pytest.param("sleep", {"seconds": 60}, id="sleep")],
@@ -253,7 +391,7 @@ async def test_completed_final_agent_does_not_excuse_a_failed_node_in_the_attemp
 
 @pytest.mark.asyncio
 async def test_budget_does_not_stop_an_agent_waiting_for_peer_mail(stack: WorkflowStack) -> None:
-    """A yielded slot does not make an in-flight agent idle, even when a new call is refused."""
+    """The wait can finish after the cap, but waking up cannot start another paid model request."""
     await stack.start(max_cost_usd=1.0, max_concurrent=1)
     read = calls(tool_call("read_peer_messages", "read", wait_seconds=600))
     model = stack.child_script(read, _turn(1.2), answer("received mail"))
@@ -265,10 +403,9 @@ async def test_budget_does_not_stop_an_agent_waiting_for_peer_mail(stack: Workfl
     assert _states(stack)["@0"] == "waiting"
     await stack.result("@3", "send", {"to": "reader", "text": "Continue"})
 
-    done = await stack.settled(reader)
-    assert (done.state, done.result) == ("completed", "received mail")
+    await stack.settled(reader)
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
-    assert len(model.requests) == 3
+    assert len(model.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -541,6 +678,7 @@ def main(args):
     assert run.state is WorkflowRunState.RUNNING, run.error
     keys = ("/0:p0@0", "/0:p1@0")
     await local_stack.until(lambda: all(_states(local_stack).get(key) == "running" for key in keys))
+    await local_stack.until(lambda: len(model.requests) == 2)
     await local_stack.scripts.revoke(local_stack.attempt.run_id, reason=PLUGIN_TOOLS_CHANGED)
     ended = await local_stack.scripts.reconcile_durable(run_id=local_stack.attempt.run_id)
     assert ended.state is ScriptRunState.INTERRUPTED
@@ -792,9 +930,9 @@ async def test_reload_budget_stop_after_unattached_peer_reader_finishes(
 ) -> None:
     """Waking a reader that replay never reached must not take a slot in the new attempt."""
     await stack.start(**_LIMIT)
-    read_mail, finish = asyncio.Event(), asyncio.Event()
+    read_mail = asyncio.Event()
     read = calls(tool_call("read_peer_messages", "read", wait_seconds=600))
-    model = stack.child_script([Await(read_mail.wait), *read], _turn(1.2), [Await(finish.wait), *_turn()])
+    model = stack.child_script([Await(read_mail.wait), *read], _turn(1.2), answer("Must not start"))
     tool = tool_args("counter", "append", line="once")
     uncached = {"cached": False}
 
@@ -819,20 +957,14 @@ async def test_reload_budget_stop_after_unattached_peer_reader_finishes(
     assert stack.node_job("@1").status not in TERMINAL_STATUSES
 
     await stack.result("@3", "send", {"to": "reader", "text": "Continue"})
-    await stack.until(lambda: len(model.requests) == 3)
-    await stack.maintain()
-    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
-    assert stack.node_job("@1").status not in TERMINAL_STATUSES
-
-    finish.set()
     await stack.until(lambda: stack.node_job("@1").status in TERMINAL_STATUSES)
-    assert stack.node_job("@1").status == "completed"
+    assert len(model.requests) == 2
     await stack.maintain()
     assert not places.working
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED)
     run = stack.store.get_run(stack.run_id)
-    assert (run.attempt, run.error) == (2, "Stopped at the cost limit ($1.80 of $1.00).")
-    assert (_states(stack)["@0"], _states(stack)["@1"]) == ("cancelled", "completed")
+    assert (run.attempt, run.error) == (2, "Stopped at the cost limit ($1.20 of $1.00).")
+    assert (_states(stack)["@0"], _states(stack)["@1"]) == ("cancelled", "indeterminate")
     assert stack.counting_tool.lines == ["once"]
 
 
@@ -1033,17 +1165,23 @@ async def test_nested_run_with_lower_own_limit_stops_without_stopping_parent(sta
 
 
 @pytest.mark.asyncio
-async def test_raising_parent_limit_continues_stopped_nested_child(stack: WorkflowStack) -> None:
-    """Raising a parent's cost limit continues the same stopped child and delivers its real report with 2 turns total."""
+@pytest.mark.parametrize("child_cap", [None, 0.10], ids=["inherited", "explicit"])
+async def test_raising_parent_limit_continues_only_a_child_without_its_own_exhausted_cap(
+    stack: WorkflowStack,
+    child_cap: float | None,
+) -> None:
+    """Increasing the parent's allowance helps an unauthored child cap but doesn't override an explicit one."""
     inner_source = "def main(args):\n    return 'inner'\n"
-    launch = tool_args("workflow", "workflow_write", action="start", source=inner_source)
+    launch = tool_args("workflow", "workflow_write", action="start", source=inner_source, max_cost_usd=child_cap)
     await stack.start(max_cost_usd=0.10, max_concurrent=1)
     parent = stack.run_id
+    assert lookup_workflow_budget_binding(parent) is not None
     model = stack.child_script(answer("first", _usd(0.20)), answer("next", _usd(0.20)))
 
     await stack.submit("@0", "tool", launch)
     await stack.until(lambda: [run.state for run in stack.store.child_runs(parent)] == [WorkflowRunState.RUNNING])
     [child] = stack.store.child_runs(parent)
+    assert child.max_cost_usd == child_cap
 
     stack.run_id = child.run_id
     assert await stack.result("@0", "agent", {"prompt": "First"}) == "first"
@@ -1062,6 +1200,12 @@ async def test_raising_parent_limit_continues_stopped_nested_child(stack: Workfl
 
     replayed = await stack.submit("@0", "tool", launch)
     assert replayed.cached is False
+    if child_cap is not None:
+        settled = await stack.settled(replayed)
+        assert "already spent $0.20 (limit $0.10)" in str(settled.error or settled.result)
+        assert stack.store.get_run(child.run_id).attempt == 1
+        assert len(model.requests) == 1
+        return
     await stack.until(
         lambda: (
             stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING
@@ -1235,3 +1379,106 @@ async def test_resuming_nested_launch_with_boolean_instead_of_int_starts_new_chi
     parent_node = stack.store.get_node(parent, "@0")
     assert parent_node is not None
     assert (parent_node.state, parent_node.result) == (WorkflowNodeState.COMPLETED, "checked args")
+
+
+@pytest.mark.asyncio
+async def test_resume_clamps_cumulative_workflow_cap_to_already_spent_plus_child_reserve(stack: WorkflowStack) -> None:
+    """A resume under a fresh parent budget neither recharges earlier work nor replenishes the reserve."""
+    gate = await _over_the_limit(stack)
+    gate.set()
+    run_id = stack.run_id
+    await stack.until(lambda: stack.store.get_run(run_id).state is WorkflowRunState.INTERRUPTED)
+    assert run_usage(stack.store, run_id)["cost_usd"] == pytest.approx(1.8)
+
+    exhausted = RunCostBudget(1)
+    exhausted.record_spend("child", 0.75, is_child=True)
+    with run_cost_budget_scope(exhausted), pytest.raises(CallFailed, match="synthesize now"):
+        await stack.call("workflow_write", action="resume", run_id=run_id, max_cost_usd=10, call_id="exhausted")
+    assert stack.store.get_run(run_id).state is WorkflowRunState.INTERRUPTED
+
+    budget = RunCostBudget(1)
+    budget.record_spend("other", 0.25, is_child=True)
+    with run_cost_budget_scope(budget):
+        await stack.call("workflow_write", action="resume", run_id=run_id, max_cost_usd=10, call_id="resume-clamped")
+    await stack.until(lambda: stack.store.get_run(run_id).attempt == 2)
+    assert stack.store.get_run(run_id).max_cost_usd == pytest.approx(2.3)
+    assert (binding := lookup_workflow_budget_binding(run_id)) is not None
+    assert binding.budget is budget
+    assert (await stack.submit("@0", "agent", {"prompt": "Look into part 0."})).cached is True
+    assert len(stack.models["watcher"].requests) == 2
+    await stack.finish_attempt(result="Replayed")
+    await stack.until(
+        lambda: stack.store.get_run(run_id).state in (WorkflowRunState.COMPLETED, WorkflowRunState.INTERRUPTED),
+    )
+    assert lookup_workflow_budget_binding(run_id) is None
+
+
+@pytest.mark.asyncio
+async def test_workflow_rpc_charges_the_enclosing_delegated_subtree(stack: WorkflowStack) -> None:
+    """Under A -> B -> workflow -> node, a Matrix gateway request doesn't inherit B's context but does charge its cap."""
+    config, paths, owner = stack.context.config, stack.context.runtime_paths, stack.context.execution_identity
+    budget = RunCostBudget(1)
+    model = stack.child_script(
+        calls(tool_call("append", "probe", line="work"), metrics=_usd(0.05)),
+        answer("Partial"),
+    )
+    async with AsyncExitStack() as children:
+        children.enter_context(run_cost_budget_scope(budget))
+        parent_run_id = None
+        ids = []
+        for depth, cap in enumerate((0.50, 0.20)):
+            child = prepare_child_turn(
+                "watcher",
+                "watcher",
+                "Delegate work",
+                owner=owner,
+                config=config,
+                runtime_paths=paths,
+                depth=depth,
+                budget_monitor=None,
+                model=None,
+                agent_mode="standard",
+                previous=None,
+                persona=None,
+                max_cost_usd=cap,
+            )
+            await start_child_turn(
+                child,
+                parent_run_id=parent_run_id,
+                config=config,
+                runtime_paths=paths,
+                caller_execution_identity=owner,
+            )
+            await children.enter_async_context(child_run_context(child, config=config, runtime_paths=paths))
+            ids.append(child.delegation_id)
+            parent_run_id = child.run_id
+        a, b = ids
+        budget.record_spend(b, 0.12, is_child=True)
+        run = await reserve_workflow(
+            WorkflowLimits(),
+            stack.engine,
+            stack.context,
+            "child-workflow",
+            {"source": "def main(args): return 1", "max_cost_usd": 0.07},
+        )
+        stack.run_id = run.run_id
+        assert run.max_cost_usd == pytest.approx(0.07)
+        await stack.engine.launch(run.run_id, stack.context)
+        # Work in B's other subtree reduces the headroom to $0.04, below the workflow's own $0.07 cap.
+        budget.register_child("other-child-of-b", b, None)
+        budget.record_spend("other-child-of-b", 0.04, is_child=True)
+
+        with detached_child_run_scope(), run_cost_budget_scope(None):
+            assert running_child_id() is None
+            found, remaining = budget_for_child_admission(config, parent_workflow_id=run.run_id)
+            assert found is budget
+            assert remaining == pytest.approx(0.04)
+            async with stack.http() as client:
+                response = await client.post("nodes", json={"key": "@0", "kind": "agent", "args": {"prompt": "Probe"}})
+                assert response.status_code == 200, response.text
+            await stack.until(lambda: stack.store.get_node(run.run_id, "@0").state is WorkflowNodeState.INDETERMINATE)
+
+        assert [bool(request.tools) for request in model.requests] == [True]
+        assert budget.remaining_for_child(b) == 0
+        assert budget.remaining_for_child(a) == pytest.approx(0.29)
+        assert budget.child_spend_usd == pytest.approx(0.21)

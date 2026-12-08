@@ -275,6 +275,10 @@
                 "type": "string",
                 "description": "3-6 word title shown to observers."
               },
+              "max_cost_usd": {
+                "type": "number",
+                "description": "Optional USD limit for this child turn, checked between model requests."
+              },
               "mindroom_output_path": {
                 "anyOf": [
                   {
@@ -667,6 +671,10 @@
               "title": {
                 "type": "string",
                 "description": "3-6 word title shown to observers."
+              },
+              "max_cost_usd": {
+                "type": "number",
+                "description": "Optional USD limit for this child turn, checked between model requests."
               },
               "mindroom_output_path": {
                 "anyOf": [

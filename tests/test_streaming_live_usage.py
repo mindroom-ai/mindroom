@@ -221,16 +221,17 @@ def test_unpriced_workflow_receipt_alone_updates_streaming_progress() -> None:
     progress = ReplyAiRunProgress()
     cost = SubagentCost()
     progress.bind_subagent_cost(cost)
+    progress.set_model({"id": "unpriced"})
     initial = progress.snapshot_version()
     assert not progress.has_metrics()
     with receiving_subagent_cost(cost):
-        receive_subagent_cost("unpriced-subagent", None, unknown=True)
+        receive_subagent_cost("unpriced-subagent", None)
         assert not progress.has_metrics()
         assert progress.snapshot_version() == initial
-        receive_subagent_cost(f"{WORKFLOW_RECEIPT_PREFIX}unpriced", None, unknown=True)
+        receive_subagent_cost("workflow:unpriced:1", None)
     assert progress.has_metrics()
     assert progress.snapshot_version() != initial
-    assert progress.payload() == {"version": 1, "cost_unknown": True}
+    assert progress.payload() == {"version": 1, "model": {"id": "unpriced"}, "cost_unknown": True}
 
 
 def test_mixed_reply_publishes_three_costs_and_preserves_unknown_on_stop(tmp_path: Path) -> None:
