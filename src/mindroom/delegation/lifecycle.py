@@ -405,6 +405,16 @@ async def note_child_run_id(
     model_name: str,
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
+
+    def update_handle() -> None:
+        child.run_id = run_id
+        if model_name != child.model_name:
+            # A model switch during the run is what the child's follow-ups ask for next.
+            child.requested_model_name = model_name
+            child.model_name = model_name
+            _publish(child.delegation_id, lambda feed: feed.model(model_name))
+        update_subagent_turn_sync(child, runtime_paths)
+
     if (
         run_id != child.run_id
         and (active := running_child_run()) is not None
@@ -413,14 +423,15 @@ async def note_child_run_id(
         and active.workflow_key == provenance[1]
     ):
         runtime, key, binding = provenance
-        await runtime.note_workflow_child_attempt(key, binding, run_id)
-    child.run_id = run_id
-    if model_name != child.model_name:
-        # A model switch during the run is what the child's follow-ups ask for next.
-        child.requested_model_name = model_name
-        child.model_name = model_name
-        _publish(child.delegation_id, lambda feed: feed.model(model_name))
-    update_subagent_turn_sync(child, runtime_paths)
+
+        async def advance_attempt() -> None:
+            await runtime.note_workflow_child_attempt(key, binding, run_id)
+            update_handle()
+
+        # An admitted journal write can commit even when its caller is cancelled.
+        await run_coroutine_until_complete(advance_attempt())
+    else:
+        update_handle()
 
 
 async def start_child_turn(

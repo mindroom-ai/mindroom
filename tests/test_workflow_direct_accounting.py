@@ -655,6 +655,35 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
     assert entry["tool_errors"] == 1
 
 
+async def test_exhausted_empty_subagent_retry_counts_both_attempts(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The final empty attempt counts even though neither child attempt is replayable."""
+    turn, stack = direct
+    config = turn.bot.config
+    config.agents["general"].tools = ["workflow", "delegate"]
+    config.agents["general"].delegate_to = ["writer"]
+    config.models["default"].pricing = ModelPricing(input=1, output=2)
+    _, ended = _planner(turn)
+    stack.child_script(
+        calls(tool_call("run_subagent", "delegate", agent_name="writer", task="Try to answer."), metrics=usage(2, 1)),
+        answer("Done.", usage(3, 1)),
+        agent="general",
+    )
+    stack.child_script(answer("", usage(5, 1)), answer("", usage(7, 1)), agent="writer")
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
+    task = await _start(turn, stack)
+
+    assert await stack.result("@0", "agent", {"prompt": "Delegate the question."}) == "Done."
+    report = await _finish_and_read_run(stack, task, ended)
+
+    assert report.tokens == usage(17, 4).tokens
+    assert len(report.provider_calls) == 4
+    assert sorted(call.tokens.input_tokens for call in report.provider_calls if call.tokens is not None) == [2, 3, 5, 7]
+    assert report.cost_unknown is False
+
+
 async def test_consecutive_subagent_turns_and_retry_are_counted_once(
     direct: tuple[_Turn, WorkflowStack],
     monkeypatch: pytest.MonkeyPatch,

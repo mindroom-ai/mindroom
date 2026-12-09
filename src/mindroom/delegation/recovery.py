@@ -190,8 +190,8 @@ async def read_child_attempt_usage(
             if (run := _exact_child_run(storage, run_id, session_id, identity.requester_id)) is not None:
                 tools[run_id] = run.tools or []
                 usage[run_id] = (TokenCounts() if run.metrics is None else run.metrics.tokens, run.provider_calls)
-            elif run_id != child["run_id"]:
-                # An empty reply saves its spend but no conversation run before the turn retries it.
+            else:
+                # Empty replies can leave only a usage snapshot, including when the retry is exhausted.
                 spent = storage.run_usage_evidence(session_id, run_id, requester_id=identity.requester_id)
                 if spent is not None:
                     usage[run_id] = spent

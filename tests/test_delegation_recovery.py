@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -17,12 +20,14 @@ from mindroom.delegation.lifecycle import (
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
+    workflow_provenance_scope,
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
 from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.event_journal import tool_jobs
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
@@ -32,14 +37,79 @@ from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_jobs.runtime import ToolJobRuntime
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_delegation_audit import _child, _config, _identity, _record_dir, _start
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import EventJournalStore
+
+
+@pytest.mark.asyncio
+async def test_cancelled_workflow_attempt_advance_updates_retained_handle(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After cancellation the admitted attempt and the retained handle still point to the same run."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    child = _child()
+    root = replace(child, delegation_id="workflow-parent", subagent_id="d" * 32, run_id="parent-run")
+    jobs = journal_store.tool_jobs("owner")
+    await jobs.take_ownership()
+    await jobs.accept("root", "{}")
+    runtime = ToolJobRuntime(jobs, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    await _start(root, config, paths)
+    await reserve_subagent_turn(child, owner=_identity("leader", "parent-session"), runtime_paths=paths)
+    binding = tool_jobs.WorkflowChildBinding(
+        child.child_agent_name,
+        child.run_id,
+        json.dumps(child.execution_identity, sort_keys=True),
+        "{}",
+    )
+    key = tool_jobs.WorkflowDelegationKey("root", root.delegation_id, child.delegation_id)
+
+    loop = asyncio.get_running_loop()
+    written, release = asyncio.Event(), threading.Event()
+    advance = tool_jobs.note_workflow_child_attempt
+
+    def hold_write(
+        transaction: Transaction,
+        generation: str,
+        key: tool_jobs.WorkflowDelegationKey,
+        binding: tool_jobs.WorkflowChildBinding,
+        run_id: str,
+    ) -> None:
+        advance(transaction, generation, key, binding, run_id)
+        loop.call_soon_threadsafe(written.set)
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(tool_jobs, "note_workflow_child_attempt", hold_write)
+    with workflow_provenance_scope(("root", runtime, root)):
+        async with child_run_context(root, config=config, runtime_paths=paths):
+            await _start(child, config, paths)
+            async with child_run_context(child, config=config, runtime_paths=paths):
+                task = asyncio.create_task(note_child_run_id(child, "retry", paths, model_name="retry-model"))
+                try:
+                    await asyncio.wait_for(written.wait(), SETTLE_TIMEOUT_SECONDS)
+                    task.cancel()
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+    assert await jobs.workflow_child_is_pending(key, binding._replace(run_id="retry"))
+    retained = await load_retained_subagent_turn(child, paths)
+    assert retained is not None
+    assert child.run_id == retained.run_id == "retry"
+    assert child.model_name == retained.model_name == "retry-model"
 
 
 @pytest.mark.asyncio
