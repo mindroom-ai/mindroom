@@ -60,15 +60,12 @@ class _Tail:
         size = len(chunk)
         self.chars_streamed += size
         self.chars_since_check += size
-        if size >= _WINDOW_CHARS:
-            self.chunks = [chunk[-_WINDOW_CHARS:]]
-            self.buffered_chars = _WINDOW_CHARS
-        else:
-            self.chunks.append(chunk)
-            self.buffered_chars += size
+        self.chunks.append(chunk)
+        self.buffered_chars += size
         check = self.buffered_chars >= _WINDOW_CHARS and self.chars_since_check >= _CHECK_INTERVAL
         if check or self.buffered_chars > 2 * _WINDOW_CHARS:
-            self.chunks = ["".join(self.chunks)[-_WINDOW_CHARS:]]
+            recent = chunk if size >= _WINDOW_CHARS else "".join(self.chunks)
+            self.chunks = [recent[-_WINDOW_CHARS:]]
             self.buffered_chars = _WINDOW_CHARS
         if check:
             self.chars_since_check = 0
