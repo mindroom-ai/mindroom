@@ -221,7 +221,8 @@ def test_the_charts_gateway_is_never_applied(monkeypatch: pytest.MonkeyPatch) ->
     [
         pytest.param(("Pending", "Running", "Succeeded"), 30, [2.0, 2.0], [30.0, 28.0, 26.0], None, id="succeeded"),
         pytest.param(("Running", "Failed"), 30, [2.0], [30.0, 28.0], "entered phase Failed", id="failed"),
-        pytest.param(("Running",), 1, [1.0], [1.0], "after 1s (last phase: Running)", id="timeout"),
+        pytest.param(("Running", "Running"), 1, [1.0], [1.0, 1.0], "after 1s (last phase: Running)", id="timeout"),
+        pytest.param(("Running", "Succeeded"), 1, [1.0], [1.0, 1.0], None, id="succeeded-on-final-poll"),
         pytest.param(("Running",), 0, [], [1.0], "after 0s (last phase: Running)", id="zero-budget"),
         pytest.param((None,), 30, [], [30.0], "NotFound", id="missing"),
         pytest.param(

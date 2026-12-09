@@ -87,9 +87,9 @@ def _wait_for_probe(ns: list[str], timeout_seconds: int) -> None:
     pod_name = _PROBE.stem.replace("_", "-")
     command = [*ns, "get", "pod", pod_name, "-o", "jsonpath={.status.phase}"]
     deadline = time.monotonic() + timeout_seconds
-    phase = ""
-    # Even with no budget, make one bounded status check.
-    while (remaining := deadline - time.monotonic()) > 0 or timeout_seconds <= 0:
+    while True:
+        remaining = deadline - time.monotonic()
+        # Check the phase at the deadline too, with a bounded subprocess timeout.
         phase = run_command(command, capture_output=True, timeout=remaining if remaining > 0 else 1.0).stdout.strip()
         if phase == "Succeeded":
             return
@@ -98,10 +98,9 @@ def _wait_for_probe(ns: list[str], timeout_seconds: int) -> None:
             raise RuntimeError(msg)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            break
+            msg = f"Timed out waiting for pod/{pod_name} after {timeout_seconds}s (last phase: {phase or 'unknown'})"
+            raise TimeoutError(msg)
         time.sleep(min(_PROBE_POLL_INTERVAL_SECONDS, remaining))
-    msg = f"Timed out waiting for pod/{pod_name} after {timeout_seconds}s (last phase: {phase or 'unknown'})"
-    raise TimeoutError(msg)
 
 
 def main() -> int:
