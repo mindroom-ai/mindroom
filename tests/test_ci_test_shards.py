@@ -548,7 +548,7 @@ def test_cache_restore_keys_follow_first_parent_history(tmp_path: Path) -> None:
         output.unlink(missing_ok=True)
         _git(repo, "switch", "-q", "--detach", checkout)
         subprocess.run(
-            ["/bin/bash", "-euo", "pipefail", "-c", step["run"]],
+            ["/bin/bash" if sys.platform == "darwin" else "bash", "-euo", "pipefail", "-c", step["run"]],
             cwd=repo,
             check=True,
             timeout=10,
