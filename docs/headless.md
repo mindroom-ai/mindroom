@@ -4,9 +4,17 @@ icon: lucide/code
 
 # Headless Runs
 
-A headless run answers a prompt with a MindRoom agent or team from another Python program, with no Matrix homeserver and no `mindroom run`.
+A headless run answers a prompt with a MindRoom agent or team from the terminal or another Python program, with no Matrix homeserver and no `mindroom run`.
 Use it for scripts and CI jobs that hand an agent a task, for evaluation harnesses that compare agents and models on the same tasks, and for embedding an agent in another application.
 The agent runs with its configured instructions, model, tools, memory, and subagents, in the calling process and on the caller's event loop.
+
+## Terminal and CI
+
+Use [`mindroom headless`](cli.md#headless) to run an agent or team from the terminal with JSON output and optional session continuation.
+For example, `mindroom headless run -a reviewer --timeout 60 'Review the release notes.'` runs a configured agent and reports a turn timeout as `stop_reason: "timeout"` with exit `130`.
+On POSIX, add `--detach` to run in the background, then use `status`, `wait`, or `cancel` with the returned session ID.
+`--local-tools` opts a configured agent or team into executing tools on the host instead of in a worker, but does not remove [features that require a running daemon](#what-headless-runs-refuse).
+Teams accept structured schemas and model-call limits, but do not accept `--model`, `--minimal`, or `--max-cost-usd`.
 
 ## Example
 

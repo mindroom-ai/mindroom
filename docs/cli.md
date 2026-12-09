@@ -65,6 +65,8 @@ Every command also prints its options with `--help`.
 ╭─ Automation ───────────────────────────────────────────────────────────────────────────╮
 │ check-active-responses   Check whether MindRoom has live work.                         │
 │ trigger                  Send signed external triggers.                                │
+│ headless                 Run and manage agents or teams without Matrix or interactive  │
+│                          input.                                                        │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Development ──────────────────────────────────────────────────────────────────────────╮
 │ local-stack-setup        Start local Synapse + MindRoom Chat using Docker only.        │
@@ -1487,6 +1489,58 @@ The command never writes the config and reads only its `event_journal` and `debu
 mindroom debug-report bug-report.json --output backend-report.json
 mindroom debug-report --room '!room:example.com' --thread '$thread_root' --config ~/.mindroom/config.yaml
 ```
+
+## headless
+
+Run a MindRoom agent or team from a script or terminal without Matrix or a running daemon.
+The commands never prompt interactively, and stdout defaults to JSON even on a terminal.
+
+```bash
+mindroom headless run --model ollama:llama3:8b 'Explain what a checksum is.'
+cat changes.diff | mindroom headless run -a reviewer --stdin 'Review this diff.'
+mindroom headless run --resume "$session_id" 'Summarize the earlier findings.'
+mindroom headless run -a reviewer --schema review.schema.json 'List the biggest risks.'
+mindroom headless run -a reviewer --local-tools -C ./project 'Summarize the project files.'
+```
+
+Use `-a NAME` for a configured agent or `-t NAME` for a configured team.
+Without a target, `-m` takes a config model alias or `provider:id`; omit `-m` to use a discovered `models.default`.
+For an ad-hoc agent, `-T` accepts repeated or comma-separated tool names, and `--instructions` sets its instructions.
+Config discovery checks `MINDROOM_CONFIG_PATH`, `./config.yaml`, then `~/.mindroom/config.yaml`; `-c PATH` overrides discovery.
+`--resume` keeps the original target, workdir, and other session settings, and warns when the saved config or an included file has changed.
+`--schema` accepts a JSON Schema object inline or a file path and returns the validated value in `parsed`.
+
+Each turn normally blocks until done; on POSIX, `--detach` returns the session ID after the worker passes startup checks.
+
+```bash
+session_id=$(mindroom headless run -a reviewer --detach 'Review the release notes.' | jq -r .session_id)
+mindroom headless status "$session_id"
+mindroom headless wait "$session_id" --timeout 30
+mindroom headless cancel "$session_id"  # Only if you want to stop the turn.
+```
+
+`run --timeout SEC` stops a turn; `wait --timeout SEC` only stops waiting and leaves the turn running.
+`--format text` puts the answer on stdout and the session ID and diagnostics on stderr.
+`run --format ndjson` streams `run_started`, text and tool events, and a final `result`; it cannot be combined with `--detach`.
+Persistent runs keep a separate `events-turn-N.ndjson` for each turn, linked by `events_path`.
+`--ephemeral` discards state at exit, returns a null `session_id`, and cannot be detached or resumed.
+
+Use `-s DIR` or `MINDROOM_HEADLESS_STORAGE_PATH` on all four commands to override `~/.mindroom/headless/`.
+Headless sessions use private SQLite storage, never the live runtime's storage or configured PostgreSQL databases.
+`--local-tools` opts configured agents and teams into running their tools directly on this machine, without a sandbox worker; `-C DIR` selects their working directory.
+Only use local tools with code and inputs you trust.
+See [Headless Runs](headless.md#terminal-and-ci) for feature limits.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Turn completed, detached launch accepted, or `status` found the session (even if failed or lost). |
+| `1` | Turn failed, reached a limit, or the worker was lost. |
+| `2` | Usage or preflight rejection, unsupported platform, or session not found. |
+| `3` | Session busy on resume, or `wait --timeout` expired. |
+| `130` | Turn interrupted by a signal, cancellation, or `run --timeout`. |
+
+`wait` returns the turn's exit code once it finishes, and `cancel` returns that same code if the turn was already finished.
+A turn timeout reports `stop_reason: "timeout"`; a signal or cancellation reports `"interrupted"`.
 
 ## trigger
 

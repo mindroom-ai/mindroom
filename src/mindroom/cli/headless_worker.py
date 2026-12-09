@@ -1,0 +1,122 @@
+"""Detached worker entry point for `mindroom headless run --detach`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from contextlib import suppress
+from dataclasses import asdict
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from mindroom.cli.headless_runs import (
+    Launch,
+    Request,
+    Run,
+    execute_turn,
+    read_json,
+    run_exit_code,
+    status_run,
+    write_json,
+)
+from mindroom.file_locks import try_exclusive_file_lock
+from mindroom.logging_config import use_library_logging
+
+if TYPE_CHECKING:
+    from typing import TextIO
+
+
+def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) -> tuple[Run, int]:
+    """Transfer the open-file description to a worker without an unlock gap."""
+    request_path = directory / "turn_request.json"
+    write_json(request_path, asdict(request))
+    ready_r, ready_w = os.pipe()
+    worker = None
+    with os.fdopen(ready_r, "rb") as ready:
+        try:
+            fd = os.open(directory / "worker.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "ab") as log:
+                worker = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "mindroom.cli.headless_worker",
+                        str(directory),
+                        "--lock-fd",
+                        str(lock.fileno()),
+                        "--ready-fd",
+                        str(ready_w),
+                    ],
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    pass_fds=(lock.fileno(), ready_w),
+                    close_fds=True,
+                )
+        except OSError:
+            request_path.unlink(missing_ok=True)
+        finally:
+            os.close(ready_w)
+            # Never explicitly unlock: the child inherited *this* description.
+            lock.close()
+        if worker is None:
+            return status_run(directory), 1
+        try:
+            message = json.load(ready)
+        except (ValueError, OSError):
+            worker.wait()
+            return status_run(directory), 1
+    if message["ok"]:
+        worker.poll()
+        return read_json(directory / "run.json"), 0
+    worker.wait()
+    run = message["result"]
+    if new and run["status"] == "rejected" and (cleanup := try_exclusive_file_lock(directory / "lock")) is not None:
+        with cleanup:
+            if read_json(directory / "run.json")["turn"] == run["turn"]:
+                shutil.rmtree(directory)
+    return run, run_exit_code(run)
+
+
+def main() -> int:
+    """Run one turn while retaining the inherited lock until publication completes."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--lock-fd", type=int, required=True)
+    parser.add_argument("--ready-fd", type=int, required=True)
+    args = parser.parse_args()
+    os.set_inheritable(args.lock_fd, False)
+    os.set_inheritable(args.ready_fd, False)
+    with os.fdopen(args.lock_fd, "rb"), os.fdopen(args.ready_fd, "w", encoding="utf-8") as pipe:
+        request_path = args.directory / "turn_request.json"
+        request = Request(**read_json(request_path))
+        request_path.unlink()
+        launch = Launch(**read_json(args.directory / "session.json"))
+        run = read_json(args.directory / "run.json")
+        use_library_logging()
+        logging.basicConfig(level=request.log_level)
+
+        def ready(state: Run) -> None:
+            if not pipe.closed:
+                accepted = state["status"] == "running"
+                message = {"ok": accepted, "status": state["status"], "pid": state["pid"], "error": state["error"]}
+                if not accepted:
+                    message["result"] = state
+                # A disconnected launcher must not interrupt a turn that it handed off.
+                with suppress(BrokenPipeError), pipe:
+                    json.dump(message, pipe)
+
+        run = asyncio.run(execute_turn(args.directory, run, launch, request, emit=lambda _: None, ready=ready))
+        ready(run)
+        return run_exit_code(run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4185,7 +4185,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.structured"
 depends_on = ["mindroom.json_utils"]
-visibility = ["mindroom.headless", "mindroom.workflow_runs.agent_nodes"]
+visibility = ["mindroom.cli.headless", "mindroom.headless", "mindroom.workflow_runs.agent_nodes"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.structured"]
@@ -9338,6 +9338,39 @@ depends_on = [
 visibility = ["mindroom.cli.main"]
 
 [[modules]]
+path = "mindroom.cli.headless"
+depends_on = [
+    "mindroom.cli.headless_runs",
+    "mindroom.cli.headless_worker",
+    "mindroom.file_locks",
+    "mindroom.logging_config",
+    "mindroom.workflow_runs.structured",
+]
+visibility = ["mindroom.cli.main"]
+
+[[modules]]
+path = "mindroom.cli.headless_runs"
+depends_on = [
+    "mindroom._headless_config",
+    "mindroom.atomic_file",
+    "mindroom.config.tool_aliases",
+    "mindroom.config.yaml_includes",
+    "mindroom.constants",
+    "mindroom.file_locks",
+    "mindroom.headless",
+    "mindroom.providers.names",
+    "mindroom.redaction",
+    "mindroom.runtime_env_policy",
+    "mindroom.yaml_io",
+]
+visibility = ["mindroom.cli.headless", "mindroom.cli.headless_worker"]
+
+[[modules]]
+path = "mindroom.cli.headless_worker"
+depends_on = ["mindroom.cli.headless_runs", "mindroom.file_locks", "mindroom.logging_config"]
+visibility = ["mindroom.cli.headless"]
+
+[[modules]]
 path = "mindroom.cli.main"
 depends_on = [
     "mindroom.storage_format",
@@ -9346,6 +9379,7 @@ depends_on = [
     "mindroom.api.auth",
     "mindroom.api.startup_probes",
     "mindroom.cli.config_bundle",
+    "mindroom.cli.headless",
     "mindroom.cli.config_reload",
     "mindroom.cli.debug_report",
     "mindroom.cli.response_activity",
@@ -20762,7 +20796,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.hooks.decorators",
 ]
-visibility = ["mindroom.headless"]
+visibility = ["mindroom.cli.headless_runs", "mindroom.headless"]
 
 [[interfaces]]
 from = ["mindroom.headless"]
@@ -20789,6 +20823,7 @@ expose = [
     "RequestHeadersSpec",
     "RunCostBudget",
     "WallTimeBudget",
+    "build_ad_hoc_agent_config",
     "run_agent",
     "run_team",
     "run_turn",

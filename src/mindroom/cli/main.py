@@ -42,6 +42,7 @@ from .config_bundle import (
 from .config_reload import config_check_applied, config_fingerprint
 from .debug_report import debug_report
 from .desktop import desktop_app
+from .headless import app as headless_app
 from .help_format import PanelOrderedGroup, apply_help_theme, examples
 from .interactive import confirm, section, terminal_is_interactive
 from .local_stack import local_stack_setup
@@ -116,6 +117,7 @@ app.add_typer(desktop_app, name="desktop", rich_help_panel="Desktop")
 app.add_typer(threads_app, name="threads", rich_help_panel="Troubleshoot")
 app.add_typer(journal_app, name="journal", rich_help_panel="Troubleshoot")
 app.add_typer(trigger_app, name="trigger", rich_help_panel="Automation")
+app.add_typer(headless_app, name="headless", rich_help_panel="Automation")
 app.command(rich_help_panel="Automation")(check_active_responses)
 app.command("debug-report", rich_help_panel="Troubleshoot")(debug_report)
 

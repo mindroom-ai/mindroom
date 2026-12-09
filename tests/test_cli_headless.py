@@ -1,0 +1,460 @@
+"""Headless CLI behavior with the real SDK and SQLite and a scripted model."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import stat
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from mindroom import logging_config
+from mindroom.cli.main import app
+from mindroom.llm.provider import ModelIdentity
+from mindroom.providers import registry
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from tests.budget_helpers import priced_model
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.support.turn_mocks import install_model_providers
+
+if TYPE_CHECKING:
+    from click.testing import Result
+
+    from mindroom.config.main import Config
+
+
+@dataclass(frozen=True)
+class Cli:
+    """An empty directory with a default config path and isolated headless storage."""
+
+    home: Path
+
+    @property
+    def root(self) -> Path:
+        """Return default storage under this test's home."""
+        return self.home / ".mindroom" / "headless"
+
+    def invoke(self, *args: str, input_: str | None = None) -> Result:
+        """Invoke the real app with captured streams."""
+        return CliRunner().invoke(app, ["headless", *args], input=input_)
+
+    def config(self, data: dict[str, Any]) -> Path:
+        """Write the config discovered in the working directory."""
+        path = self.home / "config.yaml"
+        path.write_text(yaml.safe_dump(data))
+        return path
+
+    def directory(self, run: dict[str, Any]) -> Path:
+        """Locate the persistent session from public state."""
+        return self.root / "sessions" / run["session_id"].removeprefix("headless:")
+
+
+@pytest.fixture
+def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cli:
+    """No discovery from the developer's cwd, home or runtime storage."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("MINDROOM_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("MINDROOM_HEADLESS_STORAGE_PATH", raising=False)
+    monkeypatch.setattr(logging_config, "_library_logging", False)
+    return Cli(tmp_path)
+
+
+def _config(**agent: object) -> dict[str, Any]:
+    return {
+        "administrators": ["@local:localhost"],
+        "memory": "none",
+        "models": {"default": priced_model()},
+        "agents": {"coder": {"display_name": "Coder", "include_default_tools": False, **agent}},
+    }
+
+
+def _run(result: Result, code: int = 0) -> dict[str, Any]:
+    assert result.exit_code == code, (result.stdout, result.stderr, result.exception)
+    run = json.loads(result.stdout)
+    assert run["schema"] == "mindroom.headless/v1"
+    return run
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["-a", "coder", "-t", "crew"], "either --agent or --team"),
+        (["-a", "coder", "--instructions", "do this"], "only for ad-hoc"),
+        (["-t", "crew", "-T", "file"], "only for ad-hoc"),
+        (["-t", "crew", "--minimal"], "Teams do not support"),
+        (["-t", "crew", "--max-cost-usd", "1"], "Teams do not support"),
+        (["-t", "crew", "-m", "openai:model"], "Teams do not support"),
+        (["--ephemeral", "-d"], "--detach requires"),
+        (["-d", "-f", "ndjson"], "--detach requires"),
+        (["--timeout", "nan"], "positive"),
+        (["--max-model-calls", "0"], "positive"),
+        (["--max-cost-usd", "-1"], "positive"),
+        (["-C", "missing"], "existing directory"),
+        (["-c", "missing"], "Config file not found"),
+        (["-a", "coder"], "require a config"),
+        (["--log-level", "noise"], "Unknown level"),
+    ],
+)
+def test_rejects_invalid_launches_before_creating_storage(cli: Cli, args: list[str], message: str) -> None:
+    """Validation is non-interactive and machine-readable with no side effects."""
+    result = cli.invoke("run", "hello", *args)
+    if "ndjson" in args:
+        assert result.exit_code == 2
+        assert json.loads(result.stdout)["type"] == "result"
+    assert message in _run(result, 2)["error"]["message"]
+    assert not cli.root.exists()
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["-a", "coder"],
+        ["-t", "crew"],
+        ["-m", "default"],
+        ["-T", "file"],
+        ["--instructions", "s"],
+        ["-C", "."],
+        ["--minimal"],
+        ["--local-tools"],
+        ["-c", "config.yaml"],
+        ["--ephemeral"],
+    ],
+)
+def test_resume_rejects_session_settings(cli: Cli, flag: list[str]) -> None:
+    """Even when supplied settings match, resume cannot override the launch spec."""
+    run = _run(cli.invoke("run", "next", "--resume", "a" * 32, *flag), 2)
+    assert "--resume keeps session settings" in run["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("args", "input_", "expected"),
+    [
+        ([], "piped\n", "piped\n"),
+        (["-"], "piped\n", "piped\n"),
+        (["body", "--stdin"], "piped\n", "body\n\npiped\n"),
+        (["body"], "ignored", "body"),
+        ([], " \n", None),
+    ],
+)
+def test_piped_prompt(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    input_: str,
+    expected: str | None,
+) -> None:
+    """Piped input is explicit with a positional prompt, otherwise it supplies the whole prompt."""
+    cli.config(_config())
+    model = ScriptedProvider(["reply"])
+    model.install(monkeypatch)
+    result = cli.invoke("run", "--ephemeral", *args, input_=input_)
+    if expected is None:
+        assert "non-empty PROMPT" in _run(result, 2)["error"]["message"]
+        assert not model.requests
+    else:
+        assert _run(result)["session_id"] is None
+        assert model.requests[0].messages[-1].content == expected
+        assert not cli.root.exists()
+
+
+@pytest.mark.parametrize("arg", [[], ["-"], ["--stdin"]])
+def test_tty_is_never_read(cli: Cli, monkeypatch: pytest.MonkeyPatch, arg: list[str]) -> None:
+    """Even explicit stdin input may not hang on a terminal."""
+
+    def read(*_args: object) -> str:
+        pytest.fail("attempted to read the live terminal")
+
+    # Click swaps stdin for its own TextIOWrapper subclass.
+    from click.testing import _NamedTextIOWrapper  # noqa: PLC0415
+
+    monkeypatch.setattr(_NamedTextIOWrapper, "isatty", lambda _self: True)
+    monkeypatch.setattr(_NamedTextIOWrapper, "read", read)
+    assert _run(cli.invoke("run", *arg), 2)["status"] == "rejected"
+
+
+@pytest.mark.parametrize(
+    ("options", "provider", "model_id"),
+    [
+        ([], "openai", "scripted"),
+        (["-m", "ollama:alias"], "openai", "shadowed"),
+        (["-m", "ollama:llama3:8b"], "ollama", "llama3:8b"),
+        (["-m", "gemini:flash"], "gemini", "flash"),
+        (["-a", "coder", "-m", "ollama:alias"], "openai", "shadowed"),
+        (["-a", "coder", "-m", "ollama:llama3:8b"], "ollama", "llama3:8b"),
+    ],
+)
+def test_model_resolution(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    options: list[str],
+    provider: str,
+    model_id: str,
+) -> None:
+    """Exact aliases beat provider parsing, retaining the entire fallback graph."""
+    data = _config()
+    data["models"]["ollama:alias"] = {"provider": "openai", "id": "shadowed", "fallbacks": ["default"]}
+    cli.config(data)
+
+    def model(config: Config, _paths: object, name: str, **_kwargs: object) -> ScriptedModel:
+        chosen = config.models[name]
+        assert (chosen.provider, chosen.id) == (provider, model_id)
+        return ScriptedModel([answer("resolved")], identity=ModelIdentity(provider=provider, id=model_id))
+
+    monkeypatch.setattr(registry, "build_model_provider", model)
+    assert _run(cli.invoke("run", "hello", "--ephemeral", *options))["text"] == "resolved"
+
+
+@pytest.mark.parametrize("model", [[], ["-m", "unknown:model"], ["-m", "openai:"]])
+def test_missing_default_and_unknown_provider(cli: Cli, model: list[str]) -> None:
+    """Without an explicit provider:id or config alias the error describes both syntaxes."""
+    error = _run(cli.invoke("run", "hello", "--ephemeral", *model), 2)["error"]
+    assert error["type"] == "model_error"
+    assert "exact config alias or provider:id" in error["message"]
+
+
+def test_discovery_precedence_and_explicit_override(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Environment config beats cwd, then home, but an explicit path beats all three."""
+    cwd_config = cli.config(_config())
+    home_config = cli.home / ".mindroom" / "config.yaml"
+    home_config.parent.mkdir()
+    cwd_config.rename(home_config)
+    assert _run(cli.invoke("run", "hello", "-a", "home_agent", "--ephemeral"), 2)["error"]["problems"]
+    cli.config(_config())
+    preferred = cli.home / "preferred.yaml"
+    preferred.write_text("{}")
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(preferred))
+    model = ScriptedProvider(["explicit", "cwd", "home"])
+    model.install(monkeypatch)
+    assert _run(cli.invoke("run", "hello", "--ephemeral"), 2)["error"]["type"] == "model_error"
+    assert _run(cli.invoke("run", "hello", "-c", str(cwd_config), "--ephemeral"))["text"] == "explicit"
+    monkeypatch.delenv("MINDROOM_CONFIG_PATH")
+    assert _run(cli.invoke("run", "hello", "--ephemeral"))["text"] == "cwd"
+    cwd_config.unlink()
+    assert _run(cli.invoke("run", "hello", "--ephemeral"))["text"] == "home"
+
+
+def test_resume_keeps_history_config_identity_and_private_sqlite(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CLI cannot reuse live storage, even with Postgres config and an ambient SQLite override."""
+    live = cli.home / "live"
+    live.mkdir()
+    (live / "matrix_state.yaml").touch()
+    outside_db = cli.home / "outside-sqlite"
+    monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(live))
+    monkeypatch.setenv(SESSION_STORAGE_PATH_ENV, str(outside_db))
+    data = _config()
+    data.update(session_storage={"backend": "postgres"}, workflow_runs={"backend": "postgres"})
+    path = cli.home / "config.yaml"
+    includes = cli.home / "agents.yaml"
+    includes.write_text(yaml.safe_dump(data.pop("agents")))
+    # An .env override also cannot redirect the SQLite path.
+    (cli.home / ".env").write_text(f"{SESSION_STORAGE_PATH_ENV}={outside_db}\n")
+    path.write_text(yaml.safe_dump(data) + "agents: !include agents.yaml\n")
+    model = ScriptedModel(
+        [answer("one", usage(10, 5)), answer("two")],
+        identity=ModelIdentity(provider="OpenAI", id="scripted"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    collision = _run(cli.invoke("run", "hello", "-a", "coder", "-s", str(live)), 2)
+    assert collision["error"]["type"] == "storage_collision"
+    first = _run(cli.invoke("run", "Remember me", "-a", "coder"))
+    directory = cli.directory(first)
+    immutable = (directory / "session.json").read_bytes()
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert first["model"] == "scripted"
+    assert first["usage"]["input_tokens"] == 10
+    assert first["cost_usd"] == pytest.approx(0.000015)
+    assert first["cost_unknown"] is False
+    includes.write_text(includes.read_text() + "# a changed include\n")
+    second = _run(cli.invoke("run", "And this", "-r", directory.name, "--timeout", "15", "--max-model-calls", "2"))
+    assert second["session_id"] == first["session_id"]
+    assert second["turn"] == 2
+    assert "Config has changed" in second["warnings"][0]
+    assert [m.content for m in model.requests[-1].messages if m.role in {"assistant", "user"}] == [
+        "Remember me",
+        "one",
+        "And this",
+    ]
+    assert first["events_path"] != second["events_path"]
+    assert (directory / "session.json").read_bytes() == immutable
+    assert json.loads(immutable)["config_path"] == str(path)
+    for name in ("session.json", "run.json", "events-turn-1.ndjson", "events-turn-2.ndjson"):
+        assert stat.S_IMODE((directory / name).stat().st_mode) == 0o600
+    assert list((directory / "store").rglob("*.db"))
+    assert not outside_db.exists()
+    assert list(live.iterdir()) == [live / "matrix_state.yaml"]
+    assert os.getenv(SESSION_STORAGE_PATH_ENV) == str(outside_db)
+    path.unlink()
+    assert _run(cli.invoke("run", "missing config", "-r", first["session_id"]), 2)["error"]["type"] == "config_error"
+    assert len(model.requests) == 2
+
+
+def test_storage_env_override_and_id_validation(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All inspectors accept the dedicated storage option and refuse traversal or missing sessions."""
+    cli.config(_config())
+    model = ScriptedProvider(["hello"])
+    model.install(monkeypatch)
+    override = cli.home / "override"
+    monkeypatch.setenv("MINDROOM_HEADLESS_STORAGE_PATH", str(override))
+    state = _run(cli.invoke("run", "hello"))
+    assert override.is_dir()
+    assert not cli.root.exists()
+    assert _run(cli.invoke("status", "../outside"), 2)["error"]["type"] == "invalid_session_id"
+    assert _run(cli.invoke("wait", "a" * 32), 2)["error"]["type"] == "session_not_found"
+    assert (
+        _run(cli.invoke("cancel", state["session_id"], "-s", str(cli.root)), 2)["error"]["type"] == "session_not_found"
+    )
+    assert _run(cli.invoke("status", state["session_id"])) == state
+
+
+@pytest.mark.parametrize("target", ["ad_hoc", "agent", "team"])
+def test_opt_in_to_local_tools(cli: Cli, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    """The opt-in really runs a local tool, without modifying the authored config."""
+    data = _config(tools=["shell"], worker_tools=["shell"])
+    data["defaults"] = {"worker_tools": ["shell"]}
+    data["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
+    path = cli.config(data)
+    work = cli.home / "work"
+    work.mkdir()
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "all")
+    target_flag = {"agent": ("-a", "coder"), "team": ("-t", "crew"), "ad_hoc": ()}[target]
+    if target_flag:
+        rejected = _run(cli.invoke("run", "hello", "--ephemeral", *target_flag), 2)
+        assert "runs shell in a worker" in rejected["error"]["message"]
+    steps = ["done"] if target == "team" else [[("run_shell_command", {"args": "echo hello > marker"})], "done"]
+    ScriptedProvider(steps).install(monkeypatch)
+    options = ["-T", "shell,file", "-T", "file"] if not target_flag else [*target_flag, "--local-tools"]
+    state = _run(cli.invoke("run", "hello", "--ephemeral", "-C", str(work), *options))
+    assert state["target"]["kind"] == target
+    if target != "team":
+        assert state["tool_calls"] == 1
+        assert (work / "marker").read_text() == "hello\n"
+    assert yaml.safe_load(path.read_text()) == data
+
+
+@pytest.mark.parametrize("feature", ["knowledge", "semantic", "graph", "oauth"])
+def test_local_tools_keeps_strict_headless_preflight(cli: Cli, feature: str) -> None:
+    """Opt-in is only about placement, not silently removing daemon-dependent features."""
+    data = _config(tools=["shell"], worker_tools=["shell"])
+    agent = data["agents"]["coder"]
+    if feature == "knowledge":
+        data["knowledge_bases"] = {"docs": {"path": str(cli.home)}}
+        agent["knowledge_bases"] = ["docs"]
+    elif feature == "semantic":
+        agent.update(memory_backend="file", memory_search={"mode": "semantic"})
+    elif feature == "graph":
+        data["knowledge_graph"] = {"model": "default"}
+        agent["knowledge_graph"] = True
+    else:
+        data["mcp_servers"] = {
+            "docs": {"transport": "streamable-http", "url": "https://example.com/mcp", "auth": {"type": "oauth"}},
+        }
+        agent["tools"].append("mcp_docs")
+    cli.config(data)
+    state = _run(cli.invoke("run", "hello", "-a", "coder", "--local-tools", "--ephemeral"), 2)
+    assert "need" in state["error"]["message"]
+    assert len(state["error"]["problems"]) == 1
+    assert ("knowledge bases", "semantic memory_search", "knowledge graph", "OAuth-backed")[
+        ("knowledge", "semantic", "graph", "oauth").index(feature)
+    ] in state["error"]["problems"][0]
+
+
+@pytest.mark.parametrize("source", ["inline", "file", "bad json", "bad schema"])
+def test_schema_parsing(cli: Cli, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    """Validate before any model dispatch; parsed output comes from the SDK's real structured-output loop."""
+    cli.config(_config())
+    model = ScriptedProvider(['```json\n{"count": 2}\n```'])
+    model.install(monkeypatch)
+    schema = '{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}'
+    if source == "file":
+        path = cli.home / "schema.json"
+        path.write_text(schema)
+        schema = str(path)
+    elif source == "bad json":
+        schema = "{bad"
+    elif source == "bad schema":
+        schema = '{"type":"not-real"}'
+    result = cli.invoke("run", "hello", "--schema", schema)
+    if source.startswith("bad"):
+        assert _run(result, 2)["ok"] is False
+        assert not model.requests
+        assert not cli.root.exists()
+    else:
+        assert _run(result)["parsed"] == {"count": 2}
+
+
+def test_streamed_events_and_terminal_limit(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stdout and the persisted event stream agree, including tool events on a limit stop."""
+    cli.config(_config(tools=["file"]))
+    model = ScriptedModel(
+        [calls(tool_call("write_file", "call1", path="note.txt", content="note"), content="Working.")],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = cli.invoke("run", "hello", "-a", "coder", "-f", "ndjson", "--max-model-calls", "1")
+    assert result.exit_code == 1, result.output
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [record["type"] for record in records] == [
+        "run_started",
+        "text_delta",
+        "tool_started",
+        "tool_completed",
+        "result",
+    ]
+    assert records[1] == {"type": "text_delta", "text": "Working.", "separate": False, "member": None}
+    assert records[2]["tool_call_id"] == records[3]["tool_call_id"] == "call1"
+    assert records[2]["arguments"] == {"path": "note.txt", "content": "note"}
+    run = records[-1]
+    assert run["ok"] is False
+    assert run["stop_reason"] == "max_model_calls"
+    assert [json.loads(line) for line in Path(run["events_path"]).read_text().splitlines()] == records
+    assert _run(cli.invoke("status", run["session_id"]))["ok"] is False
+    assert _run(cli.invoke("wait", run["session_id"]), 1)["stop_reason"] == "max_model_calls"
+
+
+def test_stdout_purity_and_text_inspection(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both Python writes and fd-level output stay out of Click-captured JSON stdout."""
+    cli.config(_config())
+    original = sys.stdout
+
+    async def noisy() -> None:
+        print("unstructured stdout")
+        os.write(1, b"unstructured fd output\n")
+        logging.getLogger(__name__).info("debug provider logging")
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(noisy), *answer("hello")]])})
+    result = CliRunner(capture="fd").invoke(app, ["headless", "run", "prompt", "--log-level", "INFO"])
+    run = _run(result)
+    assert "unstructured stdout" in result.stderr
+    assert "unstructured fd output" in result.stderr
+    assert "debug provider logging" in result.stderr
+    assert sys.stdout is original
+    text = cli.invoke("status", run["session_id"], "-f", "text")
+    assert text.exit_code == 0
+    assert text.stdout == "hello\n"
+    assert text.stderr == f"session_id: {run['session_id']}\n"
+
+
+def test_blocking_timeout(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn timeout is distinct from a wait timeout and keeps settled text."""
+    cli.config(_config())
+
+    async def stalled() -> None:
+        await asyncio.Future()
+
+    model = ScriptedModel([[answer("partial", chunk=99)[0], Await(stalled)]])
+    install_model_providers(monkeypatch, {"default": model})
+    state = _run(cli.invoke("run", "hello", "--timeout", "0.8"), 130)
+    assert state["status"] == "finished"
+    assert state["stop_reason"] == "timeout"
+    assert state["text"] == "partial"
+    assert _run(cli.invoke("wait", state["session_id"]), 130) == state

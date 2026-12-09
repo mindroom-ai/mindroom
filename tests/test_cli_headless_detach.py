@@ -1,0 +1,297 @@
+"""Exercise the POSIX worker handoff and session locks across real CLI processes."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from mindroom.file_locks import file_lock_is_held
+from tests.providers.golden_support import ndjson_response
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="Detached workers require inherited POSIX file descriptors.")
+_COMMAND = (sys.executable, "-m", "mindroom.cli.main", "headless")
+
+
+@dataclass(frozen=True)
+class ModelServer:
+    """A local Ollama wire peer which can pause after streaming one text fragment."""
+
+    url: str
+    release: threading.Event
+    hold_first_delta: threading.Event
+    requests: list[dict[str, Any]]
+
+
+@pytest.fixture
+def model_server() -> Iterator[ModelServer]:
+    """Real provider HTTP streaming, only the server is faked."""
+    release = threading.Event()
+    hold_first_delta = threading.Event()
+    requests: list[dict[str, Any]] = []
+    first = {"model": "stub:8b", "done": False, "message": {"role": "assistant", "content": "answer"}}
+    final = {
+        **first,
+        "done": True,
+        "done_reason": "stop",
+        "prompt_eval_count": 8,
+        "eval_count": 1,
+        "message": {"role": "assistant", "content": ""},
+    }
+    head = ndjson_response([first]).content
+    tail = ndjson_response([final]).content
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - match the server handler signature.
+            pass
+
+        def do_POST(self) -> None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                if hold_first_delta.is_set() and not release.wait(25):
+                    return
+                self.wfile.write(head)
+                self.wfile.flush()
+                if release.wait(25):
+                    self.wfile.write(tail)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield ModelServer(f"http://127.0.0.1:{server.server_port}", release, hold_first_delta, requests)
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@dataclass
+class Terminal:
+    """Run each command in a fresh interpreter, isolating its state and child processes."""
+
+    root: Path
+    config: Path
+    workers: dict[int, Path]
+
+    def command(self, *args: str) -> tuple[str, ...]:
+        """Build a command with this test's storage root."""
+        return (*_COMMAND, args[0], "-s", str(self.root), *args[1:])
+
+    def invoke(self, *args: str, code: int = 0) -> dict[str, Any]:
+        """Invoke a command that returns public JSON run state."""
+        result = self.raw(*args, code=code)
+        run = json.loads(result.stdout)
+        assert run["schema"] == "mindroom.headless/v1"
+        return run
+
+    def raw(self, *args: str, code: int = 0) -> subprocess.CompletedProcess[str]:
+        """Capture both streams and check the exit code."""
+        result = subprocess.run(self.command(*args), capture_output=True, text=True, timeout=20, check=False)
+        assert result.returncode == code, (result.stdout, result.stderr)
+        return result
+
+    def launch(self, *options: str, target: tuple[str, ...] = ("-a", "coder")) -> dict[str, Any]:
+        """Launch a detached turn and ensure it can be cleaned up."""
+        run = self.invoke("run", "Remember this prompt", "-d", "-c", str(self.config), *target, *options)
+        self.workers[run["pid"]] = self.directory(run)
+        return run
+
+    def directory(self, run: dict[str, Any]) -> Path:
+        """Locate the persistent session from public state."""
+        return self.root / "sessions" / run["session_id"].removeprefix("headless:")
+
+
+@pytest.fixture
+def terminal(tmp_path: Path, model_server: ModelServer, monkeypatch: pytest.MonkeyPatch) -> Iterator[Terminal]:
+    """Model settings come from the config file's directory, not from the worker's cwd."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / ".env").write_text(f"OLLAMA_HOST={model_server.url}\n")
+    config = bundle / "my-models.yaml"
+    config.write_text("""\
+administrators: ['@local:localhost']
+memory: none
+models:
+  default: {provider: ollama, id: 'stub:8b'}
+agents:
+  coder: {display_name: Coder, include_default_tools: false}
+teams:
+  crew: {display_name: Crew, role: 'Work together', agents: [coder]}
+""")
+    cli = Terminal(tmp_path / "headless", config, {})
+    try:
+        yield cli
+    finally:
+        for pid, directory in cli.workers.items():
+            if directory.exists() and file_lock_is_held(directory / "lock"):
+                current = json.loads((directory / "run.json").read_text())
+                if current["pid"] == pid:
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+
+
+def _await_text_delta(run: dict[str, Any]) -> None:
+    path = Path(run["events_path"])
+    deadline = time.monotonic() + 10
+    while '"type": "text_delta"' not in path.read_text():
+        assert time.monotonic() < deadline, path.read_text()
+        time.sleep(0.05)
+
+
+def test_detach_holds_lock_while_parent_has_exited_and_wait_returns_result(
+    terminal: Terminal,
+    model_server: ModelServer,
+) -> None:
+    """An accepted worker owns the lock, status isn't the request, and a wait timeout never stops it."""
+    run = terminal.launch()
+    session = run["session_id"]
+    assert run["status"] == "running"
+    assert run["ok"] is None
+    directory = terminal.directory(run)
+    assert file_lock_is_held(directory / "lock")
+    _await_text_delta(run)
+    assert terminal.invoke("status", session) == run
+    assert terminal.invoke("wait", session, "--timeout", "0.1", code=3) == run
+    assert terminal.invoke("run", "next", "--resume", session, code=3)["error"]["type"] == "session_busy"
+    assert terminal.invoke("run", "next", "--resume", session, "--detach", code=3)["error"]["type"] == "session_busy"
+    assert "Remember this prompt" not in json.dumps(run)
+    assert not (directory / "turn_request.json").exists()
+
+    model_server.release.set()
+    done = terminal.invoke("wait", session, "--timeout", "8")
+    assert (done["status"], done["ok"], done["text"], done["model"]) == ("finished", True, "answer", "stub:8b")
+    assert done["usage"]["input_tokens"] == 8
+    assert terminal.invoke("cancel", session) == done
+    assert not file_lock_is_held(directory / "lock")
+
+    # Both launch paths use the same durable conversation. A quick detached turn may finish before its parent reads it.
+    next_turn = terminal.invoke("run", "follow-up", "--resume", session, "--detach")
+    terminal.workers[next_turn["pid"]] = directory
+    assert next_turn["turn"] == 2
+    assert terminal.invoke("wait", session)["ok"] is True
+    assert [(m["role"], m["content"]) for m in model_server.requests[-1]["messages"] if m["role"] != "system"] == [
+        ("user", "Remember this prompt"),
+        ("assistant", "answer"),
+        ("user", "follow-up"),
+    ]
+
+
+def test_cancel_escalates_and_preserves_streamed_text(terminal: Terminal) -> None:
+    """A stalled stream may need SIGTERM; the partial answer must still survive."""
+    text = terminal.raw("run", "hello", "-a", "coder", "-c", str(terminal.config), "-d", "-f", "text")
+    assert text.stdout == ""
+    session_id = next(
+        line.removeprefix("session_id: ") for line in text.stderr.splitlines() if line.startswith("session_id: ")
+    )
+    run = terminal.invoke("status", session_id)
+    terminal.workers[run["pid"]] = terminal.directory(run)
+    _await_text_delta(run)
+    done = terminal.invoke("cancel", session_id, code=130)
+    assert (done["status"], done["stop_reason"], done["text"]) == ("finished", "interrupted", "answer")
+    assert terminal.invoke("cancel", run["session_id"], code=130) == done
+    assert terminal.invoke("wait", run["session_id"], code=130) == done
+    assert terminal.invoke("status", run["session_id"]) == done
+
+
+def test_cancel_gracefully_interrupts_an_uncommitted_request(terminal: Terminal, model_server: ModelServer) -> None:
+    """Before the first delta, SIGINT lets the SDK settle the in-flight request without escalating."""
+    model_server.hold_first_delta.set()
+    run = terminal.launch()
+    deadline = time.monotonic() + 8
+    while not model_server.requests:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    done = terminal.invoke("cancel", run["session_id"], code=130)
+    assert (done["status"], done["stop_reason"], done["text"]) == ("finished", "interrupted", "")
+    assert done["model_calls"] == 1  # A hard task cancel cannot return SDK turn accounting.
+
+
+def test_team_worker_applies_turn_timeout(terminal: Terminal) -> None:
+    """Team readiness preflight accepts a configured team; timeout stops a stalled team leader."""
+    run = terminal.launch("--timeout", "3", target=("-t", "crew"))
+    _await_text_delta(run)
+    done = terminal.invoke("wait", run["session_id"], code=130)
+    assert done["target"] == {"kind": "team", "name": "crew"}
+    assert done["status"] == "finished"
+    assert done["stop_reason"] == "timeout"
+    assert done["error"]["type"] == "timeout"
+    assert (
+        terminal.invoke("run", "try", "-r", run["session_id"], "--max-cost-usd", "0.5", code=2)["status"] == "rejected"
+    )
+
+
+@pytest.mark.parametrize("target", [("-a", "unknown"), ("-t", "unknown")])
+def test_detached_preflight_rejects_without_orphan(
+    terminal: Terminal,
+    model_server: ModelServer,
+    target: tuple[str, str],
+) -> None:
+    """Success is not acknowledged until the actual worker's setup has passed preflight."""
+    failed = terminal.invoke("run", "hello", "-d", "-c", str(terminal.config), *target, code=2)
+    assert failed["status"] == "rejected"
+    assert "no " in failed["error"]["problems"][0]
+    assert list((terminal.root / "sessions").iterdir()) == []
+    assert not model_server.requests
+
+
+def test_killed_worker_is_persistently_lost_and_can_be_resumed(terminal: Terminal, model_server: ModelServer) -> None:
+    """SIGKILL releases the inherited lock, and status reconciles stale running state without an exit failure."""
+    run = terminal.launch()
+    _await_text_delta(run)
+    os.kill(run["pid"], signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while file_lock_is_held(terminal.directory(run) / "lock"):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    lost = terminal.invoke("status", run["session_id"])
+    assert (lost["status"], lost["ok"], lost["error"]["type"]) == ("lost", False, "worker_lost")
+    assert json.loads((terminal.directory(run) / "run.json").read_text()) == lost
+    assert terminal.invoke("wait", run["session_id"], code=1) == lost
+    model_server.release.set()
+    resumed = terminal.invoke("run", "recover", "--resume", run["session_id"])
+    assert resumed["turn"] == 2
+    assert resumed["ok"] is True
+
+
+def test_stdout_streams_before_blocking_turn_finishes(terminal: Terminal, model_server: ModelServer) -> None:
+    """NDJSON is actually live over a subprocess pipe, not buffered until the command exits."""
+    args = terminal.command("run", "hello", "-a", "coder", "-c", str(terminal.config), "-f", "ndjson")
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            assert process.stdout is not None
+            start = json.loads(process.stdout.readline())
+            delta = json.loads(process.stdout.readline())
+            assert start["type"] == "run_started"
+            assert delta["type"] == "text_delta"
+            assert process.poll() is None
+            model_server.release.set()
+            remaining, stderr = process.communicate(timeout=8)
+            assert process.returncode == 0, stderr
+            (done,) = map(json.loads, remaining.splitlines())
+            assert done["type"] == "result"
+            assert done["text"] == "answer"
+        finally:
+            if process.poll() is None:
+                process.kill()
