@@ -2115,6 +2115,50 @@ async def test_empty_output_limit_correction_uses_the_normal_request_boundary(*,
     assert record.content == "Done"
 
 
+@pytest.mark.parametrize("steered", [True, False], ids=["steering", "mail-only"])
+async def test_post_text_correction_without_peer_mail(*, steered: bool) -> None:
+    """Committed steering makes the correction independent of mail; a mail-only continuation still needs mail."""
+    model = ScriptedModel([answer("Draft"), _empty_output_limit(), answer("Revised")])
+    steer = Message(role="user", content="Revise the draft.")
+    mail = Message(role="user", content="Peer feedback.")
+    acknowledged = False
+
+    async def acknowledge() -> None:
+        nonlocal acknowledged
+        acknowledged = True
+
+    async def before_request(state: LoopState) -> SendRequest:
+        if steered and state.request_index == 1:
+            state.stage_required_input(steer, acknowledge=acknowledge)
+        return SendRequest()
+
+    async def optional_input(state: LoopState) -> Message | None:
+        return mail if not steered and state.request_index == 1 else None
+
+    async def continue_after_text(_state: LoopState, _turn: TurnCompleted) -> ContinueText:
+        return ContinueText(requires_optional_input=True)
+
+    _, record = await run_loop(
+        spec(model),
+        _prompt(),
+        hooks=LoopHooks(
+            before_request=(before_request,),
+            optional_input=optional_input,
+            continue_after_text=(continue_after_text,),
+            retry_empty_output=OutputLimitPolicy().retry_empty_output,
+        ),
+    )
+
+    assert acknowledged is steered
+    assert model.requests[1].messages[-1] == (steer if steered else mail)
+    assert len(model.requests) == (3 if steered else 2)
+    assert record.content == ("Draft\n\nRevised" if steered else "Draft")
+    if steered:
+        retry = model.requests[2]
+        assert retry.messages[-2] == steer
+        assert retry.messages[-1].meta.runtime_event == "notice"
+
+
 @pytest.mark.parametrize(("hosted_tool", "retry"), [("code_execution", False), ("tool_search_call", True)])
 async def test_empty_output_limit_retries_only_read_only_hosted_work(hosted_tool: str, *, retry: bool) -> None:
     model = ScriptedModel([[hosted_tool_started(hosted_tool), *_empty_output_limit()], answer("Done")])

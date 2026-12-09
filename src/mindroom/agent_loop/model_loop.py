@@ -491,6 +491,9 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             break
         if isinstance(turn, _RetryEmptyOutput):
             retry_notice = turn.notice
+            if not requires_input and state._required_input is None:
+                # Committed steering justified this continuation even without peer mail.
+                continuation = None
             continue
         assert turn is not None
         retry_notice = None

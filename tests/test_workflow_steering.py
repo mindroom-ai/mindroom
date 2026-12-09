@@ -122,7 +122,7 @@ async def test_live_workflow_turn_revises_structured_answer(
             "pending_count": 1,
             "child_status": "running",
         }
-        assert stack.store.log(stack.run_id)[-1] == f"Steering queued for {node.id}: Use green {REDACTED}"
+        assert stack.store.log(stack.run_id)[-1] == f"Steering queued for {node.id} (seq {receipt['seq']})."
         if variant == "unnamed":
             context = stack.context
             direct = DelegateTools(
@@ -351,6 +351,7 @@ async def test_undelivered_steering_is_audited_without_editing_raw_result(stack:
     )
     assert child.result == _DRAFT
     assert _audited_deliveries(stack) == [False] * MAX_PENDING_STEERS
+    assert all("Use green" not in line for line in stack.store.log(stack.run_id))
 
 
 @pytest.mark.asyncio

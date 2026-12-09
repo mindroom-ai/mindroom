@@ -19,16 +19,15 @@ from mindroom.delegation.steering import (
 )
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.logging_config import get_logger
-from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import is_workflow_node_job
-from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
     WorkflowRunStoreError,
     in_owner_chain,
+    matches_run_owner,
     owned_run,
     workflow_store_read_errors,
 )
@@ -89,21 +88,19 @@ async def steer_workflow(
         raise WorkflowRunStoreError(_TURN_NOT_LIVE)
     job, channel = _live_steering_channel(jobs, run, node, owner, context.runtime_paths)
     receipt = _queue_workflow_steer(channel, run, message, owner, authorized)
-    # Persist only the ordinal. An approval-paused turn can resume after a crash, but its notes never replay.
+    # Save only the sequence, best-effort: the note is already queued in memory and never replays.
+    # An approval-paused turn can resume after a restart; _resumed_steering_seq also checks audited history.
     try:
         await jobs.save_adapter(job.job_id, **{WORKFLOW_STEERING_SEQ_KEY: receipt.seq})
     except Exception:
         logger.exception("Could not save workflow steering sequence", job_id=job.job_id)
     # A queued update is not undone if the attempt ends or the log is unavailable.
-    preview = " ".join(redact_sensitive_text(message).splitlines())
-    if len(preview) > 160:
-        preview = preview[:157] + "..."
     with suppress(SupersededAttemptError, *workflow_store_read_errors()):
         await asyncio.to_thread(
             engine.store.append_log,
             run.run_id,
             run.epoch,
-            f"Steering queued for {node_id}: {preview}",
+            f"Steering queued for {node_id} (seq {receipt.seq}).",
         )
     note = (
         "Delivery is at the next model request. Updates are queued in memory and do not survive a restart. "
@@ -139,8 +136,7 @@ def _owned_steering_run(
     child_depth: int | None,
 ) -> tuple[WorkflowRun, WorkflowNode | None]:
     run = owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
-    saved = parse_tool_execution_identity_payload(run.execution_identity)
-    if owner != replace(saved, thread_id=saved.resolved_thread_id) or in_owner_chain(store, inside, run.run_id):
+    if not matches_run_owner(run.execution_identity, owner) or in_owner_chain(store, inside, run.run_id):
         raise WorkflowRunNotFoundError(run_id)
     depth = child_depth if child_depth is not None else store.get_run(inside).depth if inside is not None else 0
     if depth != run.depth:

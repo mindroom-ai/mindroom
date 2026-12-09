@@ -71,6 +71,7 @@ __all__ = [
     "in_owner_chain",
     "is_sandboxed_workflow_request",
     "matches_detached_owner",
+    "matches_run_owner",
     "open_workflow_run_store",
     "owned_run",
     "redact_json_text",
@@ -604,8 +605,7 @@ class WorkflowRunStore:
             ).fetchone()
             if run is None or run["state"] not in LIVE_RUN_STATES or run["depth"] != depth:
                 return False
-            saved = parse_tool_execution_identity_payload(json.loads(run["execution_identity_json"]))
-            if replace(saved, thread_id=saved.resolved_thread_id) != owner:
+            if not matches_run_owner(json.loads(run["execution_identity_json"]), owner):
                 return False
             row = connection.execute(
                 "SELECT handle_json, links_json FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ? "
@@ -1711,6 +1711,12 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
             {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
         )
         group = parent_group(lane)
+
+
+def matches_run_owner(saved_identity: Mapping[str, object], owner: ToolExecutionIdentity) -> bool:
+    """Compare the saved execution identity to a job owner, using the resolved thread."""
+    saved = parse_tool_execution_identity_payload(saved_identity)
+    return replace(saved, thread_id=saved.resolved_thread_id) == owner
 
 
 def matches_detached_owner(run: WorkflowRun, identity: ToolExecutionIdentity) -> bool:

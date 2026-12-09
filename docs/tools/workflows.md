@@ -75,6 +75,7 @@ workflow_read(action="list")
 workflow_read(action="get", run_id=..., nodes="active", messages=False, include_source=False)
 workflow_read(action="node", run_id=..., node_id="n4")
 workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
+workflow_write(action="steer", run_id=..., node_id=..., message=...)
 workflow_write(action="cancel", run_id=...)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
@@ -97,6 +98,13 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   Oversized requests, results, and error messages are returned as text previews ending in `... [truncated]`.
   Pass `mindroom_output_path` to save the complete, untruncated detail as typed JSON instead of returning a preview.
   Use the request and links to check the effects of an `indeterminate` call before naming it in `rerun`.
+- `action="steer"` queues a message for an active `agent` node or a session's active `turn` node, not its spawn `session` node.
+  Only the exact parent conversation (same agent, requester, room, thread, and depth) can steer, and the workflow grant must still be valid.
+  You cannot steer from inside the run or from a different room or thread.
+  The tool queues the message inline in memory for the child's next model request; queued messages do not survive restarts.
+  Steering cannot retract an in-flight tool call or answer an open `ask_user` prompt.
+  If the child is `awaiting_approval`, the message waits for the next model request and does not resolve the approval; use `workflow_write(action="cancel", run_id=...)` to stop the run.
+  Undelivered messages are audited on orderly settlement or shutdown; the workflow run log records only the node ID and sequence number, not the message text.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.
   A call of a run, its script's or one of its agents', cannot cancel that run or a run it is inside: it is refused with `A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script.`
