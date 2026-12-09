@@ -80,63 +80,59 @@ def _interrupted_run(directory: Path, turn: int) -> Run:
 def detach_run(directory: Path, lock: TextIO, request: Request, *, turn: int, new: bool) -> tuple[Run, int]:
     """Transfer the open-file description to a worker without an unlock gap."""
     request_path = directory / "turn_request.json"
-    write_json(request_path, asdict(request))
     ready_r, ready_w = os.pipe()
     worker = None
     with os.fdopen(ready_r, "rb") as ready:
-        try:
-            fd = os.open(directory / "worker.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "ab") as log:
-                worker = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-P",
-                        "-m",
-                        "mindroom.cli.headless_worker",
-                        str(directory),
-                        "--lock-fd",
-                        str(lock.fileno()),
-                        "--ready-fd",
-                        str(ready_w),
-                    ],
-                    start_new_session=True,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    pass_fds=(lock.fileno(), ready_w),
-                    close_fds=True,
-                )
-        except OSError:
-            request_path.unlink(missing_ok=True)
-        finally:
-            os.close(ready_w)
-            # Never explicitly unlock: the child inherited *this* description.
-            lock.close()
-        if worker is None:
-            return status_run(directory), 1
         previous = signal.signal(signal.SIGTERM, _interrupt_startup)
         try:
             try:
-                message = json.load(ready)
-            except (ValueError, OSError):
+                write_json(request_path, asdict(request))
+                fd = os.open(directory / "worker.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "ab") as log:
+                    worker = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-P",
+                            "-m",
+                            "mindroom.cli.headless_worker",
+                            str(directory),
+                            "--lock-fd",
+                            str(lock.fileno()),
+                            "--ready-fd",
+                            str(ready_w),
+                        ],
+                        start_new_session=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        pass_fds=(lock.fileno(), ready_w),
+                        close_fds=True,
+                    )
+            finally:
+                os.close(ready_w)
+                # Never explicitly unlock: the child inherited *this* description.
+                lock.close()
+            message = json.load(ready)
+        except (ValueError, OSError):
+            if worker is not None:
                 worker.wait()
-                return status_run(directory), 1
-            except KeyboardInterrupt:
-                ready.close()
+            return status_run(directory), 1
+        except BaseException as exc:
+            ready.close()
+            if worker is not None:
                 _stop_worker(worker)
-                message = None
-            except BaseException:
-                ready.close()
-                _stop_worker(worker)
+            if not isinstance(exc, KeyboardInterrupt):
                 raise
+            message = None
         finally:
             signal.signal(signal.SIGTERM, previous)
     if message is None:
         run = _interrupted_run(directory, turn)
-    elif message["ok"]:
-        worker.poll()
-        return read_json(directory / "run.json"), 0
     else:
+        assert worker is not None
+        if message["ok"]:
+            worker.poll()
+            return read_json(directory / "run.json"), 0
         worker.wait()
         run = message["result"]
     if new and run["status"] == "rejected" and (cleanup := try_exclusive_file_lock(directory / "lock")) is not None:

@@ -215,6 +215,8 @@ def _start(
         turn = runs.read_json(directory / "run.json")["turn"] + 1 if resume else 1
         run = runs.new_run(None if ephemeral else directory, launch, turn)
         if not ephemeral:
+            if resume:
+                (directory / "turn_request.json").unlink(missing_ok=True)
             runs.write_json(directory / "run.json", run)
             if not resume:
                 runs.write_json(directory / "session.json", asdict(launch))

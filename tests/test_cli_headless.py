@@ -258,6 +258,19 @@ def test_resume_keeps_history_config_identity_and_private_sqlite(cli: Cli, monke
     assert len(model.requests) == 2
 
 
+def test_foreground_resume_discards_stale_turn_request(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reusing a session does not keep private input left by a previously crashed launcher."""
+    cli.config(_config())
+    ScriptedProvider(["first turn", "second turn"]).install(monkeypatch)
+    first = _run(cli.invoke("run", "hello", "-a", "coder"))
+    stale = cli.directory(first) / "turn_request.json"
+    stale.write_text(json.dumps({"prompt": "abandoned request", "schema": {"type": "object"}}))
+
+    second = _run(cli.invoke("run", "continue", "--resume", first["session_id"]))
+    assert (second["turn"], second["text"]) == (2, "second turn")
+    assert not stale.exists()
+
+
 def test_storage_env_override_and_id_validation(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
     """All inspectors accept the dedicated storage option and refuse traversal or missing sessions."""
     cli.config(_config())

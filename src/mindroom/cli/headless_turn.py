@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from typing import TextIO
 
-    from mindroom.headless import EventHandler, HeadlessResult
+    from mindroom.headless import EventHandler, HeadlessResult, HeadlessSession
 
 __all__ = ["Emit", "Request", "execute_turn", "load_config", "provider_model"]
 
@@ -249,28 +249,14 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
     emit: Emit,
 ) -> Run:
     """Execute and settle a turn under the caller's lock (or in a private temporary directory)."""
-    from mindroom import headless as sdk  # noqa: PLC0415
-    from mindroom._headless_gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
-
     start = time.monotonic()
-    session: sdk.HeadlessSession | None = None
+    session: HeadlessSession | None = None
     result: HeadlessResult | None = None
     partial: list[str] = []
-    event_types = {
-        sdk.HeadlessTextDelta: "text_delta",
-        sdk.HeadlessToolStarted: "tool_started",
-        sdk.HeadlessToolProgress: "tool_progress",
-        sdk.HeadlessToolCompleted: "tool_completed",
-    }
 
     def publish() -> None:
         if run["session_id"] is not None:
             write_json(directory / "run.json", run)
-
-    def remember_result(value: object) -> None:
-        nonlocal result
-        assert isinstance(value, sdk.HeadlessResult)
-        result = value
 
     event_path, name = run["events_path"], launch.name
     with _private_events(event_path) if event_path else nullcontext() as events:
@@ -280,26 +266,39 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 print(json.dumps(record, allow_nan=False), file=events, flush=True)
             emit(record)
 
-        async def observe(item: sdk.HeadlessEvent) -> None:
-            if isinstance(item, sdk.HeadlessTextDelta) and item.member is None:
-                partial.append(("\n\n" if item.separate and partial else "") + item.text)
-            if kind := event_types.get(type(item)):
-                event({"type": kind, **asdict(item)})
-
         def running() -> None:
             run["status"] = "running"
             publish()
             fields = ("schema", "session_id", "turn", "target", "started_at")
             event({"type": "run_started", **{k: run[k] for k in fields}})
 
-        with (
-            bind_turn_readiness(running),
-            bind_turn_result(remember_result),
-            _interruptions(request.timeout, lambda: session is not None and session.interrupt()) as stop_reason,
-        ):
+        with _interruptions(request.timeout, lambda: session is not None and session.interrupt()) as stop_reason:
             run["pid"] = os.getpid()
             publish()
             try:
+                from mindroom import headless as sdk  # noqa: PLC0415
+                from mindroom._headless_gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
+
+                # Let the loop read the signal wakeup pipe and run its callback before starting the turn.
+                await asyncio.sleep(0.001)
+                event_types = {
+                    sdk.HeadlessTextDelta: "text_delta",
+                    sdk.HeadlessToolStarted: "tool_started",
+                    sdk.HeadlessToolProgress: "tool_progress",
+                    sdk.HeadlessToolCompleted: "tool_completed",
+                }
+
+                def remember_result(value: object) -> None:
+                    nonlocal result
+                    assert isinstance(value, sdk.HeadlessResult)
+                    result = value
+
+                async def observe(item: sdk.HeadlessEvent) -> None:
+                    if isinstance(item, sdk.HeadlessTextDelta) and item.member is None:
+                        partial.append(("\n\n" if item.separate and partial else "") + item.text)
+                    if kind := event_types.get(type(item)):
+                        event({"type": kind, **asdict(item)})
+
                 config_path = Path(launch.config_path) if launch.config_path else None
                 raw, digest = load_config(config_path) if config_path else ({}, None)
                 if digest != launch.config_digest:
@@ -318,13 +317,14 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                     goal=request.goal,
                     max_model_calls=request.max_model_calls,
                 )
-                async with _session_storage(store):
-                    if launch.kind == "team":
-                        result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
-                    else:
-                        api = sdk.HeadlessSession(config, agent=name, minimal=launch.minimal, **options)
-                        async with api as session:
-                            result = await session.send(request.prompt, max_cost_usd=request.max_cost_usd, **turn)
+                with bind_turn_readiness(running), bind_turn_result(remember_result):
+                    async with _session_storage(store):
+                        if launch.kind == "team":
+                            result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
+                        else:
+                            api = sdk.HeadlessSession(config, agent=name, minimal=launch.minimal, **options)
+                            async with api as session:
+                                result = await session.send(request.prompt, max_cost_usd=request.max_cost_usd, **turn)
                 run.update(_result_fields(result), status="finished")
             except (asyncio.CancelledError, KeyboardInterrupt):
                 fields = (
