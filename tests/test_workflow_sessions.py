@@ -185,8 +185,9 @@ async def test_second_turn_continues_the_same_child_as_its_own_job(stack: Workfl
     caller = live.agents[stack.context.agent_name]
     caller.default_subagent_model, caller.allowed_subagent_models = "fast", ["fast"]
     stack.context = replace(stack.context, config_provider=lambda: live)
-    with pytest.raises(NodeFailed, match=r"model 'default' is not allowed\. Allowed models: fast"):
+    with pytest.raises(NodeFailed, match=r"model is not allowed\. Allowed models: fast") as refused:
         await stack.result("@3", "turn", _turn_args("@0", 3, "Step three"), meta={"name": "dev"})
+    assert "default" not in str(refused.value)
     assert len(model.requests) == 2
 
 

@@ -20,6 +20,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_tool_helpers import toolkit_offers
@@ -64,7 +65,7 @@ def restricted_config() -> Config:
             "default": ModelConfig(
                 provider="openai",
                 id="lead",
-                reasoning=ReasoningConfig(levels=["low"], default="low"),
+                reasoning=ReasoningConfig(levels=["high"], default="high"),
             ),
             "fast": ModelConfig(
                 provider="openai",
@@ -116,23 +117,24 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
     profiles = tmp_path / "subagents"
     profiles.mkdir()
     (profiles / "critic.md").write_text("---\ndescription: Review a draft\nmodel: default\n---\nReview it.")
-    denied = "Cannot delegate: model '{}' is not allowed. Allowed models: fast."
+    denied = "Cannot delegate: model is not allowed. Allowed models: fast."
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
-        for model in ("default", "default@high"):
-            assert direct_failure_text(await tools.run_subagent("Review", model=model)) == denied.format(model)
-        assert direct_failure_text(await tools.run_subagent("Review", profile="critic")) == denied.format("default")
-        assert direct_failure_text(await tools.run_subagent("Review", model="missing")) == (
-            "Cannot delegate: Unknown model 'missing'. Allowed models: fast."
-        )
+        for model in ("default", "default@high", "default@low", "missing", "missing@high"):
+            refusal = direct_failure_text(await tools.run_subagent("Review", model=model))
+            assert refusal == denied
+            assert "default" not in refusal
+            assert "@" not in refusal
+        assert direct_failure_text(await tools.run_subagent("Review", profile="critic")) == denied
         assert "unsupported level 'low' for fast; supported: high" in direct_failure_text(
             await tools.run_subagent("Review", model="fast@low"),
         )
-        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied.format("default")
+        config.agents["worker"].model = "default@high"
+        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied
         assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker", model="fast@high"))
         config.agents["worker"].model = "fast"
         assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
         set_room_model_override(paths, room_id="!room:example.org", model_name="default")
-        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied.format("default")
+        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied
         set_room_model_override(paths, room_id="!room:example.org", model_name="fast@high")
         assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
         set_thread_model_override(
@@ -142,7 +144,7 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
             entity_names=("worker",),
             config=config,
         )
-        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied.format("default")
+        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied
         set_thread_model_override(
             paths,
             thread_id="$thread",
@@ -152,6 +154,38 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
         )
         assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
     assert providers.built_models == ["fast@high", "fast", "fast@high", "fast@high"]
+
+
+@pytest.mark.asyncio
+async def test_native_delegation_prepares_inherited_model_with_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+) -> None:
+    """A parked parent runs its native child on the model the live policy actually authorized."""
+    config, paths = restricted_config, _runtime_paths(tmp_path)
+    config.agents["worker"].model = "default@high"
+    child = ScriptedModel([answer("From fast")])
+    providers = ScriptedAgents({"worker": child, "leader": ScriptedModel([])})
+    providers.install(monkeypatch)
+    live = config
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=_identity()),
+        config_provider=lambda: live,
+    )
+    leader = DelegatingLeader(config, paths, context.execution_identity, providers)
+    with tool_runtime_context(context):
+        paused = await leader.turn(
+            calls(tool_call("run_subagent", "report", task="Report", agent_name="worker")),
+            answer("Done"),
+        )
+        assert paused.status is RunStatus.paused
+        live = config.model_copy(deep=True)
+        live.agents["worker"].model = "fast"
+        run = await leader.drive(paused, run_delegated_child_response)
+    assert "From fast" in str(answer_of(run, "report").content)
+    assert providers.built_models[-1] == "fast"
+    assert len(child.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -185,10 +219,10 @@ async def test_follow_up_reauthorizes_the_saved_model(
         delegation_executor=default_delegation_executor(),
     )
 
-    async def follow(subagent_id: str, turn: str, *, refused: bool = False) -> str:
+    async def follow(subagent_id: str, turn: str) -> str:
         if not native:
             result = await tools.continue_subagent(subagent_id, "Next")
-            return direct_failure_text(result) if refused else str(result)
+            return direct_failure_text(result) if isinstance(result, ToolOutcome) else str(result)
         call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message="Next")
         run = await leader.reply(calls(call), answer("Done"), run_id=turn)
         return str(answer_of(run, turn).content)
@@ -197,22 +231,26 @@ async def test_follow_up_reauthorizes_the_saved_model(
         first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
         subagent_id = str(first).split("Subagent ID: ")[1].splitlines()[0]
         assert "Follow-up" in await follow(subagent_id, "allowed")
-        child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
         live = config.model_copy(deep=True)
         live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
         live.agents["worker"].model = "plain"
-        refusal = "Cannot delegate: model 'fast@high' is not allowed. Allowed models: plain."
-        assert refusal in await follow(subagent_id, "denied", refused=True)
-        assert (
-            await run_delegated_child_response(
-                child,
-                prompt="Next",
-                config=config,
-                runtime_paths=paths,
-                refresh_scheduler=None,
+        refusal = "Cannot delegate: model is not allowed. Allowed models: plain."
+        result = await follow(subagent_id, "denied")
+        assert refusal in result
+        assert "fast" not in result
+        assert "@high" not in result
+        if not native:
+            child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+            assert (
+                await run_delegated_child_response(
+                    child,
+                    prompt="Next",
+                    config=config,
+                    runtime_paths=paths,
+                    refresh_scheduler=None,
+                )
+                == refusal
             )
-            == refusal
-        )
     assert len(child_model.requests) == 2
 
 

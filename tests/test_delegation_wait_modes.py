@@ -8,7 +8,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.delegation.state import DelegationState
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
@@ -63,7 +63,6 @@ async def test_an_approved_subagent_call_resumes_on_the_path_it_paused_on(
                 "leader": AgentConfig(display_name="Leader", delegate_to=["code"]),
                 "code": AgentConfig(display_name="Code"),
             },
-            models={"default": ModelConfig(provider="openai", id="scripted")},
             teams={"squad": TeamConfig(display_name="Squad", role="Delegates.", agents=["leader"], mode="coordinate")},
             defaults=DefaultsConfig(tools=[]),
             memory={"backend": "none"},

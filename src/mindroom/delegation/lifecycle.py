@@ -1057,31 +1057,28 @@ def live_delegation_config(config: Config) -> Config:
 def _model_refusal(
     model: str | None,
     *,
+    saved_model: str | None = None,
     allowed: list[str] | None,
     config: Config,
     runtime_paths: RuntimePaths,
     scope: ModelScope,
 ) -> str | None:
-    if model is None:
-        if allowed is not None:
-            effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
-            if split_model_reference(effective)[0] not in allowed:
-                return f"Cannot delegate: model '{effective}' is not allowed. Allowed models: {', '.join(sorted(allowed))}."
+    if allowed is None:
+        if model is not None and (not isinstance(model, str) or model not in config.models):
+            reason = unsupported_level_message(config.models, model)
+            available_models = ", ".join(sorted(config.models))
+            detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
+            return f"Cannot delegate: {detail}."
         return None
 
-    if allowed is not None:
-        base = split_model_reference(model)[0] if isinstance(model, str) else None
-        if base not in allowed:
-            detail = f"Unknown model '{model}'"
-            if base in config.models.keys():  # noqa: SIM118 - ModelTable.__contains__ accepts name@level
-                detail = f"model '{model}' is not allowed"
-            return f"Cannot delegate: {detail}. Allowed models: {', '.join(sorted(allowed))}."
-
-    if isinstance(model, str) and model in config.models:
-        return None
-    available_models = ", ".join(sorted(config.models if allowed is None else allowed))
-    label = "Available models" if allowed is None else "Allowed models"
-    detail = unsupported_level_message(config.models, model) or f"Unknown model '{model}'. {label}: {available_models}"
+    effective = model if model is not None else saved_model
+    if effective is None:
+        effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
+    detail = f"model is not allowed. Allowed models: {', '.join(sorted(allowed))}"
+    if isinstance(effective, str) and split_model_reference(effective)[0] in allowed:
+        if effective in config.models:
+            return None
+        detail = unsupported_level_message(config.models, effective) or detail
     return f"Cannot delegate: {detail}."
 
 
@@ -1095,6 +1092,7 @@ def authorize_delegation(  # noqa: PLR0911
     execution_identity: ToolExecutionIdentity | None,
     depth: int,
     model: str | None = None,
+    saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
@@ -1160,6 +1158,7 @@ def authorize_delegation(  # noqa: PLR0911
     location = execution_identity if execution_identity is not None else runtime_context
     refusal = _model_refusal(
         model,
+        saved_model=saved_model,
         allowed=caller.allowed_subagent_models if caller is not None else None,
         config=active_config,
         runtime_paths=runtime_paths,

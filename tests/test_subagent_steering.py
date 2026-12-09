@@ -430,7 +430,7 @@ async def test_steering_rechecks_the_running_self_copy_model(tmp_path: Path, mon
         toolkit = DelegateTools("leader", conversation.paths, config, tmp_path, _IDENTITY, calls_as_jobs=True)
         with tool_runtime_context(context):
             assert await toolkit.steer_subagent(subagent_id, "Another note") == (
-                "Cannot delegate: model 'fast' is not allowed. Allowed models: default."
+                "Cannot delegate: model is not allowed. Allowed models: default."
             )
         release.set()
         await wait_for_status(conversation.runtime, job_id, "completed")

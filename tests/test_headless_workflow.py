@@ -2267,10 +2267,9 @@ def main(args):
     assert isinstance(result.result, list)
     self_copy, named, explicit_denial, inherited_denial, first, follow_up = result.result
     assert (self_copy, named, first, follow_up) == ("Self", "Named", "First", "Follow-up")
-    assert all(
-        "model 'default' is not allowed. Allowed models: fast." in str(error)
-        for error in (explicit_denial, inherited_denial)
-    )
+    assert explicit_denial == inherited_denial
+    assert "model is not allowed. Allowed models: fast." in str(inherited_denial)
+    assert "default" not in str(inherited_denial)
     assert len(model.requests) == 4
 
 

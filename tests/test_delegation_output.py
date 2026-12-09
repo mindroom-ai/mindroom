@@ -16,7 +16,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.hooks import after_delegation
 from mindroom.delegation.state import DelegationState
@@ -88,7 +88,6 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"], private=AgentPrivateConfig(per="user")),
             "child": AgentConfig(display_name="Child", tools=["calculator"]),
         },
-        models={"default": ModelConfig(provider="openai", id="scripted")},
         defaults=DefaultsConfig(
             tools=[],
             tool_output_auto_save_threshold_bytes=16 if mode == "automatic" else 100_000,
