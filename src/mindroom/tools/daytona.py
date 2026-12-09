@@ -119,7 +119,12 @@ class _DaytonaTools(Toolkit):
         self.sandbox_os_user = sandbox_os_user
         self.sandbox_env_vars = parse_string_mapping(sandbox_env_vars, field_name="sandbox_env_vars")
         self.sandbox_labels = parse_string_mapping(sandbox_labels, field_name="sandbox_labels")
-        if reserved := _RESERVED_LABELS.intersection(self.sandbox_labels or {}):
+        self.persistent = resolve_bool_toggle(persistent, default=True)
+        if (
+            self.persistent
+            and self.sandbox_id is None
+            and (reserved := _RESERVED_LABELS.intersection(self.sandbox_labels or {}))
+        ):
             msg = f"daytona sandbox_labels cannot use reserved keys: {', '.join(sorted(reserved))}"
             raise ValueError(msg)
         self.sandbox_public = sandbox_public is True
@@ -128,7 +133,6 @@ class _DaytonaTools(Toolkit):
         self.auto_create_sandbox = resolve_bool_toggle(auto_create_sandbox, default=True)
         # Keep TLS certificate verification enabled unless explicitly disabled with False.
         self.verify_ssl = verify_ssl is not False
-        self.persistent = resolve_bool_toggle(persistent, default=True)
         self._reuse_key = normal_worker_key(worker_target) if worker_target is not None else None
 
         self._client: Daytona | None = None
@@ -196,22 +200,33 @@ class _DaytonaTools(Toolkit):
             old_http.close()
             client._http_client = httpx.Client(verify=False, timeout=timeout)  # noqa: S501 - explicit verify_ssl=False
 
-    def _labels(self) -> dict[str, str]:
-        labels = {**(self.sandbox_labels or {}), "created_by": "mindroom", "language": self.sandbox_language}
-        if not self.persistent:
-            return labels
+    def _persistent_labels(self) -> dict[str, str]:
         if self._reuse_key is None:
             msg = "daytona needs a resolved MindRoom worker for this agent, or a configured sandbox_id"
             raise ValueError(msg)
         worker = hashlib.sha256(self._reuse_key.encode()).hexdigest()[:32]
-        return {**labels, "mindroom_worker": worker, "persistent": "true"}
+        return {
+            **(self.sandbox_labels or {}),
+            "created_by": "mindroom",
+            "language": self.sandbox_language,
+            "mindroom_worker": worker,
+            "persistent": "true",
+        }
 
-    def _find_sandbox(self, client: Daytona, labels: dict[str, str]) -> Sandbox | None:
+    def _find_sandbox(self, client: Daytona, labels: dict[str, str], name: str) -> Sandbox | None:
         from daytona import ListSandboxesQuery
 
         query = ListSandboxesQuery(labels=labels, targets=[self.sandbox_target] if self.sandbox_target else None)
-        eligible = [s for s in client.list(query, request_timeout=self.timeout) if s.state not in _UNUSABLE_STATES]
+        matches = list(client.list(query, request_timeout=self.timeout))
+        eligible = [s for s in matches if s.state not in _UNUSABLE_STATES]
         if not eligible:
+            if blocked := next((s for s in matches if s.name == name), None):
+                state = getattr(blocked.state, "value", blocked.state)
+                msg = (
+                    f"daytona sandbox {blocked.id} is {state!r} and still owns the managed name {name!r}. "
+                    "Recover it in Daytona, or back up any needed data and remove it before retrying."
+                )
+                raise RuntimeError(msg)
             return None
         if len(eligible) > 1:
             ids = ", ".join(sorted(s.id for s in eligible))
@@ -278,7 +293,7 @@ class _DaytonaTools(Toolkit):
             if not lost:
                 raise
         self._sandbox_id = None
-        msg = f"daytona sandbox {sandbox_id} is no longer available. Retry to use a fresh sandbox."
+        msg = f"daytona sandbox {sandbox_id} is no longer available. Retry to select a sandbox."
         raise RuntimeError(msg)
 
     def _get_or_create_sandbox(self) -> Sandbox:
@@ -296,27 +311,32 @@ class _DaytonaTools(Toolkit):
             if not self.auto_create_sandbox:
                 msg = "daytona sandbox creation is disabled (auto_create_sandbox=false) and no sandbox_id is configured"
                 raise RuntimeError(msg)
-            return self._create_sandbox(self._get_client(), self._labels())
+            labels = {
+                "created_by": "mindroom_daytona_toolkit",
+                "language": self.sandbox_language,
+                **(self.sandbox_labels or {}),
+            }
+            return self._create_sandbox(self._get_client(), labels)
 
-        labels = self._labels()
+        labels = self._persistent_labels()
         # Serialize selection and pinning, not command or file execution.
         with self._sandbox_lock:
             client = self._get_client()
             if self._sandbox_id is not None:
                 return self._get_pinned_sandbox(client, self._sandbox_id)
-            sandbox = self._find_sandbox(client, labels)
+            identity = json.dumps([labels, self.sandbox_target], sort_keys=True)
+            name = f"mindroom-{hashlib.sha256(identity.encode()).hexdigest()[:24]}"
+            sandbox = self._find_sandbox(client, labels, name)
             if sandbox is not None:
                 self._ensure_started(client, sandbox)
             else:
                 if not self.auto_create_sandbox:
                     msg = "No matching daytona sandbox found and auto_create_sandbox is disabled."
                     raise RuntimeError(msg)
-                identity = json.dumps([labels, self.sandbox_target], sort_keys=True)
-                name = f"mindroom-{hashlib.sha256(identity.encode()).hexdigest()[:24]}"
                 try:
                     sandbox = self._create_sandbox(client, labels, name=name)
                 except DaytonaConflictError:
-                    sandbox = self._find_sandbox(client, labels)
+                    sandbox = self._find_sandbox(client, labels, name)
                     if sandbox is None:
                         raise
                     self._ensure_started(client, sandbox)

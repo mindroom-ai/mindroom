@@ -150,12 +150,14 @@ Without an explicit `sandbox_id`, `persistent: true` (the default) reuses one sa
 Like `boxd`, it follows the agent's `worker_scope`: an unscoped or `shared` agent has its own sandbox, `user` shares one across the requester's agents, and `user_agent` uses one per requester and agent.
 Lookup matches the worker, language, configured target (if any), and all configured `sandbox_labels`.
 If multiple MindRoom installations share one Daytona organization, give each a different value for the same `sandbox_labels` key (for example `{"installation": "prod"}` vs `{"installation": "staging"}`) to keep their sandboxes separate.
-MindRoom reserves the `created_by`, `mindroom_worker`, `language`, and `persistent` label keys; Daytona reserves `code-toolbox-language`.
+For automatically managed persistent sandboxes, MindRoom reserves `created_by`, `mindroom_worker`, `language`, `persistent`, and the SDK-managed `code-toolbox-language` label.
+Ephemeral sandboxes default to `created_by: mindroom_daytona_toolkit` and a `language` label matching `sandbox_language`; both can be overridden in `sandbox_labels`.
 If multiple sandboxes match, remove the duplicates or configure an explicit `sandbox_id` before retrying.
 MindRoom refuses to reuse an automatically managed sandbox if its environment variables, preview visibility, or explicitly configured OS user differ from `sandbox_env_vars`, `sandbox_public` (private by default), or `sandbox_os_user`.
 To replace it, back up any needed files and remove the old sandbox, or configure a distinct `sandbox_labels` value and retire the old sandbox separately.
 Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
-If an auto-managed sandbox disappears during a reply, the call fails instead of switching sandboxes. Retry to select a sandbox again.
+If an auto-managed sandbox becomes unavailable during a reply, the call fails instead of switching sandboxes.
+Retry to select a sandbox. If an unusable sandbox still holds the managed name, recover it in Daytona or back up any needed files and remove it before retrying.
 Use an explicit `sandbox_id` to keep using an existing sandbox or to manage the sandbox's settings in Daytona yourself.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 

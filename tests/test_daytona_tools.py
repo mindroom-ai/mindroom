@@ -53,6 +53,7 @@ def _sandbox(sandbox_id: str, state: str = SandboxState.STARTED) -> SimpleNamesp
     process = SimpleNamespace(exec=Mock(return_value=SimpleNamespace(exit_code=0, result=sandbox_id)))
     return SimpleNamespace(
         id=sandbox_id,
+        name=sandbox_id,
         state=state,
         process=process,
         public=False,
@@ -82,7 +83,7 @@ def test_daytona_file_paths_and_shell_cwd_are_stateless() -> None:
     client = Mock(spec=Daytona)
     sandbox = _sandbox("existing")
     client.get.return_value = sandbox
-    tool = _tool(client, sandbox_id="existing", auto_create_sandbox=False)
+    tool = _tool(client, sandbox_id="existing", auto_create_sandbox=False, sandbox_labels={"language": "custom"})
     payload = "hello 'world'\nEOF\n"
 
     def execute(command: str, **_kwargs: object) -> SimpleNamespace:
@@ -146,7 +147,8 @@ def test_daytona_api_key_only_reuses_worker_sandbox_across_toolkit_builds(tmp_pa
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={"DAYTONA_API_KEY": "test-key"})
     client = Mock(spec=Daytona)
     sandbox = _sandbox("kept")
-    client.list.side_effect = [iter(()), iter([_sandbox("gone", SandboxState.DESTROYED), sandbox])]
+    gone = _sandbox("gone", SandboxState.DESTROYED)
+    client.list.side_effect = [iter([gone]), iter([gone, sandbox])]
     client.create.return_value = sandbox
     sandbox.env = None  # A Daytona list result omits environment values.
 
@@ -355,7 +357,7 @@ def test_daytona_lost_pin_fails_pending_write_and_resolves_again_on_retry(loss: 
 
     result = tool.daytona_files("create_file", path="note", content="hi")
     assert json.loads(result)["message"].endswith(
-        "daytona sandbox old is no longer available. Retry to use a fresh sandbox.",
+        "daytona sandbox old is no longer available. Retry to select a sandbox.",
     )
     client.get.assert_called_once_with("old", request_timeout=17)
     client.list.assert_called_once()
@@ -367,6 +369,38 @@ def test_daytona_lost_pin_fails_pending_write_and_resolves_again_on_retry(loss: 
     client.create.assert_called_once()
     client.get.assert_called_once_with("old", request_timeout=17)
     fresh.process.exec.assert_called()
+
+
+def test_daytona_retry_reports_unusable_sandbox_that_still_owns_managed_name() -> None:
+    """A retained terminal record is not a miss, so the retry identifies what needs recovery."""
+    client = Mock(spec=Daytona)
+    sandbox = _sandbox("original-id")
+    client.list.side_effect = [iter(()), iter([sandbox]), iter([sandbox])]
+    client.create.side_effect = [sandbox, DaytonaConflictError("name already exists")]
+    client.get.return_value = sandbox
+    tool = _tool(client, worker_target=_WORKER)
+    assert tool.daytona_run("shell", command="pwd") == "original-id"
+    sandbox.process.exec.reset_mock()
+    sandbox.name = client.create.call_args.args[0].name
+    sandbox.state = SandboxState.ERROR
+
+    pending = json.loads(tool.daytona_files("create_file", path="note", content="hi"))
+    assert pending["status"] == "error"
+    assert "sandbox original-id is no longer available" in pending["message"]
+    client.list.assert_called_once()
+
+    retry = json.loads(tool.daytona_files("create_file", path="note", content="hi"))
+    assert retry["status"] == "error"
+    assert f"sandbox original-id is 'error' and still owns the managed name {sandbox.name!r}" in retry["message"]
+    assert "Recover it in Daytona, or back up any needed data and remove it" in retry["message"]
+    assert client.list.call_count == 2
+    client.start.assert_not_called()
+    client.create.assert_called_once()
+    sandbox.process.exec.assert_not_called()
+
+    sandbox.state = SandboxState.STARTED
+    assert tool.daytona_run("shell", command="pwd") == "original-id"
+    client.create.assert_called_once()
 
 
 def test_daytona_transient_get_error_keeps_the_pin() -> None:
@@ -436,18 +470,19 @@ def test_daytona_explicit_sandbox_never_falls_back(failure: str) -> None:
     sandbox.process.exec.assert_not_called()
 
 
-def test_daytona_ephemeral_calls_create_unnamed_sandboxes_without_lookup() -> None:
+@pytest.mark.parametrize("labels", [{"group": "dev"}, {"created_by": "cleanup-tag", "language": "custom"}])
+def test_daytona_ephemeral_calls_create_unnamed_sandboxes_without_lookup(labels: dict[str, str]) -> None:
     """Each call creates independently, even within a single toolkit instance."""
     client = Mock(spec=Daytona)
     client.create.side_effect = [_sandbox("first"), _sandbox("second")]
-    tool = _tool(client, persistent=False, sandbox_labels={"group": "dev"})
+    tool = _tool(client, persistent=False, sandbox_labels=labels)
     assert tool.daytona_run("shell", command="pwd") == "first"
     assert tool.daytona_inspect("list_files") == "Contents of /home/daytona:\nsecond"
     assert client.create.call_count == 2
     for creation in client.create.call_args_list:
         params = creation.args[0]
         assert params.name is None
-        assert params.labels == {"group": "dev", "created_by": "mindroom", "language": "python"}
+        assert params.labels == {"created_by": "mindroom_daytona_toolkit", "language": "python", **labels}
     assert tool._sandbox_id is None
     client.list.assert_not_called()
     client.get.assert_not_called()
