@@ -25,7 +25,7 @@ from mindroom.matrix.personal_room_store import (
     read_personal_room,
 )
 from mindroom.orchestration import storage_preparation
-from mindroom.orchestration.agent_state_migration import agent_state_migration_complete
+from mindroom.orchestration.agent_state_migration import _agent_state_migration_complete
 from mindroom.orchestrator import main
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.storage_format import StorageFormatError, finalize_storage_format
@@ -158,7 +158,7 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
         blockers = await storage_preparation.prepare_runtime_storage(paths)
         assert any(blocker.startswith("state_root_records:") for blocker in blockers)
         assert not receipt.exists()
-        assert not agent_state_migration_complete(root)
+        assert not _agent_state_migration_complete(root)
         assert old_state.read_text() == "primary state"
         assert (legacy_personal if operation == "list" else record).exists()
         assert finalize_storage_format(paths, blockers=blockers)[0].status == "older_supported"
@@ -167,7 +167,7 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     blockers = await storage_preparation.prepare_runtime_storage(paths)
     assert not blockers
     assert receipt.exists()
-    assert agent_state_migration_complete(root)
+    assert _agent_state_migration_complete(root)
     assert load_invited_rooms(invited_rooms_path(paths, "helper")) == {"!invited:example.org"}
     assert read_personal_room(personal) == room
     assert not record.exists()

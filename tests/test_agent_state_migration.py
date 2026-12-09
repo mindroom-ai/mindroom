@@ -150,7 +150,7 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
         assert worker_owner.read_bytes() == _owner(worker_key)
         assert not unconfigured_state.exists()
         assert load_private_instance_identity(root, private_legacy.parent) is None
-        assert agent_state_migration.agent_state_migration_complete(root)
+        assert agent_state_migration._agent_state_migration_complete(root)
 
     blockers = await prepare_runtime_storage(paths, before_conversion=before_conversion)
     assert opened == [root / "agent_state/agents/shared/sessions/shared.db"]
@@ -235,7 +235,7 @@ def test_bridge_refuses_non_regular_state(tmp_path: Path, monkeypatch: pytest.Mo
             agent_state_migration.migrate_agent_state(tmp_path)
     assert not (tmp_path / "agent_state/agents/shared/sessions/blocked").exists()
     assert target.read_bytes() == b"untouched"
-    assert not agent_state_migration.agent_state_migration_complete(tmp_path)
+    assert not agent_state_migration._agent_state_migration_complete(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -294,7 +294,7 @@ def test_bridge_refuses_unsafe_linked_agents_namespace(tmp_path: Path, target_ki
 
     with pytest.raises(StorageFormatError, match="Agent state v2 migration blocked"):
         agent_state_migration.migrate_agent_state(root)
-    assert not agent_state_migration.agent_state_migration_complete(root)
+    assert not agent_state_migration._agent_state_migration_complete(root)
 
 
 @pytest.mark.parametrize("target_name", ["workspace-volume", "teams"])
@@ -321,7 +321,7 @@ def test_bridge_refuses_linked_agents_inside_storage_before_moving_state(tmp_pat
 
     assert link.readlink() == target
     assert not (root / "agent_state").exists()
-    assert not agent_state_migration.agent_state_migration_complete(root)
+    assert not agent_state_migration._agent_state_migration_complete(root)
     for path, contents in original.items():
         assert path.read_bytes() == contents
 
@@ -428,7 +428,7 @@ def test_bridge_rejects_mounts_only_when_selected_state_would_move(
         assert not (tmp_path / "agent_state").exists()
     else:
         agent_state_migration.migrate_agent_state(tmp_path)
-        assert agent_state_migration.agent_state_migration_complete(tmp_path)
+        assert agent_state_migration._agent_state_migration_complete(tmp_path)
     assert workspace.read_bytes() == b"workspace"
 
 
@@ -507,7 +507,7 @@ def test_bridge_resumes_after_publication_before_cleanup(tmp_path: Path, monkeyp
     assert not source.exists()
     assert destination.read_bytes() == b"persisted data"
     assert destination.stat().st_ino == inode
-    assert agent_state_migration.agent_state_migration_complete(tmp_path)
+    assert agent_state_migration._agent_state_migration_complete(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -636,7 +636,7 @@ async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_sepa
     monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target])
 
     assert not await prepare_runtime_storage(paths)
-    assert agent_state_migration.agent_state_migration_complete(paths.storage_root)
+    assert agent_state_migration._agent_state_migration_complete(paths.storage_root)
     assert resolve_agent_runtime("shared", config, paths, None, create=True).workspace.root == note.parent
     assert note.read_bytes() == b"workspace"
     assert link.readlink() == target

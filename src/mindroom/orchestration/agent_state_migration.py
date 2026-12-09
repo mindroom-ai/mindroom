@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "agent_state_migration_complete",
     "agent_state_prerequisites_error",
     "migrate_agent_state",
     "needs_agent_state_migration",
@@ -48,7 +47,7 @@ _SESSION_ARCHIVE_NAME = re.compile(r"sessions\.incompatible-[0-9a-f]{32}")
 _LEGACY_AUTHORITY_ENTRIES = {"agent_modes.json", "agent_modes.lock"}
 
 
-def agent_state_migration_complete(storage_root: Path) -> bool:
+def _agent_state_migration_complete(storage_root: Path) -> bool:
     """A committed receipt closes the legacy namespace even if another migration withholds the format stamp."""
     try:
         payload = read_regular_file_within_root(storage_root, AGENT_STATE_MIGRATION_RECEIPT, max_bytes=1024)
@@ -65,7 +64,7 @@ def agent_state_migration_complete(storage_root: Path) -> bool:
 def needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
     """Validate the storage format and check whether the legacy namespace still needs sealing."""
     primary, *_ = check_storage_format(runtime_paths)
-    return primary.status != "current" and not agent_state_migration_complete(primary.root)
+    return primary.status != "current" and not _agent_state_migration_complete(primary.root)
 
 
 def migrate_agent_state(storage_root: Path) -> None:
@@ -75,7 +74,7 @@ def migrate_agent_state(storage_root: Path) -> None:
     Leave every other path in place. Never open a legacy database here, even for inspection.
     """
     storage_root = storage_root.resolve()
-    if agent_state_migration_complete(storage_root):
+    if _agent_state_migration_complete(storage_root):
         return
     storage_root.mkdir(parents=True, exist_ok=True)
     try:

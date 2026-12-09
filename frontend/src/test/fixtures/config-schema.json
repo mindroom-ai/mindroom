@@ -874,7 +874,7 @@
             }
           ],
           "default": null,
-          "description": "Private root path relative to the canonical private-instance state root; defaults to <agent_name>_data",
+          "description": "Workspace path relative to the private-instance agent directory under private_instances/; defaults to <agent_name>_data",
           "title": "Root"
         },
         "template_dir": {

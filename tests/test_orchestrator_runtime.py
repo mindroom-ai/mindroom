@@ -70,7 +70,7 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.orchestration import config_lifecycle as config_lifecycle_module
-from mindroom.orchestration.agent_state_migration import agent_state_migration_complete, migrate_agent_state
+from mindroom.orchestration.agent_state_migration import _agent_state_migration_complete, migrate_agent_state
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.plugin_watch import _collect_plugin_root_changes
 from mindroom.orchestration.runtime import (
@@ -648,7 +648,7 @@ async def test_v2_upgrade_serves_with_a_retryable_index_cleanup_blocker(
     ):
         await main("INFO", paths, api=True, api_host="127.0.0.1", api_port=0)
 
-    assert agent_state_migration_complete(root)
+    assert _agent_state_migration_complete(root)
     assert not old_state.exists()
     assert (root / "agent_state/agents/helper/chroma/index").read_bytes() == b"old agent state"
     assert legacy_index.exists()
