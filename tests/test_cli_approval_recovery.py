@@ -384,13 +384,17 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     )
     execution = _approval_execution(tmp_path, runtime, monkeypatch, knowledge)
     run_ids = []
+
+    async def record_attempt(run_id: str, _model_name: str) -> None:
+        run_ids.append(run_id)
+
     stream_agent_response = ai_stream_agent_response
     monkeypatch.setattr(
         approval_execution,
         "stream_agent_response",
         lambda *args, sinks, **kwargs: stream_agent_response(
             *args,
-            sinks=replace(sinks, on_attempt_start=lambda run_id, _model_name: run_ids.append(run_id)),
+            sinks=replace(sinks, on_attempt_start=record_attempt),
             **kwargs,
         ),
     )

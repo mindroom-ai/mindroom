@@ -161,7 +161,7 @@ async def test_direct_delegation_records_real_tool_before_provider_error(tmp_pat
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("real-child-run", ctx.active_model_name)
+        await callback("real-child-run", ctx.active_model_name)
         model = ScriptedModel([calls(scripted_call("lookup", "actual-call", query="full query")), [Await(fail)]])
         spec = AgentSpec(id="child", name="child", model=model, system_messages=(), toolkits=(toolkit(lookup),))
         events = run_agent(
@@ -220,7 +220,7 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("direct-child-run", ctx.active_model_name)
+        await callback("direct-child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -326,7 +326,7 @@ async def test_denied_tool_middleware_clears_direct_provenance(
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("later-child-run", ctx.active_model_name)
+        await callback("later-child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -364,7 +364,7 @@ async def test_a_subagent_reports_what_it_says_and_calls_as_progress(tmp_path: P
         **_kwargs: object,
     ) -> TurnResult:
         assert sinks.on_attempt_start is not None
-        sinks.on_attempt_start("child-run", ctx.active_model_name)
+        await sinks.on_attempt_start("child-run", ctx.active_model_name)
         first = "Reading the logs.\npassword=" + "x" * 9_000
         second = "y" * 2_000 + "\nready"
         await observe_child_event(TextDelta(first))
@@ -398,7 +398,7 @@ async def test_retried_child_does_not_inherit_previous_attempt_error(tmp_path: P
     async def retry_child(ctx: ResponseTurnContext, *_args: object, sinks: TurnSinks, **_kwargs: object) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("first-run", ctx.active_model_name)
+        await callback("first-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -409,7 +409,7 @@ async def test_retried_child_does_not_inherit_previous_attempt_error(tmp_path: P
                 ),
             ),
         )
-        callback("replacement-run", ctx.active_model_name)
+        await callback("replacement-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -442,12 +442,12 @@ async def test_a_replacement_attempt_without_a_record_does_not_settle_on_the_rep
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("empty-run", ctx.active_model_name)
+        await callback("empty-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(RunRecord(run_id="empty-run", session_id=ctx.session_id, status=RunStatus.completed)),
         )
         # The retry of the empty reply fails before its run hands over a record.
-        callback("retry-run", ctx.active_model_name)
+        await callback("retry-run", ctx.active_model_name)
         return TurnResult("retry failed before its run")
 
     with tool_runtime_context(context), patch("mindroom.ai.ai_response", side_effect=replaced_child):
@@ -473,7 +473,7 @@ async def test_a_record_of_another_run_does_not_replace_the_child_s_own(tmp_path
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("child-run", ctx.active_model_name)
+        await callback("child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -610,7 +610,7 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("completed-child-run", ctx.active_model_name)
+        await callback("completed-child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(

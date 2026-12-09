@@ -552,6 +552,9 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
     trace: list[ToolTraceEntry] = []
     run_ids: list[str] = []
 
+    async def record_attempt(run_id: str, _model_name: str) -> None:
+        run_ids.append(run_id)
+
     def stream_noting_attempts(
         ctx: ResponseTurnContext,
         runtime_paths: RuntimePaths,
@@ -560,7 +563,7 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         sinks: TurnSinks,
         **kwargs: Any,  # noqa: ANN401
     ) -> AsyncIterator[object]:
-        attempt_sinks = replace(sinks, on_attempt_start=lambda run_id, _model_name: run_ids.append(run_id))
+        attempt_sinks = replace(sinks, on_attempt_start=record_attempt)
         return stream_agent_response(ctx, runtime_paths, config, sinks=attempt_sinks, **kwargs)
 
     monkeypatch.setattr("mindroom.approval.execution.stream_agent_response", stream_noting_attempts)

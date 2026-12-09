@@ -18,11 +18,17 @@ import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.config.models import ToolConfigEntry
+from mindroom.config.models import ModelPricing, ToolConfigEntry
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_card_id, child_execution_identity
+from mindroom.delegation.state import (
+    DELEGATION_STATE_KEY,
+    WORKFLOW_PROVENANCE_VERSION_KEY,
+    DelegationState,
+    child_card_id,
+    child_execution_identity,
+)
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
@@ -235,6 +241,40 @@ async def _stopped(stack: WorkflowStack, stop: str) -> None:
     # The job that goes on with its paused turn never reads as working: a stop right now finds it waiting again.
     assert stack.node_job("@0").status == "awaiting_approval"
     assert await stack.recover() == [stack.run_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["tracked", "legacy"])
+async def test_approval_restart_counts_new_child_usage(gated: WorkflowStack, legacy: bool) -> None:
+    """A resumed turn counts its newly received child, even when coverage before the upgrade is incomplete."""
+    pricing = ModelPricing(input=1, output=2)
+    gated.context.config.models["default"].pricing = pricing
+    gated.owner_options.update(extra_tools=("workflow", "delegate"), delegate_to=("watcher",), pricing=pricing)
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "c1", line="a"), metrics=usage(7, 2)))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: _node(gated).state is WorkflowNodeState.WAITING)
+    job = gated.node_job("@0")
+    parent_id = delegation_child(job).delegation_id
+    if legacy:
+        job.adapter.pop(WORKFLOW_PROVENANCE_VERSION_KEY)
+        await gated.jobs.save_adapter(job.job_id)
+
+    await _stopped(gated, "graceful")
+    assert delegation_child(gated.node_job("@0")).delegation_id == parent_id
+    gated.child_script(
+        calls(tool_call("run_subagent", "delegate", agent_name="watcher", task="Help."), metrics=usage(2, 1)),
+        answer("Child done.", usage(17, 2)),
+        answer("Done.", usage(1, 1)),
+    )
+    await cards.decide("c1")
+    assert await gated.result("@0", "agent", _PROMPT) == "Done."
+
+    assert len(await gated.jobs.received_workflow_children(job.job_id, parent_id)) == 1
+    [entry] = [entry for entry in gated.tree_usage_entries() if "tokens" in entry]
+    assert entry["input_tokens"] == 10
+    assert entry["tokens"] == usage(27, 6).tokens.to_dict()
+    assert entry["cost_unknown"] is legacy
 
 
 @pytest.mark.asyncio

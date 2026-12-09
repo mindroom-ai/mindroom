@@ -504,7 +504,7 @@ class TurnSinks:
     on_completed: Callable[[CompletedAttempt], None] | None = None
     # Receives the failure the turn answered with a reply text, an attempt's or one no attempt handled.
     on_failed: Callable[[HandledAttempt], None] | None = None
-    # Receives each attempt's run id and configured model name before the attempt starts.
+    # Awaited before each attempt starts, with its run ID and configured model name.
     on_attempt_start: Callable[[str, str], Awaitable[None]] | None = None
     # Receives each attempt's resolved configured model name before streaming starts.
     on_model_resolved: Callable[[str], None] | None = None

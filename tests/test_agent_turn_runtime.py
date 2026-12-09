@@ -972,10 +972,14 @@ async def test_an_empty_reply_is_left_out_of_history_and_retried_once_under_a_ru
     reply = _reply(tmp_path, monkeypatch, [answer("", usage(100, 5)), answer("Second try.", usage(120, 9))])
     run_metadata: dict[str, Any] = {}
     started: list[str] = []
+
+    async def record_attempt(run_id: str, _model_name: str) -> None:
+        started.append(run_id)
+
     sinks = TurnSinks(
         turn_recorder=reply.recorder,
         run_metadata_collector=run_metadata,
-        on_attempt_start=lambda run_id, _model_name: started.append(run_id),
+        on_attempt_start=record_attempt,
     )
 
     with tool_runtime_context(reply.runtime):

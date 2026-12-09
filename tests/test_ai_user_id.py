@@ -1932,6 +1932,9 @@ class TestUserIdPassthrough:
         _install(monkeypatch, _switch("call-switch", "default", "after-toolcall"), answer("Finished the task."))
         run_ids: list[str] = []
 
+        async def record_attempt(run_id: str, _model_name: str) -> None:
+            run_ids.append(run_id)
+
         with patch("mindroom.ai._prepare_agent_and_prompt", new=AsyncMock(wraps=_prepare_agent_and_prompt)) as prepare:
             response = await _respond(
                 make_turn_context("general", session_id="session1", run_id="run-1"),
@@ -1939,7 +1942,7 @@ class TestUserIdPassthrough:
                 runtime_paths,
                 model_prompt="test\n\nUse attachment att_1.",
                 show_tool_calls=False,
-                sinks=TurnSinks(on_attempt_start=lambda run_id, _model_name: run_ids.append(run_id)),
+                sinks=TurnSinks(on_attempt_start=record_attempt),
             )
 
         assert response.text == "Finished the task."

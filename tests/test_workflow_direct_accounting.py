@@ -567,7 +567,6 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         "workflow",
         root_job_id="root",
         turn_delegation_id="parent",
-        provenance_tracked=True,
         node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )
@@ -593,7 +592,6 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
         "workflow",
         root_job_id="root",
         turn_delegation_id="parent",
-        provenance_tracked=True,
         node_name="node",
         evidence={run.run_id: tools},
     )
@@ -640,7 +638,6 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
         "workflow",
         root_job_id="root",
         turn_delegation_id="parent",
-        provenance_tracked=True,
         node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )

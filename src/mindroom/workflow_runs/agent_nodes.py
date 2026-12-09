@@ -838,6 +838,9 @@ async def _job_outcome(
     )
     usage: _TurnUsage = []
     node_name = redacted_title(node.name or node.key)
+    versioned = job.adapter.get(WORKFLOW_PROVENANCE_VERSION_KEY) == 1
+    coverage_start = job.adapter.get(WORKFLOW_PROVENANCE_START_KEY, 0)
+    lineage = job.adapter.get(SPENT_DELEGATIONS_KEY, {})
     for index, (turn, rec) in enumerate(zip(turns, records, strict=True)):
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
@@ -854,22 +857,21 @@ async def _job_outcome(
         used = turn_usage(tuple(prior.values()), rec.metrics)
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
         worked = any(tools.values()) or _did_model_work(rec, used)
-        provenance_tracked = job.adapter.get(WORKFLOW_PROVENANCE_VERSION_KEY) == 1 and index >= job.adapter.get(
-            WORKFLOW_PROVENANCE_START_KEY,
-            0,
-        )
-        if worked or not provenance_tracked or (is_final and job.status == "completed"):
+        # A turn started before the upgrade may still have received provenanced children after resuming.
+        # An older cut turn without saved lineage must not query using the current turn's ID.
+        delegation_id = (turn.delegation_id if is_final else lineage.get(turn.run_id)) if versioned else None
+        incomplete = delegation_id is None or index < coverage_start
+        if worked or incomplete or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
                 runtime,
                 reading.run_id,
                 root_job_id=job.job_id,
-                turn_delegation_id=turn.delegation_id,
-                provenance_tracked=provenance_tracked,
+                turn_delegation_id=delegation_id,
                 node_name=node_name,
                 evidence=tools,
-                cost_unknown=is_final and child.subagents_cost_unknown,
+                cost_unknown=incomplete or (is_final and child.subagents_cost_unknown),
             )
             usage.append((key, attempt, entry))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
@@ -985,8 +987,7 @@ async def _spent(
     workflow: str,
     *,
     root_job_id: str,
-    turn_delegation_id: str,
-    provenance_tracked: bool,
+    turn_delegation_id: str | None,
     node_name: str | None,
     evidence: ChildToolEvidence,
     cost_unknown: bool = False,
@@ -998,7 +999,7 @@ async def _spent(
     own_tools = [tool for tools in tool_evidence.values() for tool in tools]
     children, incomplete = (
         await _received_runs(root_job_id, turn_delegation_id, runtime, {run.run_id}, tool_evidence)
-        if provenance_tracked
+        if turn_delegation_id is not None
         else ([], True)
     )
     prior_views = []

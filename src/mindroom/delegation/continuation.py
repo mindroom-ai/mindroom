@@ -243,7 +243,7 @@ async def _record_continuation_adapter(
         )
     if child.workflow_run_id is not None:
         if job.adapter.get(WORKFLOW_PROVENANCE_VERSION_KEY) != 1:
-            # Resuming after upgrade cannot authenticate descendants received before tracking was installed.
+            # Coverage before the upgrade is incomplete, even if this paused turn records new handoffs.
             spec.adapter[WORKFLOW_PROVENANCE_START_KEY] = len(job.adapter.get(SPENT_RUNS_KEY, ())) + 1
         elif WORKFLOW_PROVENANCE_START_KEY in job.adapter:
             spec.adapter[WORKFLOW_PROVENANCE_START_KEY] = job.adapter[WORKFLOW_PROVENANCE_START_KEY]
