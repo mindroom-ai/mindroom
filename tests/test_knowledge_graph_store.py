@@ -45,9 +45,10 @@ from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
 
     from graphiti_core.driver.driver import GraphDriver, GraphDriverSession
-    from graphiti_core.driver.relate import QueryResult
+    from graphiti_core.driver.relate import QueryResult, RelateTransaction
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
 
@@ -213,6 +214,21 @@ async def test_search_survives_control_characters_and_underscores(store: Graphit
     assert [fact.fact for fact in facts] == ["Alice leads Project Atlas"]
 
 
+@pytest.mark.timeout(2)
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("he\x1b[31ml\x9dtitle\x07l\x90data\x9co\x1b[0m", "hello"),
+        ("\x9d" * 50_000 + " hello", "hello"),
+        ("\x90" * 50_000 + " world", "world"),
+    ],
+    ids=["valid-escapes", "unterminated-osc", "unterminated-dcs"],
+)
+def test_search_query_cleans_ansi_quickly(query: str, expected: str) -> None:
+    """Strip valid escapes and keep the words after long runs of unterminated controls."""
+    assert store_module._search_query(query) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", ["", "   \n", "_ ! : \x07", "\x1b[31m...\x1b[0m"])
 async def test_search_ignores_queries_without_words(store: GraphitiStore, query: str) -> None:
@@ -244,6 +260,56 @@ async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore) -
         entity = await store.entity(ALPHA, "OpenAI")
     assert entity is not None
     assert entity.uuid == entity_id
+
+
+@pytest.mark.asyncio
+async def test_episode_batches_missing_embeddings_before_the_write(store: GraphitiStore) -> None:
+    """Only missing vectors are batched, and all vectors are ready before Relate takes the write lease."""
+    group_id = ALPHA.graph_name
+    vectors = [[float(index)] * 32 for index in range(1, 7)]
+    nodes = [EntityNode(name=name, group_id=group_id) for name in ("Project\nAtlas", "Alice", "Project\nOrion")]
+    nodes[1].name_embedding = vectors[1]
+    edges = [
+        EntityEdge(
+            name="RELATES_TO",
+            fact=fact,
+            group_id=group_id,
+            source_node_uuid=nodes[1].uuid,
+            target_node_uuid=nodes[index].uuid,
+            created_at=JAN,
+        )
+        for index, fact in ((0, "Alice leads\nAtlas"), (0, "Alice joined Atlas"), (2, "Alice reviews\nOrion"))
+    ]
+    edges[1].fact_embedding = vectors[4]
+    episode = EpisodicNode(
+        name="episode",
+        group_id=group_id,
+        source=EpisodeType.text,
+        source_description="conversation",
+        content="",
+        valid_at=JAN,
+    )
+
+    async def write(graphiti: Graphiti) -> None:
+        native = _native(graphiti)
+        transaction = native.transaction
+
+        def checked_transaction() -> AbstractAsyncContextManager[RelateTransaction]:
+            assert [node.name_embedding for node in nodes] == vectors[:3]
+            assert [edge.fact_embedding for edge in edges] == vectors[3:]
+            return transaction()
+
+        with (
+            patch.object(native, "transaction", side_effect=checked_transaction) as begin,
+            patch.object(graphiti.embedder, "create", side_effect=AssertionError("unexpected single embedding")),
+            patch.object(graphiti.embedder, "create_batch", return_value=[vectors[i] for i in (0, 2, 3, 5)]) as batch,
+        ):
+            await graphiti._process_episode_data(episode, nodes, edges, JAN, group_id)
+
+        batch.assert_awaited_once_with(["Project Atlas", "Project Orion", "Alice leads Atlas", "Alice reviews Orion"])
+        begin.assert_called_once_with()
+
+    await store._run_scoped(ALPHA, write)
 
 
 @pytest.mark.asyncio

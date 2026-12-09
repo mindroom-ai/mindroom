@@ -93,13 +93,18 @@ class MindRoomGraphiti(Graphiti):
         node_episode_index_map: dict[str, list[int]] | None = None,
         clients: GraphitiClients | None = None,
     ) -> tuple[list[EpisodicEdge], EpisodicNode]:
-        embedder = (clients or self.clients).embedder
-        for node in nodes:
-            if node.name_embedding is None:
-                await node.generate_name_embedding(embedder)
-        for edge in entity_edges:
-            if edge.fact_embedding is None:
-                await edge.generate_embedding(embedder)
+        missing_nodes = [node for node in nodes if node.name_embedding is None]
+        missing_edges = [edge for edge in entity_edges if edge.fact_embedding is None]
+        texts = [node.name.replace("\n", " ") for node in missing_nodes] + [
+            edge.fact.replace("\n", " ") for edge in missing_edges
+        ]
+        if texts:
+            embedder = (clients or self.clients).embedder
+            embeddings = await embedder.create_batch(texts)
+            for node, embedding in zip(missing_nodes, embeddings[: len(missing_nodes)], strict=True):
+                node.name_embedding = embedding
+            for edge, embedding in zip(missing_edges, embeddings[len(missing_nodes) :], strict=True):
+                edge.fact_embedding = embedding
         return await super()._process_episode_data(
             episode,
             nodes,

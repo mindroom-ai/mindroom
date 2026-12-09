@@ -70,9 +70,10 @@ _MAX_STARTUP_RETRY_SECONDS = 300
 # Four ingestion slots plus room for tool lookups. Each open store owns native resources and threads.
 _MAX_OPEN_GRAPHS = 8
 # CSI, OSC/DCS and related control strings, and short ESC sequences (e.g. a tool's colored output).
+# Stop at another introducer of the same kind so unterminated strings cannot rescan the same body.
 _ANSI_ESCAPE = re.compile(
-    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
-    r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)|\x1b[ -/]*[0-~]",
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c\x9e\x9f]*(?:\x1b\\|\x9c)|\x1b[ -/]*[0-~]",
 )
 _CONTROL_CHARACTERS = str.maketrans(dict.fromkeys([*range(0x20), *range(0x7F, 0xA0)], " "))
 # Facts listed for one entity, current ones first.
