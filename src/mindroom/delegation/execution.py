@@ -44,7 +44,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
 from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
-from mindroom.delegation.sessions import subagent_liveness
+from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
     DELEGATION_STATE_KEY,
@@ -1185,6 +1185,27 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             caller_run_id,
             partial(member_call_id, requirement.member_agent_id),
         )
+
+    async def refuse(reason: str, *, interrupt_retained: bool = True) -> str:
+        if retained is not None and interrupt_retained:
+            await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
+        if waited_child is not None and on_event is not None:
+            _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
+        result = resolve_result(reason, failed=True)
+        if pause_id in state.hooks:
+            await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
+        return result
+
+    if retained is not None and retained.result is None:
+        # Parent metadata is not authoritative for the identity or models of the paused attempt.
+        try:
+            stored = await load_retained_subagent_turn(retained, runtime_paths, owner=caller_identity)
+        except SubagentSessionError:
+            stored = None
+        if stored is None:
+            return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
+        retained.adopt_retained_attempt(stored)
+
     if (
         retained is None
         and BACKGROUND_AFTER in (tool.tool_args or {})
@@ -1265,24 +1286,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         else:
             output_request = prepared_output
     if isinstance(authorization, str):
-        if retained is not None:
-            await interrupt_child(
-                retained,
-                config=config,
-                runtime_paths=runtime_paths,
-                reason=authorization,
-            )
-            if waited_child is not None and on_event is not None:
-                _settle_pending_child_tools(previous.pending_tools, on_event, reason=authorization)
-        result = resolve_result(authorization, failed=True)
-        if pause_id in state.hooks:
-            await after_delegation(
-                state.hooks[pause_id],
-                config=config,
-                runtime_paths=runtime_paths,
-                result=authorization,
-            )
-        return result
+        return await refuse(authorization)
 
     # Approval and the before hook must settle before a child can start.
     gated = tool_may_require_approval(config, tool_name, agent_name=caller)
@@ -1378,7 +1382,19 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
+                authorized_requested_model = child.requested_model_name
                 await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
+                if not fresh and child.requested_model_name != authorized_requested_model:
+                    rechecked = reauthorize_child(
+                        child,
+                        target.task,
+                        config=authorization,
+                        runtime_paths=runtime_paths,
+                        execution_identity=caller_identity,
+                    )
+                    if isinstance(rechecked, str):
+                        raise RuntimeError(rechecked)  # noqa: TRY301 - settle through the child failure handler below
+                    authorization = rechecked
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,

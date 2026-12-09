@@ -40,7 +40,7 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
@@ -2509,12 +2509,64 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
     assert _lookup_result(code.requests[-1], "read-after").startswith("No retained tool output")
 
 
+def _change_retained_model_during_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    reserve = execution.reserve_child_turn
+
+    async def switch_and_reserve(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+    ) -> None:
+        lifecycle.note_child_run_id(replace(child), child.run_id, runtime_paths, model_name="default")
+        await reserve(child, owner=owner, runtime_paths=runtime_paths)
+
+    monkeypatch.setattr(execution, "reserve_child_turn", switch_and_reserve)
+
+
+async def _alter_paused_child_snapshot(
+    state: DelegationState,
+    snapshot: str,
+    *,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    parent: RunRecord,
+) -> None:
+    [child] = state.children
+    child.requested_model_name = "default"
+    if snapshot == "stale":
+        child.model_name = "default"
+    else:
+        child.subagent_id = "a" * 32
+        if snapshot == "foreign":
+            await reserve_subagent_turn(
+                child,
+                owner=replace(identity, requester_id="@other:example.org"),
+                runtime_paths=paths,
+            )
+    store = create_session_storage("leader", config, paths, identity)
+    assert store.patch_run_metadata(parent.session_id, parent.run_id, {DELEGATION_STATE_KEY: state.to_dict()})
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allowed", ["default", "alternate"])
+@pytest.mark.parametrize(
+    ("allowed", "parent_snapshot"),
+    [
+        pytest.param("default", "current", id="revoked"),
+        pytest.param("alternate", "current", id="allowed"),
+        pytest.param("default", "stale", id="stale-allowed"),
+        pytest.param("alternate", "stale", id="stale-revoked"),
+        pytest.param("default", "missing", id="forged-handle"),
+        pytest.param("default", "foreign", id="foreign-handle"),
+        pytest.param("alternate", "raced", id="changed-at-reservation"),
+    ],
+)
 async def test_native_approval_rechecks_the_model_the_child_switched_to(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     allowed: str,
+    parent_snapshot: str,
 ) -> None:
     """A native approval resumes the saved attempt, not the model in the original call."""
     paths = _runtime_paths(tmp_path)
@@ -2548,10 +2600,23 @@ async def test_native_approval_rechecks_the_model_the_child_switched_to(
         )
         assert isinstance(paused, PausedAttempt)
         parent = _parent_record(config, paths, identity, "parent-run")
-        [child] = DelegationState.from_metadata(parent.metadata).children
+        state = DelegationState.from_metadata(parent.metadata)
+        [child] = state.children
         assert child.requested_model_name == "alternate"
         assert report.written == []
         assert len(code.requests) == 2
+
+        if parent_snapshot in {"stale", "missing", "foreign"}:
+            await _alter_paused_child_snapshot(
+                state,
+                parent_snapshot,
+                config=config,
+                paths=paths,
+                identity=identity,
+                parent=parent,
+            )
+        elif parent_snapshot == "raced":
+            _change_retained_model_during_reservation(monkeypatch)
 
         live = config.model_copy(deep=True)
         live.agents["leader"].allowed_subagent_models = [allowed]
@@ -2559,16 +2624,25 @@ async def test_native_approval_rechecks_the_model_the_child_switched_to(
         parent = _parent_record(live, paths, identity, "parent-run")
         result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
         assert isinstance(result, str)
-        if allowed == "alternate":
+        if allowed == "alternate" and parent_snapshot != "raced":
             assert "Child resumed" in result
             assert report.written == ["written"]
             assert len(code.requests) == 3
             assert agents.built_models[-1] == "alternate"
         else:
-            assert "Cannot delegate: model is not allowed. Allowed models: default." in result
-            assert "alternate" not in result
+            refusal = (
+                "Subagent ID is not available in this conversation."
+                if parent_snapshot in {"missing", "foreign"}
+                else f"Cannot delegate: model is not allowed. Allowed models: {allowed}."
+            )
+            assert refusal in result
+            assert ("alternate" if allowed == "default" else "default") not in result
             assert report.written == []
             assert len(code.requests) == 2
+            if parent_snapshot == "foreign":
+                foreign = await load_retained_subagent_turn(child, paths)
+                assert foreign is not None
+                assert foreign.status == "paused"
 
 
 @pytest.mark.asyncio
