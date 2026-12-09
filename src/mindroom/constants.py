@@ -29,6 +29,7 @@ __all__ = [
     "ACTING_REQUESTER_KEY",
     "AGENT_AUTHORED_KEY",
     "AGENT_NAME_PATTERN",
+    "AGENT_STATE_MIGRATION_RECEIPT",
     "AI_RUN_METADATA_KEY",
     "AI_RUN_METADATA_VERSION",
     "ATTACHMENT_IDS_KEY",
@@ -177,6 +178,7 @@ __all__ = [
     "RuntimePaths",
     "ToolTracePreviewLimits",
     "agent_session_namespace",
+    "agent_session_namespace_for_roots",
     "build_execution_tool_env",
     "config_relative_path",
     "config_search_locations",
@@ -191,6 +193,7 @@ __all__ = [
     "is_silent_schedule_no_report_response",
     "is_workspace_env_overlay_name_allowed",
     "isolated_runtime_paths",
+    "kubernetes_worker_storage_subpath_prefix",
     "llm_request_log_dir",
     "matrix_state_file",
     "normalize_worker_dir_part",
@@ -241,6 +244,49 @@ VOICE_SOURCE_EVENT_ID_KEY = "com.mindroom.voice_source_event_id"
 CONFIG_CONFIRMATION_REACTION_KEY = "com.mindroom.config_confirmation_reaction"
 DEFAULT_MINDROOM_URL = "http://127.0.0.1:8765"
 DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
+AGENT_STATE_MIGRATION_RECEIPT = Path("tracking/agent_state_migrated.json")
+_KUBERNETES_SCRATCH_PREFIX_ENV = runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY[
+    "storage_subpath_prefix"
+]
+_WORKER_MOUNT_NAMES = ("agents", "private_instances", "shared_directories", "sandbox-runner")
+_RESERVED_KUBERNETES_SCRATCH_ROOTS = frozenset(
+    {
+        *_WORKER_MOUNT_NAMES,
+        "accounts",
+        "agent_state",
+        "attachments",
+        "browser-profiles",
+        "budgets",
+        "call_transcripts",
+        "control_state",
+        "credentials",
+        "desktop_bridge",
+        "egress_broker",
+        "encryption_keys",
+        "incoming_media",
+        "knowledge_db",
+        "knowledge_git",
+        "knowledge_graph",
+        "logs",
+        "mcp_gateway",
+        "oauth_state",
+        "plugins",
+        "primary_runtime_scoped_credentials",
+        "private_oauth",
+        "report_publishing",
+        "sessions",
+        "subagent_sessions",
+        "sync_continuity",
+        "system",
+        "team_memory",
+        "teams",
+        "temporary_secrets",
+        "thread_exports",
+        "todo",
+        "tool_jobs",
+        "tracking",
+    },
+)
 DEFAULT_MATRIX_HOMESERVER = "https://mindroom.chat"
 # Raise the per-room Classic Sync timeline limit above the homeserver default
 # (~10) so a room has to flood much harder before the server truncates its
@@ -528,6 +574,38 @@ def _reject_worker_session_path(path: Path, storage_root: Path, worker_mounts: t
         raise ValueError(msg)
 
 
+def _filesystem_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _reject_worker_session_alias(path: Path, protected: tuple[Path, ...]) -> None:
+    identity = _filesystem_identity(path)
+    ancestors = {_filesystem_identity(parent) for parent in (path, *path.parents)} - {None}
+    for mount in protected:
+        if _filesystem_identity(mount) in ancestors or (
+            identity is not None and any(_filesystem_identity(parent) == identity for parent in mount.parents)
+        ):
+            msg = "MINDROOM_SESSION_STORAGE_PATH must not share filesystem identity with the storage root or worker mounts"
+            raise ValueError(msg)
+
+
+def kubernetes_worker_storage_subpath_prefix(value: str | None) -> str:
+    """Normalize the Kubernetes scratch prefix and keep it out of reserved storage trees."""
+    prefix = (value or "").strip() or DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX
+    parts = prefix.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or "\x00" in prefix:
+        msg = f"{_KUBERNETES_SCRATCH_PREFIX_ENV} must be a relative path without traversal segments."
+        raise ValueError(msg)
+    if parts[0] in _RESERVED_KUBERNETES_SCRATCH_ROOTS:
+        msg = f"{_KUBERNETES_SCRATCH_PREFIX_ENV} overlaps the reserved storage namespace {parts[0]!r}."
+        raise ValueError(msg)
+    return prefix
+
+
 def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
     """Map primary state into optional dedicated session storage using its unchanged logical scope."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
@@ -535,30 +613,22 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
         return state_root
 
     storage_root = runtime_paths.storage_root.expanduser().resolve()
-    kubernetes_scratch = runtime_paths.env_value(
-        runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"],
-        default=DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
-    ).strip()
+    kubernetes_scratch = kubernetes_worker_storage_subpath_prefix(
+        runtime_paths.env_value(_KUBERNETES_SCRATCH_PREFIX_ENV),
+    )
     # Both charts mount the sidecar scratch directory and workspace trees. Docker always uses workers/;
     # Kubernetes can mount its scratch space below a different prefix on the same volume.
     worker_mounts = tuple(
         storage_root / mount
-        for mount in dict.fromkeys(
-            (
-                "agents",
-                "private_instances",
-                "shared_directories",
-                "sandbox-runner",
-                DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
-                kubernetes_scratch,
-            ),
-        )
+        for mount in dict.fromkeys((*_WORKER_MOUNT_NAMES, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, kubernetes_scratch))
     )
     configured_path = runtime_paths.config_dir / Path(configured_root).expanduser()
     _reject_worker_session_path(Path(os.path.normpath(configured_path)), storage_root, worker_mounts)
     session_storage_root = _storage_volume_path(configured_path)
     canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
     _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
+    protected = (storage_root, *canonical_mounts)
+    _reject_worker_session_alias(session_storage_root, protected)
     if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root
     try:
@@ -571,13 +641,19 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
     _reject_worker_session_path(resolved_session_state_root, storage_root, canonical_mounts)
+    _reject_worker_session_alias(resolved_session_state_root, protected)
     return resolved_session_state_root
 
 
 def agent_session_namespace(runtime_paths: RuntimePaths) -> Path:
     """Return the parent of the logical agent session namespaces, not the separate team/system stores."""
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
-    return root / "agent_state" if root == runtime_paths.storage_root else root
+    return agent_session_namespace_for_roots(runtime_paths.storage_root, root)
+
+
+def agent_session_namespace_for_roots(storage_root: Path, session_root: Path) -> Path:
+    """Map resolved volume roots to the parent of the agent session trees."""
+    return session_root / "agent_state" if session_root == storage_root else session_root
 
 
 def llm_request_log_dir(configured: str | None, storage_root: Path) -> Path:

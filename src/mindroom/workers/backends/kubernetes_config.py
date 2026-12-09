@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, Union, cast, get_args, get
 import pydantic
 
 from mindroom import yaml_io
-from mindroom.constants import DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, runtime_env_values
+from mindroom.constants import kubernetes_worker_storage_subpath_prefix, runtime_env_values
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
@@ -541,14 +541,11 @@ class KubernetesWorkerBackendConfig:
         ):
             msg = f"{_TAILNET_SSH_RELEASE_ID_ENV} must be a 32-character lowercase hex release ID."
             raise WorkerBackendError(msg)
-        parts = self.storage_subpath_prefix.split("/")
-        if (
-            not self.storage_subpath_prefix
-            or self.storage_subpath_prefix.startswith("/")
-            or any(part in {"", ".", ".."} for part in parts)
-        ):
-            msg = f"{_STORAGE_SUBPATH_PREFIX_ENV} must be a relative path without traversal segments."
-            raise WorkerBackendError(msg)
+        try:
+            prefix = kubernetes_worker_storage_subpath_prefix(self.storage_subpath_prefix)
+        except ValueError as exc:
+            raise WorkerBackendError(str(exc)) from exc
+        object.__setattr__(self, "storage_subpath_prefix", prefix)
         normalized_profiles = _normalized_script_resource_profiles(self.script_resource_profiles)
         if self.default_script_resource_profile not in normalized_profiles:
             msg = f"{_DEFAULT_SCRIPT_RESOURCE_PROFILE_ENV} must be one of: small, standard, large."
@@ -638,7 +635,7 @@ class KubernetesWorkerBackendConfig:
             storage_pvc_name=storage_pvc_name,
             storage_mount_path=read_env(env, _STORAGE_MOUNT_PATH_ENV, _DEFAULT_STORAGE_MOUNT_PATH)
             or _DEFAULT_STORAGE_MOUNT_PATH,
-            storage_subpath_prefix=read_env(env, _STORAGE_SUBPATH_PREFIX_ENV) or DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
+            storage_subpath_prefix=read_env(env, _STORAGE_SUBPATH_PREFIX_ENV),
             idle_timeout_seconds=read_float_env(env, _IDLE_TIMEOUT_ENV, DEFAULT_IDLE_TIMEOUT_SECONDS),
             ready_timeout_seconds=read_float_env(env, _READY_TIMEOUT_ENV, _DEFAULT_READY_TIMEOUT_SECONDS),
             name_prefix=read_env(env, _NAME_PREFIX_ENV, _DEFAULT_NAME_PREFIX) or _DEFAULT_NAME_PREFIX,

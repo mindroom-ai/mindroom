@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from mindroom import __version__
-from mindroom.constants import resolve_session_state_root
+from mindroom.constants import kubernetes_worker_storage_subpath_prefix, resolve_session_state_root
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
@@ -20,6 +20,7 @@ from mindroom.path_confinement import (
     read_regular_file_within_root,
     write_file_within_root,
 )
+from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
@@ -295,6 +296,12 @@ def _inspect_volume(root: Path, label: _Volume, *, skip_root: Path | None = None
 def inspect_storage_format(runtime_paths: RuntimePaths) -> tuple[VolumeFormatStatus, ...]:
     """Inspect the primary and any distinct session volume without creating or modifying anything."""
     root = runtime_paths.storage_root
+    try:
+        kubernetes_worker_storage_subpath_prefix(
+            runtime_paths.env_value(KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"]),
+        )
+    except ValueError as exc:
+        return (VolumeFormatStatus("storage", root, root / _STAMP, "corrupt", detail=str(exc)),)
     primary = _inspect_volume(root, "storage")
     assert primary is not None  # No deduplication for the first volume.
     try:

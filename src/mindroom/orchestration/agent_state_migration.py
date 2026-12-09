@@ -6,14 +6,15 @@ import os
 import re
 import shutil
 import stat
+import sys
 from contextlib import suppress
-from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.browser.profile_locks import CHROMIUM_SINGLETON_LOCK_NAMES
 from mindroom.config.agent import is_reserved_private_root_part
-from mindroom.logging_config import get_logger
+from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
     open_directory_within_root,
@@ -21,19 +22,14 @@ from mindroom.path_confinement import (
     open_regular_file_at,
     read_regular_file_within_root,
 )
-from mindroom.private_storage.legacy_private_storage import PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME
-from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
-from mindroom.private_storage.private_instance_identity_store import (
-    PRIVATE_INSTANCE_RECORD_FILENAME,
-    decode_private_instance_record,
-    parse_private_instance_identity_payload,
-    validate_private_instance_identity,
-)
+from mindroom.private_storage.legacy_private_storage import is_preserved_private_storage_alias, linux_mountpoints
 from mindroom.storage_format import StorageFormatError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 __all__ = ["agent_state_migration_complete", "migrate_agent_state"]
 
-_RECEIPT = Path("tracking/agent_state_migrated.json")
 _RECEIPT_PAYLOAD = b'{"version": 2}\n'
 _STAGING = Path("agent_state/.migration-v2")
 _CHUNK_BYTES = 1 << 20
@@ -44,20 +40,18 @@ _SESSION_ARCHIVE_NAME = re.compile(r"sessions\.incompatible-[0-9a-f]{32}")
 _LEGACY_AUTHORITY_ENTRIES = frozenset(
     {"agent_modes.json", "agent_modes.lock", "invited_rooms.json", "pending_room_invites.json", "personal_rooms"},
 )
-_PRIVATE_SCOPE_BOOKKEEPING = (PRIVATE_INSTANCE_RECORD_FILENAME, PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME)
-logger = get_logger(__name__)
 
 
 def agent_state_migration_complete(storage_root: Path) -> bool:
     """A committed receipt closes the legacy namespace even if another migration withholds the format stamp."""
     try:
-        payload = read_regular_file_within_root(storage_root, _RECEIPT, max_bytes=1024)
+        payload = read_regular_file_within_root(storage_root, AGENT_STATE_MIGRATION_RECEIPT, max_bytes=1024)
     except FileNotFoundError:
         return False
     except (OSError, ValueError) as exc:
         raise _migration_error(str(exc)) from exc
     if payload != _RECEIPT_PAYLOAD:
-        msg = f"invalid completion receipt {_RECEIPT}"
+        msg = f"invalid completion receipt {AGENT_STATE_MIGRATION_RECEIPT}"
         raise _migration_error(msg)
     return True
 
@@ -74,19 +68,28 @@ def migrate_agent_state(storage_root: Path) -> None:
     storage_root.mkdir(parents=True, exist_ok=True)
     try:
         with open_directory_within_root(storage_root) as root:
+            mounts = frozenset(linux_mountpoints()) if sys.platform == "linux" else frozenset()
+            selected = _preflight(storage_root, root, mounts)
             with open_durable_directory_within_root(root, _STAGING, mode=0o700) as staging:
                 # A crash before publication can leave a partial payload here, never in the final destination.
                 with suppress(FileNotFoundError):
                     os.unlink("payload", dir_fd=staging)
-                if _entry(root, "agents") is not None:
-                    with open_directory_within_root(root, "agents") as agents:
-                        _migrate_scope(root, staging, agents, Path("agents"))
-                _migrate_private(storage_root, root, staging)
+                for relative in selected:
+                    with (
+                        open_directory_within_root(root, relative.parent) as source,
+                        open_durable_directory_within_root(
+                            root,
+                            Path("agent_state") / relative.parent,
+                            mode=0o700,
+                        ) as destination,
+                    ):
+                        _move_entry(staging, source, destination, relative)
+                        os.fsync(source)
             with open_directory_within_root(root, _STAGING.parent) as state:
                 os.rmdir(_STAGING.name, dir_fd=state)
                 os.fsync(state)
-            with open_durable_directory_within_root(root, _RECEIPT.parent, mode=0o700) as tracking:
-                atomic_write_bytes_at(tracking, _RECEIPT.name, _RECEIPT_PAYLOAD)
+            with open_durable_directory_within_root(root, AGENT_STATE_MIGRATION_RECEIPT.parent, mode=0o700) as tracking:
+                atomic_write_bytes_at(tracking, AGENT_STATE_MIGRATION_RECEIPT.name, _RECEIPT_PAYLOAD)
                 os.fsync(tracking)
     except (OSError, ValueError) as exc:
         raise _migration_error(str(exc)) from exc
@@ -115,33 +118,73 @@ def _reject(relative: Path, detail: str) -> NoReturn:
     raise ValueError(msg)
 
 
-def _migrate_private(storage_root: Path, root: int, staging: int) -> None:
-    if _entry(root, "private_instances") is None:
-        return
-    aliases: list[Path] = []
-    with open_directory_within_root(root, "private_instances") as instances:
-        for name in sorted(set(_entries(instances)) - OS_NOISE_ENTRY_NAMES):
-            relative = Path("private_instances", name)
-            info = _entry(instances, name)
-            if info is not None and stat.S_ISLNK(info.st_mode):
-                aliases.append(storage_root / relative)
-                continue
-            with open_directory_within_root(instances, name) as scope:
-                _promote_owner(storage_root, root, scope, relative)
-                _migrate_scope(root, staging, scope, relative)
-    # The historical requester-key bridge can leave verified sibling aliases. Never traverse them for data.
-    for alias in aliases:
-        if not is_verified_private_instance_alias(storage_root, alias):
-            _reject(alias, "unverified symlink in the private instance namespace")
+def _preflight(storage_root: Path, root: int, mounts: frozenset[Path]) -> list[Path]:
+    """Find and validate every selected tree before changing anything in the source or destination."""
+    device = os.fstat(root).st_dev
+    selected: list[Path] = []
+
+    def check_mount(relative: Path, info: os.stat_result) -> None:
+        if info.st_dev != device or storage_root / relative in mounts:
+            _reject(relative, "nested mount in legacy agent state")
+
+    for namespace, remaining in ((Path("agents"), 0), (Path("private_instances"), 1)):
+        if (info := _entry(root, namespace.name)) is not None:
+            check_mount(namespace, info)
+            with open_directory_within_root(root, namespace) as directory:
+                selected.extend(_scan_namespace(storage_root, directory, namespace, remaining, check_mount))
+    return selected
 
 
-def _migrate_scope(root: int, staging: int, scope: int, relative: Path) -> None:
-    for name in _entries(scope):
-        if name in OS_NOISE_ENTRY_NAMES or (relative.parts[0] == "private_instances" and _is_private_bookkeeping(name)):
+def _scan_namespace(
+    storage_root: Path,
+    directory: int,
+    relative: Path,
+    remaining: int,
+    check_mount: Callable[[Path, os.stat_result], None],
+) -> Iterator[Path]:
+    for name in _entries(directory):
+        path = relative / name
+        info = _require_entry(directory, path)
+        if _is_inert_namespace_entry(name, info):
+            continue  # Includes historical owner records, lock files and interrupted JSON writes.
+        if relative == Path("private_instances") and stat.S_ISLNK(info.st_mode):
+            if not is_preserved_private_storage_alias(storage_root, storage_root / path):
+                _reject(path, "unverified symlink in the private instance namespace")
             continue
-        with open_directory_within_root(scope, name) as source:
-            entries = {entry for entry in _entries(source) if _is_legacy_agent_state(source, entry)}
-            _move_entries(root, staging, source, relative / name, entries)
+        check_mount(path, info)
+        with open_directory_within_root(directory, name) as child:
+            if remaining:
+                yield from _scan_namespace(storage_root, child, path, remaining - 1, check_mount)
+            else:
+                for entry in _entries(child):
+                    if _is_legacy_agent_state(child, entry):
+                        _scan_tree(child, path / entry, check_mount)
+                        yield path / entry
+
+
+def _is_inert_namespace_entry(name: str, info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) or (name in OS_NOISE_ENTRY_NAMES and stat.S_ISDIR(info.st_mode))
+
+
+def _scan_tree(directory: int, relative: Path, check_mount: Callable[[Path, os.stat_result], None]) -> None:
+    info = _require_entry(directory, relative)
+    check_mount(relative, info)
+    if stat.S_ISDIR(info.st_mode):
+        with open_directory_within_root(directory, relative.name) as child:
+            for name in _entries(child):
+                _scan_tree(child, relative / name, check_mount)
+    elif not stat.S_ISREG(info.st_mode) and not _is_chromium_lock(relative, info):
+        _reject(relative, "expected a regular file or directory, not a symlink or special file")
+
+
+def _is_chromium_lock(relative: Path, info: os.stat_result) -> bool:
+    scope_depth = 2 if relative.parts[0] == "agents" else 3
+    return (
+        len(relative.parts) == scope_depth + 3
+        and relative.parts[-3] == "browser-profiles"
+        and relative.name in CHROMIUM_SINGLETON_LOCK_NAMES
+        and stat.S_ISLNK(info.st_mode)
+    )
 
 
 def _is_legacy_agent_state(source: int, name: str) -> bool:
@@ -153,50 +196,16 @@ def _is_legacy_agent_state(source: int, name: str) -> bool:
     return info is not None and stat.S_ISDIR(info.st_mode)
 
 
-def _is_private_bookkeeping(name: str) -> bool:
-    # Historical durable JSON writes left <record>.<random id>.tmp files on process death.
-    return name in _PRIVATE_SCOPE_BOOKKEEPING or any(
-        fnmatchcase(name, f"{record}.?*.tmp") for record in _PRIVATE_SCOPE_BOOKKEEPING
-    )
-
-
-def _promote_owner(storage_root: Path, root: int, scope: int, relative: Path) -> None:
-    name = PRIVATE_INSTANCE_RECORD_FILENAME
-    info = _entry(scope, name)
+def _require_entry(source: int, relative: Path) -> os.stat_result:
+    info = _entry(source, relative.name)
     if info is None:
-        return
-    if not stat.S_ISREG(info.st_mode):
-        _reject(relative / name, "expected a regular owner record, not a symlink or special file")
-    with open_durable_directory_within_root(root, Path("tracking") / relative, mode=0o700) as tracking:
-        if _entry(tracking, name) is None:
-            record = relative / name
-            try:
-                raw = read_regular_file_within_root(scope, name, max_bytes=65536)
-                identity = parse_private_instance_identity_payload(decode_private_instance_record(raw))
-                validate_private_instance_identity(identity, storage_root, storage_root / relative)
-            except ValueError as exc:
-                logger.warning("Not promoting an invalid legacy private owner record", path=str(record), error=str(exc))
-            else:
-                atomic_write_bytes_at(tracking, name, raw)
-        os.fsync(tracking)
-    _unlink_copied(scope, relative / name, info)
-    os.fsync(scope)
-
-
-def _move_entries(root: int, staging: int, source: int, relative: Path, names: set[str]) -> None:
-    if not names:
-        return
-    with open_durable_directory_within_root(root, Path("agent_state") / relative, mode=0o700) as destination:
-        for name in sorted(names):
-            _move_entry(staging, source, destination, relative / name)
-    os.fsync(source)
+        _reject(relative, "legacy entry disappeared during migration")
+    return info
 
 
 def _move_entry(staging: int, source: int, destination: int, relative: Path) -> None:
     name = relative.name
-    info = _entry(source, name)
-    if info is None:
-        _reject(relative, "legacy entry disappeared during migration")
+    info = _require_entry(source, relative)
     if stat.S_ISDIR(info.st_mode):
         with (
             open_directory_within_root(source, name) as child,
@@ -211,6 +220,8 @@ def _move_entry(staging: int, source: int, destination: int, relative: Path) -> 
         os.rmdir(name, dir_fd=source)
     elif stat.S_ISREG(info.st_mode):
         _copy_file(staging, source, destination, relative, info)
+        _unlink_copied(source, relative, info)
+    elif _is_chromium_lock(relative, info):
         _unlink_copied(source, relative, info)
     else:
         _reject(relative, "expected a regular file or directory, not a symlink or special file")

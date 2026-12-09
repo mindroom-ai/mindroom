@@ -795,6 +795,19 @@ def test_build_debug_report_marks_missing_sources(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("relative", ["agents/example", "private_instances/user/example"])
+def test_debug_report_explains_pending_agent_state_relocation(tmp_path: Path, relative: str) -> None:
+    """Explain why a legacy SQLite store was not read instead of reporting missing sessions."""
+    database = tmp_path / relative / "sessions/example.db"
+    database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE example (id text)")
+    ids = collect_ids(None, event_ids=["$x"])
+    result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
+    assert result["status"] == "error"
+    assert "Agent state v2 relocation is pending" in result["error"]
+
+
 def _write_corrupt_database(path: Path) -> None:
     path.parent.mkdir(parents=True)
     path.write_bytes(b"this is not a sqlite database" * 100)

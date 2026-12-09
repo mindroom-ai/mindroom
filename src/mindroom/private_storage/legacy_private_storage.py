@@ -36,14 +36,10 @@ from mindroom.durable_write import fsync_directory_durable, write_json_file_dura
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
-from mindroom.private_storage.legacy_private_storage_aliases import (
-    historical_private_instance_worker_key,
-    load_private_instance_legacy_alias,
-)
+from mindroom.private_storage.legacy_private_storage_aliases import historical_private_instance_worker_key
 from mindroom.private_storage.private_instance_identity_store import (
     PRIVATE_INSTANCE_RECORD_FILENAME,
     PrivateInstanceIdentity,
-    load_private_instance_identity,
     load_private_instance_record_payload,
     parse_private_instance_identity_payload,
     private_instance_record_path,
@@ -56,7 +52,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME", "migrate_private_storage"]
+__all__ = ["is_preserved_private_storage_alias", "linux_mountpoints", "migrate_private_storage"]
 
 PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME = ".mindroom-private-storage-migration.json"
 _LOCK = ".mindroom-storage-upgrade.lock"
@@ -159,8 +155,8 @@ def _read_intent(payload: object, roots: tuple[Path, Path], scope: Path) -> _Int
     if primary != scope:
         _reject("intent is outside its recorded scope")
     sessions = _recorded_location(roots[1], intent, intent.session_inode) if roots[0] != roots[1] else primary
-    new = _locations(roots[0], intent)[1]
-    payload = _legacy_owner_payload(roots[0], scope)
+    old, new = _locations(roots[0], intent)
+    payload = _legacy_owner_payload(roots[0], scope, old_scope=old)
     parse_private_instance_identity_payload(payload)
     allowed = [_owner_payload(intent.old_key, intent.requester_id)]
     if primary == new:
@@ -260,12 +256,22 @@ def _leave_invalid_entry(entry: Path, error: ValueError) -> None:
     )
 
 
-def _legacy_owner_payload(primary: Path, scope: Path) -> object | None:
-    """Historical key moves precede the v2 promotion; prefer any existing tracking record."""
-    tracking = private_instance_record_path(primary, scope).relative_to(primary)
-    protected = load_private_instance_record_payload(tracking, dir_fd_root=primary)
+def _tracking_owner_payload(primary: Path, scope: Path) -> object | None:
+    return load_private_instance_record_payload(
+        private_instance_record_path(primary, scope).relative_to(primary),
+        dir_fd_root=primary,
+    )
+
+
+def _legacy_owner_payload(primary: Path, scope: Path, *, old_scope: Path | None = None) -> object | None:
+    """Prefer primary authority, even if the workspace moved before its tracking record did."""
+    protected = _tracking_owner_payload(primary, scope)
     if protected is not None:
         return protected
+    if old_scope is not None and old_scope != scope:
+        protected = _tracking_owner_payload(primary, old_scope)
+        if protected is not None:
+            return protected
     return load_private_instance_record_payload(
         scope.relative_to(primary) / PRIVATE_INSTANCE_RECORD_FILENAME,
         dir_fd_root=primary,
@@ -293,9 +299,26 @@ def _validate_completed_alias(primary: Path, alias: Path) -> None:
     target_name = os.readlink(alias)  # noqa: PTH115 - Preserve the literal target text.
     if target_name in {"", ".", ".."} or "/" in target_name:
         _reject("alias must name its canonical sibling")
-    owner = load_private_instance_identity(primary, alias.parent / target_name)
-    if owner is None or load_private_instance_legacy_alias(primary, owner.worker_key) != alias:
+    target = alias.parent / target_name
+    if _directory(target) is None:
+        _reject("alias target is missing")
+    owner = parse_private_instance_identity_payload(_legacy_owner_payload(primary, target))
+    old, new = _keys(owner)
+    if (
+        owner.worker_key != new
+        or private_instance_scope_root_path(primary, old) != alias
+        or private_instance_scope_root_path(primary, new) != target
+    ):
         _reject("alias has no matching current owner")
+
+
+def is_preserved_private_storage_alias(primary: Path, alias: Path) -> bool:
+    """Recognize a v1 alias to skip without traversing it or granting runtime access to it."""
+    try:
+        _validate_completed_alias(primary, alias)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _validate_batch(roots: tuple[Path, Path], pending: list[_Intent], known_names: set[str]) -> None:
@@ -343,7 +366,7 @@ def _raise_scan_error(error: OSError) -> NoReturn:
     raise error
 
 
-def _linux_mountpoints() -> list[Path]:
+def linux_mountpoints() -> list[Path]:
     """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
     try:
         lines = Path("/proc/self/mountinfo").read_text().splitlines()
@@ -393,7 +416,7 @@ def _check_mounts(roots: tuple[Path, Path], pending: list[_Intent]) -> None:
     """Validate each rename on its own device and reject mounts at either name."""
     locations = tuple(path for root in set(roots) for intent in pending for path in _locations(root, intent))
     if sys.platform == "linux":
-        for mountpoint in _linux_mountpoints():
+        for mountpoint in linux_mountpoints():
             if any(mountpoint == scope.parent or mountpoint.is_relative_to(scope) for scope in locations):
                 _reject("nested mounts cannot be renamed safely")
     for intent in pending:
@@ -436,7 +459,7 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
         write_json_file_durable(record, asdict(intent), strict_atomic_replace=True)
     # A failed earlier publication may have left a visible but unsynced intent.
     fsync_directory_durable(source)
-    destination = _locations(primary, intent)[1]
+    old, destination = _locations(primary, intent)
     if primary != sessions:
         mirror = _recorded_location(sessions, intent, intent.session_inode)
         if mirror is not None:
@@ -447,14 +470,19 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
     if source != destination:
         _move(source, destination)
     fsync_directory_durable(destination.parent)
-    write_json_file_durable(
-        private_instance_record_path(primary, destination),
-        _owner_payload(intent.new_key, intent.requester_id),
-        strict_atomic_replace=True,
-    )
-    if primary != sessions and intent.session_inode is not None:
-        _publish_alias(sessions, intent)
-    _publish_alias(primary, intent)
+    payload = _owner_payload(intent.new_key, intent.requester_id)
+    if _tracking_owner_payload(primary, destination) is not None or _tracking_owner_payload(primary, old) is not None:
+        write_json_file_durable(private_instance_record_path(primary, destination), payload, strict_atomic_replace=True)
+        old_record = private_instance_record_path(primary, old)
+        if old_record.parent.is_dir():
+            old_record.unlink(missing_ok=True)
+            fsync_directory_durable(old_record.parent)
+        if primary != sessions and intent.session_inode is not None:
+            _publish_alias(sessions, intent)
+        _publish_alias(primary, intent)
+    else:
+        # Worker-writable records can preserve legacy paths, but cannot authorize ownership or aliases.
+        write_json_file_durable(destination / PRIVATE_INSTANCE_RECORD_FILENAME, payload, strict_atomic_replace=True)
     (destination / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME).unlink()
     fsync_directory_durable(destination)
 

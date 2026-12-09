@@ -720,7 +720,8 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_storage_migrate
     created = record_probe_sockets(monkeypatch)
 
     def relocate(root: Path) -> None:
-        retired.assert_called_once_with(runtime_paths)
+        retired.assert_called_once()
+        assert retired.call_args.args[0].storage_root == runtime_paths.storage_root
         assert file_lock_is_held(root / "tracking/runtime.lock")
         with httpx.Client(trust_env=False) as client:
             seen["health_while_copying"] = client.get(f"http://127.0.0.1:{port}/api/health")

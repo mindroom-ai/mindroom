@@ -161,10 +161,9 @@ def _runner_shared_storage_root(runtime_paths: RuntimePaths) -> Path | None:
     if worker_key is None:
         return None
 
-    storage_subpath_prefix = runtime_paths.env_value(
-        _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV,
-        default=constants.DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
-    ).strip()
+    storage_subpath_prefix = constants.kubernetes_worker_storage_subpath_prefix(
+        runtime_paths.env_value(_KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV),
+    )
     return _shared_root_from_dedicated_worker_root(
         dedicated_root=runner_dedicated_worker_root(runtime_paths),
         worker_key=worker_key,

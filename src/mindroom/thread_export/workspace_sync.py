@@ -534,7 +534,7 @@ def _private_export_dir(
         )
     except ValueError:
         return None
-    return workspace.lexical_root / _WORKSPACE_EXPORT_DIRNAME
+    return workspace.root / _WORKSPACE_EXPORT_DIRNAME
 
 
 def _clear_export_tree(runtime_paths: RuntimePaths, output_dir: Path) -> bool:

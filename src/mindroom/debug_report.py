@@ -21,6 +21,8 @@ if sys.version_info >= (3, 14):
 else:
     from backports import zstd
 
+from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT, agent_session_namespace_for_roots
+
 if TYPE_CHECKING:
     from typing import TextIO
 
@@ -265,21 +267,21 @@ def _read_journal(query: _Query, ids: _DebugReportIds, location: str) -> dict[st
     return results
 
 
-def _session_databases(session_root: Path, *, agent_root: Path | None = None) -> list[Path]:
-    """Return every conversation database in the state roots under `session_root`, whatever its storage name."""
+def _session_databases_in(root: Path, patterns: tuple[str, ...]) -> set[Path]:
     # The schema module loads the history package, which the CLI's import path keeps out (tests/test_cli_config.py).
     from mindroom.session_storage.schema import TableNames  # noqa: PLC0415
 
     # A wildcard storage name matches the database of every storage name.
     wildcard = TableNames("*")
+    return {database for pattern in patterns for database in root.glob(str(wildcard.database_path(Path(pattern))))}
+
+
+def _session_databases(session_root: Path, *, agent_root: Path | None = None) -> list[Path]:
+    """Return every conversation database in the state roots under `session_root`, whatever its storage name."""
     agent_root = agent_root if agent_root is not None else session_root / "agent_state"
     return sorted(
-        {
-            database
-            for root, patterns in ((agent_root, _AGENT_STATE_ROOT_GLOBS), (session_root, _OTHER_STATE_ROOT_GLOBS))
-            for pattern in patterns
-            for database in root.glob(str(wildcard.database_path(Path(pattern))))
-        },
+        _session_databases_in(agent_root, _AGENT_STATE_ROOT_GLOBS)
+        | _session_databases_in(session_root, _OTHER_STATE_ROOT_GLOBS),
     )
 
 
@@ -570,13 +572,24 @@ def _read_session_source(sources: DebugReportSources, ids: _DebugReportIds) -> _
         return _SourceResult("error", ["session storage"], error=sources.session_error)
     settings = sources.session_storage
     if settings is None or settings.backend == "sqlite":
-        agent_root = (
-            sources.session_root / "agent_state"
-            if sources.session_root == sources.storage_root
-            else sources.session_root
-        )
-        return _read_guarded(lambda: _read_runs(sources.session_root, ids, agent_root=agent_root), sources.session_root)
+        return _read_guarded(lambda: _read_sqlite_session_source(sources, ids), sources.session_root)
     return _read_postgres_sessions(settings, ids)
+
+
+def _read_sqlite_session_source(sources: DebugReportSources, ids: _DebugReportIds) -> _SourceResult:
+    agent_root = agent_session_namespace_for_roots(sources.storage_root, sources.session_root)
+    if (
+        sources.session_root == sources.storage_root
+        and not agent_root.exists()
+        and not (sources.storage_root / AGENT_STATE_MIGRATION_RECEIPT).exists()
+        and _session_databases_in(sources.storage_root, _AGENT_STATE_ROOT_GLOBS)
+    ):
+        return _SourceResult(
+            "error",
+            [str(agent_root)],
+            error="Agent state v2 relocation is pending; start MindRoom to migrate storage.",
+        )
+    return _read_runs(sources.session_root, ids, agent_root=agent_root)
 
 
 def _read_postgres_sessions(settings: ResolvedStoreDatabase, ids: _DebugReportIds) -> _SourceResult:

@@ -13008,7 +13008,7 @@ depends_on = [
     "mindroom.file_locks",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.headless", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.legacy_state_root_records"
@@ -13020,7 +13020,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.credentials.legacy_tool_credentials"
@@ -13419,6 +13419,7 @@ depends_on = ["mindroom.cli.api", "mindroom.cli.config", "mindroom.response_acti
 [[modules]]
 path = "mindroom.debug_report"
 depends_on = [
+    "mindroom.constants",
     "mindroom.postgres_utils",
     "mindroom.session_storage.postgres_backend",
     "mindroom.session_storage.schema",
@@ -15350,8 +15351,8 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 
 [[modules]]
 path = "mindroom.storage_format"
-depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
+depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.runtime_env_policy", "mindroom.startup_errors"]
+visibility = ["mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -15376,15 +15377,14 @@ expose = [
 path = "mindroom.orchestration.agent_state_migration"
 depends_on = [
     "mindroom.atomic_file",
+    "mindroom.browser.profile_locks",
     "mindroom.config.agent",
-    "mindroom.logging_config",
+    "mindroom.constants",
     "mindroom.path_confinement",
     "mindroom.private_storage.legacy_private_storage",
-    "mindroom.private_storage.legacy_private_storage_aliases",
-    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.storage_format",
 ]
-visibility = ["mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.orchestration.storage_preparation"
@@ -15983,11 +15983,11 @@ visibility = ["mindroom.custom_tools.browser", "mindroom.worker_computer.mcp_pro
 [[modules]]
 path = "mindroom.browser.profile_locks"
 depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.custom_tools.browser", "mindroom.desktop.local_browser", "mindroom.worker_computer.mcp_provider"]
+visibility = ["mindroom.custom_tools.browser", "mindroom.desktop.local_browser", "mindroom.orchestration.agent_state_migration", "mindroom.worker_computer.mcp_provider"]
 
 [[interfaces]]
 from = ["mindroom.browser.profile_locks"]
-expose = ["clear_stale_singleton_locks"]
+expose = ["CHROMIUM_SINGLETON_LOCK_NAMES", "clear_stale_singleton_locks"]
 
 [[modules]]
 path = "mindroom.budgets"
@@ -20667,23 +20667,28 @@ depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.steering",
     "mindroom.entity_resolution",
+    "mindroom.file_locks",
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.hooks.context",
     "mindroom.hooks.registry",
     "mindroom.http_pool",
+    "mindroom.legacy_state_root_records",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.mcp.errors",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
+    "mindroom.orchestration.agent_state_migration",
     "mindroom.owner_run_options",
+    "mindroom.private_storage.legacy_private_storage",
     "mindroom.providers.live_sessions",
     "mindroom.providers.model_http_client",
     "mindroom.redaction",
     "mindroom.response_turn",
     "mindroom.script_runs.manager",
     "mindroom.session_storage.agent_storage",
+    "mindroom.storage_format",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.output_files",

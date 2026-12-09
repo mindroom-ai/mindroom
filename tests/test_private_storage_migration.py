@@ -59,10 +59,16 @@ def _paths(tmp_path: Path, *, separate: bool = True) -> RuntimePaths:
     )
 
 
-def _seed(paths: RuntimePaths, old_key: str, requester: str) -> Path:
+def _owner_record(paths: RuntimePaths, scope: Path) -> Path:
+    return paths.storage_root / "tracking" / scope.relative_to(paths.storage_root) / _RECORD
+
+
+def _seed(paths: RuntimePaths, old_key: str, requester: str, *, authoritative: bool = True) -> Path:
     scope = private_instance_scope_root_path(paths.storage_root, old_key)
     scope.mkdir(parents=True)
-    (scope / _RECORD).write_text(
+    record = _owner_record(paths, scope) if authoritative else scope / _RECORD
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
         json.dumps(
             {
                 "format": "mindroom-private-instance",
@@ -163,6 +169,7 @@ async def test_startup_moves_every_owner_and_preserves_contents(tmp_path: Path, 
         assert _files(session_target) == secondary[index]
         assert (session_target / "writer/sessions/writer.db").stat().st_ino == database_inodes[index]
         assert load_private_instance_identity(paths.storage_root, target).requester_id == requester
+        assert not _owner_record(paths, sources[index]).exists()
         # Remove the deliberately opaque companion before SQLite opens the database.
         (session_target / "writer/sessions/writer.db-wal").unlink()
         with sqlite3.connect(session_target / "writer/sessions/writer.db") as connection:
@@ -172,6 +179,25 @@ async def test_startup_moves_every_owner_and_preserves_contents(tmp_path: Path, 
 _OLD = "v1:default:user:@alice:example.org"
 _NEW = "v1:default:user:~@alice:example.org"
 _REQUESTER = "@alice:example.org"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_moved", [False, True], ids=["historical-key", "v1-alias"])
+async def test_v2_upgrade_keeps_in_scope_owners_untrusted(tmp_path: Path, already_moved: bool) -> None:
+    """Old owner evidence can identify a legacy path, but cannot authorize ownership in tracking."""
+    paths = _paths(tmp_path)
+    old = private_instance_scope_root_path(paths.storage_root, _OLD)
+    scope = _seed(paths, _NEW if already_moved else _OLD, _REQUESTER, authoritative=False)
+    if already_moved:
+        old.symlink_to(scope.name)
+        resolve_session_state_root(old, paths).symlink_to(scope.name)
+    assert not await storage_preparation.prepare_runtime_storage(paths)
+    target = private_instance_scope_root_path(paths.storage_root, _NEW)
+    assert json.loads((target / _RECORD).read_text())["worker_key"] == _NEW
+    assert load_private_instance_identity(paths.storage_root, target) is None
+    assert not _owner_record(paths, old).exists()
+    assert old.is_symlink() == already_moved
+    assert (resolve_session_state_root(target, paths) / "writer/sessions/writer.db").is_file()
 
 
 @pytest.mark.asyncio
@@ -200,7 +226,7 @@ async def test_startup_preserves_recordless_scopes_without_adopting_them(
     migration = importlib.import_module("mindroom.private_storage.legacy_private_storage")
     paths = _paths(tmp_path, separate=separate)
     old = _seed(paths, old_key, _REQUESTER)
-    (old / _RECORD).unlink()
+    _owner_record(paths, old).unlink()
     mirror = resolve_session_state_root(old, paths)
     before, mirror_before = _files(old), _files(mirror)
     inode, mirror_inode = old.stat().st_ino, mirror.stat().st_ino
@@ -322,11 +348,11 @@ async def test_preflight_leaves_conflicts_before_any_move(
     elif conflict == "session":
         resolve_session_state_root(target, paths).mkdir()
     elif conflict == "owner":
-        payload = json.loads((source / _RECORD).read_text())
+        payload = json.loads(_owner_record(paths, source).read_text())
         payload["requester_id"] = "@intruder:example.org"
-        (source / _RECORD).write_text(json.dumps(payload))
+        _owner_record(paths, source).write_text(json.dumps(payload))
     elif conflict == "null_owner":
-        (source / _RECORD).write_text("null")
+        _owner_record(paths, source).write_text("null")
     elif conflict == "orphan":
         orphan = sessions.parent / "unowned"
         orphan.mkdir()
@@ -335,8 +361,8 @@ async def test_preflight_leaves_conflicts_before_any_move(
         (source.parent / "linked").symlink_to(source, target_is_directory=True)
     elif conflict == "record_link":
         saved = source / "saved-owner.json"
-        (source / _RECORD).rename(saved)
-        (source / _RECORD).symlink_to(saved)
+        _owner_record(paths, source).rename(saved)
+        _owner_record(paths, source).symlink_to(saved)
     else:
         (source / _INTENT).write_text('{"unrelated": true}')
     before = _files(source)
@@ -446,7 +472,7 @@ async def test_first_start_leaves_planted_entries_and_writes_its_receipt(tmp_pat
             # Deep enough to exceed the JSON decoder's recursion limit while staying under the record size cap.
             (planted / _RECORD).write_text("[" * 50_000)
         elif plant == "misbound":
-            (planted / _RECORD).write_text((source / _RECORD).read_text())
+            (planted / _RECORD).write_text(_owner_record(paths, source).read_text())
         else:
             (planted / _INTENT).write_text('{"unrelated": true}')
     before = _entry_snapshot(planted)
@@ -510,9 +536,9 @@ async def test_recovery_never_trusts_missing_or_unrelated_evidence(
         payload["primary_inode"] = True
         (source / _INTENT).write_text(json.dumps(payload))
     else:
-        payload = json.loads((source / _RECORD).read_text())
+        payload = json.loads(_owner_record(paths, source).read_text())
         payload["requester_id"] = "@intruder:example.org"
-        (source / _RECORD).write_text(json.dumps(payload))
+        _owner_record(paths, source).write_text(json.dumps(payload))
     if damage in {"missing_session", "changed_root"}:
         await _start_leaving_invalid(paths, source)
     else:
@@ -741,9 +767,9 @@ async def test_recovery_rejects_boolean_owner_version(tmp_path: Path, monkeypatc
     paths = _paths(tmp_path)
     _seed(paths, _OLD, _REQUESTER)
     source = await _interrupt_after_session_move(paths, monkeypatch)
-    payload = json.loads((source / _RECORD).read_text())
+    payload = json.loads(_owner_record(paths, source).read_text())
     payload["version"] = True
-    (source / _RECORD).write_text(json.dumps(payload))
+    _owner_record(paths, source).write_text(json.dumps(payload))
     # The session mirror already moved, so it has no valid primary owner; the session root stays fail-closed.
     with capture_logs() as logs, pytest.raises(ValueError, match="session-only private data"):
         await migration.migrate_private_storage(paths)

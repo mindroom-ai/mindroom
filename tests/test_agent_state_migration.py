@@ -93,6 +93,11 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     worker_key = private.execution.worker_key
     assert worker_key is not None
     worker_owner = _write(private_legacy.parent / PRIVATE_INSTANCE_RECORD_FILENAME, _owner(worker_key))
+    namespace_files = [
+        _write(root / "agents/README.md", b"bookkeeping"),
+        _write(root / "private_instances/README.md", b"bookkeeping"),
+        _write(private_legacy.parent / ".mindroom-private-instance.lock", b"bookkeeping"),
+    ]
     old_workspace = resolve_agent_runtime("private", config, paths, _identity(paths)).workspace.root
     workspace_note = _write(old_workspace / "note.md", b"workspace")
     private_config = config.agents["private"].private
@@ -136,9 +141,9 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
         assert not old_store.path.exists()
         assert not old_archive.exists()
         assert unknown.exists()
-        assert not worker_owner.exists()
+        assert worker_owner.read_bytes() == _owner(worker_key)
         assert not unconfigured_state.exists()
-        assert load_private_instance_identity(root, private_legacy.parent) is not None
+        assert load_private_instance_identity(root, private_legacy.parent) is None
         assert agent_state_migration.agent_state_migration_complete(root)
 
     blockers = await prepare_runtime_storage(paths, before_conversion=before_conversion)
@@ -154,6 +159,7 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     assert archive.read_bytes() == b"old bytes"
     assert unknown.read_bytes() == b"unknown path"
     assert not (private.state_root / "data").exists()
+    assert all(path.read_bytes() == b"bookkeeping" for path in namespace_files)
     assert workspace_note.read_bytes() == b"workspace"
     assert symlink.is_symlink()
     assert symlink.read_bytes() == b"workspace"
@@ -173,7 +179,8 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     assert all(path.is_file() for path in planted)
     assert not (private.state_root / "sessions/forged.db").exists()
     assert not (root / "tracking/agents/shared/invited_rooms.json").exists()
-    assert scan_private_instances_for_agent(root, "private", "user").instances[0].requester_id == "@alice:example.org"
+    [instance] = scan_private_instances_for_agent(root, "private", "user").instances
+    assert instance.requester_id is None
 
 
 @pytest.mark.asyncio
@@ -223,6 +230,77 @@ def test_bridge_refuses_non_regular_state(tmp_path: Path, monkeypatch: pytest.Mo
     assert not (tmp_path / "agent_state/agents/shared/sessions/blocked").exists()
     assert target.read_bytes() == b"untouched"
     assert not agent_state_migration.agent_state_migration_complete(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["agents", "agents/example", "private_instances/unverified", "private_instances/user/example"],
+)
+def test_bridge_refuses_unverified_namespace_symlinks(tmp_path: Path, relative: str) -> None:
+    """Skipping regular bookkeeping files does not permit redirected namespaces or scope directories."""
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target, target_is_directory=True)
+    with pytest.raises(StorageFormatError, match="Agent state v2 migration blocked"):
+        agent_state_migration.migrate_agent_state(tmp_path)
+    assert path.is_symlink()
+    assert not (tmp_path / "agent_state").exists()
+
+
+@pytest.mark.parametrize("unsafe_symlink", [False, True])
+def test_bridge_skips_only_chromium_singleton_symlinks(tmp_path: Path, unsafe_symlink: bool) -> None:
+    """Stale singleton links are disposable; all other profile content must pass the ordinary checks."""
+    profile = tmp_path / "agents/example/browser-profiles/default"
+    data = _write(profile / "Preferences", b"settings")
+    target = _write(tmp_path / "outside", b"leave the target alone")
+    locks = [profile / name for name in ("SingletonLock", "SingletonCookie", "SingletonSocket")]
+    for lock in locks:
+        lock.symlink_to(target)
+    if unsafe_symlink:
+        (profile / "History").symlink_to(target)
+        with pytest.raises(StorageFormatError, match=r"History: .*symlink"):
+            agent_state_migration.migrate_agent_state(tmp_path)
+        assert all(lock.is_symlink() for lock in locks)
+        assert data.is_file()
+    else:
+        agent_state_migration.migrate_agent_state(tmp_path)
+        relocated = tmp_path / "agent_state" / profile.relative_to(tmp_path)
+        assert not profile.exists()
+        assert sorted(entry.name for entry in relocated.iterdir()) == ["Preferences"]
+        assert (relocated / data.name).read_bytes() == b"settings"
+    assert target.read_bytes() == b"leave the target alone"
+
+
+@pytest.mark.parametrize("mount_type", ["different-device", "bind"])
+def test_bridge_checks_all_mounts_before_any_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_type: str,
+) -> None:
+    """Even state earlier in the scan and files within a nested mount survive the refusal."""
+    early = _write(tmp_path / "agents/alpha/chroma/index", b"untouched")
+    nested = _write(tmp_path / "agents/zulu/sessions/deep-mount/saved.db", b"untouched")
+    if mount_type == "bind":
+        monkeypatch.setattr(agent_state_migration.sys, "platform", "linux")
+        monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [tmp_path, nested.parent])
+    else:
+        original = agent_state_migration._entry
+
+        def on_another_device(directory: int, name: str) -> os.stat_result | None:
+            info = original(directory, name)
+            if info is not None and name == nested.parent.name:
+                fields = list(info)
+                fields[2] = info.st_dev + 1
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(agent_state_migration, "_entry", on_another_device)
+    with pytest.raises(StorageFormatError, match="deep-mount: nested mount"):
+        agent_state_migration.migrate_agent_state(tmp_path)
+    assert early.read_bytes() == nested.read_bytes() == b"untouched"
+    assert not (tmp_path / "agent_state").exists()
 
 
 def test_bridge_resumes_after_publication_before_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -71,15 +71,17 @@ from mindroom.budgets.run_budget import (
     wall_time_budget_scope,
 )
 from mindroom.config.database import StoreDatabaseConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, tracking_dir
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
+from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.http_pool import runtime_http_pool
+from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -88,13 +90,16 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.orchestration.agent_state_migration import agent_state_migration_complete, migrate_agent_state
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
+from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
+from mindroom.storage_format import StorageFormatError, check_storage_format
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -688,6 +693,31 @@ def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[Non
             _OPEN_CONVERSATIONS.remove(key)
 
 
+async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
+    def needs_relocation() -> bool:
+        primary, *_ = check_storage_format(paths)
+        return primary.status == "older_supported" and not agent_state_migration_complete(primary.root)
+
+    if not needs_relocation():
+        return
+    lock_path = tracking_dir(paths) / "runtime.lock"
+    lock = try_exclusive_file_lock(lock_path)
+    if lock is None:
+        msg = f"Agent state v2 migration requires exclusive access; another MindRoom process holds {lock_path}"
+        raise StorageFormatError(msg)
+    try:
+        if needs_relocation():
+            await migrate_private_storage(paths)
+            blockers: list[str] = []
+            await migrate_state_root_records(paths, blockers=blockers)
+            if blockers:
+                msg = "Agent state v2 migration prerequisites did not converge:\n" + "\n".join(blockers)
+                raise StorageFormatError(msg)
+            await run_blocking_until_complete(migrate_agent_state, paths.storage_root)
+    finally:
+        release_file_lock(lock)
+
+
 async def _open_session(
     validate: Callable[..., ValidatedConfig],
     storage: str | Path | None,
@@ -698,6 +728,8 @@ async def _open_session(
     async with AsyncExitStack() as stack:
         root = stack.enter_context(headless_storage(storage))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        if storage is not None:
+            await _prepare_persistent_storage(paths)
         if storage is None and "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
             # Closing the invocation can delete its SQLite files, not rows in a shared database.
             config = config.model_copy(
@@ -1636,6 +1668,7 @@ async def run_workflow(
             minimal=False,
             workflow=True,
         )
+        await _prepare_persistent_storage(paths)
         plugins = load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
         with (

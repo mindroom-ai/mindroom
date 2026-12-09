@@ -82,7 +82,6 @@ class ResolvedAgentWorkspace:
     """Resolved workspace paths for one agent in one execution scope."""
 
     root: Path
-    lexical_root: Path
     context_files: tuple[Path, ...]
     file_memory_path: Path | None
 
@@ -445,7 +444,6 @@ def resolve_agent_workspace_from_scope(
         )
         return ResolvedAgentWorkspace(
             root=root,
-            lexical_root=root,
             context_files=(),
             file_memory_path=root if file_memory else None,
         )
@@ -475,7 +473,6 @@ def resolve_agent_workspace_from_scope(
     )
     return ResolvedAgentWorkspace(
         root=root,
-        lexical_root=root,
         context_files=context_files,
         file_memory_path=root if file_memory else None,
     )
