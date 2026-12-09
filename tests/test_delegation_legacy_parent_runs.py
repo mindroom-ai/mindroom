@@ -48,6 +48,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from tests.approval_continuation_helpers import (
+    advance_continuation,
     answered_calls,
     approval_continuation,
     claim_continuation,
@@ -613,15 +614,31 @@ async def test_journal_binding_does_not_cross_historical_or_terminal_attempts(
     descendant = _legacy_handle(paths, child_execution_identity(child), grandchild)
     before = descendant.read_bytes()
     nested_card = f"{child.delegation_id}:{grandchild.delegation_id}:nested-tool"
-    continuation = _leader_card(
-        owner,
-        "current-root",
-        nested_card if terminal_on_current_card else f"{child.delegation_id}:tool",
-    )
-    if not terminal_on_current_card:
-        continuation = replace(continuation, earlier_calls=answered_calls([nested_card], approved=True))
+    continuation = _leader_card(owner, "current-root", nested_card)
     async with _open_journal(tmp_path / "journal.db") as store:
         await _save_pause(store, continuation)
+        if not terminal_on_current_card:
+            principal = store.principal(continuation.approval_id)
+            claimed = await claim_continuation(principal, continuation.approval_id, runtime_generation="resume-test")
+            assert claimed is not None
+            current_card = f"{child.delegation_id}:tool"
+            advanced = await advance_continuation(
+                principal,
+                claimed.approval_id,
+                claimant_generation=claimed.generation,
+                run_id=claimed.run_id,
+                session_id=claimed.session_id,
+                calls=answered_calls([current_card], approved=True),
+            )
+            assert advanced is not None
+            activated = await principal.approvals.activate_approval_continuation(
+                advanced.approval_id,
+                expected_generation=advanced.generation,
+            )
+            assert activated is not None
+            [(_, reloaded)] = await store.approval_continuations()
+            assert [call.tool_call_id for call in reloaded.calls] == [current_card]
+            assert [call.tool_call_id for call in reloaded.earlier_calls] == [nested_card]
         with _without_parent_reads(continuation.run_id, child.run_id):
             await backfill_legacy_subagent_parent_runs(store, _config(paths), paths)
     assert json.loads(path.read_text())["child"] == asdict(child)
