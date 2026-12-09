@@ -5,11 +5,12 @@ from __future__ import annotations
 import ctypes as c
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import cache
 from itertools import batched
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.os_safety import DesktopGUIError
+from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -101,28 +102,42 @@ def _user32() -> c.CDLL:
     return api
 
 
-def _send(api: c.CDLL, event: _Input) -> None:
-    if api.SendInput(1, c.byref(event), c.sizeof(event)) != 1:
-        msg = "Windows SendInput did not deliver the input event (Windows may block input to elevated apps)."
-        raise DesktopGUIError(msg)
+@dataclass
+class _InputSession:
+    api: c.CDLL
+    sent: bool = False
+
+    def send(self, event: _Input) -> None:
+        if self.api.SendInput(1, c.byref(event), c.sizeof(event)) != 1:
+            msg = "Windows SendInput did not deliver the input event (Windows may block input to elevated apps)."
+            error = DesktopInputOutcomeUnknownError if self.sent else DesktopGUIError
+            raise error(msg)
+        self.sent = True
+
+    def move(self, x: int, y: int) -> None:
+        if not self.api.SetCursorPos(x, y):
+            msg = "Could not move the Windows cursor."
+            error = DesktopInputOutcomeUnknownError if self.sent else DesktopGUIError
+            raise error(msg)
+        self.sent = True
 
 
-def _mouse(api: c.CDLL, flags: int, data: int = 0) -> None:
-    _send(api, _Input(0, _InputData(mi=_MouseInput(0, 0, data, flags, 0, 0))))
+def _mouse(session: _InputSession, flags: int, data: int = 0) -> None:
+    session.send(_Input(0, _InputData(mi=_MouseInput(0, 0, data, flags, 0, 0))))
 
 
 @contextmanager
-def _button(api: c.CDLL, button: str) -> Iterator[None]:
+def _button(session: _InputSession, button: str) -> Iterator[None]:
     down, up = _BUTTONS[button]
-    _mouse(api, down)
+    _mouse(session, down)
     try:
         yield
     finally:
-        _mouse(api, up)
+        _mouse(session, up)
 
 
-def _key(api: c.CDLL, vk: int, scan: int, flags: int) -> None:
-    _send(api, _Input(1, _InputData(ki=_KeyboardInput(vk, scan, flags, 0, 0))))
+def _key(session: _InputSession, vk: int, scan: int, flags: int) -> None:
+    session.send(_Input(1, _InputData(ki=_KeyboardInput(vk, scan, flags, 0, 0))))
 
 
 def _chord(keys: Sequence[str]) -> list[tuple[int, int, int]]:
@@ -138,11 +153,11 @@ def _chord(keys: Sequence[str]) -> list[tuple[int, int, int]]:
     return plan
 
 
-def _press(api: c.CDLL, keys: Sequence[tuple[int, int, int]]) -> None:
+def _press(session: _InputSession, keys: Sequence[tuple[int, int, int]]) -> None:
     with ExitStack() as held:
         for vk, scan, flags in keys:
-            _key(api, vk, scan, flags)
-            held.callback(_key, api, vk, scan, flags | _KEYEVENTF_KEYUP)
+            _key(session, vk, scan, flags)
+            held.callback(_key, session, vk, scan, flags | _KEYEVENTF_KEYUP)
 
 
 def screen_size() -> tuple[int, int]:
@@ -162,9 +177,7 @@ def cursor_position() -> tuple[int, int]:
 
 def move(x: int, y: int) -> None:
     """Move the Windows cursor in screen coordinates."""
-    if not _user32().SetCursorPos(x, y):
-        msg = "Could not move the Windows cursor."
-        raise DesktopGUIError(msg)
+    _InputSession(_user32()).move(x, y)
 
 
 def click(
@@ -178,48 +191,49 @@ def click(
 ) -> None:
     """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
     chord = _chord(modifiers)
-    api = _user32()
+    session = _InputSession(_user32())
     if check is not None:
         check((x, y))
-    move(x, y)
+    session.move(x, y)
     with ExitStack() as held:
         for vk, scan, flags in chord:
-            _key(api, vk, scan, flags)
-            held.callback(_key, api, vk, scan, flags | _KEYEVENTF_KEYUP)
+            _key(session, vk, scan, flags)
+            held.callback(_key, session, vk, scan, flags | _KEYEVENTF_KEYUP)
         for index in range(count):
             if index:
                 time.sleep(0.1)
                 if check is not None:
                     check((x, y))
-                move(x, y)
-            with _button(api, button):
+                session.move(x, y)
+            with _button(session, button):
                 pass
 
 
 def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
     """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
-    api = _user32()
-    move(*start)
+    session = _InputSession(_user32())
+    session.move(*start)
     before_press()
-    with _button(api, "left"):
+    with _button(session, "left"):
         for step in range(1, 21):
             time.sleep(duration / 20)
-            move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
+            session.move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
 
 
 def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
     """Scroll via the vertical or horizontal Win32 wheel event."""
-    move(x, y)
-    _mouse(_user32(), 0x1000 if horizontal else 0x0800, _DWORD(clicks * 120).value)
+    session = _InputSession(_user32())
+    session.move(x, y)
+    _mouse(session, 0x1000 if horizontal else 0x0800, _DWORD(clicks * 120).value)
 
 
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Resolve a normalized chord before sending any key-downs."""
     chord = _chord(keys)
-    api = _user32()
+    session = _InputSession(_user32())
     if before_deliver is not None:
         before_deliver()
-    _press(api, chord)
+    _press(session, chord)
 
 
 def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
@@ -229,16 +243,16 @@ def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> N
     except UnicodeEncodeError as exc:
         msg = "Windows desktop typing requires valid Unicode text."
         raise DesktopGUIError(msg) from exc
-    api = _user32()
+    session = _InputSession(_user32())
     for chunk in batched(codepoints, 32, strict=False):
         if before_chunk is not None:
             before_chunk()
         for ch, encoded in chunk:
             if ch in "\n\t":
-                _press(api, [(_VK_RETURN if ch == "\n" else _VK_TAB, 0, 0)])
+                _press(session, [(_VK_RETURN if ch == "\n" else _VK_TAB, 0, 0)])
             else:
                 for index in range(0, len(encoded), 2):
-                    _press(api, [(0, int.from_bytes(encoded[index : index + 2], "little"), _KEYEVENTF_UNICODE)])
+                    _press(session, [(0, int.from_bytes(encoded[index : index + 2], "little"), _KEYEVENTF_UNICODE)])
             time.sleep(0.01)
 
 

@@ -34,6 +34,7 @@ from mindroom.browser.input_authority import (
 from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog, run_interruptible_by_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop import local_browser as local_browser_module
+from mindroom.desktop import windows_input
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
@@ -5825,6 +5826,44 @@ async def _send(
     await bridge.on_to_device_event(_event(cmd))
     await _execute(bridge)
     await bridge._deliver_pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_delivery", [False, True])
+async def test_native_typing_failure_is_retained_in_request_status(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    after_delivery: bool,
+) -> None:
+    """A mid-text Win32 short write retains an unknown receipt; a first-packet refusal does not."""
+    api = Mock()
+    api.SendInput.side_effect = [1, 1, 0] if after_delivery else [0]
+    monkeypatch.setattr(windows_input, "_user32", lambda: api)
+
+    class _NativeTypingProvider(FakeProvider):
+        def type_text(self, *, destination: InputDestination, text: str, **kwargs: object) -> None:
+            del destination, kwargs
+            windows_input.type_text(text)
+
+    bridge = DesktopBridge(object(), _NativeTypingProvider(), _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID)
+        state_id = _response(transport).result["state"]["state_id"]
+        await _send(bridge, "type_text", 2, app=APP_ID, state_id=state_id, text="ab", observation="none")
+        response = _response(transport)
+        assert api.SendInput.call_count == (3 if after_delivery else 1)
+        assert response.ok == after_delivery
+        if after_delivery:
+            assert response.result["action_outcome"] == "unknown"
+        else:
+            assert "SendInput" in str(response.error)
+            assert "action_outcome" not in response.result
+        await _send(bridge, "request_status", 3, request_id=response.request_id)
+        retained = _response(transport).result
+        assert retained["state"] == ("unknown" if after_delivery else "completed")
+        assert retained["response"] == response.to_content()
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

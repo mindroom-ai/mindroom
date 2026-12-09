@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes as c
+import os
 import select
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from itertools import product
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -18,10 +20,10 @@ from PIL import Image, ImageGrab
 
 from mindroom.desktop import _x11_worker, macos_input, windows_input, x11_input
 from mindroom.desktop import input as desktop_input
-from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError
+from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError, UserInterruptedError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 @pytest.fixture
@@ -31,8 +33,15 @@ def x11(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     library = Mock()
     library.XOpenDisplay.return_value = handle
     library.XDefaultScreen.return_value = 0
-    library.XStringToKeysym.side_effect = lambda name: int.from_bytes(name)
-    library.XKeysymToKeycode.side_effect = lambda _d, symbol: {ord("a"): 38, ord("A"): 38}.get(symbol, 50)
+    names = {
+        name.encode(): ord(name) if len(name) == 1 else 0xFF00 + index
+        for index, name in enumerate(dict.fromkeys(_x11_worker._KEY_NAMES.values()))
+    }
+    symbols = {38: ord("a"), 50: names[b"Shift_L"]}
+    symbols.update(enumerate(sorted(set(names.values()) - set(symbols.values())), 51))
+    library.XStringToKeysym.side_effect = names.get
+    masks = {names[b"Shift_L"]: 1, names[b"Control_L"]: 4, names[b"Alt_L"]: 8}
+    library.XkbKeysymToModifiers.side_effect = lambda _d, symbol: masks.get(symbol, 0)
 
     def get_layout(_d: int, _device: int, state: object) -> int:
         c.cast(state, c.POINTER(_x11_worker._XkbState)).contents.group = 1
@@ -40,14 +49,20 @@ def x11(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
 
     def get_keycodes(_d: int, low: object, high: object) -> None:
         c.cast(low, c.POINTER(c.c_int)).contents.value = 8
-        c.cast(high, c.POINTER(c.c_int)).contents.value = 50
+        c.cast(high, c.POINTER(c.c_int)).contents.value = max(symbols)
+
+    def lookup(_d: int, code: int, state: int, _mods: object, result: object) -> int:
+        assert state >> 13 == 1
+        symbol = symbols.get(code, 0)
+        if state & 1 and ord("a") <= symbol <= ord("z"):
+            symbol -= 32
+        c.cast(result, c.POINTER(c.c_ulong)).contents.value = symbol
+        return int(bool(symbol))
 
     library.XDisplayKeycodes.side_effect = get_keycodes
     library.XkbGetState.side_effect = get_layout
     library.KeySymToUcs4.side_effect = lambda symbol: symbol if 0 < symbol < 0x100 else 0
-    library.XkbKeycodeToKeysym.side_effect = lambda _d, code, group, level: (
-        ord("aA"[level]) if (code, group) == (38, 1) else 0
-    )
+    library.XkbLookupKeySym.side_effect = lookup
     xtst = Mock()
     load = Mock(side_effect=[OSError, library, xtst])
     monkeypatch.setattr(_x11_worker.c, "CDLL", load)
@@ -111,7 +126,15 @@ def test_x11_resolves_legacy_and_unicode_keysyms(x11: SimpleNamespace) -> None:
     """The standard Russian layout uses Cyrillic_ya/Cyrillic_YA rather than Unicode-prefixed keysyms."""
     symbols = {(24, 0): 0x06D1, (24, 1): 0x06F1, (25, 0): 0x010010D0}
     codepoints = {0x06D1: ord("я"), 0x06F1: ord("Я"), 0x010010D0: ord("ა")}
-    x11.xlib.XkbKeycodeToKeysym.side_effect = lambda _d, code, _group, level: symbols.get((code, level), 0)
+    lookup = x11.xlib.XkbLookupKeySym.side_effect
+
+    def lookup_non_ascii(d: int, code: int, state: int, mods: object, result: object) -> int:
+        if symbol := symbols.get((code, state & 1)):
+            c.cast(result, c.POINTER(c.c_ulong)).contents.value = symbol
+            return 1
+        return lookup(d, code, state, mods, result)
+
+    x11.xlib.XkbLookupKeySym.side_effect = lookup_non_ascii
     x11.xlib.KeySymToUcs4.side_effect = lambda symbol: codepoints.get(symbol, 0)
 
     _x11_worker.type_text("яЯა")
@@ -128,9 +151,11 @@ def test_x11_resolves_legacy_and_unicode_keysyms(x11: SimpleNamespace) -> None:
     ]
 
 
-@pytest.mark.skipif(sys.platform != "linux" or shutil.which("Xvfb") is None, reason="requires Xvfb on Linux")
-def test_x11_disconnect_during_input_leaves_caller_alive(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A real Xlib I/O disconnect during typing is confined to the input helper."""
+@pytest.fixture
+def xvfb(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[str], str]]:
+    """Supply a disposable display that is never connected to the user's desktop."""
+    if sys.platform != "linux" or shutil.which("Xvfb") is None:
+        pytest.skip("requires Xvfb on Linux")
     with subprocess.Popen(
         ["Xvfb", "-displayfd", "1", "-screen", "0", "320x240x24", "-nolisten", "tcp", "-noreset"],
         stdout=subprocess.PIPE,
@@ -139,34 +164,132 @@ def test_x11_disconnect_during_input_leaves_caller_alive(monkeypatch: pytest.Mon
         try:
             assert server.stdout is not None
             assert select.select([server.stdout], [], [], 10)[0], "Xvfb did not report readiness"
-            display = server.stdout.readline().strip()
-            assert display.isdecimal(), "Xvfb did not assign a display"
-            monkeypatch.setenv("DISPLAY", f":{display}")
-            assert x11_input.screen_size() == (320, 240)
-
-            # Refusals still propagate the original guard error from the caller, not the helper.
-            interrupted = UserInterruptedError(input_sent=True)
-            check = Mock(side_effect=[None, interrupted])
-            with pytest.raises(UserInterruptedError) as exc:
-                x11_input.click(3, 5, button="left", count=2, modifiers=("shift",), check=check)
-            assert exc.value is interrupted
-            assert check.call_args_list == [call((3, 5))] * 2
-
-            chunks = 0
-
-            def before_chunk() -> None:
-                nonlocal chunks
-                chunks += 1
-                if chunks == 2:
-                    server.terminate()
-                    server.wait(timeout=10)
-
-            with pytest.raises(DesktopGUIError, match="X11 input helper exited"):
-                x11_input.type_text("a" * 33, before_chunk=before_chunk)
-            assert chunks == 2
+            number = server.stdout.readline().strip()
+            assert number.isdecimal(), "Xvfb did not assign a display"
+            display = f":{number}"
+            monkeypatch.setenv("DISPLAY", display)
+            yield server, display
         finally:
             server.kill()
             server.wait(timeout=10)
+
+
+def test_x11_disconnect_during_input_leaves_caller_alive(xvfb: tuple[subprocess.Popen[str], str]) -> None:
+    """A real Xlib I/O disconnect during typing reports unknown without killing the caller."""
+    server, _ = xvfb
+    assert x11_input.screen_size() == (320, 240)
+
+    interrupted = UserInterruptedError(input_sent=True)
+    check = Mock(side_effect=[None, interrupted])
+    with pytest.raises(UserInterruptedError) as exc:
+        x11_input.click(3, 5, button="left", count=2, modifiers=("shift",), check=check)
+    assert exc.value is interrupted
+    assert check.call_args_list == [call((3, 5))] * 2
+
+    with pytest.raises(DesktopGUIError, match="active X11 keyboard layout") as preflight:
+        x11_input.type_text("a😀")
+    assert type(preflight.value) is DesktopGUIError
+
+    chunks = 0
+
+    def before_chunk() -> None:
+        nonlocal chunks
+        chunks += 1
+        if chunks == 2:
+            server.terminate()
+            server.wait(timeout=10)
+
+    with pytest.raises(DesktopInputOutcomeUnknownError, match="X11 input helper exited"):
+        x11_input.type_text("a" * 33, before_chunk=before_chunk)
+    assert chunks == 2
+
+
+def test_x11_chord_and_text_use_effective_dvorak_group(
+    xvfb: tuple[subprocess.Popen[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active Dvorak must deliver Ctrl+X (not Ctrl+Q) and shared keys must remain typable."""
+    if shutil.which("xkbcomp") is None:
+        pytest.skip("requires xkbcomp")
+    _, display = xvfb
+    keymap = """xkb_keymap {
+        xkb_keycodes { include "evdev+aliases(qwerty)" };
+        xkb_types { include "complete" };
+        xkb_compatibility { include "complete" };
+        xkb_symbols { include "pc+us+us(dvorak):2+inet(evdev)" };
+        xkb_geometry { include "pc(pc105)" };
+    };"""
+    root = os.getenv("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
+    subprocess.run(["xkbcomp", "-w", "0", f"-I{root}", "-", display], input=keymap, text=True, check=True, timeout=10)
+    with _x11_worker._display() as d:
+        lock = d.x11.XkbLockGroup
+        lock.argtypes = [c.c_void_p, c.c_uint, c.c_uint]
+        lock.restype = c.c_int
+        assert lock(d.handle, _x11_worker._XKB_USE_CORE_KBD, 1)
+        assert d._keyboard()[1] >> 13 == 1  # Synchronous read after locking the group.
+
+    downs: list[tuple[int, int]] = []
+    post = _x11_worker._Display._post
+
+    def capture_down(d: _x11_worker._Display, operation: Callable[..., int], code: int, down: int) -> None:
+        if down:
+            _, state = d._keyboard()  # Read what earlier modifier downs actually did on the server.
+            downs.append((d._lookup(code, state), state & 0xFF))
+        post(d, operation, code, down)
+
+    monkeypatch.setattr(_x11_worker._Display, "_post", capture_down)
+    _x11_worker.keypress(("ctrl", "x"))
+    assert downs[-1] == (ord("x"), 4)
+    downs.clear()
+    _x11_worker.type_text("a 1A")
+    assert downs == [(ord("a"), 0), (ord(" "), 0), (ord("1"), 0), (0xFFE1, 0), (ord("A"), 1)]
+
+
+@pytest.mark.usefixtures("xvfb")
+def test_x11_drag_releases_button_on_process_group_hangup() -> None:
+    """A terminal-style group hangup kills the bridge but not the worker's release cleanup."""
+    bridge = """
+from mindroom.desktop import x11_input
+x11_input.drag((5, 5), (200, 200), duration=5, before_press=lambda: None)
+"""
+    button1_mask = 1 << 8
+    with _x11_worker._display() as d:
+        root = d.x11.XRootWindow(d.handle, d.screen)
+        x, y, mask = c.c_int(), c.c_int(), c.c_uint()
+
+        def buttons() -> int:
+            assert d.x11.XQueryPointer(
+                d.handle,
+                root,
+                c.byref(c.c_ulong()),
+                c.byref(c.c_ulong()),
+                c.byref(x),
+                c.byref(y),
+                c.byref(c.c_int()),
+                c.byref(c.c_int()),
+                c.byref(mask),
+            )
+            return mask.value
+
+        with subprocess.Popen(
+            [sys.executable, "-P", "-c", bridge],
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as p:
+            try:
+                deadline = time.monotonic() + 10
+                while not buttons() & button1_mask:
+                    assert p.poll() is None, "bridge exited before pressing button 1"
+                    assert time.monotonic() < deadline, "drag did not press button 1"
+                    time.sleep(0.01)
+                os.killpg(p.pid, signal.SIGHUP)
+                # The detached helper inherits stderr; EOF also waits for the helper's cleanup.
+                _, stderr = p.communicate(timeout=10)
+                assert p.returncode == -signal.SIGHUP, stderr
+                assert not buttons() & button1_mask
+                assert (x.value, y.value) != (200, 200)
+            finally:
+                p.kill()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux X11 worker processes")
@@ -297,7 +420,7 @@ def test_windows_short_write_unwinds_successful_downs(win32: SimpleNamespace) ->
         return 0 if win32.sent[-1] == (0x25, 0, 1) else 1
 
     win32.api.SendInput.side_effect = short_write
-    with pytest.raises(DesktopGUIError, match="SendInput"):
+    with pytest.raises(DesktopInputOutcomeUnknownError, match="SendInput"):
         windows_input.keypress(("shift", "left"))
     assert win32.sent == [(0xA0, 0, 0), (0x25, 0, 1), (0xA0, 0, 2)]
 

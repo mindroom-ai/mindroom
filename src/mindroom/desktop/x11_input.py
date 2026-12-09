@@ -9,7 +9,7 @@ import sys
 from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
-from mindroom.desktop.os_safety import DesktopGUIError
+from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -27,11 +27,11 @@ def _display_name() -> str:
     return display
 
 
-def _send(stream: IO[str], message: object) -> None:
+def _send(stream: IO[str], message: object, lost: type[DesktopGUIError]) -> None:
     try:
         print(json.dumps(message), file=stream, flush=True)
     except BrokenPipeError as exc:
-        raise DesktopGUIError(_WORKER_LOST) from exc
+        raise lost(_WORKER_LOST) from exc
 
 
 def _run(
@@ -41,6 +41,8 @@ def _run(
     **kwargs: object,
 ) -> object:
     _display_name()
+    # A dead input worker cannot tell us whether it already sent events; a reported preflight error can.
+    lost = DesktopGUIError if operation in {"screen_size", "cursor_position"} else DesktopInputOutcomeUnknownError
     # XSetErrorHandler does not cover connection loss. Keep Xlib out of the bridge process,
     # but run the live safety checks in the bridge just before the worker sends input.
     try:
@@ -50,6 +52,7 @@ def _run(
             stdout=subprocess.PIPE,
             encoding="utf-8",
             bufsize=1,
+            start_new_session=True,  # Let a terminal hangup reach input cleanup via the bridge pipe.
         )
     except OSError as exc:
         msg = "Could not start the X11 input helper."
@@ -58,11 +61,13 @@ def _run(
         assert worker.stdin is not None
         assert worker.stdout is not None
         try:
-            _send(worker.stdin, [operation, args, kwargs, guard[0] if guard is not None else None])
+            _send(worker.stdin, [operation, args, kwargs, guard[0] if guard is not None else None], lost)
             for line in worker.stdout:
                 kind, payload = json.loads(line)
                 if kind == "result":
                     return payload
+                if kind == "unknown":
+                    raise DesktopInputOutcomeUnknownError(payload)
                 if kind == "error":
                     raise DesktopGUIError(payload)
                 if kind != "guard" or guard is None:
@@ -75,13 +80,13 @@ def _run(
                 except BaseException:
                     # Let the child unwind any held input before the context manager reaps it.
                     with suppress(DesktopGUIError):
-                        _send(worker.stdin, False)
+                        _send(worker.stdin, False, lost)
                     raise
-                _send(worker.stdin, True)
+                _send(worker.stdin, True, lost)
         finally:
             with suppress(BrokenPipeError):
                 worker.stdin.close()
-    raise DesktopGUIError(_WORKER_LOST)
+    raise lost(_WORKER_LOST)
 
 
 def screen_size() -> tuple[int, int]:

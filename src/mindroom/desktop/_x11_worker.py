@@ -13,7 +13,7 @@ from functools import cache
 from itertools import batched
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.os_safety import DesktopGUIError
+from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -46,6 +46,9 @@ _PTR, _INT, _UINT, _ULONG = c.c_void_p, c.c_int, c.c_uint, c.c_ulong
 _PINT, _PULONG = c.POINTER(_INT), c.POINTER(_ULONG)
 _ERROR_HANDLER = c.CFUNCTYPE(_INT, _PTR, _PTR)
 _XKB_USE_CORE_KBD = 0x0100
+_SHIFT, _LOCK, _CTRL = 1, 2, 4
+_MODIFIER_MASKS = {"shift": _SHIFT, "ctrl": _CTRL}
+_NUM_LOCK, _ISO_LEFT_TAB = 0xFF7F, 0xFE20
 _bridge_pipe: select.poll | None = None
 
 
@@ -55,7 +58,8 @@ class _XkbState(c.Structure):
         ("locked_group", c.c_ubyte),
         ("base_group", c.c_ushort),
         ("latched_group", c.c_ushort),
-        ("mods", c.c_ubyte * 9),
+        ("mods", c.c_ubyte),
+        ("other_mods", c.c_ubyte * 8),
         ("ptr_buttons", c.c_ushort),
     ]
 
@@ -94,10 +98,10 @@ def _libraries() -> tuple[c.CDLL, c.CDLL]:
                 "XSetErrorHandler": (_ERROR_HANDLER, _ERROR_HANDLER),
                 "XStringToKeysym": (_ULONG, c.c_char_p),
                 "KeySymToUcs4": (_UINT, _ULONG),
-                "XKeysymToKeycode": (c.c_ubyte, _PTR, _ULONG),
                 "XDisplayKeycodes": (_INT, _PTR, _PINT, _PINT),
                 "XkbGetState": (_INT, _PTR, _UINT, c.POINTER(_XkbState)),
-                "XkbKeycodeToKeysym": (_ULONG, _PTR, c.c_ubyte, _INT, _INT),
+                "XkbLookupKeySym": (_INT, _PTR, c.c_ubyte, _UINT, c.POINTER(_UINT), _PULONG),
+                "XkbKeysymToModifiers": (_UINT, _PTR, _ULONG),
             },
         ),
         (
@@ -124,6 +128,7 @@ class _Display:
     xtst: c.CDLL
     handle: int
     screen: int
+    sent: bool = False
 
     def send(self, operation: Callable[..., int], *args: int) -> None:
         if _bridge_pipe is not None and _bridge_pipe.poll(0):
@@ -137,7 +142,9 @@ class _Display:
     def _post(self, operation: Callable[..., int], *args: int) -> None:
         if not operation(self.handle, *args, 0):
             msg = "XTEST could not send an input event."
-            raise DesktopGUIError(msg)
+            error = DesktopInputOutcomeUnknownError if self.sent else DesktopGUIError
+            raise error(msg)
+        self.sent = True
         self.x11.XFlush(self.handle)
 
     def move(self, x: int, y: int) -> None:
@@ -151,40 +158,99 @@ class _Display:
         finally:
             self.release(self.xtst.XTestFakeButtonEvent, number)
 
-    def keys(self, keys: Sequence[str]) -> list[int]:
-        codes = []
-        for key in keys:
-            if key in {"cmd", "command"}:
-                msg = "Command is not supported on X11; use Ctrl for editing shortcuts."
-                raise DesktopGUIError(msg)
-            name = _KEY_NAMES.get(key)
-            code = self.x11.XKeysymToKeycode(self.handle, self.x11.XStringToKeysym(name.encode("ascii"))) if name else 0
-            if not code:
-                msg = f"The X11 keyboard layout does not map key {key!r}."
-                raise DesktopGUIError(msg)
-            codes.append(code)
-        return codes
-
-    def text_keys(self, text: str) -> list[tuple[int, bool]]:
+    def _keyboard(self) -> tuple[range, int]:
         state = _XkbState()
         if self.x11.XkbGetState(self.handle, _XKB_USE_CORE_KBD, c.byref(state)) != 0:
             msg = "Could not read the active X11 keyboard layout."
             raise DesktopGUIError(msg)
         low, high = _INT(), _INT()
         self.x11.XDisplayKeycodes(self.handle, c.byref(low), c.byref(high))
-        # Decode actual layout symbols: XKB still uses legacy Greek, Cyrillic, etc. keysyms.
-        # libX11's converter handles both legacy and Unicode-prefixed symbols; zero means unmapped.
-        layout: dict[int, tuple[int, bool]] = {}
-        for level in (0, 1):
-            for code in range(low.value, high.value + 1):
-                symbol = self.x11.XkbKeycodeToKeysym(self.handle, code, state.group, level)
+        # XkbBuildCoreState: the effective group occupies bits 13-14 above the modifier flags.
+        return range(low.value, high.value + 1), ((state.group & 3) << 13) | state.mods
+
+    def _require_modifiers(self, state: int, allowed: int) -> None:
+        num_lock = self.x11.XkbKeysymToModifiers(self.handle, _NUM_LOCK)
+        if (state & 0xFF) & ~(allowed | _LOCK | num_lock):
+            msg = "Release the active X11 keyboard modifiers before sending input."
+            raise DesktopGUIError(msg)
+
+    def _lookup(self, code: int, state: int) -> int:
+        symbol = _ULONG()
+        if self.x11.XkbLookupKeySym(self.handle, code, state, None, c.byref(symbol)):
+            return symbol.value
+        return 0
+
+    def _named_symbol(self, key: str) -> int:
+        if key in {"cmd", "command"}:
+            msg = "Command is not supported on X11; use Ctrl for editing shortcuts."
+            raise DesktopGUIError(msg)
+        if name := _KEY_NAMES.get(key):
+            return self.x11.XStringToKeysym(name.encode("ascii"))
+        return 0
+
+    def _modifier(self, key: str, keycodes: range, state: int) -> tuple[int, int]:
+        symbol = self._named_symbol(key)
+        mask = self.x11.XkbKeysymToModifiers(self.handle, symbol) if symbol else 0
+        if mask and mask == _MODIFIER_MASKS.get(key, mask):
+            for code in keycodes:
+                if self._lookup(code, state) == symbol:
+                    return code, mask
+        msg = f"The active X11 keyboard layout does not map modifier {key!r}."
+        raise DesktopGUIError(msg)
+
+    def _modifiers(self, keys: Sequence[str], keycodes: range, state: int) -> tuple[list[int], int]:
+        plan = []
+        for key in keys:
+            code, mask = self._modifier(key, keycodes, state)
+            if state & mask != mask:
+                plan.append(code)
+            state |= mask
+        return plan, state
+
+    def click_modifiers(self, keys: Sequence[str]) -> list[int]:
+        if not keys:
+            return []
+        keycodes, state = self._keyboard()
+        return self._modifiers(keys, keycodes, state)[0]
+
+    def chord(self, keys: Sequence[str]) -> list[int]:
+        *modifiers, key = keys
+        keycodes, state = self._keyboard()
+        self._require_modifiers(state, _SHIFT if "shift" in modifiers else 0)
+        prefix, state = self._modifiers(modifiers, keycodes, state)
+        symbol = self._named_symbol(key)
+        if symbol:
+            symbols = {symbol}
+            if len(key) == 1 and key.isascii() and key.islower():
+                symbols.add(ord(key.upper()))  # Shift or Caps Lock may change case, but not the chord's letter.
+            if key == "tab" and "shift" in modifiers:
+                symbols.add(_ISO_LEFT_TAB)
+            for code in keycodes:
+                if self._lookup(code, state) in symbols:
+                    return [*prefix, code]
+        msg = f"The active X11 keyboard layout cannot deliver the requested chord for {key!r}."
+        raise DesktopGUIError(msg)
+
+    def text_keys(self, text: str) -> list[tuple[int, ...]]:
+        keycodes, state = self._keyboard()
+        self._require_modifiers(state, _SHIFT)
+        codepoints = tuple(map(ord, text))
+        needed = set(codepoints)
+        layout: dict[int, tuple[int, ...]] = {}
+        # Effective lookup respects the keyboard map's group fallback and key-specific modifier levels.
+        # Convert actual keysyms, including legacy Cyrillic and Greek as well as Unicode-prefixed symbols.
+        for shifted in (False, True):
+            if shifted and state & _SHIFT:
+                break  # Do not release a Shift key held by the user.
+            prefix = (self._modifier("shift", keycodes, state)[0],) if shifted else ()
+            for code in keycodes:
+                symbol = self._lookup(code, state | _SHIFT if shifted else state)
                 if ch := _TEXT_KEYSYMS.get(symbol) or self.x11.KeySymToUcs4(symbol):
-                    layout.setdefault(ch, (code, bool(level)))
-        try:
-            return [layout[ord(ch)] for ch in text]
-        except KeyError as exc:
-            msg = "The active X11 keyboard layout cannot type this text using unmodified keys or Shift."
-            raise DesktopGUIError(msg) from exc
+                    layout.setdefault(ch, (*prefix, code))
+            if needed <= layout.keys():
+                return [layout[ch] for ch in codepoints]
+        msg = "The active X11 keyboard layout cannot type this text using unmodified keys or Shift."
+        raise DesktopGUIError(msg)
 
 
 @contextmanager
@@ -248,7 +314,7 @@ def click(
 ) -> None:
     """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
     with _display() as d, ExitStack() as held:
-        codes = d.keys(modifiers)
+        codes = d.click_modifiers(modifiers)
         if check is not None:
             check((x, y))
         d.move(x, y)
@@ -296,7 +362,7 @@ def _press(d: _Display, codes: Sequence[int]) -> None:
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Resolve a normalized chord before sending any key-downs."""
     with _display() as d:
-        codes = d.keys(keys)
+        codes = d.chord(keys)
         if before_deliver is not None:
             before_deliver()
         _press(d, codes)
@@ -306,12 +372,11 @@ def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> N
     """Validate all text against the active layout before emitting bounded chunks."""
     with _display() as d:
         plan = d.text_keys(text)
-        shift = d.keys(("shift",)) if any(shifted for _, shifted in plan) else []
         for chunk in batched(plan, 32, strict=False):
             if before_chunk is not None:
                 before_chunk()
-            for code, shifted in chunk:
-                _press(d, [*shift, code] if shifted else [code])
+            for codes in chunk:
+                _press(d, codes)
                 time.sleep(0.01)
 
 
@@ -341,7 +406,8 @@ def _main() -> None:
     try:
         result = _OPERATIONS[operation](*args, **kwargs)
     except DesktopGUIError as exc:
-        print(json.dumps(["error", str(exc)]), flush=True)
+        kind = "unknown" if isinstance(exc, DesktopInputOutcomeUnknownError) else "error"
+        print(json.dumps([kind, str(exc)]), flush=True)
     except _InputCancelledError:
         pass  # The bridge is gone or already has the original guard exception.
     else:

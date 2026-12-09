@@ -70,6 +70,7 @@ from mindroom.desktop.os_safety import (
     USER_INTERRUPTED_ERROR,
     AppAccessRefusal,
     DesktopGUIError,
+    DesktopInputOutcomeUnknownError,
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
     UserInterruptedError,
@@ -343,7 +344,7 @@ class _ActionProgress:
         # A refusal before sending this step's input cannot erase earlier effects.
         if isinstance(exc, UserInterruptedError) and exc.input_sent:
             self.outcome = exc.action_outcome
-        elif isinstance(exc, AccessibilityActionOutcomeUnknownError):
+        elif isinstance(exc, (AccessibilityActionOutcomeUnknownError, DesktopInputOutcomeUnknownError)):
             self.outcome = "unknown"
         elif isinstance(exc, AccessibilityScrollPartialError) or (
             isinstance(exc, AccessibilityBlockingSheetError) and exc.input_sent
@@ -1452,8 +1453,12 @@ class DesktopBridge:
             progress = _ActionProgress()
             progress.record_error(exc)
             return self._action_interrupted_response(command, progress)
-        except (AccessibilityActionOutcomeUnknownError, PlaywrightActionOutcomeUnknownError) as exc:
-            if isinstance(exc, AccessibilityError):
+        except (
+            AccessibilityActionOutcomeUnknownError,
+            DesktopInputOutcomeUnknownError,
+            PlaywrightActionOutcomeUnknownError,
+        ) as exc:
+            if isinstance(exc, (AccessibilityError, DesktopInputOutcomeUnknownError)):
                 self._invalidate_app_diff_bases_for_command(command)
             return self._unknown_control_response(command, reason=str(exc))
         except (
@@ -2377,7 +2382,7 @@ class DesktopBridge:
         except UserInterruptedError as exc:
             progress.record_error(exc)
             return self._action_interrupted_response(command, progress, app_id=app_id)
-        except AccessibilityActionOutcomeUnknownError as exc:
+        except (AccessibilityActionOutcomeUnknownError, DesktopInputOutcomeUnknownError) as exc:
             if isinstance(exc, BackgroundClickEffectUnverifiedError) and self._is_controller_interrupted(
                 controller_key,
             ):
@@ -3193,7 +3198,7 @@ class DesktopBridge:
         self,
         command: DesktopCommand,
         *,
-        reason: str | AccessibilityActionOutcomeUnknownError | None = None,
+        reason: str | DesktopGUIError | None = None,
         progress: _ActionProgress | None = None,
         step_action: str | None = None,
     ) -> DesktopResponse:
@@ -3208,7 +3213,7 @@ class DesktopBridge:
     @staticmethod
     def _unknown_control_result(
         command: DesktopCommand,
-        reason: str | AccessibilityActionOutcomeUnknownError | None,
+        reason: str | DesktopGUIError | None,
         *,
         progress: _ActionProgress,
     ) -> dict[str, object]:
