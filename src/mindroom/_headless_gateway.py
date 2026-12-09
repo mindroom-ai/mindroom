@@ -28,14 +28,17 @@ if TYPE_CHECKING:
 
 __all__ = [
     "agent_cli_scope",
+    "bind_team_result",
     "bind_turn_readiness",
     "cli_reachable",
     "headless_listener",
     "include_agent_cli",
+    "take_team_result_callback",
     "take_turn_readiness",
 ]
 
 _TURN_READY: ContextVar[Callable[[], None] | None] = ContextVar("headless_turn_ready", default=None)
+_TEAM_RESULT: ContextVar[Callable[[object], None] | None] = ContextVar("headless_team_result", default=None)
 
 
 @contextmanager
@@ -53,6 +56,24 @@ def take_turn_readiness() -> Callable[[], None] | None:
     callback = _TURN_READY.get()
     if callback is not None:
         _TURN_READY.set(None)
+    return callback
+
+
+@contextmanager
+def bind_team_result(callback: Callable[[object], None]) -> Iterator[None]:
+    """Expose a team's result to the CLI before cancellable teardown."""
+    token = _TEAM_RESULT.set(callback)
+    try:
+        yield
+    finally:
+        _TEAM_RESULT.reset(token)
+
+
+def take_team_result_callback() -> Callable[[object], None] | None:
+    """Consume the callback before the team opens resources and starts child tasks."""
+    callback = _TEAM_RESULT.get()
+    if callback is not None:
+        _TEAM_RESULT.set(None)
     return callback
 
 

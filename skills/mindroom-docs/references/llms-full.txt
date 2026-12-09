@@ -31756,7 +31756,8 @@ Use `-a NAME` for a configured agent or `-t NAME` for a configured team.
 Without a target, `-m` takes a config model alias, `name@level`, or `provider:id`; omit `-m` to use a discovered `models.default`.
 For an ad-hoc agent, `-T` accepts repeated or comma-separated tool names, and `--instructions` sets its instructions.
 `-c PATH` or a nonempty `MINDROOM_CONFIG_PATH` selects a file and fails if it is missing; `-c` takes precedence.
-Otherwise the CLI checks `./config.yaml` and then `~/.mindroom/config.yaml`, unless an ad-hoc run uses `-m provider:id`, which skips implicit discovery.
+Otherwise the CLI checks `./config.yaml` and then `~/.mindroom/config.yaml`.
+A standalone `-m provider:id` run skips this implicit discovery and reads provider API keys from the process environment.
 `--resume` keeps the original target, workdir, and other session settings, and warns when the saved config or an included file has changed.
 `--schema` accepts a JSON Schema object inline or a file path and returns the validated value in `parsed`.
 

@@ -35,7 +35,7 @@ from mindroom._headless_config import (
     validate_config,
     validated_config,
 )
-from mindroom._headless_gateway import agent_cli_scope, take_turn_readiness
+from mindroom._headless_gateway import agent_cli_scope, take_team_result_callback, take_turn_readiness
 from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
@@ -1493,6 +1493,7 @@ async def run_team(
     session_id: str | None = None,
 ) -> HeadlessResult:
     """Run one configured team turn; the result's text is only the leader's answer, not the members' prose."""
+    on_result = take_team_result_callback()
     _validate_goal(goal)
     _validate_model_call_limit(max_model_calls)
     _validate_approval(on_approval, approval_timeout)
@@ -1542,7 +1543,11 @@ async def run_team(
             model_calls=turn.model_calls,
             error=HeadlessError(*turn.error) if turn.error is not None else None,
         )
-        return result if structured is None else structured.validate(result)
+        if structured is not None:
+            result = structured.validate(result)
+        if on_result is not None:
+            on_result(result)
+        return result
     finally:
         await run_coroutine_until_complete(opened.stack.aclose())
 

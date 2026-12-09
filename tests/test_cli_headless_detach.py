@@ -320,17 +320,23 @@ socket.create_server = refuse_cli_listener
     assert not model_server.requests
 
 
-def test_worker_aborts_if_launcher_dies_before_ready(
+@pytest.mark.parametrize("signum", [signal.SIGKILL, signal.SIGTERM])
+def test_worker_aborts_if_launcher_is_interrupted_before_ready(
     terminal: Terminal,
     model_server: ModelServer,
     monkeypatch: pytest.MonkeyPatch,
+    signum: signal.Signals,
 ) -> None:
-    """A lost readiness pipe must unwind startup before sending even one model request."""
+    """A disconnected launcher prevents model work; SIGTERM also reports the interrupted turn."""
     data = yaml.safe_load(terminal.config.read_text())
     data["agents"]["coder"]["tools"] = ["shell"]
     terminal.config.write_text(yaml.safe_dump(data))
     site = terminal.config.parent
+    if signum == signal.SIGTERM:
+        (site / "exit_without_result").touch()
     (site / "sitecustomize.py").write_text("""\
+import os
+import signal
 import socket
 import time
 from pathlib import Path
@@ -340,6 +346,9 @@ create_server = socket.create_server
 
 def pause_cli_listener(address, *args, **kwargs):
     if address == ("127.0.0.1", 0):
+        if (site / "exit_without_result").exists():
+            # Mimic a worker exiting in setup before it can publish its terminal state.
+            signal.signal(signal.SIGINT, lambda *_: os._exit(130))
         (site / "binding").touch()
         deadline = time.monotonic() + 10
         while not (site / "release").exists():
@@ -364,14 +373,25 @@ socket.create_server = pause_cli_listener
             state = json.loads((directory / "run.json").read_bytes())
             assert state["status"] == "starting"
             terminal.workers[state["pid"]] = directory
-            launcher.kill()
-            assert launcher.wait(timeout=5) == -signal.SIGKILL
+            launcher.send_signal(signum)
+            stdout, stderr = launcher.communicate(timeout=8)
+            if signum == signal.SIGTERM:
+                assert launcher.returncode == 130, stderr
+                reported = json.loads(stdout)
+                assert reported["status"] == "finished"
+                assert reported["stop_reason"] == "interrupted"
+                assert reported["session_id"] == state["session_id"]
+                assert reported["error"] == {"type": "interrupted", "message": "Turn interrupted."}
+            else:
+                assert launcher.returncode == -signal.SIGKILL
         finally:
             (site / "release").touch()
             if launcher.poll() is None:
                 launcher.kill()
     done = terminal.invoke("wait", state["session_id"], "--timeout", "5", code=130)
     assert (done["status"], done["stop_reason"], done["model_calls"]) == ("finished", "interrupted", 0)
+    if signum == signal.SIGTERM:
+        assert done == reported
     assert not model_server.requests
 
 

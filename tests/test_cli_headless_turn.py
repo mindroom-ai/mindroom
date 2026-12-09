@@ -25,6 +25,10 @@ from tests.headless_cli_helpers import (
 from tests.minimal_agent_fixtures import ScriptedProvider
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from mindroom._headless_config import ValidatedConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from tests.headless_cli_helpers import Cli
@@ -134,6 +138,36 @@ def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytes
     monkeypatch.setattr(sdk.HeadlessSession, "close", signal_then_close)
     run = run_state(cli.invoke("run", "hello", "-a", "coder"))
     assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed answer", 1)
+
+
+def test_signal_during_team_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The team result survives cancellation delivered during session stack cleanup."""
+    config = configured_agent()
+    config["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
+    cli.config(config)
+    ScriptedProvider(["completed team answer"]).install(monkeypatch)
+    open_session = sdk._open_session
+    closed = []
+
+    async def signal_during_close() -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.sleep(0.01)
+        closed.append(True)
+
+    async def with_interrupting_close(
+        validate: Callable[..., ValidatedConfig],
+        storage: str | Path | None,
+        *,
+        session_id: str,
+    ) -> sdk._OpenSession:
+        opened = await open_session(validate, storage, session_id=session_id)
+        opened.stack.push_async_callback(signal_during_close)
+        return opened
+
+    monkeypatch.setattr(sdk, "_open_session", with_interrupting_close)
+    run = run_state(cli.invoke("run", "hello", "-t", "crew"))
+    assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed team answer", 1)
+    assert closed == [True]
 
 
 @pytest.mark.parametrize(

@@ -253,7 +253,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
 ) -> Run:
     """Execute and settle a turn under the caller's lock (or in a private temporary directory)."""
     from mindroom import headless as sdk  # noqa: PLC0415
-    from mindroom._headless_gateway import bind_turn_readiness  # noqa: PLC0415
+    from mindroom._headless_gateway import bind_team_result, bind_turn_readiness  # noqa: PLC0415
 
     start = time.monotonic()
     session: sdk.HeadlessSession | None = None
@@ -269,6 +269,11 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
     def publish() -> None:
         if run["session_id"] is not None:
             write_json(directory / "run.json", run)
+
+    def remember_team_result(value: object) -> None:
+        nonlocal result
+        assert isinstance(value, sdk.HeadlessResult)
+        result = value
 
     event_path, name = run["events_path"], launch.name
     with _private_events(event_path) if event_path else nullcontext() as events:
@@ -319,7 +324,8 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 )
                 async with _session_storage(store):
                     if launch.kind == "team":
-                        result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
+                        with bind_team_result(remember_team_result):
+                            result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
                     else:
                         api = sdk.HeadlessSession(config, agent=name, minimal=launch.minimal, **options)
                         async with api as session:

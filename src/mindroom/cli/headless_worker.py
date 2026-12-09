@@ -38,8 +38,38 @@ def _interrupt_startup(_signum: int, _frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def _stop_worker(worker: subprocess.Popen[bytes]) -> None:
+    for signum, grace in ((signal.SIGINT, 1), (signal.SIGTERM, 5)):
+        worker.send_signal(signum)
+        try:
+            worker.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
+        return
+    worker.kill()
+    worker.wait()
+
+
+def _interrupted_run(directory: Path, turn: int) -> Run:
+    run = status_run(directory)
+    if run["turn"] == turn and run["status"] == "lost":
+        run.update(
+            status="finished",
+            ok=False,
+            stop_reason="interrupted",
+            error={"type": "interrupted", "message": "Turn interrupted."},
+        )
+        if (lock := try_exclusive_file_lock(directory / "lock")) is not None:
+            with lock:
+                path = directory / "run.json"
+                if read_json(path)["turn"] == turn:
+                    write_json(path, run)
+    return run
+
+
 def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) -> tuple[Run, int]:
     """Transfer the open-file description to a worker without an unlock gap."""
+    turn = read_json(directory / "run.json")["turn"]
     request_path = directory / "turn_request.json"
     write_json(request_path, asdict(request))
     ready_r, ready_w = os.pipe()
@@ -82,25 +112,27 @@ def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) ->
             except (ValueError, OSError):
                 worker.wait()
                 return status_run(directory), 1
+            except KeyboardInterrupt:
+                ready.close()
+                _stop_worker(worker)
+                message = None
             except BaseException:
                 ready.close()
-                worker.send_signal(signal.SIGINT)
-                try:
-                    worker.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    worker.terminate()
-                    worker.wait()
+                _stop_worker(worker)
                 raise
         finally:
             signal.signal(signal.SIGTERM, previous)
-    if message["ok"]:
+    if message is None:
+        run = _interrupted_run(directory, turn)
+    elif message["ok"]:
         worker.poll()
         return read_json(directory / "run.json"), 0
-    worker.wait()
-    run = message["result"]
+    else:
+        worker.wait()
+        run = message["result"]
     if new and run["status"] == "rejected" and (cleanup := try_exclusive_file_lock(directory / "lock")) is not None:
         with cleanup:
-            if read_json(directory / "run.json")["turn"] == run["turn"]:
+            if read_json(directory / "run.json")["turn"] == run["turn"] == turn:
                 discard_rejected_session(directory, run)
     return run, run_exit_code(run)
 
