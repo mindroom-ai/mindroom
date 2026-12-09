@@ -141,6 +141,32 @@ def test_real_full_plan_is_a_disjoint_partition(tmp_path: Path) -> None:
         assert all(matching_files(inventory, pattern) for pattern in targets.split())
 
 
+def test_plan_stdout_matches_output_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """GitHub mode logs one summary line; plain mode prints only job outputs."""
+    test = "tests/test_example.py"
+    _write(tmp_path, test, "def test_ok(): pass\n")
+    matrix = {"include": [{"shard": "1/1", "shard_index": 1, "tier": "4vcpu", "files": [test]}]}
+    monkeypatch.setattr(pytest_plan, "pack_shards", lambda *_: (matrix, 61.24, 8))
+    output = tmp_path / "outputs"
+    args = [str(PLAN), "--event", "workflow_dispatch", "--repo-root", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", [*args, "--output-github", str(output)])
+    pytest_plan.main()
+    assert capsys.readouterr().out == (
+        "Pytest plan: mode=full files=1/1 shards=1 (4vcpu) wall=61.2s cost=8vcpu-min reason=Full suite requested\n"
+    )
+
+    monkeypatch.setattr(sys, "argv", args)
+    pytest_plan.main()
+    stdout = capsys.readouterr().out
+    assert stdout == output.read_text(encoding="utf-8")
+    keys = dict(line.split("=", 1) for line in stdout.splitlines()).keys()
+    assert keys == {"mode", "reason", "run_313", "run_314", "publish_map", "shard_total", "matrix"}
+
+
 def test_discovery_keeps_unittest_and_reexported_pytest_classes(tmp_path: Path) -> None:
     """A full plan must include tests collected without a local top-level test definition."""
     parser, facade = "tests/test_parser.py", "tests/test_facade.py"
@@ -764,6 +790,17 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
         ("macos/appcast.xml", "tests/test_desktop_native_packaging.py"),
         ("saas-platform/Dockerfile.platform-backend", "tests/test_mindroom_dockerfiles.py"),
         ("saas-platform/platform-backend/uv.lock", "tests/test_ci_workflow_permissions.py"),
+        ("cluster/k8s/kind/build_load_images.sh", "tests/test_kind_build_load_images.py"),
+        ("cluster/k8s/runtime/values.yaml", "tests/test_runtime_chart_layered_values.py"),
+        ("cluster/k8s/instance/default-config.yaml", "tests/test_model_defaults.py"),
+        ("cluster/k8s/client/templates/configmap-config.yaml", "tests/test_helm_client_chart_config.py"),
+        ("cluster/k8s/platform/templates/ingress.yaml", "tests/test_helm_instance_worker_isolation.py"),
+        ("cluster/k8s/matrixrtc/values.yaml", "tests/test_helm_matrixrtc_chart.py"),
+        ("cluster/k8s/tuwunel/values.yaml", "tests/test_helm_tuwunel_chart_settings.py"),
+        ("cluster/terraform/terraform-k8s/hcloud-microos-snapshots.pkr.hcl", "tests/test_microos_snapshot_template.py"),
+        ("cluster/scripts/db/apply-migration.sh", "tests/test_apply_migration_script.py"),
+        ("scripts/smoke_mindroom_stack.py", "tests/test_smoke_mindroom_stack.py"),
+        ("scripts/smoke_helpers.py", "tests/test_model_defaults.py"),
         (".github/workflows/dashboard-tests.yml", "tests/test_ci_workflow_permissions.py"),
         ("skills/mindroom-docs/references/llms.txt", "tests/test_skills.py"),
         ("vulture_whitelist.py", "tests/test_vulture_whitelist.py"),
@@ -772,6 +809,8 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
         ("tests/fixtures/agno_parity/summary.json", "tests/test_compaction_summary_golden.py"),
         ("tests/fixtures/unclassified.json", None),
         ("skills/unclassified/SKILL.md", None),
+        ("cluster/k8s/cert-manager/cluster-issuer-prod.yaml", None),
+        ("scripts/unclassified.py", None),
     ],
 )
 def test_audited_rules_or_fail_closed(path: str, consumer: str | None) -> None:
