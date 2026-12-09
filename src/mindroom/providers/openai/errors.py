@@ -168,22 +168,25 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
     openrouter = _is_openrouter(provider, endpoint)
     if isinstance(error, openai.APIStatusError):
         message, code, error_type, _stream_code = _error_fields(error.body, openrouter=openrouter, has_http_status=True)
-        if message is None:
-            message = error.response.text or None
+        classify_text = message if message is not None else (error.response.text or str(error))
         retry_after = retry_after_seconds(error.response.headers)
         failure = classify_provider_error(
-            message if message is not None else str(error),
+            classify_text,
             provider=provider,
             status_code=error.status_code,
             code=code,
             error_type=error_type,
             retry_after_seconds=retry_after if retry_after is not None else body_retry_after(error.body),
         )
-        return quota_display_error(failure, message=message, body=error.body)
+        return quota_display_error(
+            failure,
+            message=message,
+            body=error.body if error.body is not None else (error.response.text or None),
+        )
     if isinstance(error, openai.APIError):
         # The SDK raises an error chunk inside a stream as an ``APIError`` that carries the chunk's ``error`` body.
         message, code, error_type, stream_code = _error_fields(error.body, openrouter=openrouter)
-        return classify_provider_error(
+        failure = classify_provider_error(
             message or error.message,
             provider=provider,
             code=code,
@@ -191,6 +194,7 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
             stream_code=stream_code,
             retry_after_seconds=body_retry_after(error.body),
         )
+        return quota_display_error(failure, message=message, body=error.body) if error.body is not None else failure
     return ProviderError(failure_text(error), provider=provider)
 
 

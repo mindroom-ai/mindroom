@@ -366,8 +366,10 @@ def quota_display_error(failure: ProviderError, *, message: str | None = None, b
     if not isinstance(message, str) or not message.strip():
         message = body if isinstance(body, str) else ""
         if isinstance(body, dict | list):
-            with suppress(TypeError):
+            with suppress(TypeError, ValueError):
                 message = json.dumps(body)
+    if message == str(failure):
+        return failure
     return ProviderError(
         message,
         provider=failure.provider,
