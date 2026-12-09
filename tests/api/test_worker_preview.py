@@ -11,7 +11,7 @@ import socket
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from subprocess import DEVNULL, PIPE
 from typing import TYPE_CHECKING
@@ -31,7 +31,7 @@ from mindroom.previews import listeners
 from mindroom.previews.relay import no_redirects
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Collection
     from pathlib import Path
 
 pytestmark = [
@@ -171,10 +171,11 @@ async def _app(
     host: str = "127.0.0.1",
     *,
     port: int = 0,
+    exclude: Collection[int] = (),
     released: asyncio.Event | None = None,
     close_codes: asyncio.Queue[int | None] | None = None,
 ) -> AsyncIterator[int]:
-    """Serve the test app on ``host`` at ``port``, or any free one, and yield its port."""
+    """Serve the test app on ``host`` at ``port``, or any free one not in ``exclude``, and yield its port."""
 
     async def stream(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse()
@@ -190,20 +191,21 @@ async def _app(
     app.router.add_get("/socket", _socket)
     app.router.add_get("/stream", stream)
     app.router.add_route("*", "/{tail:.*}", _echo)
-    listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        listener.bind((host, port))
-    except OSError:
-        listener.close()
-        raise
-    runner = web.AppRunner(app)
-    await runner.setup()
-    try:
-        await web.SockSite(runner, listener).start()
-        yield listener.getsockname()[1]
-    finally:
-        await runner.cleanup()
+    with ExitStack() as sockets:
+        # Keep rejected sockets bound so the kernel can't hand the same port back on the next bind.
+        while True:
+            listener = sockets.enter_context(socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET))
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+            if port or listener.getsockname()[1] not in exclude:
+                break
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            await web.SockSite(runner, listener).start()
+            yield listener.getsockname()[1]
+        finally:
+            await runner.cleanup()
 
 
 @pytest.mark.asyncio
@@ -329,17 +331,35 @@ async def test_relay_reaches_an_app_on_an_ipv6_socket_that_takes_loopback(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_port_list_shows_loopback_apps_and_leaves_out_the_runner_and_other_addresses(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sibling", [False, True], ids=["local-only", "cached-sibling"])
+async def test_port_list_shows_loopback_apps_and_leaves_out_the_runner_and_other_addresses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sibling: bool,
+) -> None:
     """The list holds apps on loopback or every address, never the runner, a client socket, or another address."""
     async with (
+        AsyncExitStack() as stack,
         _app() as port,
         _app("0.0.0.0") as everywhere,  # noqa: S104 - a server on every address is reached at loopback too
-        _app("127.0.0.2") as elsewhere,
         _runner(tmp_path) as runner,
+        _app("127.0.0.2", exclude={port, everywhere, runner.port}) as elsewhere,
+        aiohttp.ClientSession() as client,
     ):
+        if sibling:
+            monkeypatch.setattr(worker_preview, "_found_workers_sockets", {})
+            pid = await stack.enter_async_context(_python_server(tmp_path, elsewhere, detached=True))
+            assert not listeners._of_this_worker(pid, os.getpid(), cgroup=None)
+            async with client.get(runner.root, headers=_AUTH) as response:
+                assert response.status == 200
+                assert elsewhere in await response.json()
+        # Sibling pytest workers share our cgroup. Use the real PID tree and discard any earlier ownership decisions.
+        owns = listeners._of_this_worker
+        monkeypatch.setattr(listeners, "_of_this_worker", lambda pid, runner, _: owns(pid, runner, cgroup=None))
+        monkeypatch.setattr(worker_preview, "_found_workers_sockets", {})
         _, connected = await asyncio.open_connection("127.0.0.1", port)
         try:
-            async with aiohttp.ClientSession() as client, client.get(runner.root, headers=_AUTH) as response:
+            async with client.get(runner.root, headers=_AUTH) as response:
                 assert response.status == 200
                 ports = await response.json()
         finally:
@@ -403,7 +423,11 @@ async def _assert_refused(client: aiohttp.ClientSession, runner: _Runner, port: 
 @pytest.mark.asyncio
 async def test_relay_refuses_a_port_no_app_listens_on_at_loopback(tmp_path: Path, unused_tcp_port: int) -> None:
     """A closed port, a server only on another address, and no port at all are marked refusals."""
-    async with _app("127.0.0.2") as elsewhere, _runner(tmp_path) as runner, aiohttp.ClientSession() as client:
+    async with (
+        _runner(tmp_path) as runner,
+        _app("127.0.0.2", exclude={runner.port, unused_tcp_port}) as elsewhere,
+        aiohttp.ClientSession() as client,
+    ):
         for port in (unused_tcp_port, elsewhere, 0, 70000):
             await _assert_refused(
                 client,
@@ -426,7 +450,7 @@ async def _wait_listening(port: int) -> None:
 
 
 @asynccontextmanager
-async def _python_server(root: Path, port: int, *, detached: bool) -> AsyncIterator[None]:
+async def _python_server(root: Path, port: int, *, detached: bool) -> AsyncIterator[int]:
     """Run Python's HTTP server for ``root`` on ``port``, as the runner's child or left behind by the shell that started it."""
     command = [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", "--directory", str(root), str(port)]
     if detached:
@@ -437,7 +461,7 @@ async def _python_server(root: Path, port: int, *, detached: bool) -> AsyncItera
         pid = server.pid
     try:
         await _wait_listening(port)
-        yield
+        yield pid
     finally:
         os.kill(pid, signal.SIGTERM)
         if not detached:
