@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import json
 import os
-import re
 import subprocess
 import sys
 from fnmatch import filter as matching_files
@@ -390,6 +389,7 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
             "tests/test_unmapped.py": runnable,
             "tests/test_helpers.py": "def helper(): pass\n",
             "tests/test_helper_consumer.py": "from .test_helpers import helper\n" + runnable,
+            **dict.fromkeys(pytest_plan._TESTS_314, runnable),
         },
     )
     _git(repo, "switch", "-qc", "pr")
@@ -458,7 +458,8 @@ def test_pr_selects_execution_static_and_new_test_edges(tmp_path: Path) -> None:
 def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: Path) -> None:
     """Exercise stale cache ancestry, manual override, a docs push, and a proven no-op."""
     repo = _init_repo(tmp_path)
-    files = {f"tests/test_{name}.py": _row() for name in ("agents_md", "docs_frontmatter", "other")}
+    paths = {f"tests/test_{name}.py" for name in ("agents_md", "docs_frontmatter", "other")} | pytest_plan._TESTS_314
+    files = {path: _row() for path in paths}
     cached = _commit(repo, dict.fromkeys(files, "def test_ok(): pass\n"))
     before = _commit(repo, {"docs/guide.md": "New docs\n"})
     _git(repo, "switch", "-qc", "pr", cached)
@@ -468,7 +469,10 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
     _map(tia_map, cached, files)
     output = tmp_path / "outputs"
     flags = ("--tia-map", str(tia_map))
-    assert set(_selected(_plan(repo, output, "pull_request", *flags))) == set(files) - {"tests/test_other.py"}
+    assert set(_selected(_plan(repo, output, "pull_request", *flags))) == {
+        "tests/test_agents_md.py",
+        "tests/test_docs_frontmatter.py",
+    }
     assert _plan(repo, output, "pull_request", *flags, "--force-full")["mode"] == "full"
     assert _plan(repo, output, "pull_request", *flags, force_label="true")["mode"] == "full"
     _map(tia_map, pr_head, files)
@@ -528,25 +532,37 @@ def test_tia_shard_upload_supports_workflow_reruns() -> None:
     assert upload["retention-days"] == 7
 
 
-def test_314_runs_for_a_targeted_tool_test(tmp_path: Path) -> None:
-    """The plan and the workflow agree about which selected tests require a 3.14 run."""
-    workflow = (ROOT / ".github/workflows/pytest.yml").read_text()
-    command = next(line for line in workflow.splitlines() if "uv run pytest tests/" in line)
-    assert set(re.findall(r"tests/\S+\.py", command)) == pytest_plan._TESTS_314
+def test_314_guard_paths_match_workflow() -> None:
+    """The 3.14 job runs exactly the tests that the planner guards."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pytest.yml").read_text())
+    [command] = [
+        step["run"].split() for step in workflow["jobs"]["test-314"]["steps"] if "uv run pytest " in step.get("run", "")
+    ]
+    assert command[:3] == ["uv", "run", "pytest"]
+    assert sorted(command[3:]) == sorted(pytest_plan._TESTS_314)
 
+
+@pytest.mark.parametrize(("case", "run_314"), [("selected", "true"), ("unaffected", "false"), ("missing", "true")])
+def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: str, run_314: str) -> None:
+    """Missing files must reach the 3.14 job even when none of its remaining tests were selected."""
     repo = _init_repo(tmp_path)
     tool = min(pytest_plan._TESTS_314)
+    other = "tests/test_other.py"
+    paths = pytest_plan._TESTS_314 | {other}
     runnable = "def test_ok(): pass\n"
-    base = _commit(repo, {tool: runnable, "tests/test_other.py": runnable})
+    base = _commit(repo, dict.fromkeys(paths, runnable))
     _git(repo, "switch", "-qc", "pr")
-    head = _commit(repo, {tool: runnable + "# changed\n"})
+    if case == "missing":
+        (repo / tool).unlink()
+    changed = tool if case == "selected" else other
+    head = _commit(repo, {changed: runnable + "# changed\n"})
     _merge_into_main(repo, head)
     tia_map = tmp_path / "tia.json.gz"
-    _map(tia_map, base, {path: _row() for path in pytest_plan.discover_tests(repo)})
+    _map(tia_map, base, {path: _row() for path in paths})
     outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
     assert outputs["mode"] == "tia"
-    assert _selected(outputs) == [tool]
-    assert outputs["run_314"] == "true"
+    assert _selected(outputs) == [changed]
+    assert outputs["run_314"] == run_314
 
 
 @pytest.mark.parametrize(
@@ -574,15 +590,15 @@ def test_audited_rules_or_fail_closed(path: str, consumer: str | None) -> None:
 
 
 def test_shards_minimize_cost_using_actual_loads() -> None:
-    """Tiny edits use 4 vCPUs, medium ones 8, while LPT balances a skewed full suite deterministically."""
+    """Small plans use cheaper runners, while LPT balances a skewed full suite deterministically."""
     paths = [f"tests/test_{i:03}.py" for i in range(100)]
     small, wall, cost = pytest_plan.pack_shards({paths[0]}, set(paths), {})
     assert small["include"][0]["tier"] == "4vcpu"
     assert wall == pytest.approx(55.85)
     assert cost == 4
     medium, _, cost = pytest_plan.pack_shards(set(paths[:7]), set(paths), {})
-    assert [entry["tier"] for entry in medium["include"]] == ["8vcpu"]
-    assert cost == 24
+    assert [entry["tier"] for entry in medium["include"]] == ["4vcpu", "4vcpu"]
+    assert cost == 16
 
     weights = {path: _row(seconds=i % 9 + 1) for i, path in enumerate(paths)}
     full, wall, cost = pytest_plan.pack_shards(set(paths), set(paths), weights)
@@ -601,6 +617,30 @@ def test_shards_minimize_cost_using_actual_loads() -> None:
     assert len(fallback["include"]) == 6
     assert wall == pytest.approx(743.9)
     assert cost == (13 + 5 * 2) * 16
+
+
+@pytest.mark.parametrize("seconds", [1e308, 5e-324], ids=["overflowing-sum", "subnormal"])
+def test_shards_handle_extreme_cached_durations(seconds: float) -> None:
+    """Finite per-file durations must not crash normalization or billing."""
+    paths = {"tests/test_a.py", "tests/test_b.py"}
+    assert pytest_plan.pack_shards(paths, paths, {path: _row(seconds=seconds) for path in paths}) == (
+        pytest_plan.pack_shards(paths, paths, {})
+    )
+
+
+def test_plan_rejects_file_lists_that_are_too_large_for_the_shard_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A single shard can exceed its environment limit within the matrix output budget."""
+    shard = {"tier": "16vcpu", "files": [f"tests/{'a' * 200}/test_{index}.py" for index in range(500)]}
+    _write(tmp_path, "tests/test_example.py", "def test_ok(): pass\n")
+    monkeypatch.setattr(sys, "argv", [str(PLAN), "--event", "workflow_dispatch", "--repo-root", str(tmp_path)])
+    monkeypatch.setattr(pytest_plan, "pack_shards", lambda *_: ({"include": [shard]}, 0.0, 0))
+    with pytest.raises(SystemExit, match="2"):
+        pytest_plan.main()
+    assert "Pytest shard file list exceeds the 100,000 byte budget" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -787,6 +827,35 @@ def test_imported_initializer_calls_reach_warm_consumers(tmp_path: Path, initial
     _write(tmp_path, defaults, "TIMEOUT = 6\n")
     selected, _ = pytest_plan._select(tmp_path, {defaults}, {first, second, unrelated}, report)
     assert selected == {first, second}
+
+
+@pytest.mark.parametrize(
+    ("prefix", "definition"),
+    [
+        pytest.param("", "@decorate\ndef target(): pass\n", id="local-function"),
+        pytest.param("from decorators import decorate\n", "@decorate\nasync def target(): pass\n", id="imported-async"),
+        pytest.param("import decorators\n", "@decorators.decorate\nclass target: pass\n", id="qualified-class"),
+    ],
+)
+def test_bare_decorators_reach_warm_consumers(tmp_path: Path, prefix: str, definition: str) -> None:
+    """Bare decorators also initialize values before any test body runs."""
+    defaults, decorators, policy = "src/defaults.py", "src/decorators.py", "src/policy.py"
+    first, second = "tests/test_first.py", "tests/test_second.py"
+    decorate = "from defaults import LIMIT\ndef decorate(value):\n    value.limit = LIMIT\n    return value\n"
+    sources = {
+        "pytest.ini": "[pytest]\npythonpath = src\n",
+        defaults: "LIMIT = 5\n",
+        policy: (prefix or decorate) + definition,
+        first: "from policy import target\ndef test_positive(): assert target.limit > 0\n",
+        second: "from policy import target\ndef test_exact(): assert target.limit == 5\n",
+    }
+    if prefix:
+        sources[decorators] = decorate
+    _write_sources(tmp_path, sources)
+    report = _probe_serial(tmp_path, first, second)
+    assert defaults in report[first]["executed"]
+    assert defaults not in report[second]["executed"]
+    assert pytest_plan._select(tmp_path, {defaults}, {first, second}, report)[0] == {first, second}
 
 
 def test_cached_initializer_calls_select_both_calling_test_files(tmp_path: Path) -> None:

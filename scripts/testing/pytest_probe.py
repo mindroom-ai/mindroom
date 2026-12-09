@@ -162,12 +162,12 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     # Resolve before tests replace temporary roots or change the current directory.
     target = Path(output).resolve() / f"{(worker or {}).get('workerid', 'master')}.json"
-    import pytest  # noqa: PLC0415 - the merge CLI is stdlib-only.
+    from pytest import Collector, Module, hookimpl  # noqa: PLC0415, PT013 - the merge CLI is stdlib-only.
 
     class Probe(_Probe):
-        @pytest.hookimpl(hookwrapper=True)
-        def pytest_make_collect_report(self, collector: pytest.Collector) -> Iterator[None]:
-            module = collector.getparent(pytest.Module)
+        @hookimpl(hookwrapper=True)
+        def pytest_make_collect_report(self, collector: Collector) -> Iterator[None]:
+            module = collector.getparent(Module)
             prev_active, prev_current = self.active, self.current
             if module is not None and (path := module.path.resolve()).is_relative_to(self.root / "tests"):
                 self._activate(path.relative_to(self.root).as_posix())

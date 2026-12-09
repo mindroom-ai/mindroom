@@ -287,7 +287,7 @@ _OWN_CONCURRENCY_POLICY = {"docs.yml", "plugin-fleet.yml"}
 _PULL_REQUEST_WORKFLOWS = sorted(
     path.name
     for path in WORKFLOW_DIR.glob("*.yml")
-    if path.name not in _OWN_CONCURRENCY_POLICY and "pull_request" in _load_workflow(path.name)["on"]
+    if path.name not in _OWN_CONCURRENCY_POLICY | {"pytest.yml"} and "pull_request" in _load_workflow(path.name)["on"]
 )
 
 
@@ -295,6 +295,23 @@ _PULL_REQUEST_WORKFLOWS = sorted(
 def test_pull_request_workflows_cancel_only_superseded_pull_request_runs(name: str) -> None:
     """A newer push to a pull request cancels its older runs, and no other event ever shares their group."""
     assert _load_workflow(name).get("concurrency") == PULL_REQUEST_CONCURRENCY
+
+
+def test_pytest_only_plans_and_supersedes_pr_runs_for_relevant_events() -> None:
+    """Pushes and unrelated label changes never share the PR concurrency group."""
+    workflow = _load_workflow("pytest.yml")
+    trigger = (
+        "(github.event.action != 'labeled' && github.event.action != 'unlabeled')"
+        " || github.event.label.name == 'ci:full-pytest'"
+    )
+    concurrency = workflow["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+    assert " ".join(concurrency["group"].split()) == (
+        "${{ github.workflow }}-${{ github.event_name == 'pull_request' && "
+        f"({trigger})"
+        " && github.ref || github.run_id }}"
+    )
+    assert " ".join(workflow["jobs"]["plan"]["if"].split()) == f"github.event_name != 'pull_request' || {trigger}"
 
 
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))
@@ -330,21 +347,30 @@ def test_pytest_plans_with_the_suite_python_version() -> None:
 def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:
     """The stable required check must reject failed plans, cancelled shards and accidental skips."""
     gate = _load_workflow("pytest.yml")["jobs"]["pytest"]
-    assert gate["if"] == "always()"
+    assert gate["if"] == "always() && needs.plan.result != 'skipped'"
     assert gate["needs"] == ["plan", "test", "test-314"]
+    [step] = gate["steps"]
+    assert step["env"] == {
+        "PLAN_RESULT": "${{ needs.plan.result }}",
+        "TEST_313_RESULT": "${{ needs.test.result }}",
+        "TEST_314_RESULT": "${{ needs.test-314.result }}",
+        "RUN_313": "${{ needs.plan.outputs.run_313 }}",
+        "RUN_314": "${{ needs.plan.outputs.run_314 }}",
+    }
     bash = shutil.which("bash")
     assert bash is not None
     for plan, py313, py314, run313, run314, expected in (
         ("success", "success", "success", "true", "true", 0),
         ("success", "skipped", "skipped", "false", "false", 0),
         ("failure", "skipped", "skipped", "false", "false", 1),
+        ("cancelled", "skipped", "skipped", "", "", 1),
         ("success", "cancelled", "success", "true", "true", 1),
         ("success", "success", "failure", "true", "true", 1),
         ("success", "skipped", "success", "true", "true", 1),
         ("success", "success", "skipped", "true", "", 1),
     ):
         result = subprocess.run(
-            [bash, "-c", gate["steps"][0]["run"]],
+            [bash, "-c", step["run"]],
             env={
                 **os.environ,
                 "PLAN_RESULT": plan,

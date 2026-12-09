@@ -178,6 +178,7 @@ def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iter
                 pending.extend((child, top) for child in orelse)
             case ast.FunctionDef() | ast.AsyncFunctionDef() if top and track_function_scopes:
                 # Signatures and decorators execute outside the function; its body does not.
+                yield node, top
                 pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
             case _:
                 yield node, top
@@ -369,8 +370,10 @@ def _imports(
                 import_nodes.append((node, top))
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
-            case ast.Call(func=func) if top:
-                top_calls.append(func)
+            case ast.Call() | ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef() if top:
+                # Explicit decorator calls are also visited as their own Call nodes.
+                targets = (node.func,) if isinstance(node, ast.Call) else node.decorator_list
+                top_calls.extend(target for target in targets if not isinstance(target, ast.Call))
             case (
                 ast.Assign(targets=[ast.Name(id="__all__")], value=value)
                 | ast.AugAssign(target=ast.Name(id="__all__"), value=value)
@@ -580,13 +583,20 @@ def pack_shards(selected: set[str], tests: set[str], files: dict) -> tuple[dict,
     known = sorted(row["duration_s"] for row in files.values() if row["duration_s"] > 0)
     fallback = known[math.ceil(0.75 * len(known)) - 1] if known else 1.0
     weights = {test: files.get(test, {}).get("duration_s", 0) or fallback for test in tests}
-    seconds_per_weight = 834 / math.fsum(weights.values())  # Measured full-suite pytest seconds across 16-vCPU shards.
+    try:
+        total = math.fsum(weights.values())
+    except OverflowError:
+        total = 0.0
+    if not math.isfinite(total) or total <= 0:
+        weights = dict.fromkeys(tests, 1.0)
+        total = len(tests)
     ordered = sorted(selected, key=lambda path: (-weights[path], path))
     candidates = []
     for count in range(1, min(6, len(ordered)) + 1):
         shards, loads = _pack(ordered, weights, count)
-        for cores, multiplier in ((4, 2.5), (8, 1.6), (16, 1.0)) if count == 1 else ((16, 1.0),):
-            walls = [35 + load * seconds_per_weight * multiplier for load in loads]
+        for cores, multiplier in ((4, 2.5), (8, 1.6), (16, 1.0)):
+            # 834 is the measured full-suite pytest time across 16-vCPU shards.
+            walls = [35 + load / total * 834 * multiplier for load in loads]
             candidates.append((sum(cores * math.ceil(wall / 60) for wall in walls), max(walls), count, cores, shards))
     cost, wall, count, cores, shards = min((row for row in candidates if row[1] <= 178), default=candidates[-1])
     matrix = {
@@ -625,8 +635,10 @@ def main() -> None:
     if len(encoded.encode("utf-16-le")) >= 500_000:
         parser.error("Pytest shard matrix exceeds the 500,000 UTF-16 byte budget")
     shards = matrix["include"]
+    if any(len(json.dumps(shard["files"], separators=(",", ":")).encode()) >= 100_000 for shard in shards):
+        parser.error("Pytest shard file list exceeds the 100,000 byte budget")
     run = "true" if selected else "false"
-    run_314 = "true" if mode == "full" or selected & _TESTS_314 else "false"
+    run_314 = "true" if mode == "full" or _TESTS_314 - tests or selected & _TESTS_314 else "false"
     publish = "true" if mode == "full" and args.event == "push" else "false"
     output = (
         f"mode={mode}\nreason={reason}\nrun_313={run}\nrun_314={run_314}\npublish_map={publish}\n"
