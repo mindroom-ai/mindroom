@@ -214,14 +214,23 @@ async def load_subagent(
     return child
 
 
-async def load_retained_subagent_turn(child: DelegationChild, runtime_paths: RuntimePaths) -> DelegationChild | None:
-    """Read a trusted wait's latest attempt without crossing into a later follow-up."""
+async def load_retained_subagent_turn(
+    child: DelegationChild,
+    runtime_paths: RuntimePaths,
+    *,
+    owner: ToolExecutionIdentity | None = None,
+) -> DelegationChild | None:
+    """Read the latest attempt for this turn, verifying ownership for untrusted waits."""
     path = _path(child.subagent_id, runtime_paths)
 
     def read() -> DelegationChild | None:
         if not path.exists():
             return None
-        retained = DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        retained = (
+            _read(path, owner)
+            if owner is not None
+            else DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        )
         return retained if retained.delegation_id == child.delegation_id else None
 
     return await asyncio.to_thread(read)

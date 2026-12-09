@@ -24,6 +24,7 @@ class AttemptContinuation:
 
     prompt: str
     model_name: str | None = None
+    requested_model_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,8 +52,8 @@ def _json_object(result: object) -> dict[str, object] | None:
     return cast("dict[str, object]", decoded)
 
 
-def _switched_model(call: ReportedCall) -> str | None:
-    """Return the model a switch for the current response moved to, or None when ``call`` made no such switch."""
+def _switched_model(call: ReportedCall) -> tuple[str, str] | None:
+    """Return the effective and requested models for a successful switch for the current response."""
     if call.tool_name != _MODEL_SWITCH_FUNCTION_NAME:
         return None
     payload = _json_object(call.result)
@@ -66,7 +67,8 @@ def _switched_model(call: ReportedCall) -> str | None:
         and payload.get("when") == "after-toolcall"
         and isinstance(model_name, str)
     ):
-        return model_name
+        requested = payload.get("requested_model")
+        return model_name, requested if isinstance(requested, str) else model_name
     return None
 
 
@@ -124,12 +126,13 @@ def continuation_decision_from_tools(
         )
     if not switched:
         return _TurnContinuationDecision()
-    model_name = switched[-1]
+    model_name, requested_model_name = switched[-1]
     if continuation_count >= TURN_CONTINUATION_LIMIT:
         return _TurnContinuationDecision(limit_message=_model_switch_limit_message(model_name=model_name))
     return _TurnContinuationDecision(
         continuation=AttemptContinuation(
             prompt=_model_switch_continuation_prompt(original_prompt, model_name=model_name),
             model_name=model_name,
+            requested_model_name=requested_model_name,
         ),
     )

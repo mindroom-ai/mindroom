@@ -267,11 +267,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return function
         properties = function.parameters["properties"]
         source = properties["source"]
+        caller = config.agents.get(agent_name) if agent_name is not None else None
+        allowed = caller.allowed_subagent_models if caller is not None else None
         description = (
             "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n"
-            f"{format_model_catalog(config.models)}"
+            f"{format_model_catalog(config.models, allowed=allowed)}"
         )
-        caller = config.agents.get(agent_name) if agent_name is not None else None
         if caller is not None and (default := caller.default_subagent_model) is not None:
             description += f"\nOmit model on self-copies to use {default} unless the profile sets it."
         if previous := source.get("description"):
@@ -389,14 +390,19 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         context = get_tool_runtime_context() or _headless_context()
         if context is not None:
             config, agent_name, room_id, paths = (
-                context.config,
+                context.current_config,
                 context.agent_name,
                 context.execution_identity.room_id,
                 context.runtime_paths,
             )
-        models = format_model_catalog(config.models if config is not None else {}, prefix="Models")
         agents = config.agents if config is not None else {}
-        others = list(agents[agent_name].delegate_to) if agent_name in agents else []
+        caller = agents.get(agent_name) if agent_name is not None else None
+        models = format_model_catalog(
+            config.models if config is not None else {},
+            prefix="Models",
+            allowed=caller.allowed_subagent_models if caller is not None else None,
+        )
+        others = list(caller.delegate_to) if caller is not None else []
         if paths is not None:
             others += [
                 name

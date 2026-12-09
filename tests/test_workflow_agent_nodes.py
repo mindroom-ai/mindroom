@@ -23,7 +23,7 @@ import pytest_asyncio
 
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
-from mindroom.config.models import ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import SPENT_RUNS_KEY
@@ -468,6 +468,33 @@ async def test_replayed_agent_uses_current_label_for_schema_correction(
         gate.set()
     assert await stack.result("@0", "agent", request) is True
     assert delegation_child(stack.node_job("@0")).task == "Say hi"
+
+
+@pytest.mark.asyncio
+async def test_schema_correction_uses_the_model_the_child_switched_to(stack: WorkflowStack) -> None:
+    """A correction keeps the preceding turn's requested model even if the original choice is revoked."""
+    config = stack.context.config
+    caller = config.agents[stack.context.agent_name]
+    caller.tools = [*caller.tools, "thread_model"]
+    caller.allowed_subagent_models = ["default", "alternate"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    live = config
+    stack.context = replace(stack.context, config_provider=lambda: live)
+
+    async def reload() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        caller = live.agents[stack.context.agent_name]
+        caller.default_subagent_model, caller.allowed_subagent_models = "alternate", ["alternate"]
+
+    model = stack.child_script(
+        calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+        [Await(reload), *answer("not JSON")],
+        answer("true"),
+    )
+    assert await stack.result("@0", "agent", _PROMPT | {"model": "default", "schema": {"type": "boolean"}}) is True
+    assert delegation_child(stack.node_job("@0")).requested_model_name == "alternate"
+    assert len(model.requests) == 3
 
 
 @pytest.mark.asyncio

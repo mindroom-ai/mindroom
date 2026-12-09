@@ -37,13 +37,14 @@ from mindroom.delegation.lifecycle import (
     observe_child_event,
     original_prompt,
     prepare_child_turn,
+    reauthorize_child,
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
 from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
-from mindroom.delegation.sessions import subagent_liveness
+from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
     DELEGATION_STATE_KEY,
@@ -498,7 +499,13 @@ async def _execute_child(
             budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
             if budget.stop_if_exhausted(entity=child.child_agent_name):
                 return _ChildOutcome(response, toolkit_owners)
-            note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
+            note_child_run_id(
+                child,
+                uuid4().hex,
+                runtime_paths,
+                model_name=switched_model,
+                requested_model_name=decision.continuation.requested_model_name,
+            )
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
                 child,
@@ -872,6 +879,7 @@ async def _run_job_child(  # noqa: C901
                         owner=owner,
                         caller_depth=child.depth - 1,
                         storage_bindings=child.storage_bindings,
+                        model_provider=lambda: child.requested_model_name,
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
@@ -898,10 +906,27 @@ async def _run_job_child(  # noqa: C901
                     config=config,
                     runtime_paths=runtime_paths,
                 )
+                # Approval does not override a delegation grant or model policy changed since the child paused.
+                live_config = live_delegation_config(config)
+                authorized = reauthorize_child(
+                    child,
+                    child.task,
+                    config=live_config,
+                    runtime_paths=runtime_paths,
+                    execution_identity=owner,
+                )
+                if isinstance(authorized, str):
+                    await audit_unread_steering()
+                    await interrupt_child(
+                        child,
+                        config=live_config,
+                        runtime_paths=runtime_paths,
+                        reason=authorized,
+                        status="failed",
+                    )
+                    break
                 outcome = await run(
-                    # A child resumes long after it started: it rebuilds under the policy current now, as its
-                    # approvals did, so a rule a reload added gates its later calls too.
-                    config=live_delegation_config(config),
+                    config=authorized,
                     approval_calls=calls,
                     fresh=False,
                     steering=steering,
@@ -1160,6 +1185,27 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             caller_run_id,
             partial(member_call_id, requirement.member_agent_id),
         )
+
+    async def refuse(reason: str, *, interrupt_retained: bool = True) -> str:
+        if retained is not None and interrupt_retained:
+            await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
+        if waited_child is not None and on_event is not None:
+            _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
+        result = resolve_result(reason, failed=True)
+        if pause_id in state.hooks:
+            await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
+        return result
+
+    if retained is not None:
+        # Parent metadata is not authoritative for the identity or models of the paused attempt.
+        try:
+            stored = await load_retained_subagent_turn(retained, runtime_paths, owner=caller_identity)
+        except SubagentSessionError:
+            stored = None
+        if stored is None:
+            return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
+        retained.adopt_retained_attempt(stored)
+
     if (
         retained is None
         and BACKGROUND_AFTER in (tool.tool_args or {})
@@ -1199,6 +1245,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         args = {**args, "subagent_id": target.previous_child.subagent_id}
 
     # Recheck current authorization and output policy, including resumed calls.
+    previous_child = retained or target.previous_child
     authorization = authorize_delegation(
         caller,
         target.agent_name,
@@ -1208,6 +1255,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         execution_identity=caller_identity,
         depth=delegation_depth,
         model=target.model,
+        saved_model=previous_child.requested_model_name if previous_child is not None else None,
     )
     # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
     if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
@@ -1216,7 +1264,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         sandbox_refusal = validate_sandbox_target(
             caller_name=caller,
             target=target,
-            previous_child=retained or target.previous_child,
+            previous_child=previous_child,
             owner=caller_identity,
             config=authorization,
             runtime_paths=runtime_paths,
@@ -1238,24 +1286,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         else:
             output_request = prepared_output
     if isinstance(authorization, str):
-        if retained is not None:
-            await interrupt_child(
-                retained,
-                config=config,
-                runtime_paths=runtime_paths,
-                reason=authorization,
-            )
-            if waited_child is not None and on_event is not None:
-                _settle_pending_child_tools(previous.pending_tools, on_event, reason=authorization)
-        result = resolve_result(authorization, failed=True)
-        if pause_id in state.hooks:
-            await after_delegation(
-                state.hooks[pause_id],
-                config=config,
-                runtime_paths=runtime_paths,
-                result=authorization,
-            )
-        return result
+        return await refuse(authorization)
 
     # Approval and the before hook must settle before a child can start.
     gated = tool_may_require_approval(config, tool_name, agent_name=caller)
@@ -1311,7 +1342,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             target.agent_name,
             target.task,
             owner=execution_identity,
-            config=config,
+            config=authorization,
             runtime_paths=runtime_paths,
             depth=delegation_depth,
             budget_monitor=current_budget_monitor(),
@@ -1333,19 +1364,37 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     async with subagent_liveness(child, runtime_paths):
         if child.result is None:
             # Scope violations must propagate; they are not ordinary child failures.
-            _validate_child_scope(child, target, caller_identity=caller_identity, config=config, depth=delegation_depth)
+            _validate_child_scope(
+                child,
+                target,
+                caller_identity=caller_identity,
+                config=authorization,
+                depth=delegation_depth,
+            )
             try:
                 if fresh:
                     await start_child_turn(
                         child,
                         parent_run_id=caller_run_id,
-                        config=config,
+                        config=authorization,
                         runtime_paths=runtime_paths,
                         caller_execution_identity=caller_identity,
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
+                authorized_requested_model = child.requested_model_name
                 await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
+                if not fresh and child.requested_model_name != authorized_requested_model:
+                    rechecked = reauthorize_child(
+                        child,
+                        target.task,
+                        config=authorization,
+                        runtime_paths=runtime_paths,
+                        execution_identity=caller_identity,
+                    )
+                    if isinstance(rechecked, str):
+                        raise RuntimeError(rechecked)  # noqa: TRY301 - settle through the child failure handler below
+                    authorization = rechecked
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,

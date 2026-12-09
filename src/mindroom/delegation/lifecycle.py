@@ -28,7 +28,7 @@ from mindroom.budgets.run_budget import (
     mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
-from mindroom.config.models import unsupported_level_message
+from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.constants import LEGACY_COST_ID, MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
@@ -134,6 +134,7 @@ __all__ = [
     "original_prompt",
     "prepare_child_turn",
     "price_child",
+    "reauthorize_child",
     "reload_stopped_child_result",
     "report_child_approval_wait",
     "reserve_child_turn",
@@ -336,12 +337,17 @@ def note_child_run_id(
     runtime_paths: RuntimePaths,
     *,
     model_name: str,
+    requested_model_name: str | None = None,
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
     child.run_id = run_id
-    if model_name != child.model_name:
+    model_changed = model_name != child.model_name
+    if requested_model_name is not None:
+        child.requested_model_name = requested_model_name
+    elif model_changed:
         # A model switch during the run is what the child's follow-ups ask for next.
         child.requested_model_name = model_name
+    if model_changed:
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
     update_subagent_turn_sync(child, runtime_paths)
@@ -946,6 +952,28 @@ def delegation_grant(child: DelegationChild) -> _DelegationGrant:
     return "workflow" if child.workflow_run_id is not None else "delegate"
 
 
+def reauthorize_child(
+    child: DelegationChild,
+    task: str,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> Config | str:
+    """Recheck a started child's saved model and caller's grant against live policy."""
+    return authorize_delegation(
+        child.caller_agent_name,
+        child.child_agent_name,
+        task,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+        depth=child.depth - 1,
+        saved_model=child.requested_model_name,
+        grant=delegation_grant(child),
+    )
+
+
 def reload_stopped_child_result(child: DelegationChild, response: RunRecord) -> str | None:
     """Return what a child hands its caller when a config reload stopped its run ``response``, else None.
 
@@ -1054,6 +1082,36 @@ def live_delegation_config(config: Config) -> Config:
     return live if live is not None else config
 
 
+def _model_refusal(
+    model: str | None,
+    *,
+    saved_model: str | None,
+    allowed: list[str] | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scope: ModelScope,
+) -> str | None:
+    if allowed is None:
+        if model is not None and (not isinstance(model, str) or model not in config.models):
+            reason = unsupported_level_message(config.models, model)
+            available_models = ", ".join(sorted(config.models))
+            detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
+            return f"Cannot delegate: {detail}."
+        return None
+
+    # A resumed child runs its saved choice, which can differ from the original call's model.
+    effective = saved_model if saved_model is not None else model
+    if effective is None:
+        effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
+    detail = f"model is not allowed. Allowed models: {', '.join(sorted(allowed))}"
+    if isinstance(effective, str) and split_model_reference(effective)[0] in allowed:
+        if effective in config.models:
+            return None
+        if saved_model is None and model is not None:
+            detail = unsupported_level_message(config.models, effective) or detail
+    return f"Cannot delegate: {detail}."
+
+
 def authorize_delegation(  # noqa: PLR0911
     caller_name: str,
     agent_name: str,
@@ -1064,6 +1122,7 @@ def authorize_delegation(  # noqa: PLR0911
     execution_identity: ToolExecutionIdentity | None,
     depth: int,
     model: str | None = None,
+    saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
@@ -1125,12 +1184,20 @@ def authorize_delegation(  # noqa: PLR0911
 
     if depth >= MAX_DELEGATION_DEPTH:
         return "Cannot delegate: the maximum delegation depth was reached."
-    if model is not None and (not isinstance(model, str) or model not in active_config.models):
-        reason = unsupported_level_message(active_config.models, model)
-        available_models = ", ".join(sorted(active_config.models))
-        detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
-        return f"Cannot delegate: {detail}."
-    return active_config
+    location = execution_identity if execution_identity is not None else runtime_context
+    refusal = _model_refusal(
+        model,
+        saved_model=saved_model,
+        allowed=active_config.agents[caller_name].allowed_subagent_models,
+        config=active_config,
+        runtime_paths=runtime_paths,
+        scope=ModelScope(
+            entity=agent_name,
+            room_id=location.room_id if location is not None else None,
+            thread_id=location.resolved_thread_id if location is not None else None,
+        ),
+    )
+    return refusal if refusal is not None else active_config
 
 
 def prepare_child_turn(

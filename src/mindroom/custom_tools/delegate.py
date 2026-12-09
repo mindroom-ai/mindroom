@@ -142,8 +142,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
-        default = self._config.get_agent(self._agent_name).default_subagent_model
-        catalog = self._model_catalog()
+        caller = self._config.get_agent(self._agent_name)
+        default = caller.default_subagent_model
+        catalog = format_model_catalog(self._config.models, allowed=caller.allowed_subagent_models)
         note = (
             f"Omit model on self-copies to use {default} unless the profile sets it."
             if self._authoring and default is not None
@@ -207,10 +208,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             and self._execution_identity.channel == "matrix"
             and get_background_runtime(self._runtime_paths) is not None
         )
-
-    def _model_catalog(self) -> str:
-        """List configured model choices in the parameter schema, outside the tool description limit."""
-        return format_model_catalog(self._config.models)
 
     def _build_run_subagent_description(self) -> str:
         """Build the model-facing function description with this caller's allowlist."""
@@ -352,6 +349,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             runtime_paths=self._runtime_paths,
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
+            saved_model=channel.requested_model_name,
         )
         if isinstance(auth, str):
             return auth
@@ -494,6 +492,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
             model=target.model,
+            saved_model=target.previous_child.requested_model_name if target.previous_child is not None else None,
         )
         if isinstance(config, str):
             return config

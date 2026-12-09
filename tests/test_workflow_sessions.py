@@ -179,6 +179,17 @@ async def test_second_turn_continues_the_same_child_as_its_own_job(stack: Workfl
     assert (turn1_row["kind"], turn1_row["label"], turn1_row["session"]) == ("turn", "Step one", session_row["id"])
     assert (turn2_row["kind"], turn2_row["label"], turn2_row["session"]) == ("turn", "Step two", session_row["id"])
 
+    # The next ask uses the saved model, not the new default that would be allowed for a fresh child.
+    live = stack.context.config.model_copy(deep=True)
+    live.models["fast"] = live.models["default"]
+    caller = live.agents[stack.context.agent_name]
+    caller.default_subagent_model, caller.allowed_subagent_models = "fast", ["fast"]
+    stack.context = replace(stack.context, config_provider=lambda: live)
+    with pytest.raises(NodeFailed, match=r"model is not allowed\. Allowed models: fast") as refused:
+        await stack.result("@3", "turn", _turn_args("@0", 3, "Step three"), meta={"name": "dev"})
+    assert "default" not in str(refused.value)
+    assert len(model.requests) == 2
+
 
 @pytest.mark.asyncio
 async def test_resume_appends_to_the_saved_session(stack: WorkflowStack) -> None:

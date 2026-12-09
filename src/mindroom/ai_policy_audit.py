@@ -57,7 +57,7 @@ class _Site(NamedTuple):
     target: str | _Target | None
     fallback_model: str | None = None
     fallback_of: str | None = None
-    owner: str | None = None
+    owner: str | tuple[str, ...] | None = None
 
 
 class _Warning(NamedTuple):
@@ -260,6 +260,42 @@ def _entity_room_sites(
         yield _speech(f"{site_prefix}.voice.stt", config.voice.stt, owner=owner)
 
 
+def _subagent_model_sites(
+    config: Config,
+    agent: AgentConfig,
+    site: str,
+    name: str,
+    *,
+    workflow: bool,
+) -> Iterator[_Site]:
+    # A personal template grants self-delegation using its template key, not the synthetic audit name.
+    self_target = site.split(".", 2)[1]
+    uses_caller_zone = self_target in agent.delegate_to or workflow
+    if uses_caller_zone:
+        yield _Site(f"{site}.default_subagent_model", "chat", agent.default_subagent_model, owner=name)
+    if not agent.allowed_subagent_models:
+        return
+    caller_zone = intersect_allowlists(agent.allow_ai_tags)
+    narrowing = []
+    for target in dict.fromkeys(agent.delegate_to):
+        if target == self_target or (target_agent := config.agents.get(target)) is None:
+            continue
+        if intersect_allowlists(caller_zone, target_agent.allow_ai_tags) == caller_zone:
+            uses_caller_zone = True
+        else:
+            narrowing.append(target)
+    for model_name in agent.allowed_subagent_models:
+        if uses_caller_zone:
+            yield _Site(f"{site}.allowed_subagent_models.{model_name}", "chat", model_name, owner=name)
+        for target in narrowing:
+            yield _Site(
+                f"{site}.delegate_to.{target}.allowed_subagent_models.{model_name}",
+                "chat",
+                model_name,
+                owner=(name, target),
+            )
+
+
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
     tools = builtin_tool_registry()
     tool_tags = config.ai_policy.tool_tags if config.ai_policy else {}
@@ -270,10 +306,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         cold_cache = judgments.cold_cache(config, name)
         cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model, owner=name)
-        # A personal template grants self-delegation using its template key, not the synthetic audit name.
-        self_target = site.split(".", 2)[1]
-        if self_target in agent.delegate_to or "workflow" in resolved.tools.tool_names:
-            yield _Site(f"{site}.default_subagent_model", "chat", agent.default_subagent_model, owner=name)
+        yield from _subagent_model_sites(config, agent, site, name, workflow="workflow" in resolved.tools.tool_names)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
         zoned = _has_zone(config, name)
         if zoned:

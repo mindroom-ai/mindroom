@@ -35,6 +35,7 @@ from mindroom.config.models import (
     CompactionOverrideConfig,
     FileAccess,
     ToolConfigEntry,
+    split_model_reference,
     validate_unique_tool_entries,
 )
 from mindroom.config.participation import ParticipationConfig  # noqa: TC001
@@ -389,6 +390,14 @@ class AgentConfig(BaseModel):
         description="Model alias for new self-copies when neither the call nor its profile specifies a model",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    allowed_subagent_models: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional allowlist of configured model aliases (without @<level>) for subagents and workflow "
+            "agent() calls started by this agent; null allows all configured models"
+        ),
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
     timezone: TimezoneName | None = Field(
         default=None,
         description="IANA timezone for this agent's dates, times, and schedules; inherits the top-level timezone",
@@ -570,6 +579,20 @@ class AgentConfig(BaseModel):
     def validate_unique_tools(cls, tools: list[ToolConfigEntry]) -> list[ToolConfigEntry]:
         """Ensure each normalized tool appears at most once."""
         return validate_unique_tool_entries(tools, scope_name="agent")
+
+    @field_validator("allowed_subagent_models")
+    @classmethod
+    def _validate_allowed_subagent_models(cls, models: list[str] | None) -> list[str] | None:
+        if models is None:
+            return None
+        if not models:
+            msg = "allowed_subagent_models must not be empty; omit or set to null to allow all configured models"
+            raise ValueError(msg)
+        for entry in models:
+            if split_model_reference(entry)[1] is not None:
+                msg = f"allowed_subagent_models: {entry!r} must be a configured model alias without '@<level>'"
+                raise ValueError(msg)
+        return validate_unique_entries(models, field_name="allowed_subagent_models")
 
     @field_validator("knowledge_bases")
     @classmethod

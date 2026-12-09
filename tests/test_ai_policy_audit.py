@@ -410,18 +410,19 @@ def _primary_by_site(report: AIPolicyAuditReport) -> dict[str, dict[str, Any]]:
 
 @pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
 @pytest.mark.parametrize("grant", [None, "workflow", "delegate"], ids=["no-grant", "workflow", "delegate"])
-def test_strict_checks_default_subagent_model_only_with_a_self_copy_grant(
+def test_strict_checks_subagent_models_only_with_a_grant(
     tmp_path: Path,
     personal: bool,
     grant: str | None,
 ) -> None:
-    """Strict audit blocks a denied self-copy model only when the owner can use it."""
+    """Strict audit checks each offered model only when the owner can use delegation or workflows."""
     source = _audit_source()
     source.pop("ai_policy")
     agent: dict[str, object] = {
         "display_name": "Mind",
         "allow_ai_tags": ["local"],
         "default_subagent_model": "cloud",
+        "allowed_subagent_models": ["default", "cloud"],
     }
     if grant == "workflow":
         agent["tools"] = ["workflow"]
@@ -436,15 +437,54 @@ def test_strict_checks_default_subagent_model_only_with_a_self_copy_grant(
 
     blocked = int(grant is not None)
     report = _strict_report(_write_config(tmp_path, source), exit_code=blocked)
-    assert report["blocked_primary_count"] == blocked
+    assert report["blocked_primary_count"] == 2 * blocked
     primary = _primary_by_site(report)
     assert primary[site]["verdict"] == "ALLOW"
-    row = primary.get(f"{site}.default_subagent_model")
+    default = primary.get(f"{site}.default_subagent_model")
+    denied = primary.get(f"{site}.allowed_subagent_models.cloud")
+    local = primary.get(f"{site}.allowed_subagent_models.default")
     if grant is None:
-        assert row is None
+        assert default is denied is local is None
     else:
-        assert row is not None
-        assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+        for row in (default, denied):
+            assert row is not None
+            assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+        assert local is not None
+        assert local["verdict"] == "ALLOW"
+
+
+@pytest.mark.parametrize("case", ["narrowing", "mixed", "disjoint", "personal"])
+def test_strict_audits_subagent_allowlists_under_target_zones(tmp_path: Path, case: str) -> None:
+    """Only routes that can use the caller's zone alone receive an unqualified allowlist row."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["models"]["cloud"]["tags"] = ["cloud"]
+    alias = "default" if case == "disjoint" else "cloud"
+    caller = {"display_name": "Leader", "delegate_to": ["worker"], "allowed_subagent_models": [alias]}
+    worker = {"display_name": "Worker", "allow_ai_tags": ["local"]}
+    source["agents"] = {"worker": worker}
+    if case == "disjoint":
+        caller["allow_ai_tags"] = ["local"]
+        worker.update(model="cloud", allow_ai_tags=["cloud"])
+        source["models"]["backup"]["tags"] = ["local", "cloud"]  # Both agents can still use the summary model.
+    if case == "mixed":
+        caller["delegate_to"] = ["open_worker", "worker"]
+        source["agents"]["open_worker"] = {"display_name": "Open Worker"}
+    if case == "personal":
+        source["personal_agents"] = {"pet": {"agent": caller}}
+        site = "personal_agents.pet.agent"
+    else:
+        source["agents"]["leader"] = caller
+        site = "agents.leader"
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert report["blocked_primary_count"] == 1
+    rows = {key: row["verdict"] for key, row in primary.items() if ".allowed_subagent_models." in key}
+    expected = {f"{site}.delegate_to.worker.allowed_subagent_models.{alias}": "BLOCK"}
+    if case == "mixed":
+        expected[f"{site}.allowed_subagent_models.cloud"] = "ALLOW"
+    assert rows == expected
 
 
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:

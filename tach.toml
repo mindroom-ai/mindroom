@@ -5134,6 +5134,7 @@ path = "mindroom.custom_tools.thread_model"
 depends_on = [
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
+    "mindroom.delegation.lifecycle",
     "mindroom.thread_models",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
@@ -14341,6 +14342,7 @@ depends_on = [
 visibility = [
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.custom_tools.matrix_message",
+    "mindroom.custom_tools.thread_model",
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",

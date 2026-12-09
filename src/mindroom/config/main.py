@@ -69,6 +69,7 @@ from mindroom.config.models import (
     ModelTable,
     RouterConfig,
     reject_unmergeable_spellings,
+    split_model_reference,
     unsupported_level_message,
 )
 from mindroom.config.personal_agents import PersonalAgentTemplateConfig  # noqa: TC001
@@ -1669,19 +1670,42 @@ class Config(BaseModel):
             self._require_mid_turn_backend(mid_turn(self, agent_name), f"agents.{agent_name}.mid_turn")
         return self
 
-    def _validate_default_subagent_models(self) -> None:
-        """Validate the default alias for self-copies on agents and personal templates."""
-        for base, agent in (
-            *((f"agents.{name}", agent) for name, agent in self.agents.items()),
-            *((f"personal_agents.{name}.agent", template.agent) for name, template in self.personal_agents.items()),
+    def _validate_subagent_models(self) -> None:
+        """Validate subagent model choices for agents and personal templates."""
+        for name, base, agent in (
+            *((name, f"agents.{name}", agent) for name, agent in self.agents.items()),
+            *(
+                (name, f"personal_agents.{name}.agent", template.agent)
+                for name, template in self.personal_agents.items()
+            ),
         ):
-            if (model := agent.default_subagent_model) is not None and model not in self.models:
-                raise ValueError(self._unknown_model_message(f"{base}.default_subagent_model", model))
+            default_model = agent.default_subagent_model
+            default = f"{base}.default_subagent_model"
+            if default_model is not None and default_model not in self.models:
+                raise ValueError(self._unknown_model_message(default, default_model))
+            if (allowed := agent.allowed_subagent_models) is None:
+                continue
+            field = f"{base}.allowed_subagent_models"
+            for entry in allowed:
+                if entry not in self.models:
+                    raise ValueError(self._unknown_model_message(field, entry))
+            if default_model is not None:
+                if split_model_reference(default_model)[0] not in allowed:
+                    msg = f"{default} ({default_model!r}) is not in {field} ({allowed!r})"
+                    raise ValueError(msg)
+            elif agent.model in self.models and (alias := split_model_reference(agent.model)[0]) not in allowed:
+                defaults = self.defaults.tool_names if agent.include_default_tools else []
+                if name in agent.delegate_to or "workflow" in self.expand_tool_names([*defaults, *agent.tool_names]):
+                    msg = (
+                        f"{base}.model ({agent.model!r}) is not in {field} ({allowed!r}); "
+                        f"set {default} to an allowed model or include {alias!r}"
+                    )
+                    raise ValueError(msg)
 
     @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:
         """Validate aliases for self-copies, cold-cache turns, listens, and skill reviews."""
-        self._validate_default_subagent_models()
+        self._validate_subagent_models()
         if self.defaults.cheap_model is not None and self.defaults.cheap_model not in self.models:
             msg = self._unknown_model_message("defaults.cheap_model", self.defaults.cheap_model)
             raise ValueError(msg)

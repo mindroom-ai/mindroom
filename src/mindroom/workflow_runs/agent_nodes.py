@@ -405,6 +405,7 @@ def _prepare_turn_spec(
             execution_identity=owner,
             depth=run.depth,
             model=target.model,
+            saved_model=previous.requested_model_name if previous is not None else None,
             grant="workflow",
         )
     except DelegationPendingError as exc:

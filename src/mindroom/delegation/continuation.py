@@ -214,6 +214,7 @@ def _authorize_continuation(
         runtime_paths=runtime_paths,
         execution_identity=owner,
         depth=depth,
+        saved_model=child.requested_model_name,
         grant=delegation_grant(child),
     )
     if isinstance(authorized, str):
