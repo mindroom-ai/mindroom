@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import pty
@@ -19,6 +20,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from mindroom.cli import interactive
+from tests.process_helpers import ensure_high_fd_headroom
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -165,20 +167,21 @@ def test_keys_typed_before_a_prompt_are_not_its_answer(
 ) -> None:
     """An Enter pressed while pairing waits must not accept "Is this your account?" once it appears."""
     min_fd = 1024  # FD_SETSIZE on Linux and macOS.
-    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if high_fd and 0 <= limits[0] <= min_fd:
-        try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (min_fd + 1, limits[1]))
-        except (OSError, ValueError):
-            pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
-        request.addfinalizer(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, limits))
+    if high_fd:
+        ensure_high_fd_headroom(request, resource, min_fd)
 
     primary, secondary = pty.openpty()
     try:
         if high_fd:
-            fd = fcntl.fcntl(secondary, fcntl.F_DUPFD_CLOEXEC, min_fd)
+            try:
+                fd = fcntl.fcntl(secondary, fcntl.F_DUPFD_CLOEXEC, min_fd)
+            except OSError as exc:
+                if exc.errno in {errno.EMFILE, errno.EINVAL}:
+                    pytest.skip("No free file descriptor >= FD_SETSIZE")
+                raise
             os.close(secondary)
             secondary = fd
+            assert secondary >= min_fd
         with os.fdopen(secondary, "r", closefd=False) as terminal_input:
             monkeypatch.setattr(sys, "stdin", terminal_input)
             os.write(primary, b"\r")

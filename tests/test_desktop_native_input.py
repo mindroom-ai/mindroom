@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import ctypes as c
-import fcntl
+import errno
 import os
-import resource
 import selectors
 import shutil
 import signal
@@ -25,6 +24,7 @@ from mindroom.desktop import input as desktop_input
 from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError, UserInterruptedError
 from mindroom.desktop.windows_input import WindowsInput
 from mindroom.desktop.x11_input import X11Input
+from tests.process_helpers import ensure_high_fd_headroom
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -243,23 +243,29 @@ def _wait_until_readable(stream: IO[str] | IO[bytes], *, timeout: float) -> bool
 
 def test_wait_until_readable_handles_high_fd_pipe(request: pytest.FixtureRequest) -> None:
     """An empty high-fd pipe times out, then becomes readable when data is written."""
+    fcntl = pytest.importorskip("fcntl")
+    resource = pytest.importorskip("resource")
     min_fd = 1024  # FD_SETSIZE on Linux and macOS.
-    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if 0 <= limits[0] <= min_fd:
-        try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (min_fd + 1, limits[1]))
-        except (OSError, ValueError):
-            pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
-        request.addfinalizer(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, limits))
+    ensure_high_fd_headroom(request, resource, min_fd)
 
     read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
-        high_fd = fcntl.fcntl(reader.fileno(), fcntl.F_DUPFD_CLOEXEC, min_fd)
+    try:
+        try:
+            high_fd = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, min_fd)
+        except OSError as exc:
+            if exc.errno in {errno.EMFILE, errno.EINVAL}:
+                pytest.skip("No free file descriptor >= FD_SETSIZE")
+            raise
+        finally:
+            os.close(read_fd)
         with os.fdopen(high_fd, "rb") as high_reader:
+            assert high_reader.fileno() >= min_fd
             assert not _wait_until_readable(high_reader, timeout=0)
-            writer.write(b"x")
+            os.write(write_fd, b"x")
             assert _wait_until_readable(high_reader, timeout=1)
             assert high_reader.read(1) == b"x"
+    finally:
+        os.close(write_fd)
 
 
 @pytest.fixture

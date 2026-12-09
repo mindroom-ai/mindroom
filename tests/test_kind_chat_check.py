@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
+import contextlib
+import errno
 import os
-import resource
 import subprocess
 import sys
 
 import pytest
 
 from cluster.k8s.kind.chat_check import extract_completed_reply, port_forward
+from tests.process_helpers import ensure_high_fd_headroom
 
 AGENT = "@mindroom_helper:mindroom.local"
 
@@ -122,6 +123,7 @@ def test_extract_completed_reply_ignores_unrelated_and_raises_on_error() -> None
         extract_completed_reply(events, AGENT, "$prompt")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="selectors on Windows cannot wait on subprocess pipes")
 @pytest.mark.parametrize("high_fd", [False, True], ids=["default-fd", "high-fd"])
 def test_port_forward_parses_ephemeral_port_and_handles_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -132,13 +134,10 @@ def test_port_forward_parses_ephemeral_port_and_handles_failure(
     """Port-forward reads the assigned port from stdout and reports exit status without leaking stderr."""
     real_popen = subprocess.Popen
     min_fd = 1024  # FD_SETSIZE on Linux and macOS.
-    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if high_fd and 0 <= limits[0] <= min_fd:
-        try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (min_fd + 1, limits[1]))
-        except (OSError, ValueError):
-            pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
-        request.addfinalizer(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, limits))
+    if high_fd:
+        fcntl = pytest.importorskip("fcntl")
+        resource = pytest.importorskip("resource")
+        ensure_high_fd_headroom(request, resource, min_fd)
 
     def spawn_script(code: str) -> None:
         def fake_popen(_cmd: list[str], **_kwargs: object) -> subprocess.Popen[str]:
@@ -150,10 +149,27 @@ def test_port_forward_parses_ephemeral_port_and_handles_failure(
                 text=True,
             )
             if high_fd:
-                assert proc.stdout is not None
-                with proc.stdout as stdout:
-                    fd = fcntl.fcntl(stdout.fileno(), fcntl.F_DUPFD_CLOEXEC, min_fd)
+                fd = None
+                try:
+                    assert proc.stdout is not None
+                    with proc.stdout as stdout:
+                        stdout_fd = stdout.fileno()
+                        try:
+                            fd = fcntl.fcntl(stdout_fd, fcntl.F_DUPFD_CLOEXEC, min_fd)
+                        except OSError as exc:
+                            if exc.errno in {errno.EMFILE, errno.EINVAL}:
+                                pytest.skip("No free file descriptor >= FD_SETSIZE")
+                            raise
+                    assert fd >= min_fd
                     proc.stdout = os.fdopen(fd, "r")
+                except BaseException:
+                    if fd is not None:
+                        # fdopen may already have closed it before raising.
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise
             return proc
 
         monkeypatch.setattr(subprocess, "Popen", fake_popen)
