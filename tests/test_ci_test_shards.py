@@ -800,6 +800,7 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
         ("cluster/terraform/terraform-k8s/hcloud-microos-snapshots.pkr.hcl", "tests/test_microos_snapshot_template.py"),
         ("cluster/scripts/db/apply-migration.sh", "tests/test_apply_migration_script.py"),
         ("scripts/smoke_mindroom_stack.py", "tests/test_smoke_mindroom_stack.py"),
+        ("scripts/smoke_helpers.py", "tests/test_model_defaults.py"),
         (".github/workflows/dashboard-tests.yml", "tests/test_ci_workflow_permissions.py"),
         ("skills/mindroom-docs/references/llms.txt", "tests/test_skills.py"),
         ("vulture_whitelist.py", "tests/test_vulture_whitelist.py"),

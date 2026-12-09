@@ -83,7 +83,7 @@ _PATH_RULES = {
         tests/test_apply_migration_script.py tests/test_deploy_release_script.py tests/test_mindroom_cli_script.py
         tests/test_update_api_keys_script.py tests/test_reexport_ratchet.py
     """,
-    "scripts/smoke_*.py": "tests/test_smoke_*.py tests/test_reexport_ratchet.py",
+    "scripts/smoke_*.py": "tests/test_smoke_*.py tests/test_reexport_ratchet.py tests/test_model_defaults.py",
     ".github/workflows/*": "tests/test_ci_*.py tests/test_release_*.py tests/test_desktop_native_packaging.py",
     "skills/mindroom-docs/*": """
         tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
