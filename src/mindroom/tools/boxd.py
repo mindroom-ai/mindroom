@@ -24,8 +24,8 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.worker_routing import normal_worker_key, worker_key_agent_name
-from mindroom.tools._boxd_io import CommandResult, read_stream_chunks, standalone_cd
-from mindroom.tools.native_helpers import status_error_json, validate_action_params
+from mindroom.tools._boxd_io import CommandResult, read_stream_chunks
+from mindroom.tools.native_helpers import require_non_blank_text, status_error_json, validate_action_params
 from mindroom.tools.string_mapping import parse_string_mapping
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ logger = get_logger(__name__)
 
 _BoxdRunAction = Literal["code", "shell"]
 _BoxdInspectAction = Literal["read_file", "list_files"]
-_BoxdFilesAction = Literal["create_file", "delete_file", "change_directory"]
+_BoxdFilesAction = Literal["create_file", "delete_file"]
 _BoxdSize = Literal["1x4", "2x8", "4x16", "8x32"]
 # Pinned so an ambient BOXD_BASE_URL or BOXD_API_URL can never send the API key to another endpoint.
 _BASE_URL = "https://boxd.sh:9443"
@@ -55,10 +55,11 @@ _LANGUAGES = {"python": "python3", "javascript": "node"}
 _SIZES: dict[_BoxdSize, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
 _NOT_READY_STATUSES = frozenset({"pending", "starting", "migrating"})
-_RUN_PARAMS = {"code": ("code",), "shell": ("command",)}
+_RUN_PARAMS = {"code": ("code", "cwd"), "shell": ("command", "cwd")}
+_RUN_REQUIRED = {"code": "code", "shell": "command"}
 _INSPECT_PARAMS = {"read_file": ("path",), "list_files": ("path",)}
 _READ_PATH = {"read_file": "path"}
-_FILES_PARAMS = {"create_file": ("path", "content"), "delete_file": ("path",), "change_directory": ("path",)}
+_FILES_PARAMS = {"create_file": ("path", "content"), "delete_file": ("path",)}
 _FILES_REQUIRED = dict.fromkeys(_FILES_PARAMS, "path")
 _DEFAULT_INSTRUCTIONS = (
     "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. "
@@ -130,7 +131,6 @@ class _BoxdTools(Toolkit):
         self._client: AsyncBoxd | None = None
         self._machine_id: str | None = None
         self._probed_machine_id: str | None = None
-        self._working_directory = _HOME
 
         resolved_instructions = (
             instructions.strip() if isinstance(instructions, str) and instructions.strip() else _DEFAULT_INSTRUCTIONS
@@ -149,7 +149,7 @@ class _BoxdTools(Toolkit):
         return self._client
 
     async def close(self) -> None:  # ty: ignore[incompatible-method-override] - the toolkit lifecycle awaits async close
-        """Close the run's client, leaving the persistent machine and working directory intact."""
+        """Close the run's client, leaving the persistent machine intact."""
         client, self._client = self._client, None
         self._probed_machine_id = None
         if client is not None:
@@ -233,11 +233,7 @@ class _BoxdTools(Toolkit):
             # A deleted VM can return either a terminal status or NotFoundError.
             if self.machine_id is None and (machine is None or machine.status in _UNUSABLE_STATUSES):
                 self._machine_id = self._probed_machine_id = None
-                self._working_directory = _HOME
-                msg = (
-                    f"boxd machine {machine_id} is no longer available; working directory reset to {_HOME}. "
-                    "Retry to use a fresh machine."
-                )
+                msg = f"boxd machine {machine_id} is no longer available. Retry to use a fresh machine."
                 raise RuntimeError(msg)
         machine = machine or await self._find_machine(machines, labels)
         created = machine is None
@@ -286,7 +282,7 @@ class _BoxdTools(Toolkit):
         machine_id: str,
         command: list[str],
         *,
-        cwd: str | None = None,
+        cwd: str,
         source: str | None = None,
         include_env: bool = True,
     ) -> CommandResult:
@@ -295,7 +291,7 @@ class _BoxdTools(Toolkit):
             machine_id,
             command=command,
             env=self.machine_env_vars if include_env else None,
-            cwd=cwd or self._working_directory,
+            cwd=cwd,
             close_stdin=source is None,
         ) as stream:
             if source is not None:
@@ -308,48 +304,36 @@ class _BoxdTools(Toolkit):
             raise RuntimeError(msg)
         return CommandResult(out, err, exit_code)
 
-    def _resolve_path(self, raw_path: str) -> str:
-        return posixpath.join(self._working_directory, raw_path)
-
-    async def _change_dir(self, machine_id: str, raw_dir: str) -> str:
-        target = self._resolve_path(raw_dir)
-        command = ["/bin/sh", "-c", 'cd -P -- "$1" && pwd -P', "mindroom", target]
-        result = await self._exec(machine_id, command, cwd="/", include_env=False)
-        if self._machine_id != machine_id:
-            msg = (
-                f"boxd machine {machine_id} is no longer active; working directory was not updated. "
-                "Retry to use the current machine."
-            )
-            raise RuntimeError(msg)
-        if result.exit_code != 0:
-            return f"Error: Directory {target} not found"
-        directory = result.stdout.removesuffix("\n")
-        if not directory.startswith("/") or "\n" in directory:
-            return status_error_json("boxd did not return a single absolute working directory")
-        self._working_directory = directory
-        return f"Changed directory to: {directory}"
-
-    async def boxd_run(self, action: _BoxdRunAction, code: str | None = None, command: str | None = None) -> str:
+    async def boxd_run(
+        self,
+        action: _BoxdRunAction,
+        code: str | None = None,
+        command: str | None = None,
+        cwd: str | None = None,
+    ) -> str:
         """Run code or a shell command on the boxd machine.
+
+        For either action, `cwd` applies only to this call and is relative to `/home/boxd` unless absolute.
+        The default is `/home/boxd`.
 
         Actions:
         - `code`: execute `code` in the configured language (default Python).
-        - `shell`: execute bash `command` in the current working directory (standalone `cd <dir>` updates cwd).
+        - `shell`: execute bash `command`.
         """
-        params = {"code": code, "command": command}
-        if error := _validate_params("boxd_run", action, _RUN_PARAMS, params, required_by_action=_RUN_PARAMS):
+        params = {"code": code, "command": command, "cwd": cwd}
+        if error := _validate_params("boxd_run", action, _RUN_PARAMS, params, required_by_action=_RUN_REQUIRED):
             return status_error_json(error)
         try:
+            directory = _HOME if cwd is None else posixpath.join(_HOME, require_non_blank_text(cwd, "cwd"))
             async with asyncio.timeout(self.timeout):
                 machine_id = await self._get_machine_id()
                 if action == "code":
                     assert code is not None
                     # Stdin resolves imports from cwd without leaving a script behind on cancellation.
-                    return (await self._exec(machine_id, [_LANGUAGES[self.language], "-"], source=code)).display()
+                    result = await self._exec(machine_id, [_LANGUAGES[self.language], "-"], cwd=directory, source=code)
+                    return result.display()
                 assert command is not None
-                if target := standalone_cd(command.strip()):
-                    return await self._change_dir(machine_id, target)
-                return (await self._exec(machine_id, ["bash", "-c", command])).display()
+                return (await self._exec(machine_id, ["bash", "-c", command], cwd=directory)).display()
         except Exception as exc:
             return self._operation_error("boxd_run", action, exc)
 
@@ -357,8 +341,8 @@ class _BoxdTools(Toolkit):
         """Read-only inspection of files and directories on the boxd machine.
 
         Actions:
-        - `read_file`: read contents of `path` (relative to working directory or absolute).
-        - `list_files`: list entries in `path` (defaults to current working directory).
+        - `read_file`: read contents of `path` (relative to `/home/boxd` or absolute).
+        - `list_files`: list entries in `path` (defaults to `/home/boxd`).
         """
         params = {"path": path}
         if error := _validate_params("boxd_inspect", action, _INSPECT_PARAMS, params, required_by_action=_READ_PATH):
@@ -366,7 +350,7 @@ class _BoxdTools(Toolkit):
         try:
             async with asyncio.timeout(self.timeout):
                 machine_id = await self._get_machine_id()
-                target = self._resolve_path(path) if path else self._working_directory
+                target = posixpath.join(_HOME, path) if path else _HOME
                 if action == "read_file":
                     data = await self._get_client().machines.fs.read(machine_id, target, length=MAX_READ_BYTES + 1)
                     if len(data) > MAX_READ_BYTES:
@@ -380,12 +364,13 @@ class _BoxdTools(Toolkit):
             return self._operation_error("boxd_inspect", action, exc)
 
     async def boxd_files(self, action: _BoxdFilesAction, path: str, content: str | None = None) -> str:
-        """Create/overwrite files, delete files/directories, or change working directory on the boxd machine.
+        """Create/overwrite files or delete files/directories on the boxd machine.
+
+        Relative paths are resolved against `/home/boxd`.
 
         Actions:
         - `create_file`: write `content` to `path` (creating parent directories as needed).
         - `delete_file`: remove file or directory at `path`.
-        - `change_directory`: switch the current working directory to `path`.
         """
         params = {"path": path, "content": content}
         if error := _validate_params("boxd_files", action, _FILES_PARAMS, params, required_by_action=_FILES_REQUIRED):
@@ -395,9 +380,7 @@ class _BoxdTools(Toolkit):
         try:
             async with asyncio.timeout(self.timeout):
                 machine_id = await self._get_machine_id()
-                if action == "change_directory":
-                    return await self._change_dir(machine_id, path)
-                target = self._resolve_path(path)
+                target = posixpath.join(_HOME, path)
                 fs = self._get_client().machines.fs
                 if action == "create_file":
                     assert content is not None

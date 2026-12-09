@@ -5,43 +5,51 @@ from __future__ import annotations
 import base64
 import posixpath
 import shlex
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
-from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
     SetupType,
     ToolCategory,
     ToolFileAccess,
+    ToolManagedInitArg,
     ToolStatus,
     bool_config_field,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
+from mindroom.tool_system.worker_routing import normal_worker_key
 from mindroom.tools.native_helpers import (
     UNSET,
     prepare_python_code,
+    require_non_blank_text,
     require_non_empty,
     resolve_bool_toggle,
     status_error_json,
+    validate_action_params,
 )
 from mindroom.tools.string_mapping import parse_string_mapping
 
-__all__ = ["daytona_tools"]
+if TYPE_CHECKING:
+    from daytona import Daytona, Sandbox
 
-logger = get_logger(__name__)
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = ["daytona_tools"]
 
 _DaytonaRunAction = Literal["code", "shell"]
 _DaytonaInspectAction = Literal["read_file", "list_files"]
-_DaytonaFilesAction = Literal["create_file", "delete_file", "change_directory"]
+_DaytonaFilesAction = Literal["create_file", "delete_file"]
 _VALID_LANGUAGES = frozenset({"python", "javascript", "typescript"})
+_RESERVED_LABELS = frozenset({"created_by", "mindroom_worker", "language", "persistent"})
+_UNUSABLE_STATES = frozenset({"destroyed", "destroying", "error", "build_failed"})
 _DEFAULT_API_URL = "https://app.daytona.io/api"
-_DEFAULT_INSTRUCTIONS = (
-    "You have a Daytona remote sandbox that keeps its working directory across calls in this reply. "
-    "Execute code in the sandbox and report the actual output."
-)
+_HOME = "/home/daytona"
+_RUN_PARAMS = {"code": ("code",), "shell": ("command", "cwd")}
+_RUN_REQUIRED = {"code": "code", "shell": "command"}
+_DEFAULT_INSTRUCTIONS = "You have a Daytona remote sandbox. Execute code in the sandbox and report the actual output."
 
 
 def _normalize_language(value: str | None) -> str | None:
@@ -54,6 +62,10 @@ def _normalize_language(value: str | None) -> str | None:
         msg = f"Unsupported Daytona sandbox_language {value!r}; expected one of: {', '.join(sorted(_VALID_LANGUAGES))}"
         raise ValueError(msg)
     return normalized
+
+
+def _resolve_sandbox_path(raw_path: str) -> str:
+    return posixpath.normpath(posixpath.join(_HOME, raw_path))
 
 
 class _DaytonaTools(Toolkit):
@@ -78,6 +90,8 @@ class _DaytonaTools(Toolkit):
         verify_ssl: bool | None = True,
         persistent: bool | None = UNSET,
         instructions: str | None = None,
+        *,
+        worker_target: ResolvedWorkerTarget | None = None,
     ) -> None:
         if not isinstance(api_key, str) or not api_key.strip():
             msg = "Daytona API key is required."
@@ -86,7 +100,7 @@ class _DaytonaTools(Toolkit):
         self.api_key = api_key.strip()
         self.api_url = api_url.strip() if isinstance(api_url, str) and api_url.strip() else None
         self.sandbox_id = sandbox_id.strip() if isinstance(sandbox_id, str) and sandbox_id.strip() else None
-        self.sandbox_language = _normalize_language(sandbox_language)
+        self.sandbox_language = _normalize_language(sandbox_language) or "python"
         self.sandbox_target = (
             sandbox_target.strip() if isinstance(sandbox_target, str) and sandbox_target.strip() else None
         )
@@ -95,6 +109,9 @@ class _DaytonaTools(Toolkit):
         self.sandbox_os_user = sandbox_os_user
         self.sandbox_env_vars = parse_string_mapping(sandbox_env_vars, field_name="sandbox_env_vars")
         self.sandbox_labels = parse_string_mapping(sandbox_labels, field_name="sandbox_labels")
+        if reserved := _RESERVED_LABELS.intersection(self.sandbox_labels or {}):
+            msg = f"daytona sandbox_labels cannot use reserved keys: {', '.join(sorted(reserved))}"
+            raise ValueError(msg)
         self.sandbox_public = sandbox_public
         self.organization_id = (
             organization_id.strip() if isinstance(organization_id, str) and organization_id.strip() else None
@@ -104,10 +121,10 @@ class _DaytonaTools(Toolkit):
         # Keep TLS certificate verification enabled unless explicitly disabled with False.
         self.verify_ssl = verify_ssl is not False
         self.persistent = resolve_bool_toggle(persistent, default=True)
+        self._reuse_key = normal_worker_key(worker_target) if worker_target is not None else None
 
-        self._client: Any | None = None
-        self._working_directory = "/home/daytona"
-        self._persistent_sandbox_id: str | None = None
+        self._client: Daytona | None = None
+        self._sandbox_id: str | None = None
 
         resolved_instructions = (
             instructions.strip() if isinstance(instructions, str) and instructions.strip() else _DEFAULT_INSTRUCTIONS
@@ -137,7 +154,7 @@ class _DaytonaTools(Toolkit):
             )
             raise ValueError(msg)
 
-    def _get_client(self) -> Any:  # noqa: ANN401 - optional daytona.Daytona client
+    def _get_client(self) -> Daytona:
         if self._client is None:
             from daytona import Daytona, DaytonaConfig
 
@@ -157,7 +174,7 @@ class _DaytonaTools(Toolkit):
         return self._client
 
     @staticmethod
-    def _disable_client_tls_verification(client: Any) -> None:  # noqa: ANN401 - optional daytona client
+    def _disable_client_tls_verification(client: Daytona) -> None:
         """Disable TLS verification on this single Daytona client instance only."""
         from daytona_api_client.rest import RESTClientObject
 
@@ -173,94 +190,117 @@ class _DaytonaTools(Toolkit):
             old_http.close()
             client._http_client = httpx.Client(verify=False, timeout=timeout)  # noqa: S501 - explicit verify_ssl=False
 
-    def _create_sandbox(self) -> Any:  # noqa: ANN401 - optional daytona.Sandbox
+    def _labels(self) -> dict[str, str]:
+        labels = {**(self.sandbox_labels or {}), "created_by": "mindroom", "language": self.sandbox_language}
+        if self.persistent:
+            if self._reuse_key is None:
+                msg = "daytona needs a resolved MindRoom worker for this agent, or a configured sandbox_id"
+                raise ValueError(msg)
+            labels.update(mindroom_worker=self._reuse_key, persistent="true")
+        return labels
+
+    def _find_sandbox(self, client: Daytona, labels: dict[str, str]) -> Sandbox | None:
+        from daytona import ListSandboxesQuery
+
+        query = ListSandboxesQuery(labels=labels, targets=[self.sandbox_target] if self.sandbox_target else None)
+        # The SDK iterates all pages. SandboxState is a str enum, so both it and plain strings compare by value.
+        eligible = (sandbox for sandbox in client.list(query) if sandbox.state not in _UNUSABLE_STATES)
+        return min(eligible, key=lambda sandbox: (sandbox.state != "started", sandbox.id), default=None)
+
+    def _create_sandbox(self, client: Daytona, labels: dict[str, str]) -> Sandbox:
         from daytona import CodeLanguage, CreateSandboxFromSnapshotParams
 
-        client = self._get_client()
-        language = CodeLanguage(self.sandbox_language or "python")
-        labels = dict(self.sandbox_labels or {})
-        labels.setdefault("created_by", "mindroom_daytona_toolkit")
-        labels.setdefault("language", str(language.value))
-        if self.persistent:
-            labels.setdefault("persistent", "true")
         params = CreateSandboxFromSnapshotParams(
-            language=language,
+            language=CodeLanguage(self.sandbox_language),
             os_user=self.sandbox_os_user,
             env_vars=self.sandbox_env_vars,
             auto_stop_interval=self.auto_stop_interval,
             labels=labels,
             public=self.sandbox_public,
         )
-        sandbox = client.create(params, timeout=self.timeout)
-        if self.persistent:
-            self._persistent_sandbox_id = sandbox.id
-        return sandbox
+        # The SDK waits for the new sandbox to be started.
+        return client.create(params, timeout=self.timeout)
 
-    def _get_or_create_sandbox(self) -> Any:  # noqa: ANN401 - optional daytona.Sandbox
+    def _get_existing_sandbox(self, sandbox_id: str) -> Sandbox:
+        from daytona import DaytonaNotFoundError
+
         client = self._get_client()
+        sandbox = None
         try:
-            sandbox = None
-            target_id = self.sandbox_id or (self._persistent_sandbox_id if self.persistent else None)
-            if target_id:
-                try:
-                    sandbox = client.get(target_id)
-                except Exception as exc:
-                    logger.debug("daytona_get_sandbox_failed", sandbox_id=target_id, error=str(exc))
-                    sandbox = None
-            if sandbox is None:
-                sandbox = self._create_sandbox()
-            if getattr(sandbox, "state", None) != "started":
-                client.start(sandbox, timeout=self.timeout)
-        except Exception:
-            if self.auto_create_sandbox:
-                return self._create_sandbox()
-            raise
+            sandbox = client.get(sandbox_id)
+            if sandbox.state not in _UNUSABLE_STATES:
+                if sandbox.state != "started":
+                    client.start(sandbox, timeout=self.timeout)
+                return sandbox
+        except Exception as exc:
+            # A cached sandbox can also disappear or enter a terminal state while starting.
+            lost = isinstance(exc, DaytonaNotFoundError) or (sandbox is not None and sandbox.state in _UNUSABLE_STATES)
+            if self.sandbox_id is not None or not lost:
+                raise
         else:
-            return sandbox
+            if self.sandbox_id is not None:
+                msg = f"daytona sandbox {sandbox_id} is {getattr(sandbox.state, 'value', sandbox.state)!r}"
+                raise RuntimeError(msg)
+        self._sandbox_id = None
+        msg = f"daytona sandbox {sandbox_id} is no longer available. Retry to use a fresh sandbox."
+        raise RuntimeError(msg)
 
-    def _resolve_sandbox_path(self, raw_path: str) -> str:
-        if raw_path.startswith("/"):
-            return posixpath.normpath(raw_path)
-        return posixpath.normpath(posixpath.join(self._working_directory, raw_path))
+    def _get_or_create_sandbox(self) -> Sandbox:
+        if sandbox_id := self.sandbox_id or self._sandbox_id:
+            return self._get_existing_sandbox(sandbox_id)
 
-    def _change_dir(self, sandbox: Any, raw_dir: str) -> str:  # noqa: ANN401
-        target = self._resolve_sandbox_path(raw_dir)
-        check = sandbox.process.exec(
-            f"test -d {shlex.quote(target)} && echo 'exists' || echo 'not found'",
-            cwd="/",
-        )
-        if "exists" in str(check.result):
-            self._working_directory = target
-            return f"Changed directory to: {target}"
-        return f"Error: Directory {target} not found"
+        labels = self._labels()
+        client = self._get_client()
+        sandbox = self._find_sandbox(client, labels) if self.persistent else None
+        if sandbox is None and self.persistent and not self.auto_create_sandbox:
+            msg = "No matching daytona sandbox found and auto_create_sandbox is disabled."
+            raise RuntimeError(msg)
+        if sandbox is not None and sandbox.state != "started":
+            try:
+                client.start(sandbox, timeout=self.timeout)
+            except Exception:
+                if not self.auto_create_sandbox:
+                    raise
+                sandbox = None
+        if sandbox is None:
+            sandbox = self._create_sandbox(client, labels)
+        self._sandbox_id = sandbox.id
+        return sandbox
 
     def daytona_run(
         self,
         action: _DaytonaRunAction,
         code: str | None = None,
         command: str | None = None,
+        cwd: str | None = None,
     ) -> str:
         """Run code or a shell command in the remote Daytona sandbox.
 
         Actions:
         - `code`: execute `code` in the configured sandbox language (default Python).
-        - `shell`: execute bash `command` in the sandbox's current working directory (standalone `cd <dir>` updates cwd).
+        - `shell`: execute a shell `command` with an optional per-call `cwd` (absolute or relative to `/home/daytona`,
+          which is also the default).
         """
+        params = {"code": code, "command": command, "cwd": cwd}
+        if error := validate_action_params(
+            "daytona_run",
+            action,
+            _RUN_PARAMS,
+            params,
+            required_by_action=_RUN_REQUIRED,
+        ):
+            return status_error_json(error)
         try:
-            sandbox = self._get_or_create_sandbox()
             if action == "code":
                 source = require_non_empty(code, "code")
-                if (self.sandbox_language or "python") == "python":
+                if self.sandbox_language == "python":
                     source = prepare_python_code(source)
-                return str(sandbox.process.code_run(source).result)
-            if action == "shell":
-                cmd = require_non_empty(command, "command")
-                if cmd.startswith("cd ") and "&&" not in cmd and ";" not in cmd and "|" not in cmd:
-                    return self._change_dir(sandbox, cmd[3:].strip())
-                return str(sandbox.process.exec(cmd, cwd=self._working_directory).result)
+                return str(self._get_or_create_sandbox().process.code_run(source).result)
+            cmd = require_non_empty(command, "command")
+            directory = _HOME if cwd is None else _resolve_sandbox_path(require_non_blank_text(cwd, "cwd"))
+            return str(self._get_or_create_sandbox().process.exec(cmd, cwd=directory).result)
         except Exception as exc:
             return status_error_json(f"Error in daytona_run ({action}): {exc}")
-        return status_error_json(f"Unsupported action: {action}")
 
     def daytona_inspect(
         self,
@@ -270,19 +310,20 @@ class _DaytonaTools(Toolkit):
         """Read-only inspection of files and directories in the Daytona sandbox.
 
         Actions:
-        - `read_file`: read contents of `path` (relative to working directory or absolute).
-        - `list_files`: list entries in `path` (defaults to current working directory).
+        - `read_file`: read contents of `path` (relative to `/home/daytona` or absolute).
+        - `list_files`: list entries in `path` (defaults to `/home/daytona`).
         """
         try:
-            sandbox = self._get_or_create_sandbox()
             if action == "read_file":
-                target = self._resolve_sandbox_path(require_non_empty(path, "path"))
+                target = _resolve_sandbox_path(require_non_empty(path, "path"))
+                sandbox = self._get_or_create_sandbox()
                 result = sandbox.process.exec(f"cat {shlex.quote(target)}")
                 if result.exit_code != 0:
                     return status_error_json(f"Error reading file: {result.result}")
                 return str(result.result)
             if action == "list_files":
-                target = self._resolve_sandbox_path(path) if path else self._working_directory
+                target = _resolve_sandbox_path(path) if path else _HOME
+                sandbox = self._get_or_create_sandbox()
                 result = sandbox.process.exec(f"ls -la {shlex.quote(target)}")
                 if result.exit_code != 0:
                     return status_error_json(f"Error listing directory: {result.result}")
@@ -297,22 +338,23 @@ class _DaytonaTools(Toolkit):
         path: str,
         content: str | None = None,
     ) -> str:
-        """Create/overwrite files, delete files/directories, or change working directory in the Daytona sandbox.
+        """Create/overwrite files or delete files/directories in the Daytona sandbox.
+
+        Relative paths are resolved against `/home/daytona`.
 
         Actions:
         - `create_file`: write `content` to `path` (creating parent directories as needed).
         - `delete_file`: remove file or directory at `path`.
-        - `change_directory`: switch per-reply working directory to `path`.
         """
+        if action not in ("create_file", "delete_file"):
+            return status_error_json(f"Unsupported action: {action}")
+        if action == "create_file" and content is None:
+            return status_error_json("Error creating file: content is required")
         try:
+            target = _resolve_sandbox_path(require_non_empty(path, "path"))
             sandbox = self._get_or_create_sandbox()
-            raw_path = require_non_empty(path, "path")
-            if action == "change_directory":
-                return self._change_dir(sandbox, raw_path)
-            target = self._resolve_sandbox_path(raw_path)
             if action == "create_file":
-                if content is None:
-                    return status_error_json("Error creating file: content is required")
+                assert content is not None
                 parent = posixpath.dirname(target)
                 if parent and parent != "/":
                     mkdir_res = sandbox.process.exec(f"mkdir -p {shlex.quote(parent)}")
@@ -325,18 +367,17 @@ class _DaytonaTools(Toolkit):
                 if write_res.exit_code != 0:
                     return status_error_json(f"Failed to create file: {write_res.result}")
                 return f"File created/updated: {target}"
-            if action == "delete_file":
-                check = sandbox.process.exec(
-                    f"test -d {shlex.quote(target)} && echo 'directory' || echo 'file'",
-                )
-                flag = "-rf" if "directory" in str(check.result) else "-f"
-                rm_res = sandbox.process.exec(f"rm {flag} {shlex.quote(target)}")
-                if rm_res.exit_code != 0:
-                    return status_error_json(f"Failed to delete: {rm_res.result}")
-                return f"Deleted: {target}"
+            check = sandbox.process.exec(
+                f"test -d {shlex.quote(target)} && echo 'directory' || echo 'file'",
+            )
+            flag = "-rf" if "directory" in str(check.result) else "-f"
+            rm_res = sandbox.process.exec(f"rm {flag} {shlex.quote(target)}")
+            if rm_res.exit_code != 0:
+                return status_error_json(f"Failed to delete: {rm_res.result}")
         except Exception as exc:
             return status_error_json(f"Error in daytona_files ({action}): {exc}")
-        return status_error_json(f"Unsupported action: {action}")
+        else:
+            return f"Deleted: {target}"
 
 
 @register_tool_with_metadata(
@@ -375,7 +416,7 @@ class _DaytonaTools(Toolkit):
             type="text",
             required=False,
             placeholder="sandbox-123",
-            description="Specific sandbox ID to use. If None, creates or uses persistent sandbox",
+            description="Specific sandbox ID to use instead of finding or creating a sandbox",
         ),
         ConfigField(
             name="sandbox_language",
@@ -433,7 +474,7 @@ class _DaytonaTools(Toolkit):
             required=False,
             default="{}",
             placeholder='{"label": "value"}',
-            description="Labels for the sandbox (JSON format)",
+            description="Labels for new sandboxes, also used for persistent lookup (JSON format)",
         ),
         ConfigField(
             name="organization_id",
@@ -454,13 +495,13 @@ class _DaytonaTools(Toolkit):
         bool_config_field(
             "auto_create_sandbox",
             "Auto Create Sandbox",
-            description="Create a fallback sandbox after a sandbox-management error",
+            description="Create a persistent sandbox if none matches or the selected sandbox fails to start",
         ),
         bool_config_field("verify_ssl", "Verify SSL", description="Whether to verify SSL certificates"),
         bool_config_field(
             "persistent",
             "Persistent",
-            description="Whether to reuse the same sandbox across calls within one reply",
+            description="Reuse a sandbox across replies for the same MindRoom worker instead of creating one per reply",
         ),
         bool_config_field(
             "sandbox_public",
@@ -477,6 +518,7 @@ class _DaytonaTools(Toolkit):
             description="Custom instructions for the toolkit",
         ),
     ],
+    managed_init_args=(ToolManagedInitArg.WORKER_TARGET,),
     dependencies=["daytona"],
     docs_url="https://docs.mindroom.chat/tools/automation-and-platforms/#daytona",
     function_names=("daytona_files", "daytona_inspect", "daytona_run"),

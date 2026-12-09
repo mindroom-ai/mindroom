@@ -2921,7 +2921,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Specific sandbox ID to use. If None, creates or uses persistent sandbox",
+          "description": "Specific sandbox ID to use instead of finding or creating a sandbox",
           "env": [],
           "label": "Sandbox ID",
           "name": "sandbox_id",
@@ -3012,7 +3012,7 @@
         {
           "authored_override": true,
           "default": "{}",
-          "description": "Labels for the sandbox (JSON format)",
+          "description": "Labels for new sandboxes, also used for persistent lookup (JSON format)",
           "env": [],
           "label": "Sandbox Labels",
           "name": "sandbox_labels",
@@ -3051,7 +3051,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Create a fallback sandbox after a sandbox-management error",
+          "description": "Create a persistent sandbox if none matches or the selected sandbox fails to start",
           "env": [],
           "label": "Auto Create Sandbox",
           "name": "auto_create_sandbox",
@@ -3077,7 +3077,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Whether to reuse the same sandbox across calls within one reply",
+          "description": "Reuse a sandbox across replies for the same MindRoom worker instead of creating one per reply",
           "env": [],
           "label": "Persistent",
           "name": "persistent",

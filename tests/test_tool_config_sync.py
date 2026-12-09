@@ -296,13 +296,13 @@ def test_daytona_converts_authored_sandbox_values() -> None:
     assert tool.sandbox_labels == {"team": "agents"}
 
 
-def test_daytona_blank_optional_sandbox_values_become_none() -> None:
+def test_daytona_blank_optional_sandbox_values_use_defaults() -> None:
     """Cleared dashboard fields should preserve Daytona's optional defaults."""
     tool_class = cast("Any", _BUILTINS.factory("daytona")())
 
     tool = tool_class(api_key="dt-test", sandbox_language="", sandbox_env_vars="", sandbox_labels="")
 
-    assert tool.sandbox_language is None
+    assert tool.sandbox_language == "python"
     assert tool.sandbox_env_vars is None
     assert tool.sandbox_labels is None
 
