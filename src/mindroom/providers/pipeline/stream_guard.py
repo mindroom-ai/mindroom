@@ -1,4 +1,8 @@
-"""Stop model streams whose recent output repeats exactly."""
+"""Stop model streams whose recent output repeats exactly.
+
+The guard sees only emitted deltas: Chat Completions can hold leading whitespace while looking for an inline thinking
+block, so a whitespace-only stream in that state is not checked in flight.
+"""
 
 from __future__ import annotations
 

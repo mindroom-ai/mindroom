@@ -2506,16 +2506,16 @@ _FUNCTION_CALL = {
 _SERVER_ERROR = {"type": "error", "sequence_number": 8, "code": "server_error", "message": "boom", "param": None}
 
 
-def _item_event(kind: str, item: dict[str, Any]) -> dict[str, Any]:
-    return {"type": f"response.output_item.{kind}", "sequence_number": 1, "output_index": 0, "item": item}
+def _item_event(kind: str, item: dict[str, Any], *, output_index: int = 0) -> dict[str, Any]:
+    return {"type": f"response.output_item.{kind}", "sequence_number": 1, "output_index": output_index, "item": item}
 
 
-def _argument_delta(delta: str) -> dict[str, Any]:
+def _argument_delta(delta: str, *, output_index: int = 0, item_id: str = "fc_1") -> dict[str, Any]:
     return {
         "type": "response.function_call_arguments.delta",
         "sequence_number": 2,
-        "item_id": "fc_1",
-        "output_index": 0,
+        "item_id": item_id,
+        "output_index": output_index,
         "delta": delta,
     }
 
@@ -2541,6 +2541,61 @@ async def test_responses_stream_emits_only_new_tool_arguments_and_assembles_them
     [ready] = [event.call for event in events if isinstance(event, ToolCallReady)]
     assert ready["function"]["arguments"] == '{"city": "Paris"}'
     assert completed(events).message.tool_calls == [ready]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_done", [True, False], ids=["out-of-order-done", "terminal-only"])
+@pytest.mark.parametrize("item_ids", [True, False], ids=["item-ids", "index-fallback"])
+async def test_responses_stream_keeps_interleaved_tool_arguments_separate(
+    tmp_path: Path,
+    *,
+    second_done: bool,
+    item_ids: bool,
+) -> None:
+    # The repeated deltas would fill a guard window only if the two calls shared a tail.
+    spaces = " " * 8_192
+    opening = '{"city": '
+    first = {**_FUNCTION_CALL, "id": "fc_1" if item_ids else None, "arguments": opening}
+    second = {**first, "id": "fc_2" if item_ids else None, "call_id": "call_2"}
+    finished = [
+        {**first, "arguments": opening + spaces + '"Paris"}', "status": "completed"},
+        {**second, "arguments": opening + spaces + '"Rome"}', "status": "completed"},
+    ]
+    reply = _responses_reply(
+        _text_events("")[0],
+        _item_event("added", first),
+        _item_event("added", second, output_index=1),
+        _argument_delta(spaces),
+        _argument_delta(spaces, output_index=1, item_id="fc_2"),
+        _argument_delta('"Rome"}', output_index=1, item_id="fc_2"),
+        *([_item_event("done", finished[1], output_index=1)] if second_done else []),
+        _argument_delta('"Paris"}'),
+        _completed(finished),
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
+
+    progress = [
+        (event.tool_call_key, event.tool_args)
+        for event in events
+        if isinstance(event, StreamProgress) and event.tool_args
+    ]
+    first_key, second_key = ("fc_1", "fc_2") if item_ids else (0, 1)
+    assert progress == [
+        (first_key, opening),
+        (second_key, opening),
+        (first_key, spaces),
+        (second_key, spaces),
+        (second_key, '"Rome"}'),
+        (first_key, '"Paris"}'),
+    ]
+    ready = [event.call for event in events if isinstance(event, ToolCallReady)]
+    assert [(call["call_id"], call["function"]["arguments"]) for call in ready] == [
+        (item["call_id"], item["arguments"]) for item in (finished[::-1] if second_done else finished)
+    ]
+    assert completed(events).message.tool_calls == (ready[::-1] if second_done else ready)
+    assert len(built.requests) == 1
 
 
 @pytest.mark.asyncio
