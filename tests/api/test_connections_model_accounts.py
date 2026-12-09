@@ -17,10 +17,10 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
 from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
-from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.providers.pipeline import fallback
-from mindroom.providers.registry import build_model_provider
+from mindroom.providers.registry import _cooldown_key, build_model_provider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 _ORIGIN = "https://portal.example.org"
 _PATH = "/api/connections/model-accounts"
+_SHARED_PATH = "/api/model-accounts"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
 _CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}
@@ -50,6 +51,7 @@ def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
         {
             **trusted_upstream_env(),
             "MINDROOM_PUBLIC_URL": _ORIGIN,
+            "CODEX_HOME": str(tmp_path / "host-codex"),
             "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"p" * 32).decode(),
         },
     )
@@ -342,3 +344,140 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
         else:
             assert await connected()
             assert auth_file.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_shared_accounts_require_dashboard_admin_and_reject_overrides(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+) -> None:
+    _, headers = portal
+    publish_api_payload(main.app, {"administrators": [_ALICE]})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        for method, path in [
+            ("GET", _SHARED_PATH),
+            *(("POST", f"{_SHARED_PATH}/codex/{action}") for action in ("connect", "cancel", "disconnect")),
+        ]:
+            for auth, suffix, code in (
+                ({}, "", 401),
+                (headers["bob"], "", 403),
+                (headers["alice"], "?user_id=bob", 400),
+            ):
+                response = await client.request(method, path + suffix, headers=auth)
+                assert response.status_code == code
+                assert response.headers["cache-control"] == "private, no-store"
+                assert response.headers["referrer-policy"] == "no-referrer"
+            if method == "POST":
+                invalid = await client.post(path, json={"codex_home": "/not-accepted"}, headers=headers["alice"])
+                assert invalid.status_code == 422
+                assert invalid.headers["cache-control"] == "private, no-store"
+                wrong_origin = await client.post(path, headers=headers["alice"] | {"Origin": "https://other.example"})
+                assert wrong_origin.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldowns(  # noqa: PLR0915 - one end-to-end flow
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    device_auth: tuple[asyncio.Event, list[httpx.AsyncClient]],
+) -> None:
+    paths, headers = portal
+    root = paths.storage_root
+    publish_api_payload(main.app, {"administrators": [_ALICE]})
+    host = tmp_path / "host-codex"
+    personal = user_codex_home(root, _ALICE)
+    dashboard = shared_codex_home(root)
+    auth_file = dashboard / "auth.json"
+    payload = {
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": unsigned_jwt({"exp": 4102444800}),
+            "id_token": unsigned_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
+        },
+    }
+    write_codex_auth(host, payload)
+    write_codex_auth(personal, payload, credentials_manager=get_runtime_credentials_manager(paths))
+    host_saved, personal_saved = (home.joinpath("auth.json").read_bytes() for home in (host, personal))
+    mark_disconnected_notice_sent(root, _ALICE, "codex")
+    models = {
+        "default": _SHARED_CODEX | {"provider": "openai_codex"},
+        "personal": _CODEX,
+        "override": _SHARED_CODEX | {"extra_kwargs": {"codex_home": str(host)}},
+        "proxy": _SHARED_CODEX | {"extra_kwargs": {"client_params": {"base_url": "https://proxy.example/codex"}}},
+    }
+    config = Config.model_validate({"models": models})
+    scopes = {name: _cooldown_key(config, name, runtime_paths=paths) for name in models}
+    assert scopes["default"].endswith(":codex:shared")
+    assert scopes["proxy"].endswith(":codex:shared")
+    for key in scopes.values():
+        monkeypatch.setitem(fallback._COOLDOWN_UNTIL, key, 3.0)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app),
+        base_url=_ORIGIN,
+        headers=headers["alice"],
+    ) as client:
+
+        async def read() -> dict[str, object]:
+            response = await client.get(_SHARED_PATH)
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "private, no-store"
+            [entry] = response.json()["accounts"]
+            return entry
+
+        async def mutate(action: str) -> httpx.Response:
+            return await client.post(f"{_SHARED_PATH}/codex/{action}")
+
+        try:
+            assert await read() == {
+                "provider": "codex",
+                "display_name": "Codex (ChatGPT)",
+                "models": [],
+                "connected": False,
+                "has_credentials": False,
+                "plan_type": None,
+                "host_fallback_connected": True,
+                "host_fallback_plan_type": "pro",
+                "active_source": "host",
+                "challenge": None,
+            }
+            started = await mutate("connect")  # Pre-connect with no model configured.
+            assert started.status_code == 200
+            challenge = started.json()
+            assert set(challenge) == {"login_id", "verification_url", "user_code", "expires_at", "status", "error"}
+            assert challenge["verification_url"] == "https://auth.openai.com/codex/device"
+            assert (await mutate("connect")).json() == challenge
+            assert (await read())["challenge"] == challenge
+            assert (await mutate("cancel")).status_code == 204
+            assert (await read())["challenge"] is None
+            assert not auth_file.exists()
+
+            dashboard.mkdir(parents=True, exist_ok=True)
+            auth_file.write_bytes(b"corrupt")
+            publish_api_payload(main.app, {"administrators": [_ALICE], "models": models})
+            entry = await read()
+            assert entry["models"] == ["default"]
+            assert (entry["active_source"], entry["has_credentials"], entry["connected"]) == ("dashboard", True, False)
+            assert (await mutate("connect")).status_code == 200
+            assert (await mutate("cancel")).status_code == 204
+            assert auth_file.read_bytes() == b"corrupt"
+            assert (await mutate("connect")).status_code == 200
+            device_auth[0].set()
+            async with asyncio.timeout(5):
+                while not (entry := await read())["connected"]:
+                    pass  # Each snapshot reads off-loop, and the device transport is controlled by the test.
+            assert entry["active_source"] == "dashboard"
+            assert auth_file.read_bytes().startswith(b"MINDROOM-CREDENTIALS-V1\n")
+            assert scopes["default"] not in fallback._COOLDOWN_UNTIL
+            assert scopes["proxy"] not in fallback._COOLDOWN_UNTIL
+            monkeypatch.setitem(fallback._COOLDOWN_UNTIL, scopes["default"], 3.0)
+            assert (await mutate("disconnect")).status_code == 204
+            assert scopes["default"] not in fallback._COOLDOWN_UNTIL
+            assert all(scopes[name] in fallback._COOLDOWN_UNTIL for name in ("personal", "override"))
+            assert (await read())["active_source"] == "host"
+            assert not auth_file.exists()
+            assert host.joinpath("auth.json").read_bytes() == host_saved
+            assert personal.joinpath("auth.json").read_bytes() == personal_saved
+            assert disconnected_notice_sent(root, _ALICE, "codex")
+        finally:
+            await CODEX_LOGINS.close_all()

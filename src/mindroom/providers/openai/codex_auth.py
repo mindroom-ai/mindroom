@@ -1,4 +1,4 @@
-"""Exchange, store, and refresh personal or CLI-provided ChatGPT OAuth logins for Codex."""
+"""Exchange, store, and refresh MindRoom-managed or CLI-provided ChatGPT OAuth logins for Codex."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from cryptography.exceptions import InvalidTag
 
+from mindroom.credentials.environment import get_secret_from_env
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
 from mindroom.providers.errors import CliLoginError
@@ -25,18 +26,20 @@ if TYPE_CHECKING:
     import httpx
 
     from mindroom.config.models import ModelConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
 
 __all__ = [
     "CODEX_AUTH_ISSUER",
     "CODEX_BASE_URL",
     "CODEX_CLIENT_ID",
+    "SHARED_CODEX_COOLDOWN_SCOPE",
     "BorrowedCodexLogin",
     "CodexAuthError",
     "CodexLoginStatus",
+    "ResolvedCodexHome",
     "borrow_codex_key",
-    "borrow_user_codex_key",
-    "borrow_user_codex_login",
+    "borrow_managed_codex_login",
     "codex_account_id",
     "codex_installation_metadata",
     "codex_login_owner",
@@ -46,10 +49,16 @@ __all__ = [
     "codex_session_headers",
     "delete_codex_auth",
     "exchange_codex_code",
+    "is_shared_codex_model",
     "is_user_scoped_codex_model",
     "login_required_error",
+    "reject_shared_codex_login",
+    "resolve_shared_codex_home",
+    "shared_codex_home",
+    "shared_login_required_error",
     "user_codex_home",
     "user_codex_scope_key",
+    "uses_official_codex_endpoint",
     "without_codex_auth_headers",
     "write_codex_auth",
 ]
@@ -58,6 +67,7 @@ CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_AUTH_ISSUER = "https://auth.openai.com"
 _CODEX_REFRESH_URL = f"{CODEX_AUTH_ISSUER}/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+SHARED_CODEX_COOLDOWN_SCOPE = ":codex:shared"
 _CODEX_REFRESH_SKEW_SECONDS = 30
 _CODEX_INSTALLATION_ID_HEADER = "x-codex-installation-id"
 _CODEX_WINDOW_ID_HEADER = "x-codex-window-id"
@@ -95,6 +105,52 @@ def user_codex_home(storage_root: Path, user_id: str) -> Path:
     )
 
 
+def shared_codex_home(storage_root: Path) -> Path:
+    """Locate the dashboard's shared Codex login in primary-only storage."""
+    return storage_root / "primary_runtime_scoped_credentials" / "model_accounts" / "codex" / "shared"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCodexHome:
+    """The active home and whether MindRoom manages its credentials."""
+
+    codex_home: str | None
+    source: Literal["explicit", "dashboard", "host"]
+    managed: bool
+
+
+def resolve_shared_codex_home(
+    runtime_paths: RuntimePaths,
+    configured_codex_home: str | None = None,
+    *,
+    allow_dashboard: bool = True,
+) -> ResolvedCodexHome:
+    """Select shared credentials by presence, never by whether their contents can be read."""
+    if configured_codex_home and configured_codex_home.strip():
+        return ResolvedCodexHome(configured_codex_home.strip(), "explicit", False)
+    if allow_dashboard:
+        home = shared_codex_home(runtime_paths.storage_root)
+        try:
+            stored = (home / "auth.json").exists()
+        except OSError:
+            stored = True  # We cannot establish that the dashboard login is absent.
+        if stored:
+            return ResolvedCodexHome(str(home), "dashboard", True)
+    return ResolvedCodexHome(get_secret_from_env("CODEX_HOME", runtime_paths), "host", False)
+
+
+def uses_official_codex_endpoint(extra: Mapping[str, object]) -> bool:
+    """Check the effective endpoint before letting MindRoom-managed OAuth credentials reach it."""
+    params = extra.get("client_params")
+    endpoint = (params.get("base_url") if isinstance(params, Mapping) else None) or extra.get("base_url")
+    return not endpoint or (isinstance(endpoint, str) and endpoint.rstrip("/") == CODEX_BASE_URL)
+
+
+def is_shared_codex_model(model: ModelConfig) -> bool:
+    """Return whether the model uses shared, rather than requester-owned, credentials."""
+    return provider_route(model.provider) == "codex" and not is_user_scoped_codex_model(model)
+
+
 def is_user_scoped_codex_model(model_config: ModelConfig) -> bool:
     """Return whether a model borrows the requester's Codex login."""
     return (
@@ -110,6 +166,15 @@ def login_required_error() -> AuthenticationFailed:
         provider="codex",
         status_code=401,
         code=PROVIDER_LOGIN_REQUIRED,
+    )
+
+
+def shared_login_required_error() -> AuthenticationFailed:
+    """Direct administrators to the shared connection without prompting users for a personal login."""
+    return AuthenticationFailed(
+        "An administrator must reconnect shared Codex in the MindRoom dashboard.",
+        provider="codex",
+        status_code=401,
     )
 
 
@@ -258,7 +323,7 @@ def codex_login_owner(
     codex_home: str | Path | None,
     credentials_manager: CredentialsManager | None = None,
 ) -> str:
-    """Fingerprint the stored personal login without refreshing it or falling back to host auth."""
+    """Fingerprint the stored managed login without refreshing it or falling back to host auth."""
     if not codex_home:
         return _login_owner_tag(codex_home, None, None)
     auth, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
@@ -302,7 +367,7 @@ def _chatgpt_auth(
 
 @dataclass(frozen=True, slots=True)
 class BorrowedCodexLogin:
-    """Credentials and, for a personal login, the replay owner from the same snapshot."""
+    """Credentials and, for a managed login, the replay owner from the same snapshot."""
 
     access_token: str = field(repr=False)
     account_id: str | None
@@ -315,37 +380,23 @@ def borrow_codex_key(*, codex_home: str | Path | None) -> tuple[str, str | None]
     return login.access_token, login.account_id
 
 
-def borrow_user_codex_key(
+def borrow_managed_codex_login(
     codex_home: str,
     *,
+    credentials_manager: CredentialsManager | None,
+    user_scoped: bool = False,
     rejected_access_token: str | None = None,
-    credentials_manager: CredentialsManager | None = None,
-) -> tuple[str, str | None]:
-    """Return the personal login's access token and optional account ID."""
-    login = borrow_user_codex_login(
-        codex_home,
-        rejected_access_token=rejected_access_token,
-        credentials_manager=credentials_manager,
-    )
-    return login.access_token, login.account_id
-
-
-def borrow_user_codex_login(
-    codex_home: str,
-    *,
-    rejected_access_token: str | None = None,
-    credentials_manager: CredentialsManager | None = None,
 ) -> BorrowedCodexLogin:
-    """Borrow a personal login, refreshing even an unexpired access token if Codex rejected it."""
+    """Borrow a dashboard or personal login, keeping storage and upstream errors private."""
     try:
         return _borrow_codex_key(
             codex_home,
-            user_scoped=True,
+            user_scoped=user_scoped,
             rejected_access_token=rejected_access_token,
             credentials_manager=credentials_manager,
         )
-    except (CodexAuthError, OSError):
-        raise login_required_error() from None
+    except (CodexAuthError, OSError, ValueError):
+        raise (login_required_error() if user_scoped else shared_login_required_error()) from None
 
 
 def _borrow_codex_key(
@@ -360,7 +411,8 @@ def _borrow_codex_key(
         msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
         raise CodexAuthError(msg)
 
-    if not user_scoped:
+    managed = credentials_manager is not None
+    if not managed and not user_scoped:
         # Keep the shared CLI's unlocked fast path, which also works with a read-only login directory.
         _, tokens = _read_codex_auth(auth_path)
         if (access_token := _usable_access_token(tokens)) is not None:
@@ -379,7 +431,7 @@ def _borrow_codex_key(
                 credentials_manager=credentials_manager,
             )
             access_token = str(tokens["access_token"])
-        owner = _login_owner_tag(codex_home, auth, tokens) if user_scoped else ""
+        owner = _login_owner_tag(codex_home, auth, tokens) if managed or user_scoped else ""
         return BorrowedCodexLogin(access_token, _account_id(tokens), owner)
 
 
@@ -396,23 +448,23 @@ def _refresh_codex_auth(
     if not isinstance(refresh_token, str) or not refresh_token.strip():
         # Local expiry alone isn't a rejection. Delete only the exact login Codex actually refused.
         if rejected_access_token == tokens["access_token"]:
-            auth_path.unlink()
+            _mark_rejected(auth_path, auth, credentials_manager, user_scoped=user_scoped)
         msg = "No Codex refresh token found. Run `codex login` to re-authenticate."
         raise CodexAuthError(msg)
 
     try:
         refreshed = _refresh_codex_tokens(refresh_token)
     except CodexAuthError as error:
-        if not user_scoped:
+        if not user_scoped and credentials_manager is None:
             raise
         # The refresh lock still owns this exact login. An outage must never delete it.
         if isinstance(error, _CodexRefreshRejectedError):
-            auth_path.unlink()
-            raise login_required_error() from None
-        raise _user_refresh_unavailable() from None
+            _mark_rejected(auth_path, auth, credentials_manager, user_scoped=user_scoped)
+            raise
+        raise _refresh_unavailable() from None
     if not isinstance(refreshed.get("access_token"), str) or not refreshed["access_token"].strip():
-        if user_scoped:
-            raise _user_refresh_unavailable()
+        if user_scoped or credentials_manager is not None:
+            raise _refresh_unavailable()
         msg = "Codex token refresh response did not include an access token."
         raise CodexAuthError(msg)
 
@@ -421,7 +473,38 @@ def _refresh_codex_auth(
     _write_auth(auth_path, auth, credentials_manager)
 
 
-def _user_refresh_unavailable() -> ProviderUnavailable:
+def _mark_rejected(
+    path: Path,
+    auth: dict[str, Any],
+    manager: CredentialsManager | None,
+    *,
+    user_scoped: bool,
+) -> None:
+    if user_scoped:
+        path.unlink()
+    elif manager is not None:
+        # Keep the file shadowing the host login, but stop borrowing an account we know is revoked.
+        _write_auth(path, auth | {"mindroom_login_rejected": True}, manager)
+
+
+def reject_shared_codex_login(
+    codex_home: str,
+    token: str,
+    owner: str | None,
+    credentials_manager: CredentialsManager,
+) -> None:
+    """Mark a definitively rejected dashboard login without overwriting a concurrent reconnect."""
+    path = Path(codex_home) / "auth.json"
+    try:
+        with advisory_file_lock(path.with_name("auth.json.lock")):
+            auth, tokens = _read_codex_auth(path, credentials_manager=credentials_manager)
+            if tokens["access_token"] == token and _login_owner_tag(codex_home, auth, tokens) == owner:
+                _mark_rejected(path, auth, credentials_manager, user_scoped=False)
+    except (CodexAuthError, OSError, ValueError):
+        pass  # A removed or unreadable login is already unavailable. Never leak a storage error.
+
+
+def _refresh_unavailable() -> ProviderUnavailable:
     return ProviderUnavailable("Codex sign-in could not be refreshed. Try again later.", provider="codex")
 
 
@@ -444,12 +527,19 @@ def _read_codex_auth(
     except (OSError, TypeError, ValueError, RecursionError, InvalidTag):
         msg = "Cannot read Codex auth.json. Run `codex login` again."
         raise CodexAuthError(msg) from None
+    # Even without encryption, a dashboard login cannot be borrowed as CLI auth by a proxy route.
+    if credentials_manager is None and isinstance(auth, Mapping) and auth.get("mindroom_shared_login") is True:
+        msg = "This Codex login is managed by the MindRoom dashboard."
+        raise CodexAuthError(msg)
     return auth, _validated_tokens(auth)
 
 
 def _validated_tokens(auth: object) -> dict[str, Any]:
     if not isinstance(auth, Mapping) or auth.get("auth_mode") != "chatgpt":
         msg = "Codex auth.json must use ChatGPT OAuth auth_mode. Run `codex login` first."
+        raise CodexAuthError(msg)
+    if auth.get("mindroom_login_rejected") is True:
+        msg = "The saved Codex login was rejected."
         raise CodexAuthError(msg)
     tokens = auth.get("tokens")
     if not isinstance(tokens, dict) or not isinstance(access := tokens.get("access_token"), str) or not access.strip():

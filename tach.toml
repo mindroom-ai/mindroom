@@ -2144,6 +2144,10 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.usage.provider_limits",
+    "mindroom.usage.provider_accounts",
+    "mindroom.api.composer",
+    "mindroom.cli.setup_detection",
     "mindroom.api.connections",
     "mindroom.api.credentials_target",
     "mindroom.api.egress_credentials",
@@ -3290,6 +3294,18 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.shared_model_accounts"
+depends_on = [
+    "mindroom.api.auth",
+    "mindroom.api.auth_user",
+    "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
+    "mindroom.api.connections_model_accounts",
+    "mindroom.providers.openai",
+]
+visibility = ["mindroom.api.main"]
+
+[[modules]]
 path = "mindroom.api.connections_native"
 depends_on = [
     "mindroom.api.config_lifecycle",
@@ -3480,6 +3496,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.api.shared_model_accounts",
     "mindroom.api.client_api",
     "mindroom.api.app_state",
     "mindroom.api.auth_user",
@@ -9173,6 +9190,7 @@ visibility = [
 [[modules]]
 path = "mindroom.cli.setup_detection"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.providers.claude_code",
@@ -16107,6 +16125,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.usage.provider_probes"
 depends_on = [
+    "mindroom.llm",
     "mindroom.providers.claude_code",
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",
@@ -16117,6 +16136,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_accounts"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.providers.openai",
     "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
@@ -16143,6 +16163,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.ai_policy",
     "mindroom.providers.key_checks",
     "mindroom.providers.openai",
@@ -17359,6 +17380,7 @@ depends_on = ["mindroom.bounded_bytes"]
 [[modules]]
 path = "mindroom.api.composer"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
     "mindroom.api.app_state",

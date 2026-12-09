@@ -25,6 +25,7 @@ from mindroom.providers.openai.codex_auth import (
     CodexLoginStatus,
     codex_account_id,
     codex_login_status,
+    shared_codex_home,
     user_codex_home,
     write_codex_auth,
 )
@@ -348,3 +349,39 @@ async def test_snapshot_race(login: _TestLogin, device_auth: _DeviceAuth, monkey
     assert (await manager.snapshot(paths, _USER))[1] is challenge
     clock.return_value += 1
     assert (await manager.snapshot(paths, _USER))[1] is None
+
+
+async def test_shared_slot_bypasses_user_cap_and_disconnect_drains_publication(
+    login: _TestLogin,
+    device_auth: _DeviceAuth,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, paths = login
+    monkeypatch.setattr(codex_login, "_MAX_ACTIVE_LOGINS", 1)
+    started, release = Event(), Event()
+
+    def blocked_write(home: Path, payload: dict[str, object], *, credentials_manager: CredentialsManager) -> None:
+        if home == shared_codex_home(paths.storage_root):
+            started.set()
+            assert release.wait(5)
+        write_codex_auth(home, payload, credentials_manager=credentials_manager)
+
+    monkeypatch.setattr(codex_login, "write_codex_auth", blocked_write)
+    await manager.start_login(paths, _USER)
+    with pytest.raises(CodexLoginUnavailableError, match="Too many Codex sign-ins"):
+        await manager.start_login(paths, _OTHER)
+    await manager.start_shared_login(paths)
+    device_auth[0].set()
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        async with asyncio.TaskGroup() as tasks:
+            disconnect = tasks.create_task(manager.disconnect_shared(paths))
+            await asyncio.sleep(0)  # Let disconnect enter the drain before letting publication finish.
+            assert not disconnect.done()
+            release.set()
+        assert disconnect.result()
+    finally:
+        release.set()
+    assert (await manager.shared_snapshot(paths))[0].has_credentials is False
+    assert (await _settled(manager, paths)).status == "completed"
+    assert (await manager.snapshot(paths, _USER))[0].signed_in

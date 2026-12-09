@@ -59,6 +59,8 @@ can_use  # JSON response field consumed by connections portal (src/mindroom/api/
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
 _.verification_url  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
 _.user_code  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
+host_fallback_connected  # Shared model account JSON response field (src/mindroom/api/shared_model_accounts.py)
+host_fallback_plan_type  # Shared model account JSON response field (src/mindroom/api/shared_model_accounts.py)
 redeem_url  # JSON response field consumed by MindRoom Chat's iOS app (src/mindroom/api/connections_native.py)
 continue_url  # JSON response field consumed by MindRoom Chat's iOS app (src/mindroom/api/connections_native.py)
 configured_rules  # JSON response field consumed by the connections portal (src/mindroom/api/connections_contacts.py)

@@ -31,7 +31,9 @@ from mindroom.cli.setup_detection import (
     run_inline_cli_login,
     verify_provider_api_key,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
+from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
 from tests.support.common import normalize_console_output
 from tests.support.config_reload import load_config_yaml
 
@@ -39,6 +41,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 runner = CliRunner()
+
+
+def test_setup_detects_the_shared_dashboard_login_without_targeting_it_for_cli_login(tmp_path: Path) -> None:
+    """Detection follows runtime precedence, while inline Codex login always targets the host home."""
+    paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"x" * 32).decode()})
+    shared = shared_codex_home(paths.storage_root)
+    write_codex_auth(
+        shared,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": _make_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    detected = detect_single_provider("codex", runtime_paths=paths)
+    assert detected is not None
+    assert detected.ready
+    assert setup_detection._resolved_codex_home(paths) == str(tmp_path / "codex-home")
 
 
 def _make_jwt(payload: dict[str, Any]) -> str:

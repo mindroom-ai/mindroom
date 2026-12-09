@@ -24,6 +24,7 @@ from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.budgets.monitor import budget_model, is_priced_model
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.models import fallback_references
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.provider import RequestOverrides
@@ -32,7 +33,13 @@ from mindroom.logging_config import get_logger
 from mindroom.plugin_http import ClientUser, require_client_user
 from mindroom.providers import registry
 from mindroom.providers.credentials import api_key_env_reference, missing_model_api_key_provider
-from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
+from mindroom.providers.openai.codex_auth import (
+    codex_login_status,
+    is_shared_codex_model,
+    is_user_scoped_codex_model,
+    resolve_shared_codex_home,
+    uses_official_codex_endpoint,
+)
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -263,6 +270,19 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
         model = registry.configured_model(config, paths, model_name)
         if is_user_scoped_codex_model(model):
             return await _codex_signed_in(editor)
+        if is_shared_codex_model(model):
+            extra = model.extra_kwargs or {}
+            resolved = resolve_shared_codex_home(
+                paths,
+                extra.get("codex_home"),
+                allow_dashboard=uses_official_codex_endpoint(extra),
+            )
+            status = await asyncio.to_thread(
+                codex_login_status,
+                codex_home=resolved.codex_home,
+                credentials_manager=get_runtime_credentials_manager(paths) if resolved.managed else None,
+            )
+            return status.signed_in
         return not (api_key_env_reference(model) or missing_model_api_key_provider(config, paths, model_name))
     except (OSError, ValueError) as error:
         logger.warning("composer_model_readiness_failed", model=model_name, error_type=type(error).__name__)

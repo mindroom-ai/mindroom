@@ -25,6 +25,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -32,7 +33,7 @@ from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
-from mindroom.providers.openai.codex_auth import CodexAuthError
+from mindroom.providers.openai.codex_auth import CodexAuthError, delete_codex_auth, shared_codex_home, write_codex_auth
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
@@ -58,6 +59,7 @@ from mindroom.usage.stats import (
     UsageDailyBreakdownRow,
     UsageModelBreakdownRow,
 )
+from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs
 
@@ -1775,6 +1777,70 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
     snap_revoked = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
     assert snap_revoked.accounts[0].unavailable_reason == "not_signed_in"
     assert snap_revoked.accounts[0].windows == ()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_codex_changes_invalidate_usage_without_reusing_other_login_readings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both active and passive quota readings belong to a login generation, not just the dashboard slot."""
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    home = shared_codex_home(paths.storage_root)
+    manager = get_runtime_credentials_manager(paths)
+    config = Config(models={"default": ModelConfig(provider="openai_codex", id="gpt-6.2-sol")})
+    calls = []
+
+    def payload(account: str) -> dict[str, object]:
+        return {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "account_id": account},
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["ChatGPT-Account-Id"]
+        calls.append(account)
+        if account == "next":
+            return httpx.Response(503)
+        used = 20 if account == "host" else 40
+        return httpx.Response(
+            200,
+            json={
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": used,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1795475160,
+                    },
+                },
+            },
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    monkeypatch.setattr(provider_limits, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_: _empty_daily_usage())
+
+    async def snapshot() -> ProviderLimitAccount:
+        result = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
+        [account] = result.accounts
+        return account
+
+    write_codex_auth(host, payload("host"))
+    assert (await snapshot()).windows[0].used_percent == 20
+    write_codex_auth(home, payload("first"), credentials_manager=manager)
+    assert (await snapshot()).windows[0].used_percent == 40
+    [first] = discover_accounts(config, paths)
+    limit_store.record_codex_headers(first.scope_key, {"x-codex-primary-used-percent": "60"}, now=FIXED_NOW)
+    write_codex_auth(home, payload("next"), credentials_manager=manager)
+    [next_login] = discover_accounts(config, paths)
+    assert first.scope_key != next_login.scope_key
+    failed = await snapshot()
+    assert failed.windows == ()
+    assert failed.unavailable_reason == "probe_failed"
+    assert delete_codex_auth(home)
+    assert (await snapshot()).windows[0].used_percent == 20
+    assert calls == ["host", "first", "next", "host"]
 
 
 def _haiku_day_report(tokens: int) -> _DailyScan:

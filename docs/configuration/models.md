@@ -321,8 +321,13 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 ## Codex Models with ChatGPT Login
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
-For [personal sign-ins in Connections](../connections-portal.md#model-accounts), set `extra_kwargs.auth_scope: user`; no Codex CLI is required.
-For the default shared sign-in, provide a `~/.codex/auth.json` from `codex login`; MindRoom refreshes the access token as needed.
+`extra_kwargs.auth_scope` is `shared` by default: requests from users and agents using shared models consume the connected ChatGPT account's Codex plan limits.
+Set it to `user` for [personal sign-ins in Connections](../connections-portal.md#model-accounts), which never fall back to shared credentials.
+For shared models, MindRoom uses an explicit `extra_kwargs.codex_home` first, then an administrator's shared dashboard connection, then the server's Codex CLI login (`CODEX_HOME` or `~/.codex`).
+Set `CODEX_HOME` in the process environment or the `.env` beside `config.yaml` to change the host fallback; `~` prefixes are expanded.
+In the Admin Dashboard, open **Credentials → Shared Model Connections** and choose **Connect Codex** or **Reconnect**, then enter the displayed code on OpenAI's sign-in page.
+A saved dashboard login blocks host fallback even if it needs to be reconnected; **Disconnect** removes only that dashboard login and restores the host fallback if one exists.
+Models pointing at a custom Codex endpoint never use the dashboard login.
 Model access and usage limits depend on the logged-in ChatGPT account, so check the [current Codex model catalog](https://developers.openai.com/codex/models).
 
 | Model | Model ID | Best fit |
@@ -333,7 +338,6 @@ Model access and usage limits depend on the logged-in ChatGPT account, so check 
 | GPT-6 Luna | `gpt-6-luna` | Efficient, high-volume work such as summaries and routing |
 
 Older or preview slugs work when the account exposes them, the form `openai-codex/gpt-6.2-sol` is accepted, and the legacy `gpt-5.6` alias maps to `gpt-5.6-sol`.
-If Codex state lives outside `~/.codex`, set `CODEX_HOME` in the `.env` beside `config.yaml` or the process environment, or `extra_kwargs.codex_home`; `~` prefixes are expanded.
 `mindroom config init --provider codex` generates this config (see [CLI](../cli.md)):
 
 ```yaml

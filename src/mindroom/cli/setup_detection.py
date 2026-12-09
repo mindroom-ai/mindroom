@@ -19,6 +19,7 @@ import httpx
 
 from mindroom import constants
 from mindroom.credentials.environment import get_secret_from_env
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.model_defaults import (
     ANTHROPIC_BASE_URL_DEFAULT,
     OLLAMA_HOST_DEFAULT,
@@ -28,7 +29,7 @@ from mindroom.model_defaults import (
 from mindroom.providers.claude_code.launcher import SCRUB_NAMES, SCRUB_PREFIXES
 from mindroom.providers.github_copilot.token import COPILOT_GITHUB_TOKEN_ENV, configured_copilot_token
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, provider_endpoint_variables
-from mindroom.providers.openai.codex_auth import codex_login_status
+from mindroom.providers.openai.codex_auth import codex_login_status, resolve_shared_codex_home
 from mindroom.providers.openai.kimi_auth import kimi_login_status
 
 if TYPE_CHECKING:
@@ -322,9 +323,12 @@ def _resolved_codex_home(runtime_paths: RuntimePaths) -> str | None:
 
 
 def _probe_codex(runtime_paths: RuntimePaths) -> DetectedProvider | None:
-    codex_home = _resolved_codex_home(runtime_paths)
+    resolved = resolve_shared_codex_home(runtime_paths)
     cli_path = _resolve_cli_path("codex")
-    status = codex_login_status(codex_home=codex_home)
+    status = codex_login_status(
+        codex_home=resolved.codex_home,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths) if resolved.managed else None,
+    )
     if status.signed_in:
         return DetectedProvider("codex", True, _format_codex_plan(status.plan_type), cli_path=cli_path)
     return DetectedProvider("codex", False, "CLI installed", cli_path=cli_path) if cli_path else None

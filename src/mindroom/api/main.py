@@ -65,6 +65,8 @@ from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.api.secret_requests import router as secret_requests_router
+from mindroom.api.shared_model_accounts import SHARED_MODEL_ACCOUNTS_PATH
+from mindroom.api.shared_model_accounts import router as shared_model_accounts_router
 from mindroom.api.skills import router as skills_router
 from mindroom.api.tailnet_ssh_gateway import active_tailnet_ssh_worker_keys
 from mindroom.api.thread_exports import router as thread_exports_router
@@ -180,6 +182,8 @@ def _forced_response_headers(path: str) -> tuple[tuple[bytes, bytes], ...]:
     """Return the headers that replace a route's own of the same name on ``path``'s responses."""
     if path == "/api/plugins" or path.startswith("/api/plugins/"):
         return _PLUGIN_RESPONSE_HEADERS
+    if path == SHARED_MODEL_ACCOUNTS_PATH or path.startswith(f"{SHARED_MODEL_ACCOUNTS_PATH}/"):
+        return ((b"cache-control", b"private, no-store"), (b"referrer-policy", b"no-referrer"))
     return _NO_STORE if _is_client_origin_path(path) else ()
 
 
@@ -548,6 +552,7 @@ app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)
 app.include_router(credentials_router, dependencies=[Depends(verify_user)])
+app.include_router(shared_model_accounts_router, dependencies=[Depends(verify_user)])
 app.include_router(egress_broker_router, dependencies=[Depends(verify_user)])
 app.include_router(provider_setup_router, dependencies=[Depends(verify_user)])
 app.include_router(homeassistant_router, dependencies=[Depends(verify_user)])

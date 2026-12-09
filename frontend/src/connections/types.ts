@@ -126,6 +126,12 @@ export interface ModelAccountsResponse {
   accounts: ModelAccount[];
 }
 
+export interface SharedModelAccount extends ModelAccount {
+  active_source: "dashboard" | "host" | "none";
+  host_fallback_connected: boolean;
+  host_fallback_plan_type: string | null;
+}
+
 /** The account a service can use instead of an API key. */
 export interface EgressOAuthStatus {
   provider: string;

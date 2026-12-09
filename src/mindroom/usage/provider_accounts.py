@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.schema_hints import ENV_PLACEHOLDER_PATTERN
 from mindroom.credentials.environment import get_secret_from_env
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.sync import get_api_key_for_provider
 from mindroom.providers.credentials import (
     model_api_key,
@@ -24,7 +25,12 @@ from mindroom.providers.credentials import (
 from mindroom.providers.identity import model_identity
 from mindroom.providers.key_checks import model_uses_probe_origin
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
-from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
+from mindroom.providers.openai.codex_auth import (
+    codex_login_owner,
+    is_user_scoped_codex_model,
+    resolve_shared_codex_home,
+    uses_official_codex_endpoint,
+)
 from mindroom.usage.limit_store import normalize_codex_scope_key
 
 if TYPE_CHECKING:
@@ -65,6 +71,7 @@ class AccountSpec:
     probe_kind: _ProbeKind
     scope_key: str = ""
     target: str | None = None
+    managed_credentials: bool = False
 
 
 def _client_params(model_config: ModelConfig) -> Mapping[str, object]:
@@ -98,7 +105,7 @@ def _auth_header_token(
     route: str,
     model_config: ModelConfig,
     runtime_paths: RuntimePaths,
-) -> str | None | Literal[_Sentinel.UNREADABLE]:
+) -> str | Literal[_Sentinel.UNREADABLE] | None:
     extra, cp = model_config.extra_kwargs or {}, _client_params(model_config)
     req_params = extra.get("request_params")
     req_headers = extra.get("extra_headers")
@@ -141,7 +148,7 @@ def _resolve_anthropic_openrouter_key(
     candidate: ModelConfig,
     header_token: str | None,
     runtime_paths: RuntimePaths,
-) -> str | None | Literal[_Sentinel.UNREADABLE]:
+) -> str | Literal[_Sentinel.UNREADABLE] | None:
     auth_token = _anthropic_auth_token(candidate, runtime_paths)
     if header_token is not None:
         return header_token if auth_token in (_Sentinel.MISSING, header_token) else _Sentinel.UNREADABLE
@@ -168,7 +175,7 @@ def _resolve_openrouter_key(
     model_key: str,
     model_config: ModelConfig,
     runtime_paths: RuntimePaths,
-) -> str | None | Literal[_Sentinel.UNREADABLE]:
+) -> str | Literal[_Sentinel.UNREADABLE] | None:
     """Resolve an OpenRouter-hosted model's exact API key, None if missing, or UNREADABLE if ambiguous."""
     candidate = model_config
     with suppress(OSError, ValueError):
@@ -204,15 +211,36 @@ def _spec(
     probe_kind: _ProbeKind,
     scope_key: str = "",
     target: str | None = None,
+    *,
+    managed_credentials: bool = False,
 ) -> AccountSpec:
     display = _DISPLAY_OVERRIDES.get(provider, ROUTE_PROVIDERS.get(provider, provider.replace("_", " ").title()))
-    return AccountSpec(account_id, provider, display, tuple(keys), frozenset(ukeys), probe_kind, scope_key, target)
+    return AccountSpec(
+        account_id,
+        provider,
+        display,
+        tuple(keys),
+        frozenset(ukeys),
+        probe_kind,
+        scope_key,
+        target,
+        managed_credentials,
+    )
 
 
 def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[AccountSpec]:
     """Group configured models into distinct billing accounts with opaque external IDs."""
-    env_codex = get_secret_from_env("CODEX_HOME", runtime_paths=runtime_paths)
-    defaults = {"claude_code": _resolve_cli_scope(None)[1], "codex": normalize_codex_scope_key(env_codex)}
+    shared = resolve_shared_codex_home(runtime_paths)
+    generation = (
+        codex_login_owner(
+            codex_home=shared.codex_home,
+            credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        )
+        if shared.managed
+        else None
+    )
+    shared_scope = normalize_codex_scope_key(shared.codex_home, generation)
+    defaults = {"claude_code": _resolve_cli_scope(None)[1], "codex": shared_scope}
     grouped: dict[str, dict[str, tuple[str | None, list[str], set[tuple[str, str]]]]] = {
         k: {} for k in ("claude_code", "codex", "openrouter")
     }
@@ -225,8 +253,13 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
         route, identity, extra = provider_route(mc.provider), model_identity(mc), mc.extra_kwargs or {}
         if route == "codex":
             raw_home = extra.get("codex_home")
-            target = raw_home.strip() if isinstance(raw_home, str) and raw_home.strip() else env_codex
-            _, keys, ukeys = grouped["codex"].setdefault(normalize_codex_scope_key(target), (target, [], set()))
+            codex = (
+                shared
+                if uses_official_codex_endpoint(extra) and not (raw_home or "").strip()
+                else resolve_shared_codex_home(runtime_paths, raw_home, allow_dashboard=False)
+            )
+            scope = shared_scope if codex.managed else normalize_codex_scope_key(codex.codex_home)
+            _, keys, ukeys = grouped["codex"].setdefault(scope, (codex.codex_home, [], set()))
         elif route == "claude_code":
             raw_cli = extra.get("cli_path") if isinstance(extra.get("cli_path"), str) else None
             target, scope = _resolve_cli_scope(raw_cli)
@@ -249,7 +282,16 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
         ukeys.add((identity.provider, identity.id))
 
     accounts: list[AccountSpec] = [
-        _spec(f"{kind}:default" if i == 0 else f"{kind}:{i + 1}", kind, keys, ukeys, kind, scope, target)
+        _spec(
+            f"{kind}:default" if i == 0 else f"{kind}:{i + 1}",
+            kind,
+            keys,
+            ukeys,
+            kind,
+            scope,
+            target,
+            managed_credentials=kind == "codex" and shared.managed and scope == shared_scope,
+        )
         for kind in _CLI_KINDS
         for i, (scope, (target, keys, ukeys)) in enumerate(
             sorted(grouped[kind].items(), key=lambda item: (item[0] != defaults[kind], item[1][1][0])),

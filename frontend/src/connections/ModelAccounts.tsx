@@ -5,18 +5,17 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionIcon } from "./ConnectionIcon";
-import { errorText, requestConnection } from "./request";
+import { errorText, requestConnection, requestDashboard } from "./request";
 import { StatusLabel } from "./ToolRow";
 import type {
   ModelAccount,
   ModelAccountChallenge,
-  ModelAccountsResponse,
+  SharedModelAccount,
 } from "./types";
 
-const path = "/api/connections/model-accounts";
-const sectionId = "model-accounts";
 const expired = "Codex sign-in expired. Try again.";
 type Action = "connect" | "cancel" | "disconnect";
+type Account = ModelAccount | SharedModelAccount;
 
 function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
   const [feedback, setFeedback] = useState("");
@@ -53,8 +52,13 @@ function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
   );
 }
 
-export function ModelAccounts() {
-  const [account, setAccount] = useState<ModelAccount | null>();
+export function ModelAccounts({ shared = false }: { shared?: boolean }) {
+  const path = shared
+    ? "/api/model-accounts"
+    : "/api/connections/model-accounts";
+  const sectionId = shared ? "shared-model-connections" : "model-accounts";
+  const send = shared ? requestDashboard : requestConnection;
+  const [account, setAccount] = useState<Account | null>();
   const [busy, setBusy] = useState<Action | null>(null);
   const [refresh, setRefresh] = useState(true);
   const [error, setError] = useState<{
@@ -77,7 +81,7 @@ export function ModelAccounts() {
     try {
       const endpoint = `${path}/codex/${action}`;
       if (action === "connect") {
-        const next = await requestConnection<ModelAccountChallenge>(
+        const next = await send<ModelAccountChallenge>(
           endpoint,
           signal,
           "POST",
@@ -87,7 +91,7 @@ export function ModelAccounts() {
         if (!signal.aborted)
           setAccount((current) => current && { ...current, challenge: next });
       } else {
-        await requestConnection<void>(endpoint, signal, "POST");
+        await send<void>(endpoint, signal, "POST");
         if (signal.aborted) return;
         // The mutation succeeded even if its status read fails.
         setAccount(
@@ -125,10 +129,7 @@ export function ModelAccounts() {
     const { signal } = controller;
     async function readStatus() {
       try {
-        const { accounts } = await requestConnection<ModelAccountsResponse>(
-          path,
-          signal,
-        );
+        const { accounts } = await send<{ accounts: Account[] }>(path, signal);
         if (!signal.aborted) setAccount(accounts[0] ?? null);
       } catch (cause) {
         if (!signal.aborted)
@@ -149,13 +150,13 @@ export function ModelAccounts() {
       window.clearTimeout(poll);
       controller.abort();
     };
-  }, [busy, pending, refresh, retryStatus]);
+  }, [busy, path, pending, refresh, retryStatus, send]);
 
   // A notice can link here before the account list (and its anchor) exists.
   useEffect(() => {
     if (visible && window.location.hash === `#${sectionId}`)
       document.getElementById(sectionId)?.scrollIntoView();
-  }, [visible]);
+  }, [sectionId, visible]);
 
   const message =
     error?.message ??
@@ -191,6 +192,24 @@ export function ModelAccounts() {
     account;
   const configured = models.length > 0;
   const canDisconnect = connected || has_credentials;
+  const host =
+    "host_fallback_connected" in account && account.host_fallback_connected;
+  const plan = connected
+    ? plan_type
+    : !has_credentials && host
+      ? account.host_fallback_plan_type
+      : null;
+  const status = connected
+    ? shared
+      ? "Connected (Dashboard-managed)"
+      : "Connected"
+    : has_credentials
+      ? shared
+        ? "Stored dashboard login needs attention"
+        : "Needs reconnect"
+      : host
+        ? "Using host CLI login"
+        : "Not connected";
   const connectLabel =
     busy === "connect"
       ? "Connecting…"
@@ -201,14 +220,25 @@ export function ModelAccounts() {
     <section
       id={sectionId}
       className="space-y-4"
-      aria-labelledby="model-accounts-heading"
+      aria-labelledby={`${sectionId}-heading`}
     >
       <h2
-        id="model-accounts-heading"
+        id={`${sectionId}-heading`}
         className="text-lg font-semibold tracking-tight"
       >
-        Model accounts
+        {shared ? "Shared Model Connections" : "Model accounts"}
       </h2>
+      {shared && (
+        <Alert>
+          <AlertDescription>
+            Requests from users and agents using shared Codex models (
+            <code>auth_scope: shared</code>, the default) consume the active
+            ChatGPT account’s Codex plan limits. Models with{" "}
+            <code>auth_scope: user</code> use only each user’s personal
+            connection.
+          </AlertDescription>
+        </Alert>
+      )}
       {alert}
       <Card>
         <CardContent className="space-y-3 pt-6">
@@ -220,19 +250,22 @@ export function ModelAccounts() {
                 <p className="text-sm text-muted-foreground">
                   {configured
                     ? `Models: ${models.join(", ")}`
-                    : "No models currently configured"}
+                    : shared
+                      ? "No configured models use this shared connection yet."
+                      : "No models currently configured"}
                 </p>
-                <StatusLabel tone={connected ? "set" : "unset"}>
-                  {connected
-                    ? `Connected${plan_type ? ` · ${plan_type}` : ""}`
-                    : has_credentials
-                      ? "Needs reconnect"
-                      : "Not connected"}
+                <StatusLabel
+                  tone={
+                    connected || (host && !has_credentials) ? "set" : "unset"
+                  }
+                >
+                  {status}
+                  {plan ? ` · ${plan}` : ""}
                 </StatusLabel>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {(pending || configured) && (
+              {(pending || configured || shared) && (
                 <Button
                   {...buttonProps}
                   variant={pending ? "ghost" : "outline"}
@@ -248,13 +281,33 @@ export function ModelAccounts() {
               )}
             </div>
           </div>
+          {shared && has_credentials && !connected && (
+            <Alert variant="destructive">
+              <AlertDescription>
+                The saved dashboard login is unusable (for example, unreadable
+                or expired) and blocks host fallback. Reconnect or disconnect
+                it.
+              </AlertDescription>
+            </Alert>
+          )}
+          {host && !has_credentials && (
+            <p className="text-sm text-muted-foreground">
+              Using <code>CODEX_HOME</code> or <code>~/.codex</code> on the
+              server. Connect Codex to override it with a dashboard-managed
+              login.
+            </p>
+          )}
           {pending && <DeviceCode key={pending.login_id} challenge={pending} />}
         </CardContent>
       </Card>
       <ConfirmDialog
         open={confirm}
         title={`Disconnect ${display_name}?`}
-        description="MindRoom will delete your saved ChatGPT sign-in."
+        description={
+          shared
+            ? "Only MindRoom’s dashboard-managed login will be removed. Host CLI files (CODEX_HOME or ~/.codex) are never modified. If a host CLI login exists, it will become active again."
+            : "MindRoom will delete your saved ChatGPT sign-in."
+        }
         confirmLabel="Disconnect"
         onCancel={() => setConfirm(false)}
         onConfirm={() => {
