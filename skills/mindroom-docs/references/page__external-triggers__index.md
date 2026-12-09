@@ -415,8 +415,11 @@ Normalized GitHub events:
 - **`pull_request_review`**, **`issues`**, **`release`**, **`check_suite`**: `kind = "<event>.<action>"` with structured `repo`, identifiers (`number`/`tag`/`id`), `action`, `author`, `state`/`conclusion`, and `url`.
 - **`issue_comment`**: `kind = "issue_comment.<action>"` with structured `repo`, `number`, `action`, `author`, `comment_id`, `is_pull_request` (a boolean distinguishing PR conversation comments from issue comments), and `url`.
 - **`pull_request_review_comment`**: `kind = "pull_request_review_comment.<action>"` with structured `repo`, `number`, `action`, `author`, `comment_id`, `review_id` (if present), `path` (the file under review), and `url`.
-- **`check_run`**: `kind = "check_run.<action>"` with structured `repo`, `id`, `action`, `name`, `status`, `conclusion`, `branch`, `sha`, `check_suite_id`, `number` (the first associated PR number, if any), and `url`.
-  The check output's title and summary are untrusted text; if no output title is provided, the check name is the event's `title`.
+- **`check_run`**: `kind = "check_run.<action>"` with structured `repo`, `id`, `action`, `status`, `conclusion`, `branch`, `sha`, `check_suite_id`, `number`, and `url`.
+  The `number` is the first associated PR number listed in the delivery, if any; GitHub may leave `pull_requests` empty for fork PRs.
+  The untrusted `title` carries the check name, falling back to `output.title`.
+  The untrusted `summary` carries `output.summary`, falling back to `output.title` when a check name is present.
+  To wake only on specific check names, put that condition in `triage_instructions`.
 - **`workflow_run`**: `kind = "workflow_run.<action>"` with structured `repo`, `id`, `action`, `workflow` (the workflow file path, such as `.github/workflows/deploy.yml`), `event` (what started the run, such as `workflow_dispatch` or `push`), `status`, `conclusion`, `branch`, `sha`, `run_number`, `actor`, and `url`. The run name is free text that a commit message or PR title can set, so it is the event's `title`; to wake only on some runs of one workflow by their name, such as one service's deploys, put that condition in `triage_instructions`.
 - **`push`**: `kind = "push"` with structured `repo`, `ref`, `branch`, `after`, `pusher`, `url`.
 

@@ -697,7 +697,6 @@ def _normalize_check_run(
             "repo": repo,
             "id": _optional_int(cr.get("id")),
             "action": action,
-            "name": cr.get("name"),
             "status": cr.get("status"),
             "conclusion": cr.get("conclusion"),
             "branch": check_suite.get("head_branch"),
@@ -708,8 +707,14 @@ def _normalize_check_run(
         },
     )
     output = _mapping(cr.get("output"))
-    title = _clip_text(output.get("title") or cr.get("name"), _MAX_TITLE_CHARS)
-    summary = _clip_text(output.get("summary"), _MAX_SUMMARY_CHARS)
+    # Check names can include expression values such as PR titles, so they stay untrusted text.
+    check_name = _optional_str(cr.get("name"))
+    output_title = _optional_str(output.get("title"))
+    title = _clip_text(check_name or output_title, _MAX_TITLE_CHARS)
+    summary = _clip_text(
+        output.get("summary") or (output_title if check_name else None),
+        _MAX_SUMMARY_CHARS,
+    )
     return kind, data, title, summary
 
 

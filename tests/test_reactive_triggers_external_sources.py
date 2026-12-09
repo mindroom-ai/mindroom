@@ -44,6 +44,7 @@ from mindroom.reactive_triggers.external_sources import (
     verify_and_normalize_github_webhook,
     verify_and_normalize_hmac_webhook,
 )
+from mindroom.reactive_triggers.matching import matches_external_event
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
@@ -1747,11 +1748,17 @@ def test_github_pull_request_review_comment_matches_on_diff_metadata(
 
 
 @pytest.mark.parametrize(
-    ("pull_requests", "number"),
+    ("pull_requests", "number", "check_name", "output", "expected_text"),
     [
-        (None, None),
-        (["not a PR", {"number": True}], None),
-        (["not a PR", {"number": False}, {"number": 7}, {"number": 8}], 7),
+        (None, None, "Fix PR typo", {"title": "Lint result"}, ("Fix PR typo", "Lint result")),
+        (["not a PR", {"number": True}], None, None, {"title": "Lint result"}, ("Lint result", None)),
+        (
+            ["not a PR", {"number": False}, {"number": 7}, {"number": 8}],
+            7,
+            "Fix PR typo",
+            {"title": "Lint result", "summary": "Lint output", "text": "Full output"},
+            ("Fix PR typo", "Lint output"),
+        ),
     ],
     ids=["no-prs", "invalid-prs", "first-valid-pr"],
 )
@@ -1759,13 +1766,17 @@ def test_github_check_run_matches_on_check_metadata(
     tmp_path: Path,
     pull_requests: list[object] | None,
     number: int | None,
+    check_name: str | None,
+    output: dict[str, str],
+    expected_text: tuple[str, str | None],
 ) -> None:
-    """Check runs match on run metadata and do not include untrusted check output in data."""
+    """Check runs match on run metadata, never on check names or output text."""
     api_url = "https://api.github.com/repos/owner/repo/check-runs/15"
     html_url = "https://github.com/owner/repo/runs/15"
     check_run: dict[str, object] = {
         "id": 15,
-        "name": "lint",
+        "name": check_name,
+        "output": output,
         "status": "completed",
         "conclusion": "failure",
         "head_sha": "abc123",
@@ -1777,7 +1788,6 @@ def test_github_check_run_matches_on_check_metadata(
     match: dict[str, str | bool | int] = {
         "repo": "owner/repo",
         "id": 15,
-        "name": "lint",
         "status": "completed",
         "conclusion": "failure",
         "sha": "abc123",
@@ -1786,12 +1796,13 @@ def test_github_check_run_matches_on_check_metadata(
     }
     if number is not None:
         check_run["html_url"] = html_url
-        check_run["output"] = {"title": "Lint result", "summary": "Lint output", "text": "Full output"}
         match["number"] = number
     event = _deliver_to_github_subscription(tmp_path, "check_run.completed", {"check_run": check_run}, match)
+    if check_name is not None:
+        by_name = ExternalEventSourceSpec(source_id="github", kind=event.kind, match={"name": check_name})
+        assert not matches_external_event(by_name, event)
     assert event.data == {**match, "action": "completed", "url": html_url if number is not None else api_url}
-    assert event.title == ("Lint result" if number is not None else "lint")
-    assert event.summary == ("Lint output" if number is not None else None)
+    assert (event.title, event.summary) == expected_text
 
 
 def test_github_check_suite_preserves_id_and_url_for_subscription_matching(tmp_path: Path) -> None:
