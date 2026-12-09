@@ -1083,7 +1083,8 @@ def _model_refusal(
     if isinstance(effective, str) and split_model_reference(effective)[0] in allowed:
         if effective in config.models:
             return None
-        detail = unsupported_level_message(config.models, effective) or detail
+        if saved_model is None and model is not None:
+            detail = unsupported_level_message(config.models, effective) or detail
     return f"Cannot delegate: {detail}."
 
 

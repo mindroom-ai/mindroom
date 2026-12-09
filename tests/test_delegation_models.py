@@ -337,6 +337,45 @@ async def test_follow_up_reauthorizes_the_saved_model(
     assert len(child_model.requests) == 2
 
 
+@pytest.mark.asyncio
+async def test_follow_up_does_not_disclose_a_removed_reasoning_level(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+) -> None:
+    """Only explicit choices receive level diagnostics; a saved reference is not a new choice."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
+    entity_ids(config, paths)
+    model = ScriptedModel([answer("First")])
+    ScriptedAgents({"worker": model}).install(monkeypatch)
+    live = config
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=identity),
+        config_provider=lambda: live,
+    )
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        context.execution_identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(context):
+        result = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
+        assert "First" in str(result)
+        subagent_id = str(result).split("Subagent ID: ")[1].splitlines()[0]
+        live = config.model_copy(deep=True)
+        live.models["fast"].reasoning = ReasoningConfig(levels=["low"], default="low")
+        assert direct_failure_text(await tools.continue_subagent(subagent_id, "Next")) == (
+            "Cannot delegate: model is not allowed. Allowed models: fast."
+        )
+        assert direct_failure_text(await tools.run_subagent("Report", agent_name="worker", model="fast@bogus")) == (
+            "Cannot delegate: unsupported level 'bogus' for fast; supported: low."
+        )
+    assert len(model.requests) == 1
+
+
 def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path) -> None:
     """Only tools that can start self-copies describe the configured default."""
     config = Config(
