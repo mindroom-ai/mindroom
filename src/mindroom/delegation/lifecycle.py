@@ -94,7 +94,13 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState, TextContinuation
+    from mindroom.agent_loop.model_loop import (
+        AfterTurnHook,
+        BeforeRequestHook,
+        ContinueAfterTextHook,
+        LoopState,
+        TextContinuation,
+    )
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -105,7 +111,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import TurnCompleted
+    from mindroom.llm.provider import ModelRequest, TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
@@ -125,8 +131,8 @@ __all__ = [
     "child_budget_result",
     "child_own_usage",
     "child_run_context",
-    "child_steering_before_request_hook",
     "child_steering_continue_hook",
+    "child_steering_hooks",
     "child_tool_runtime_context",
     "child_usage_hook",
     "delegation_cost_limit",
@@ -645,21 +651,51 @@ def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:
     return json.dumps({"result": text, "receipt": receipt, "budget_stopped": status}, ensure_ascii=False)
 
 
-def child_steering_before_request_hook() -> BeforeRequestHook:
-    """Append unread steering to the owning child run before sizing and checkpointing its request."""
+def child_steering_hooks() -> tuple[BeforeRequestHook, AfterTurnHook]:
+    """Size requests with parent steering; acknowledge workflow notes only after a response accepts them."""
+    staged: tuple[str, int] | None = None
 
     async def inject(state: LoopState) -> SendRequest:
+        nonlocal staged
+        staged = None
         observation = _CHILD_RUN.get()
-        if observation is None or not observation.owns(state.record) or observation.steering is None:
+        if observation is None or not observation.owns(state.record) or (mailbox := observation.steering) is None:
             return SendRequest()
-        if notes := observation.steering.drain():
-            state.messages.append(
-                Message(role="user", content=format_steering_message(notes), meta=MessageMeta(parent_steering=True)),
+        workflow = observation.child.workflow_run_id is not None
+        notes = mailbox.peek() if workflow else mailbox.drain()
+        if notes:
+            message = Message(
+                role="user",
+                content=format_steering_message(notes),
+                meta=MessageMeta(parent_steering=True),
             )
-            await record_child_steering(observation.audit, notes)
+            if workflow:
+                state.stage_required_input(message)
+                staged = (message.id, len(notes))
+            else:
+                state.messages.append(message)
+                await record_child_steering(observation.audit, notes)
         return SendRequest()
 
-    return inject
+    async def accept(state: LoopState, request: ModelRequest, answer: Message) -> None:
+        nonlocal staged
+        observation = _CHILD_RUN.get()
+        if observation is None or not observation.owns(state.record) or (mailbox := observation.steering) is None:
+            return
+        metadata = state.record.metadata
+        if (
+            metadata is not None
+            and WORKFLOW_STEERING_CONTINUED_ANSWER in metadata
+            and (text := answer.get_content_string()).strip()
+        ):
+            metadata[WORKFLOW_STEERING_CONTINUED_ANSWER] = text
+        if staged is not None:
+            message_id, count = staged
+            staged = None
+            if any(message.id == message_id for message in request.messages):
+                await record_child_steering(observation.audit, mailbox.drain(count))
+
+    return inject, accept
 
 
 def child_steering_continue_hook() -> ContinueAfterTextHook:
@@ -675,10 +711,9 @@ def child_steering_continue_hook() -> ContinueAfterTextHook:
         if observation.steering.try_close_if_empty():
             return StopText()
         if observation.child.workflow_run_id is not None:
-            state.record.metadata = {
-                **(state.record.metadata or {}),
-                WORKFLOW_STEERING_CONTINUED_ANSWER: turn.message.get_content_string(),
-            }
+            if state.record.metadata is None:
+                state.record.metadata = {}
+            state.record.metadata.setdefault(WORKFLOW_STEERING_CONTINUED_ANSWER, turn.message.get_content_string())
         return ContinueText()
 
     return continue_after_text

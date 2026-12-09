@@ -4071,6 +4071,7 @@ expose = [
     "WorkflowRunStore",
     "WorkflowRunStoreError",
     "WorkflowRunWorker",
+    "in_owner_chain",
     "matches_detached_owner",
     "owned_run",
     "redact_json_text",
@@ -4081,6 +4082,26 @@ expose = [
     "open_workflow_run_store",
     "workflow_store_read_errors",
 ]
+
+[[modules]]
+path = "mindroom.workflow_runs.steering"
+depends_on = [
+    "mindroom.delegation.background",
+    "mindroom.delegation.lifecycle",
+    "mindroom.delegation.steering",
+    "mindroom.delegation.storage",
+    "mindroom.redaction",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.store",
+]
+visibility = ["mindroom.custom_tools.workflow"]
+
+[[interfaces]]
+from = ["mindroom.workflow_runs.steering"]
+expose = ["steer_workflow"]
 
 [[modules]]
 path = "mindroom.workflow_runs.replay"
@@ -4535,13 +4556,9 @@ depends_on = [
     "mindroom.config.main",
     "mindroom.constants",
     "mindroom.custom_tools._model_catalog",
-    "mindroom.delegation.background",
     "mindroom.delegation.lifecycle",
-    "mindroom.delegation.steering",
-    "mindroom.delegation.storage",
     "mindroom.matrix.event_types",
     "mindroom.matrix.state",
-    "mindroom.redaction",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
@@ -4556,6 +4573,7 @@ depends_on = [
     "mindroom.workflow_runs.peers",
     "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.saved",
+    "mindroom.workflow_runs.steering",
     "mindroom.workflow_runs.store",
     "mindroom.workers.models",
     "mindroom.workflow_runs.start",
@@ -13761,12 +13779,12 @@ path = "mindroom.delegation.storage"
 depends_on = ["mindroom.config.agent", "mindroom.history.session_context", "mindroom.history.types"]
 visibility = [
     "mindroom.custom_tools.delegate",
-    "mindroom.custom_tools.workflow",
     "mindroom.delegation.execution",
     "mindroom.delegation.sessions",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.recovery",
     "mindroom.orchestration.tool_job_runtime",
+    "mindroom.workflow_runs.steering",
 ]
 
 [[modules]]
@@ -14259,6 +14277,7 @@ visibility = [
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
+    "mindroom.workflow_runs.steering",
     "mindroom.custom_tools.workflow_peers",
     "mindroom.ai",
     "mindroom.custom_tools.delegate",
@@ -15088,7 +15107,7 @@ depends_on = [
     "mindroom.event_journal",
 ]
 visibility = [
-    "mindroom.custom_tools.workflow",
+    "mindroom.workflow_runs.steering",
     "mindroom.delegation.execution",
     "mindroom.delegation.recovery",
     "mindroom.orchestration.tool_job_runtime",
@@ -15127,6 +15146,7 @@ visibility = [
     "mindroom.delegation.execution",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.custom_tools.workflow",
+    "mindroom.workflow_runs.steering",
     "mindroom.tool_jobs.publication",
     "mindroom.tool_jobs.client_cancel",
     "mindroom.custom_tools.delegate",
@@ -15164,6 +15184,7 @@ visibility = [
     "mindroom.custom_tools.job",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",
+    "mindroom.workflow_runs.steering",
     "mindroom.delegation.recovery",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.response_runner",
@@ -15271,6 +15292,8 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.workflow_runs.store",
     "mindroom.budgets.limits",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]

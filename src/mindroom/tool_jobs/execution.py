@@ -369,6 +369,13 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
     mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
+    toolkit = job_call.tool.toolkit
+    if (
+        mode == "managed"
+        and isinstance(toolkit, ManagedJobToolkit)
+        and toolkit.requires_inline(call.function.name, call.arguments)
+    ):
+        mode = "inline"
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)

@@ -149,7 +149,15 @@ class LoopState:
     model_call_budget: ModelCallBudget | None = None
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
+    # This input warrants the request even if its optional tail is missing or rejected.
+    required_input_id: str | None = None
     started_monotonic: float | None = None
+
+    def stage_required_input(self, message: Message) -> None:
+        """Size the request with this input but keep it out of replay until the request answers."""
+        self.required_input_id = message.id
+        self.staged_message_ids.add(message.id)
+        self.messages.append(message)
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -414,13 +422,15 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
     while not (progress.stopped or progress.paused):
-        with _stage_retry_notice(state, retry_notice):
+        with _request_input_scope(state, retry_notice):
             decision = await _before_request(hooks, state)
             if isinstance(decision, EndRun):
                 stop_reason = decision.reason
                 break
             request = state.request()
-            requires_input = continuation is not None and continuation.requires_optional_input
+            requires_input = (
+                continuation is not None and continuation.requires_optional_input and state.required_input_id is None
+            )
             if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                 request = replace(
                     request,
@@ -461,6 +471,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                         else:
                             turn = streamed
                 if not isinstance(turn, _RetryWithoutOptionalInput):
+                    if isinstance(turn, TurnCompleted) and state.required_input_id is not None:
+                        state.staged_message_ids.discard(state.required_input_id)
                     break
                 if _interrupted(hooks):
                     turn = _StoppedBeforeOutput()
@@ -569,17 +581,19 @@ def _interrupted(hooks: LoopHooks) -> bool:
 
 
 @contextmanager
-def _stage_retry_notice(state: LoopState, notice: Message | None) -> Iterator[None]:
-    """Size a correction with the next request, but omit it from replay if that request never starts."""
+def _request_input_scope(state: LoopState, notice: Message | None) -> Iterator[None]:
+    """Omit staged input from replay if the request never takes it."""
     if notice is not None:
         state.messages.append(notice)
         state.staged_message_ids.add(notice.id)
     try:
         yield
     finally:
-        if notice is not None and notice.id in state.staged_message_ids:
-            state.staged_message_ids.remove(notice.id)
-            state.messages[:] = [message for message in state.messages if message.id != notice.id]
+        for message_id in (notice.id if notice is not None else None, state.required_input_id):
+            if message_id is not None and message_id in state.staged_message_ids:
+                state.staged_message_ids.remove(message_id)
+                state.messages[:] = [message for message in state.messages if message.id != message_id]
+        state.required_input_id = None
 
 
 async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision:

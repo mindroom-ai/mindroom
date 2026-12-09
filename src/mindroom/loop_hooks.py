@@ -32,8 +32,8 @@ from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
-    child_steering_before_request_hook,
     child_steering_continue_hook,
+    child_steering_hooks,
     child_usage_hook,
 )
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
@@ -159,7 +159,8 @@ def agent_loop_hooks(
     jobs = build.tool_jobs
     agent_name = build.spec.id
     optional_input = None
-    after_turn: tuple[AfterTurnHook, ...] = ()
+    inject_steering, accept_steering = child_steering_hooks()
+    after_turn: tuple[AfterTurnHook, ...] = (accept_steering,)
     continue_after_text = (child_steering_continue_hook(),)
     if mail_hooks := peer_mail_hooks(
         build,
@@ -171,7 +172,7 @@ def agent_loop_hooks(
         storage=turn.storage,
     ):
         optional_input, acknowledge, continue_for_mail = mail_hooks
-        after_turn = (acknowledge,)
+        after_turn = (*after_turn, acknowledge)
         continue_after_text = (continue_for_mail, *continue_after_text)
     hooks = _loop_hooks(
         turn,
@@ -190,7 +191,7 @@ def agent_loop_hooks(
         job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
-        before_compaction=(child_steering_before_request_hook(),),
+        before_compaction=(inject_steering,),
         continue_after_text=continue_after_text,
     )
     # First, so a delegated child's usage shows before a compaction the request may wait for.

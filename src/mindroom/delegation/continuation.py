@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -33,10 +35,12 @@ from mindroom.delegation.state import (
 from mindroom.delegation.workers import validate_sandbox_child
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
-from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
+from mindroom.tool_jobs.runtime import BackgroundOutcome, waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -47,6 +51,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, JobSpec, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.workflow_runs.engine import WorkflowEngine
 
 __all__ = ["continued_subagent_job"]
 
@@ -173,7 +178,44 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
             paused=paused is not None,
             carried_cost=carried_cost,
         )
+        if paused is None and follow_up.workflow_run_id is not None:
+            assert orchestrator is not None  # A workflow continuation has a primary-owned call prompt.
+            spec = _bind_recovered_turn(spec, orchestrator.workflow_engine, job, follow_up)
     return spec
+
+
+def _bind_recovered_turn(
+    spec: JobSpec,
+    engine: WorkflowEngine,
+    job: BackgroundJob,
+    follow_up: DelegationChild,
+) -> JobSpec:
+    """After the runtime accepts the replacement, bind it before it can register a steering channel."""
+    branch = delegation_child(job).workflow_branch
+
+    async def bind() -> bool:
+        if branch is None or branch != follow_up.workflow_branch or engine.is_stopping(branch[0]):
+            return False
+        with suppress(WorkflowRunNotFoundError, SupersededAttemptError):
+            run = await asyncio.to_thread(engine.store.get_run, branch[0])
+            saved = parse_tool_execution_identity_payload(run.execution_identity)
+            owner = replace(saved, thread_id=saved.resolved_thread_id)
+            if (owner, run.depth) == (job.owner, job.depth):
+                return await asyncio.to_thread(
+                    engine.store.bind_recovered_child_turn,
+                    branch,
+                    run.epoch,
+                    job_id=job.job_id,
+                    delegation_id=follow_up.delegation_id,
+                )
+        return False
+
+    async def operation() -> BackgroundOutcome:
+        if await bind():
+            return await spec.operation()
+        return BackgroundOutcome("interrupted", "The workflow no longer owns the recovered child turn.")
+
+    return replace(spec, operation=operation)
 
 
 def _remaining_restart_cap(

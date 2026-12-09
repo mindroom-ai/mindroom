@@ -467,6 +467,37 @@ def test_node_round_trips_every_field(open_backend_store: OpenStore, tmp_path: P
     assert node.handle == DispatchHandle("job", "job-7", dispatched=True)
 
 
+def test_bind_recovered_child_turn_checks_the_live_attempt_generation_and_job(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
+    """A recovered job can change its own live turn link, not one owned by another attempt or job."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    intent, _ = store.reserve_run(_run())
+    run = set_run(store, intent.run_id, state=WorkflowRunState.RUNNING)
+    node = store.put_node(
+        _node(
+            kind="agent",
+            generation=2,
+            state=WorkflowNodeState.RUNNING,
+            handle=DispatchHandle("job", "job-7", dispatched=True),
+            links={"delegation_id": "original", "event_id": "$card"},
+        ),
+        run.epoch,
+    )
+    branch = (run.run_id, node.key, node.generation)
+    bind = partial(store.bind_recovered_child_turn, delegation_id="replacement")
+    with pytest.raises(SupersededAttemptError):
+        bind(branch, intent.epoch, job_id="job-7")
+    assert not bind((run.run_id, node.key, 1), run.epoch, job_id="job-7")
+    assert not bind(branch, run.epoch, job_id="job-8")
+    assert _saved(store).links == node.links
+    assert bind(branch, run.epoch, job_id="job-7")
+    assert _saved(store) == replace(node, links={"delegation_id": "replacement", "event_id": "$card"})
+    assert store.settle_node(*branch, run.epoch, state=WorkflowNodeState.COMPLETED)
+    assert not bind(branch, run.epoch, job_id="job-7")
+
+
 def test_reserve_is_idempotent_per_origin_job(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """A second reserve for the same originating job returns the first run."""
     store = open_backend_store(tmp_path / "w.sqlite3")

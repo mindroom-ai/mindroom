@@ -64,6 +64,7 @@ __all__ = [
     "WorkflowRunStore",
     "WorkflowRunStoreError",
     "WorkflowRunWorker",
+    "in_owner_chain",
     "is_sandboxed_workflow_request",
     "matches_detached_owner",
     "open_workflow_run_store",
@@ -579,6 +580,37 @@ class WorkflowRunStore:
             return updated.rowcount == 1
 
         return self.write(stamp, run_id=run_id, changed=run_id)
+
+    def bind_recovered_child_turn(
+        self,
+        branch: tuple[str, str, int],
+        epoch: int,
+        *,
+        job_id: str,
+        delegation_id: str,
+    ) -> bool:
+        """Point a live node at the replacement turn of the job it already owns."""
+        run_id, key, _generation = branch
+
+        def bind(connection: WorkflowConnection) -> bool:
+            _fenced(connection, run_id, epoch)
+            row = connection.execute(
+                "SELECT handle_json, links_json FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ? "
+                "AND stale = 0 AND kind IN ('agent', 'turn') AND state IN ('running', 'waiting')",
+                branch,
+            ).fetchone()
+            if row is None or (handle := json.loads(row["handle_json"])) is None:
+                return False
+            if (handle["kind"], handle["ref"]) != ("job", job_id):
+                return False
+            links = json.loads(row["links_json"]) | {"delegation_id": delegation_id}
+            connection.execute(
+                "UPDATE workflow_nodes SET links_json = ? WHERE run_id = ? AND key = ?",
+                (_dumps(links), run_id, key),
+            )
+            return True
+
+        return self.write(bind, run_id=run_id, changed=run_id)
 
     def get_node(self, run_id: str, key: str) -> WorkflowNode | None:
         """Return the node at *key*, if the run has one."""
@@ -1676,6 +1708,18 @@ def matches_detached_owner(run: WorkflowRun, identity: ToolExecutionIdentity) ->
         run.room_id,
         run.thread_root_event_id,
     ) == (identity.agent_name, identity.requester_id, durable_conversation_scope(identity), identity.resolved_thread_id)
+
+
+def in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str) -> bool:
+    """Whether *target* is the run at *inside* or one of its current enclosing owners."""
+    seen: set[str] = set()
+    while inside is not None and inside not in seen:
+        if inside == target:
+            return True
+        seen.add(inside)
+        enclosing = store.get_run(inside)
+        inside = nested_owner_parent(enclosing.owner, enclosing.parent_run_id)
+    return False
 
 
 def owned_run(store: WorkflowRunStore, run_id: str, *, agent_name: str, requester_id: str) -> WorkflowRun:

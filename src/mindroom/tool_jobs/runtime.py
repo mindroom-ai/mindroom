@@ -239,6 +239,10 @@ class ManagedJobToolkit:
     to name `managed_job` opts nothing in.
     """
 
+    def requires_inline(self, _function_name: str, _arguments: Mapping[str, Any], /) -> bool:
+        """Whether this call must run in the caller even when the function normally supports jobs."""
+        return False
+
     async def managed_job(
         self,
         function_name: str,
