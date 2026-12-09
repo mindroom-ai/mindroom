@@ -105,8 +105,9 @@ async def steer_workflow(
             f"Steering queued for {node_id}: {preview}",
         )
     note = (
-        "Delivery is at the next model request. This cannot retract an in-flight tool call or answer an open "
-        "ask_user prompt. If the turn ends first, non-delivery is audited."
+        "Delivery is at the next model request. Updates are queued in memory and do not survive a restart. "
+        "This cannot retract an in-flight tool call or answer an open ask_user prompt. "
+        "Undelivered updates are audited on orderly settlement or shutdown."
     )
     if receipt.child_status == "awaiting_approval":
         note += (

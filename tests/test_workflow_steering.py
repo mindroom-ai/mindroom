@@ -108,7 +108,10 @@ async def test_live_workflow_turn_revises_structured_answer(
             with pytest.raises(WorkflowRunStoreError, match="active turn node"):
                 await _steer(stack, "n1")
         receipt = await _steer(stack, node.id, f"Use green\n{sample}")
-        assert receipt.pop("note").startswith("Delivery is at the next model request.")
+        note = receipt.pop("note")
+        assert note.startswith("Delivery is at the next model request.")
+        assert "queued in memory" in note
+        assert "audited on orderly settlement or shutdown" in note
         assert receipt == {
             "status": "queued",
             "run_id": stack.run_id,
@@ -262,9 +265,33 @@ async def test_steering_does_not_depend_on_peer_mail_fitting(stack: WorkflowStac
 
 
 @pytest.mark.asyncio
+async def test_steering_revises_structured_draft_that_came_with_a_tool_call(stack: WorkflowStack) -> None:
+    """The tool-result request receives the steer without needing a text-only continuation."""
+    release = asyncio.Event()
+    stack.counting_tool.after_effect = release.wait
+    draft = f"```json\n{_DRAFT}\n```"
+    model = stack.child_script(calls(tool_call("append", "check", line="checked"), content=draft), answer(_REVISION))
+    args = _PROMPT | {"schema": _SCHEMA}
+    await stack.submit("@0", "agent", args)
+    try:
+        await stack.until(lambda: stack.counting_tool.lines == ["checked"])
+        assert len(model.requests) == 1
+        assert (await _steer(stack))["status"] == "queued"
+    finally:
+        release.set()
+    result = await stack.result("@0", "agent", args)
+    _, revision = model.requests
+    assert _notes(revision) == ["[PARENT STEERING UPDATE from watcher]\nUse green"]
+    assert _audited_deliveries(stack) == [True]
+    assert result == {"color": "green"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", [None, _REVISION])
 async def test_steering_keeps_latest_structured_answer_after_compaction_and_terminal_tool(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    revision: str | None,
 ) -> None:
     """The last accepted JSON survives a fold even without automatic peer-mail hooks."""
     _enable_compaction(stack, monkeypatch)
@@ -278,7 +305,7 @@ async def test_steering_keeps_latest_structured_answer_after_compaction_and_term
     model = stack.child_script(
         _held(release),
         calls(tool_call("list_peers", "check")),
-        calls(tool_call("list_peers", "recheck"), content=_REVISION, metrics=usage(4_500, 10)),
+        calls(tool_call("list_peers", "recheck"), content=revision, metrics=usage(4_500, 10)),
         calls(tool_call("get_shared_state", "stop")),
     )
     args = _PROMPT | {"schema": _SCHEMA}
@@ -293,7 +320,7 @@ async def test_steering_keeps_latest_structured_answer_after_compaction_and_term
     assert "Use green" in _notes(continuation)[0]
     assert any(is_compaction_summary(message) for message in compacted.messages)
     assert not any(message.get_content_string() in (_DRAFT, _REVISION) for message in compacted.messages)
-    assert result == {"color": "green"}
+    assert result == {"color": "green" if revision else "blue"}
 
 
 @pytest.mark.asyncio
