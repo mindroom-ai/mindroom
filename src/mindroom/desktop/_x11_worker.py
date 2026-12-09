@@ -1,0 +1,335 @@
+"""Short-lived Xlib/XTEST worker: Xlib may exit the process on transport loss."""
+
+from __future__ import annotations
+
+import ctypes as c
+import json
+import sys
+import time
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from functools import cache
+from itertools import batched
+from typing import TYPE_CHECKING
+
+from mindroom.desktop.os_safety import DesktopGUIError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+
+_KEY_NAMES = {
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "down": "Down",
+    "end": "End",
+    "enter": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "home": "Home",
+    "left": "Left",
+    "pagedown": "Next",
+    "pageup": "Prior",
+    "return": "Return",
+    "right": "Right",
+    "space": "space",
+    "tab": "Tab",
+    "up": "Up",
+    "shift": "Shift_L",
+    "ctrl": "Control_L",
+    "alt": "Alt_L",
+    **{key: key for key in "acxvzfslk"},
+}
+_BUTTONS = {"left": 1, "middle": 2, "right": 3}
+_TEXT_KEYSYMS = {0xFF0D: ord("\n"), 0xFF09: ord("\t")}
+_PTR, _INT, _UINT, _ULONG = c.c_void_p, c.c_int, c.c_uint, c.c_ulong
+_PINT, _PULONG = c.POINTER(_INT), c.POINTER(_ULONG)
+_ERROR_HANDLER = c.CFUNCTYPE(_INT, _PTR, _PTR)
+_XKB_USE_CORE_KBD = 0x0100
+
+
+class _XkbState(c.Structure):
+    _fields_ = [
+        ("group", c.c_ubyte),
+        ("locked_group", c.c_ubyte),
+        ("base_group", c.c_ushort),
+        ("latched_group", c.c_ushort),
+        ("mods", c.c_ubyte * 9),
+        ("ptr_buttons", c.c_ushort),
+    ]
+
+
+@_ERROR_HANDLER
+def _ignore_x_error(_display: int, _event: int) -> int:
+    # Avoid Xlib's default fatal handler for asynchronous protocol errors.
+    return 0
+
+
+def _load_soname(name: str) -> c.CDLL:
+    for suffix in (".so.6", ".so"):
+        try:
+            return c.CDLL(name + suffix)
+        except OSError:
+            continue
+    msg = f"X11 desktop input requires {name}; install libX11 and libXtst (libxtst6 on Debian/Ubuntu)."
+    raise DesktopGUIError(msg)
+
+
+@cache
+def _libraries() -> tuple[c.CDLL, c.CDLL]:
+    x11, xtst = _load_soname("libX11"), _load_soname("libXtst")
+    for library, signatures in (
+        (
+            x11,
+            {
+                "XOpenDisplay": (_PTR, c.c_char_p),
+                "XCloseDisplay": (_INT, _PTR),
+                "XDefaultScreen": (_INT, _PTR),
+                "XRootWindow": (_ULONG, _PTR, _INT),
+                "XDisplayWidth": (_INT, _PTR, _INT),
+                "XDisplayHeight": (_INT, _PTR, _INT),
+                "XQueryPointer": (_INT, _PTR, _ULONG, _PULONG, _PULONG, _PINT, _PINT, _PINT, _PINT, c.POINTER(_UINT)),
+                "XFlush": (_INT, _PTR),
+                "XSetErrorHandler": (_ERROR_HANDLER, _ERROR_HANDLER),
+                "XStringToKeysym": (_ULONG, c.c_char_p),
+                "KeySymToUcs4": (_UINT, _ULONG),
+                "XKeysymToKeycode": (c.c_ubyte, _PTR, _ULONG),
+                "XDisplayKeycodes": (_INT, _PTR, _PINT, _PINT),
+                "XkbGetState": (_INT, _PTR, _UINT, c.POINTER(_XkbState)),
+                "XkbKeycodeToKeysym": (_ULONG, _PTR, c.c_ubyte, _INT, _INT),
+            },
+        ),
+        (
+            xtst,
+            {
+                "XTestQueryExtension": (_INT, _PTR, _PINT, _PINT, _PINT, _PINT),
+                "XTestFakeKeyEvent": (_INT, _PTR, _UINT, _INT, _ULONG),
+                "XTestFakeButtonEvent": (_INT, _PTR, _UINT, _INT, _ULONG),
+                "XTestFakeMotionEvent": (_INT, _PTR, _INT, _INT, _INT, _ULONG),
+            },
+        ),
+    ):
+        for name, (result, *arguments) in signatures.items():
+            function = getattr(library, name)
+            function.argtypes = arguments
+            function.restype = result
+    x11.XSetErrorHandler(_ignore_x_error)
+    return x11, xtst
+
+
+@dataclass
+class _Display:
+    x11: c.CDLL
+    xtst: c.CDLL
+    handle: int
+    screen: int
+
+    def send(self, operation: Callable[..., int], *args: int) -> None:
+        if not operation(self.handle, *args, 0):
+            msg = "XTEST could not send an input event."
+            raise DesktopGUIError(msg)
+        self.x11.XFlush(self.handle)
+
+    def move(self, x: int, y: int) -> None:
+        self.send(self.xtst.XTestFakeMotionEvent, self.screen, x, y)
+
+    @contextmanager
+    def button(self, number: int) -> Iterator[None]:
+        self.send(self.xtst.XTestFakeButtonEvent, number, 1)
+        try:
+            yield
+        finally:
+            self.send(self.xtst.XTestFakeButtonEvent, number, 0)
+
+    def keys(self, keys: Sequence[str]) -> list[int]:
+        codes = []
+        for key in keys:
+            if key in {"cmd", "command"}:
+                msg = "Command is not supported on X11; use Ctrl for editing shortcuts."
+                raise DesktopGUIError(msg)
+            name = _KEY_NAMES.get(key)
+            code = self.x11.XKeysymToKeycode(self.handle, self.x11.XStringToKeysym(name.encode("ascii"))) if name else 0
+            if not code:
+                msg = f"The X11 keyboard layout does not map key {key!r}."
+                raise DesktopGUIError(msg)
+            codes.append(code)
+        return codes
+
+    def text_keys(self, text: str) -> list[tuple[int, bool]]:
+        state = _XkbState()
+        if self.x11.XkbGetState(self.handle, _XKB_USE_CORE_KBD, c.byref(state)) != 0:
+            msg = "Could not read the active X11 keyboard layout."
+            raise DesktopGUIError(msg)
+        low, high = _INT(), _INT()
+        self.x11.XDisplayKeycodes(self.handle, c.byref(low), c.byref(high))
+        # Decode actual layout symbols: XKB still uses legacy Greek, Cyrillic, etc. keysyms.
+        # libX11's converter handles both legacy and Unicode-prefixed symbols; zero means unmapped.
+        layout: dict[int, tuple[int, bool]] = {}
+        for level in (0, 1):
+            for code in range(low.value, high.value + 1):
+                symbol = self.x11.XkbKeycodeToKeysym(self.handle, code, state.group, level)
+                if ch := _TEXT_KEYSYMS.get(symbol) or self.x11.KeySymToUcs4(symbol):
+                    layout.setdefault(ch, (code, bool(level)))
+        try:
+            return [layout[ord(ch)] for ch in text]
+        except KeyError as exc:
+            msg = "The active X11 keyboard layout cannot type this text using unmodified keys or Shift."
+            raise DesktopGUIError(msg) from exc
+
+
+@contextmanager
+def _display() -> Iterator[_Display]:
+    x11, xtst = _libraries()
+    handle = x11.XOpenDisplay(None)  # Xlib reads the inherited DISPLAY.
+    if not handle:
+        msg = "Could not open the X11 DISPLAY."
+        raise DesktopGUIError(msg)
+    try:
+        if not xtst.XTestQueryExtension(handle, *(c.byref(_INT()) for _ in range(4))):
+            msg = "The X11 display does not support the XTEST extension."
+            raise DesktopGUIError(msg)
+        yield _Display(x11, xtst, handle, x11.XDefaultScreen(handle))
+    finally:
+        x11.XFlush(handle)
+        x11.XCloseDisplay(handle)
+
+
+def screen_size() -> tuple[int, int]:
+    """Return the X11 screen size in pixels."""
+    with _display() as d:
+        return d.x11.XDisplayWidth(d.handle, d.screen), d.x11.XDisplayHeight(d.handle, d.screen)
+
+
+def cursor_position() -> tuple[int, int]:
+    """Return the cursor's root-window position."""
+    with _display() as d:
+        root = d.x11.XRootWindow(d.handle, d.screen)
+        x, y = _INT(), _INT()
+        if not d.x11.XQueryPointer(
+            d.handle,
+            root,
+            c.byref(_ULONG()),
+            c.byref(_ULONG()),
+            c.byref(x),
+            c.byref(y),
+            c.byref(_INT()),
+            c.byref(_INT()),
+            c.byref(_UINT()),
+        ):
+            msg = "Could not read the cursor on the X11 screen."
+            raise DesktopGUIError(msg)
+        return x.value, y.value
+
+
+def move(x: int, y: int) -> None:
+    """Move the cursor on the X11 screen."""
+    with _display() as d:
+        d.move(x, y)
+
+
+def click(
+    x: int,
+    y: int,
+    *,
+    button: str,
+    count: int,
+    modifiers: Sequence[str] = (),
+    check: Callable[[tuple[int, int]], None] | None = None,
+) -> None:
+    """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
+    with _display() as d, ExitStack() as held:
+        codes = d.keys(modifiers)
+        if check is not None:
+            check((x, y))
+        d.move(x, y)
+        for code in codes:
+            d.send(d.xtst.XTestFakeKeyEvent, code, 1)
+            held.callback(d.send, d.xtst.XTestFakeKeyEvent, code, 0)
+        for index in range(count):
+            if index:
+                time.sleep(0.1)
+                if check is not None:
+                    check((x, y))
+                d.move(x, y)
+            with d.button(_BUTTONS[button]):
+                pass
+
+
+def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
+    """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
+    with _display() as d:
+        d.move(*start)
+        before_press()
+        with d.button(1):
+            for step in range(1, 21):
+                time.sleep(duration / 20)
+                d.move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
+
+
+def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
+    """Scroll via X11 wheel buttons (up/down/left/right: 4/5/6/7)."""
+    with _display() as d:
+        d.move(x, y)
+        button = (7 if clicks > 0 else 6) if horizontal else (4 if clicks > 0 else 5)
+        for _ in range(abs(clicks)):
+            with d.button(button):
+                pass
+
+
+def _press(d: _Display, codes: Sequence[int]) -> None:
+    with ExitStack() as held:
+        for code in codes:
+            d.send(d.xtst.XTestFakeKeyEvent, code, 1)
+            held.callback(d.send, d.xtst.XTestFakeKeyEvent, code, 0)
+
+
+def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
+    """Resolve a normalized chord before sending any key-downs."""
+    with _display() as d:
+        codes = d.keys(keys)
+        if before_deliver is not None:
+            before_deliver()
+        _press(d, codes)
+
+
+def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
+    """Validate all text against the active layout before emitting bounded chunks."""
+    with _display() as d:
+        plan = d.text_keys(text)
+        shift = d.keys(("shift",)) if any(shifted for _, shifted in plan) else []
+        for chunk in batched(plan, 32, strict=False):
+            if before_chunk is not None:
+                before_chunk()
+            for code, shifted in chunk:
+                _press(d, [*shift, code] if shifted else [code])
+                time.sleep(0.01)
+
+
+_OPERATIONS = {op.__name__: op for op in (screen_size, cursor_position, move, click, drag, scroll, keypress, type_text)}
+
+
+class _GuardRejectedError(Exception):
+    """The parent refused delivery; unwind held input before exiting."""
+
+
+def _check(point: tuple[int, int] | None = None) -> None:
+    print(json.dumps(["guard", point]), flush=True)
+    if sys.stdin.readline() != "true\n":
+        raise _GuardRejectedError
+
+
+def _main() -> None:
+    operation, args, kwargs, guard = json.loads(sys.stdin.readline())
+    if guard is not None:
+        kwargs[guard] = _check
+    try:
+        result = _OPERATIONS[operation](*args, **kwargs)
+    except DesktopGUIError as exc:
+        print(json.dumps(["error", str(exc)]), flush=True)
+    except _GuardRejectedError:
+        pass  # The bridge already has the original guard exception.
+    else:
+        print(json.dumps(["result", result]), flush=True)
+
+
+if __name__ == "__main__":
+    _main()

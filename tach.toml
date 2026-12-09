@@ -14823,6 +14823,11 @@ depends_on = ["mindroom.desktop.os_safety"]
 visibility = ["mindroom.desktop.provider"]
 
 [[modules]]
+path = "mindroom.desktop._x11_worker"
+depends_on = ["mindroom.desktop.os_safety"]
+visibility = ["mindroom.desktop.x11_input"]
+
+[[modules]]
 path = "mindroom.desktop.x11_input"
 depends_on = ["mindroom.desktop.os_safety"]
 visibility = ["mindroom.desktop.provider"]

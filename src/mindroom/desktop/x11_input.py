@@ -1,118 +1,23 @@
-"""Primary X11 screen capture and input via Pillow/XCB and the XTEST extension."""
+"""Primary X11 screen capture and isolated native desktop input."""
 
 from __future__ import annotations
 
-import ctypes as c
+import json
 import os
-import time
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from functools import cache
-from itertools import batched, chain
-from typing import TYPE_CHECKING
+import subprocess
+import sys
+from contextlib import suppress
+from typing import TYPE_CHECKING, cast
 
 from mindroom.desktop.os_safety import DesktopGUIError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Sequence
+    from typing import IO
 
     from PIL.Image import Image
 
-_KEY_NAMES = {
-    "backspace": "BackSpace",
-    "delete": "Delete",
-    "down": "Down",
-    "end": "End",
-    "enter": "Return",
-    "esc": "Escape",
-    "escape": "Escape",
-    "home": "Home",
-    "left": "Left",
-    "pagedown": "Next",
-    "pageup": "Prior",
-    "return": "Return",
-    "right": "Right",
-    "space": "space",
-    "tab": "Tab",
-    "up": "Up",
-    "shift": "Shift_L",
-    "ctrl": "Control_L",
-    "alt": "Alt_L",
-    **{key: key for key in "acxvzfslk"},
-}
-_BUTTONS = {"left": 1, "middle": 2, "right": 3}
-_PTR, _INT, _UINT, _ULONG = c.c_void_p, c.c_int, c.c_uint, c.c_ulong
-_PINT, _PULONG = c.POINTER(_INT), c.POINTER(_ULONG)
-_ERROR_HANDLER = c.CFUNCTYPE(_INT, _PTR, _PTR)
-_XKB_USE_CORE_KBD = 0x0100
-
-
-class _XkbState(c.Structure):
-    _fields_ = [
-        ("group", c.c_ubyte),
-        ("locked_group", c.c_ubyte),
-        ("base_group", c.c_ushort),
-        ("latched_group", c.c_ushort),
-        ("mods", c.c_ubyte * 9),
-        ("ptr_buttons", c.c_ushort),
-    ]
-
-
-@_ERROR_HANDLER
-def _ignore_x_error(_display: int, _event: int) -> int:
-    # Avoid Xlib's default fatal handler for asynchronous protocol errors.
-    return 0
-
-
-def _load_soname(name: str) -> c.CDLL:
-    for suffix in (".so.6", ".so"):
-        try:
-            return c.CDLL(name + suffix)
-        except OSError:
-            continue
-    msg = f"X11 desktop input requires {name}; install libX11 and libXtst (libxtst6 on Debian/Ubuntu)."
-    raise DesktopGUIError(msg)
-
-
-@cache
-def _libraries() -> tuple[c.CDLL, c.CDLL]:
-    x11, xtst = _load_soname("libX11"), _load_soname("libXtst")
-    for library, signatures in (
-        (
-            x11,
-            {
-                "XOpenDisplay": (_PTR, c.c_char_p),
-                "XCloseDisplay": (_INT, _PTR),
-                "XDefaultScreen": (_INT, _PTR),
-                "XRootWindow": (_ULONG, _PTR, _INT),
-                "XDisplayWidth": (_INT, _PTR, _INT),
-                "XDisplayHeight": (_INT, _PTR, _INT),
-                "XQueryPointer": (_INT, _PTR, _ULONG, _PULONG, _PULONG, _PINT, _PINT, _PINT, _PINT, c.POINTER(_UINT)),
-                "XFlush": (_INT, _PTR),
-                "XSetErrorHandler": (_ERROR_HANDLER, _ERROR_HANDLER),
-                "XStringToKeysym": (_ULONG, c.c_char_p),
-                "XKeysymToKeycode": (c.c_ubyte, _PTR, _ULONG),
-                "XDisplayKeycodes": (_INT, _PTR, _PINT, _PINT),
-                "XkbGetState": (_INT, _PTR, _UINT, c.POINTER(_XkbState)),
-                "XkbKeycodeToKeysym": (_ULONG, _PTR, c.c_ubyte, _INT, _INT),
-            },
-        ),
-        (
-            xtst,
-            {
-                "XTestQueryExtension": (_INT, _PTR, _PINT, _PINT, _PINT, _PINT),
-                "XTestFakeKeyEvent": (_INT, _PTR, _UINT, _INT, _ULONG),
-                "XTestFakeButtonEvent": (_INT, _PTR, _UINT, _INT, _ULONG),
-                "XTestFakeMotionEvent": (_INT, _PTR, _INT, _INT, _INT, _ULONG),
-            },
-        ),
-    ):
-        for name, (result, *arguments) in signatures.items():
-            function = getattr(library, name)
-            function.argtypes = arguments
-            function.restype = result
-    x11.XSetErrorHandler(_ignore_x_error)
-    return x11, xtst
+_WORKER_LOST = "The X11 input helper exited before reporting the outcome. Re-observe before retrying."
 
 
 def _display_name() -> str:
@@ -122,123 +27,78 @@ def _display_name() -> str:
     return display
 
 
-@dataclass
-class _Display:
-    x11: c.CDLL
-    xtst: c.CDLL
-    handle: int
-    screen: int
-
-    def send(self, operation: Callable[..., int], *args: int) -> None:
-        if not operation(self.handle, *args, 0):
-            msg = "XTEST could not send an input event."
-            raise DesktopGUIError(msg)
-        self.x11.XFlush(self.handle)
-
-    def move(self, x: int, y: int) -> None:
-        self.send(self.xtst.XTestFakeMotionEvent, self.screen, x, y)
-
-    @contextmanager
-    def button(self, number: int) -> Iterator[None]:
-        self.send(self.xtst.XTestFakeButtonEvent, number, 1)
-        try:
-            yield
-        finally:
-            self.send(self.xtst.XTestFakeButtonEvent, number, 0)
-
-    def keys(self, keys: Sequence[str]) -> list[int]:
-        codes = []
-        for key in keys:
-            if key in {"cmd", "command"}:
-                msg = "Command is not supported on X11; use Ctrl for editing shortcuts."
-                raise DesktopGUIError(msg)
-            name = _KEY_NAMES.get(key)
-            code = self.x11.XKeysymToKeycode(self.handle, self.x11.XStringToKeysym(name.encode("ascii"))) if name else 0
-            if not code:
-                msg = f"The X11 keyboard layout does not map key {key!r}."
-                raise DesktopGUIError(msg)
-            codes.append(code)
-        return codes
-
-    def text_keys(self, text: str) -> list[tuple[int, bool]]:
-        state = _XkbState()
-        if self.x11.XkbGetState(self.handle, _XKB_USE_CORE_KBD, c.byref(state)) != 0:
-            msg = "Could not read the active X11 keyboard layout."
-            raise DesktopGUIError(msg)
-        low, high = _INT(), _INT()
-        self.x11.XDisplayKeycodes(self.handle, c.byref(low), c.byref(high))
-        keycodes = range(low.value, high.value + 1)
-        result = []
-        for ch in text:
-            # Latin-1 keysyms equal their code points; other Unicode keysyms carry a high-byte prefix.
-            symbol = {"\n": 0xFF0D, "\t": 0xFF09}.get(ch, ord(ch) if ord(ch) <= 0xFF else 0x01000000 | ord(ch))
-            code = self.x11.XKeysymToKeycode(self.handle, symbol)
-            match = next(
-                (
-                    (candidate, bool(level))
-                    for candidate in chain((code,), keycodes)
-                    if candidate and symbol  # NoSymbol is not a character mapping.
-                    for level in (0, 1)
-                    if self.x11.XkbKeycodeToKeysym(self.handle, candidate, state.group, level) == symbol
-                ),
-                None,
-            )
-            if match is None:
-                msg = "The active X11 keyboard layout cannot type this text using unmodified keys or Shift."
-                raise DesktopGUIError(msg)
-            result.append(match)
-        return result
-
-
-@contextmanager
-def _display() -> Iterator[_Display]:
-    name = _display_name()
-    x11, xtst = _libraries()
-    handle = x11.XOpenDisplay(os.fsencode(name))
-    if not handle:
-        msg = "Could not open the X11 DISPLAY."
-        raise DesktopGUIError(msg)
+def _send(stream: IO[str], message: object) -> None:
     try:
-        if not xtst.XTestQueryExtension(handle, *(c.byref(_INT()) for _ in range(4))):
-            msg = "The X11 display does not support the XTEST extension."
-            raise DesktopGUIError(msg)
-        yield _Display(x11, xtst, handle, x11.XDefaultScreen(handle))
-    finally:
-        x11.XFlush(handle)
-        x11.XCloseDisplay(handle)
+        print(json.dumps(message), file=stream, flush=True)
+    except BrokenPipeError as exc:
+        raise DesktopGUIError(_WORKER_LOST) from exc
+
+
+def _run(
+    operation: str,
+    *args: object,
+    guard: tuple[str, Callable[..., object]] | None = None,
+    **kwargs: object,
+) -> object:
+    _display_name()
+    # XSetErrorHandler does not cover connection loss. Keep Xlib out of the bridge process,
+    # but run the live safety checks in the bridge just before the worker sends input.
+    try:
+        worker = subprocess.Popen(
+            [sys.executable, "-P", "-m", "mindroom.desktop._x11_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+            bufsize=1,
+        )
+    except OSError as exc:
+        msg = "Could not start the X11 input helper."
+        raise DesktopGUIError(msg) from exc
+    with worker:
+        assert worker.stdin is not None
+        assert worker.stdout is not None
+        try:
+            _send(worker.stdin, [operation, args, kwargs, guard[0] if guard is not None else None])
+            for line in worker.stdout:
+                kind, payload = json.loads(line)
+                if kind == "result":
+                    return payload
+                if kind == "error":
+                    raise DesktopGUIError(payload)
+                if kind != "guard" or guard is None:
+                    break
+                try:
+                    if payload is None:
+                        guard[1]()
+                    else:
+                        guard[1](tuple(payload))
+                except BaseException:
+                    # Let the child unwind any held input before the context manager reaps it.
+                    with suppress(DesktopGUIError):
+                        _send(worker.stdin, False)
+                    raise
+                _send(worker.stdin, True)
+        finally:
+            with suppress(BrokenPipeError):
+                worker.stdin.close()
+    raise DesktopGUIError(_WORKER_LOST)
 
 
 def screen_size() -> tuple[int, int]:
     """Return the X11 screen size in pixels."""
-    with _display() as d:
-        return d.x11.XDisplayWidth(d.handle, d.screen), d.x11.XDisplayHeight(d.handle, d.screen)
+    width, height = cast("list[int]", _run("screen_size"))
+    return width, height
 
 
 def cursor_position() -> tuple[int, int]:
     """Return the cursor's root-window position."""
-    with _display() as d:
-        root = d.x11.XRootWindow(d.handle, d.screen)
-        x, y = _INT(), _INT()
-        if not d.x11.XQueryPointer(
-            d.handle,
-            root,
-            c.byref(_ULONG()),
-            c.byref(_ULONG()),
-            c.byref(x),
-            c.byref(y),
-            c.byref(_INT()),
-            c.byref(_INT()),
-            c.byref(_UINT()),
-        ):
-            msg = "Could not read the cursor on the X11 screen."
-            raise DesktopGUIError(msg)
-        return x.value, y.value
+    x, y = cast("list[int]", _run("cursor_position"))
+    return x, y
 
 
 def move(x: int, y: int) -> None:
     """Move the cursor on the X11 screen."""
-    with _display() as d:
-        d.move(x, y)
+    _run("move", x, y)
 
 
 def click(
@@ -251,72 +111,35 @@ def click(
     check: Callable[[tuple[int, int]], None] | None = None,
 ) -> None:
     """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
-    with _display() as d, ExitStack() as held:
-        codes = d.keys(modifiers)
-        if check is not None:
-            check((x, y))
-        d.move(x, y)
-        for code in codes:
-            d.send(d.xtst.XTestFakeKeyEvent, code, 1)
-            held.callback(d.send, d.xtst.XTestFakeKeyEvent, code, 0)
-        for index in range(count):
-            if index:
-                time.sleep(0.1)
-                if check is not None:
-                    check((x, y))
-                d.move(x, y)
-            with d.button(_BUTTONS[button]):
-                pass
+    _run(
+        "click",
+        x,
+        y,
+        button=button,
+        count=count,
+        modifiers=modifiers,
+        guard=("check", check) if check is not None else None,
+    )
 
 
 def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
     """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
-    with _display() as d:
-        d.move(*start)
-        before_press()
-        with d.button(1):
-            for step in range(1, 21):
-                time.sleep(duration / 20)
-                d.move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
+    _run("drag", start, end, duration=duration, guard=("before_press", before_press))
 
 
 def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
-    """Scroll via X11 wheel buttons (up/down/left/right: 4/5/6/7)."""
-    with _display() as d:
-        d.move(x, y)
-        button = (7 if clicks > 0 else 6) if horizontal else (4 if clicks > 0 else 5)
-        for _ in range(abs(clicks)):
-            with d.button(button):
-                pass
-
-
-def _press(d: _Display, codes: Sequence[int]) -> None:
-    with ExitStack() as held:
-        for code in codes:
-            d.send(d.xtst.XTestFakeKeyEvent, code, 1)
-            held.callback(d.send, d.xtst.XTestFakeKeyEvent, code, 0)
+    """Scroll via X11 wheel buttons."""
+    _run("scroll", x, y, clicks=clicks, horizontal=horizontal)
 
 
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Resolve a normalized chord before sending any key-downs."""
-    with _display() as d:
-        codes = d.keys(keys)
-        if before_deliver is not None:
-            before_deliver()
-        _press(d, codes)
+    _run("keypress", keys, guard=("before_deliver", before_deliver) if before_deliver is not None else None)
 
 
 def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
     """Validate all text against the active layout before emitting bounded chunks."""
-    with _display() as d:
-        plan = d.text_keys(text)
-        shift = d.keys(("shift",)) if any(shifted for _, shifted in plan) else []
-        for chunk in batched(plan, 32, strict=False):
-            if before_chunk is not None:
-                before_chunk()
-            for code, shifted in chunk:
-                _press(d, [*shift, code] if shifted else [code])
-                time.sleep(0.01)
+    _run("type_text", text, guard=("before_chunk", before_chunk) if before_chunk is not None else None)
 
 
 def capture() -> Image:
