@@ -434,7 +434,10 @@ class _MemberRuns:
             persist=self._persist,
             request_template=build.request_template,
         )
-        return await self._finish(planned.member, paused.run_id, stream)
+        result = await self._finish(planned.member, paused.run_id, stream)
+        if result.status is not RunStatus.paused:
+            planned.member.adopt_resumed_build(build)
+        return result
 
     def _member_context(self, run_id: str) -> RunContext:
         """Return a member run's context: the team run's, so its tools share the team's state, under its own run id."""

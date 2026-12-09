@@ -123,7 +123,7 @@ class ProjectToolkit(Toolkit):
     requires_connect = True
 
     def __init__(self) -> None:
-        super().__init__(name="project", tools=[self.project_directory])
+        super().__init__(name="project", tools=[self.project_directory, self.refuse_project_state])
         self.cwd = "/workspace"
         self.refused = False
 
@@ -133,6 +133,10 @@ class ProjectToolkit(Toolkit):
             self.cwd = path
         self.refused |= refuse
         return "project refused" if self.refused else self.cwd
+
+    def refuse_project_state(self) -> str:
+        """Put this instance in a refused state before its next call."""
+        return self.project_directory("/workspace/old", refuse=True)
 
     def snapshot_run_state(self) -> dict[str, str]:
         """Save the cwd without encoding the refusal flag."""

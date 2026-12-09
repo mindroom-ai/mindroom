@@ -142,12 +142,14 @@ from tests.reply_span_helpers import response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
 from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.common import TEST_PASSWORD
 from tests.support.plugins import publish_test_plugins
 from tests.support.sessions import stored_session_state
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers
+from tests.team_turn_helpers import ProjectToolkit
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -1506,6 +1508,123 @@ def _daytona_runtime(
         )
         persist_entity_accounts(runtime.config, runtime.runtime_paths)
     return runtime
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("mode", ["standard", "minimal"], ids=["native", "cli"])
+async def test_own_approval_keeps_project_refused_and_daytona_healthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["standard", "minimal"],
+) -> None:
+    """A refused toolkit's plausible snapshot must not revive it when its own call gets approved."""
+    remote = FakeDaytona(monkeypatch)
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", "daytona", "project"])
+    config, paths = runtime.config, runtime.runtime_paths
+    get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="project_directory", action="require_approval")],
+    )
+    persist_entity_accounts(config, paths)
+    actions: dict[str, tuple[str, str, dict[str, object]]] = {
+        "refuse": ("project", "refuse_project_state", {}),
+        "open": ("daytona", "daytona_run", {"action": "shell", "command": "cd project"}),
+        "approve": ("project", "project_directory", {}),
+        "write": ("daytona", "daytona_files", {"action": "create_file", "path": "state.txt", "content": "kept"}),
+    }
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        toolkit, function, tool_args = actions[args]
+        owner = shell_cli_owner(registry)
+        queued = await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=uuid4(),
+                toolkit=toolkit,
+                function=function,
+                arguments=tool_args,
+            ),
+        )
+        receipt = await settled_receipt(owner, queued["call_id"])
+        return str(receipt["outcome"])
+
+    async def stop_waiting(paused: PausedAttempt) -> None:
+        error = ResponsePausedForApproval(paused)
+        emit_cli_suspension(error)
+        raise error
+
+    if mode == "minimal":
+        install_scripted_shell(monkeypatch, shell)
+        steps: list[Step] = [[("bash", {"command": action})] for action in actions]
+    else:
+        steps = [[(function, tool_args)] for _, function, tool_args in actions.values()]
+    provider = ScriptedProvider(steps=[*steps, "Done"])
+    provider.install(monkeypatch)
+    ctx = replace(
+        _turn_context(),
+        agent_mode=mode,
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
+    )
+    with registered_toolkit("project", ProjectToolkit):
+        with (
+            tool_runtime_context(replace(runtime, cli_approval_handler=stop_waiting)),
+            pytest.raises(ResponsePausedForApproval) as raised,
+        ):
+            await ai.ai_response(ctx, paths, config)
+
+        paused = raised.value.paused
+        assert (paused.cli_call is not None) == (mode == "minimal")
+        [requirement] = paused.requirements
+        tool = requirement.tool_execution
+        assert tool.tool_name == "project_directory"
+        states = await aload_toolkit_run_state(
+            paths,
+            session_id=paused.session_id,
+            run_id=paused.run_id,
+            agent_id="helper",
+        )
+        [sandbox_id] = remote.created
+        assert states is not None
+        assert states["project"] is None
+        assert states["daytona"]["working_directory"] == "/home/daytona/project"
+        assert states["daytona"]["established_sandbox_id"] == sandbox_id
+        continuation = approval_continuation(
+            state="claimed",
+            run_id=paused.run_id,
+            session_id=paused.session_id,
+            entity_name="helper",
+            room_id=runtime.room_id,
+            thread_id=runtime.resolved_thread_id,
+            requester_id=runtime.requester_id,
+            execution_identity=runtime.execution_identity,
+            request_body=ctx.prompt,
+            cli_call=paused.cli_call,
+            calls=approval_calls_for_cli_pause(paused, "helper", (RunRequirement(replace(tool, confirmed=True)),)),
+        )
+        result = await _approval_execution(tmp_path, runtime, monkeypatch, None).continue_run(
+            continuation,
+            paused_answer=PausedAnswer(),
+            tool_context=runtime,
+            tool_trace_collector=[],
+            quiet=False,
+            progress=None,
+            system_enrichment_items=(),
+        )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done")
+    messages = provider.requests[3].messages
+    if mode == "minimal":
+        assert "Exact saved tool project.project_directory decision/result: project refused" in str(messages)
+    else:
+        [approval_result] = [message for message in messages if message.tool_call_id == tool.tool_call_id]
+        assert approval_result.content == "project refused"
+    assert remote.created == remote.lookups == [sandbox_id]
+    assert remote.sandboxes[sandbox_id].files == {"/home/daytona/project/state.txt": "kept"}
 
 
 @pytest.mark.asyncio

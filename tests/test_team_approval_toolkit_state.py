@@ -64,11 +64,15 @@ def _checker(
     sandbox_id: str | None = None,
     gated_action: str | None = None,
     project: Literal["in_memory", "checkpointed"] | None = None,
+    gate_project_write: bool = False,
 ) -> TeamMember:
     async def plan_batch(_state: LoopState, batch: ToolBatch) -> ToolBatch:
         for call in batch.planned:
             execution = call.execution
-            if execution.tool_name == "daytona_files" and (execution.tool_args or {}).get("action") == gated_action:
+            args = execution.tool_args or {}
+            if (execution.tool_name == "daytona_files" and args.get("action") == gated_action) or (
+                execution.tool_name == "project_directory" and gate_project_write and "path" in args
+            ):
                 gated = replace(call.function, gate=ToolGate.POLICY)
                 call.execution = gated.planned_execution(execution.tool_call_id, execution.tool_args)
         return batch
@@ -96,9 +100,13 @@ def _checker(
             toolkits += (replace(adapt_toolkit(toolkit, key="project"), run_state=checkpoint),)
         return MemberBuild(
             spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=toolkits),
-            new_hooks=lambda: replace(NO_HOOKS, plan_tool_batch=plan_batch) if gated_action is not None else NO_HOOKS,
+            new_hooks=lambda: (
+                replace(NO_HOOKS, plan_tool_batch=plan_batch)
+                if gated_action is not None or gate_project_write
+                else NO_HOOKS
+            ),
             request_template=EMPTY_REQUEST,
-            toolkit_owners={("checker", fn.name): "daytona" for fn in adapted.functions},
+            toolkit_owners={("checker", fn.name): toolkit.name for toolkit in toolkits for fn in toolkit.functions},
         )
 
     return TeamMember(id="checker", name="Checker", role="Check files", build=build)
@@ -392,13 +400,14 @@ async def test_completed_member_state_survives_another_members_approval(
 
 
 @pytest.mark.asyncio
-async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
+async def test_approved_member_calls_share_sandbox_and_in_memory_state_with_next_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A sandbox created by the first approved call remains available to the member in this reply."""
+    """The next delegation reads both the sandbox and in-memory state created by approved calls."""
     sdk = FakeDaytona(monkeypatch)
     write = {"action": "create_file", "path": "state.txt", "content": "from-approved"}
+    local = {"path": "/workspace/draft"}
     leader = scripted(
         "leader",
         calls(tool_call("delegate_task_to_member", "delegate-write", member_id="checker", task="Write the file.")),
@@ -407,12 +416,15 @@ async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
     )
     checker = scripted(
         "checker",
-        calls(tool_call("daytona_files", "write", **write)),
+        calls(tool_call("daytona_files", "write", **write), tool_call("project_directory", "local", **local)),
         answer("Written."),
-        calls(tool_call("daytona_inspect", "read", action="read_file", path="state.txt")),
+        calls(
+            tool_call("daytona_inspect", "read", action="read_file", path="state.txt"),
+            tool_call("project_directory", "read-local"),
+        ),
         answer("Read."),
     )
-    checker_member = _checker(checker, gated_action="create_file")
+    checker_member = _checker(checker, gated_action="create_file", project="in_memory", gate_project_write=True)
     team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
     session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
     paths = test_runtime_paths(tmp_path)
@@ -425,20 +437,21 @@ async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
     assert paused.status is RunStatus.paused
     assert not sdk.created
     approved = replace(approval("write", "daytona_files", write, agent="checker"), toolkit_name="daytona")
+    approved_local = replace(approval("local", "project_directory", local, agent="checker"), toolkit_name="project")
     _, completed = await collect(
         resume_team(
             replace(team, members=(replace(checker_member),)),
             paused,
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             context=context,
-            approved={("checker", "write"): approved},
+            approved={("checker", "write"): approved, ("checker", "local"): approved_local},
         ),
     )
     assert completed.status is RunStatus.completed
     [sandbox_id] = sdk.created
     assert sdk.lookups == [sandbox_id]
     _, fresh = completed.ended_member_runs
-    assert [tool.result for tool in fresh.tools or ()] == ["from-approved"]
+    assert [tool.result for tool in fresh.tools or ()] == ["from-approved", "/workspace/draft"]
 
 
 @pytest.mark.asyncio

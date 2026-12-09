@@ -54,6 +54,12 @@ class InitialToolkitState:
             return None
         return cls(_json_states(states) if states is not None else None, refused_keys)
 
+    def durable_states(self) -> dict[str, Any] | None:
+        """Return durable per-toolkit snapshots, encoding refused keys as null."""
+        if self.states is None:
+            return None
+        return {**self.states, **dict.fromkeys(self.refused_keys, None)}
+
     def restore(self, checkpoints: Iterable[ToolkitRunState]) -> None:
         """Restore a fresh build without sharing mutable state or losing an existing refusal."""
         checkpoints = tuple(checkpoints)
@@ -111,12 +117,13 @@ class RunToolkitCheckpoint:
     async def finish(self, *, paused: bool, resuming: bool) -> None:
         """Save state before publishing a pause, or discard it for a terminal run."""
         if paused and self.toolkits:
+            captured = InitialToolkitState.capture(self.toolkits)
             await asave_toolkit_run_state(
                 self.runtime_paths,
                 session_id=self.session_id,
                 run_id=self.run_id,
                 agent_id=self.agent_id,
-                states=snapshot_toolkit_states(self.toolkits),
+                states=None if captured is None else captured.durable_states(),
             )
         elif not paused and (self.toolkits or resuming):
             await self.discard()

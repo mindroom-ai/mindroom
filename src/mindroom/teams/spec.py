@@ -93,10 +93,8 @@ class TeamMember:
             state.restore(self.built.spec.toolkit_checkpoints)
 
     def snapshot_reusable_state(self) -> dict[str, Any] | None:
-        """Return only healthy toolkit state for the team's durable checkpoint."""
-        if (state := self._toolkit_state) is None or state.states is None:
-            return None
-        return {key: None if key in state.refused_keys else value for key, value in state.states.items()}
+        """Return toolkit snapshots and refusals for the team's durable checkpoint."""
+        return None if self._toolkit_state is None else self._toolkit_state.durable_states()
 
     def capture_continuation_state(self) -> InitialToolkitState | None:
         """Carry the member's state or refusal to the next attempt."""
@@ -129,6 +127,10 @@ class TeamMember:
         """Release one ordinary delegation after its toolkits have closed."""
         self._active_runs -= 1
         assert self._active_runs >= 0
+
+    def adopt_resumed_build(self, build: MemberBuild) -> None:
+        """Keep the resumed toolkit instances for later ordinary delegations."""
+        self.built = build
 
     async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
         """Isolate each checkpoint restore from other runs without resetting the resumed run's hooks."""

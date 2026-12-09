@@ -243,11 +243,17 @@ class Toolkit:
         """Close a run-scoped connection when ``requires_connect`` is True."""
 
     def snapshot_run_state(self) -> Mapping[str, Any] | None:
-        """Snapshot non-secret JSON state when a run pauses, or return None to omit the toolkit's state."""
+        """Snapshot non-secret JSON state, returning ``{}`` when untouched.
+
+        Returning ``None`` makes the toolkit fail closed on resume.
+        """
         return None
 
     def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
-        """Restore a resumed run in memory; None marks a missing or invalid checkpoint, not untouched defaults."""
+        """Restore a resumed run in memory; ``None`` means missing, invalid, or refused state, not untouched defaults.
+
+        MindRoom may call this again before a later delegation on the same instance.
+        """
 
     def run_state_refused(self) -> bool:
         """Return whether this instance refused to restore a checkpoint."""

@@ -157,12 +157,13 @@ class BatchCheckpoint:
         assert run.session_id is not None
         runtime_paths = self.catalog.runtime_paths
         if (self.catalog.has_stateful_toolkits or self.catalog.has_deferred_toolkits) and not self._approval_handed_off:
+            captured = self.catalog.capture_initial_state()
             await asave_toolkit_run_state(
                 runtime_paths,
                 session_id=run.session_id,
                 run_id=run.run_id,
                 agent_id=self.catalog.agent_name,
-                states=self.catalog.snapshot_run_state(),
+                states=None if captured is None else captured.durable_states(),
             )
         # A final conversation row does not end the primary's ownership of the toolkit checkpoint.
         await save_run_checkpoint(store, self.catalog.session, run)
