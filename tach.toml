@@ -13735,6 +13735,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -14307,6 +14308,7 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.logging_config",
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",
     "mindroom.ai_run_metadata",

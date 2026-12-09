@@ -23,6 +23,7 @@ from mindroom.delegation.storage import delegation_storage_config
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
@@ -77,6 +78,11 @@ def _receipt_current(receipt: Path) -> bool:
 
 def _read_session(path: Path) -> _Session:
     payload = _read_json_object(path)
+    parse_tool_execution_identity_payload(payload.get("owner"), error_prefix="Subagent owner")
+    parent_run_id = payload.get("parent_run_id")
+    if parent_run_id is not None and (not isinstance(parent_run_id, str) or not parent_run_id):
+        msg = "Invalid subagent parent run ID"
+        raise ValueError(msg)
     if not isinstance(snapshot := payload.get("child"), dict):
         msg = "Expected a subagent child snapshot"
         raise TypeError(msg)
@@ -130,12 +136,14 @@ def _claims(
         parent_run_id, owners = continuation.run_id, root_owners
         for delegation_id in call.tool_call_id.split(":")[:-1]:
             entry = sessions.get(delegation_id)
-            if entry is None or entry.payload.get("owner") not in owners or not entry.has_live_wait:
+            if entry is None or entry.payload.get("owner") not in owners or not entry.child.parent_requirement_id:
                 break
             if "parent_run_id" not in entry.payload:
                 yield entry, parent_run_id
             elif entry.payload["parent_run_id"] != parent_run_id:
                 # A binding already made by the primary cannot authorize a different parent's path.
+                break
+            if not entry.has_live_wait:
                 break
             parent_run_id, owners = entry.child.run_id, (entry.child_owner,)
             if not parent_run_id:
@@ -367,26 +375,30 @@ async def _settle_orphans(
     return clean
 
 
-def _write_receipt(receipt: Path) -> None:
+def _write_receipt(receipt: Path) -> bool:
     try:
         write_json_file_durable(receipt, _VERSION, strict_atomic_replace=True)
     except OSError as error:
         logger.warning("subagent_parent_run_backfill_skipped", path=str(receipt), error=str(error))
+        return False
+    return True
 
 
 # LEGACY_COMPAT: Legacy inline subagent turns without a parent run binding.
 # Legacy format: `subagent_sessions/<id>.json` stores the owner and child, but no top-level `parent_run_id`.
 # Last legacy release: v2026.12.307; the replacement writes `parent_run_id` at reservation (null for unbound turns).
-# Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
+# Handling: Before approval signals or job recovery, bind waits proven by current reply approval cards, including
+# terminal outcomes still named by a card, without descending past a terminal child. For live waits also accept
 # primary audit snapshots corroborated by a journaled root owner, member run proven by a journaled card and its
 # root child's audit, or live parent handle. Never use workspace exports or parent conversation DBs as evidence.
 # After job runtime initialization and plugin lifespan startup, settle unclaimed waits and their proven descendants
 # on a clean scan, including waits whose parent was settled on a prior boot. Read only their own child runs as needed.
-# Successful deferred settlement allows the storage-format stamp on the same boot if no other migration is blocked.
+# A written receipt allows the storage-format stamp on the same boot if no other migration is blocked.
 # Malformed or conflicting records and unreadable child conversation storage withhold the receipt without aborting startup.
 # Primary-owned session file read or write errors abort startup for retry.
 # Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
+# tests/test_delegation_legacy_parent_runs.py::test_startup_binds_a_terminal_child_named_by_a_journal_card,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_binds_a_sibling_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_settles_another_members_child_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_without_a_record_does_not_block_the_receipt,
@@ -398,6 +410,8 @@ def _write_receipt(receipt: Path) -> None:
 # tests/test_delegation_legacy_parent_runs.py::test_startup_orphan_settlement_error_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_with_unhashable_status_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
+# tests/test_delegation_legacy_parent_runs.py::test_invalid_legacy_handle_withholds_the_receipt_and_stamp,
+# tests/test_delegation_legacy_parent_runs.py::test_failed_backfill_receipt_write_withholds_the_stamp,
 # tests/test_background_subagent_behavior.py::test_recovery_settles_a_legacy_nested_job_wait.
 async def backfill_legacy_subagent_parent_runs(
     store: EventJournalStore,
@@ -425,7 +439,8 @@ async def backfill_legacy_subagent_parent_runs(
                 blockers.append("subagent_parent_runs: orphan settlement pending until plugins start")
             return True
         if not orphans or await _settle_orphans(orphans, descendants, config, runtime_paths):
-            await run_blocking_until_complete(_write_receipt, receipt)
+            if not await run_blocking_until_complete(_write_receipt, receipt) and blockers is not None:
+                blockers.append("subagent_parent_runs: could not write backfill receipt")
             return False
     if blockers is not None:
         blockers.append("subagent_parent_runs: could not verify every legacy binding")

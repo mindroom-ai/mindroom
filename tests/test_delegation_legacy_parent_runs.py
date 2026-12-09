@@ -45,7 +45,11 @@ from mindroom.storage_format import check_storage_format, finalize_storage_forma
 from mindroom.teams import leader as team_leader
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import (
+    agent_workspace_root_path,
+    parse_tool_execution_identity_payload,
+    serialize_tool_execution_identity,
+)
 from tests.approval_continuation_helpers import (
     advance_continuation,
     answered_calls,
@@ -423,7 +427,7 @@ async def test_startup_binds_a_sibling_paused_before_the_journal_advanced(
         assert await store.hold_exclusively("install")
         with _without_parent_reads(claimed.run_id, audit_parent, "unrelated-member-run"):
             await backfill_legacy_subagent_parent_runs(store, config, paths)
-    assert "parent_run_id" not in json.loads(first_path.read_text())
+    assert json.loads(first_path.read_text()).get("parent_run_id") == claimed.run_id
     assert json.loads(next_path.read_text()).get("parent_run_id") == claimed.run_id
     for path, owner in unrelated.items():
         _assert_unbound_failure(path)
@@ -866,6 +870,48 @@ async def _pause_with_legacy_grandchild(
 
 
 @pytest.mark.asyncio
+async def test_startup_binds_a_terminal_child_named_by_a_journal_card(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The terminal outcome still belongs to the waiting parent, but cannot bind deeper waits."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    with registered_report_tool():
+        child_path, grandchild_path = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
+    terminal = json.loads(child_path.read_text())
+    terminal["child"].update(status="completed", result="Child finished before restart")
+    child_path.write_text(json.dumps(terminal))
+    child = DelegationChild.from_dict(terminal["child"])
+    owner = parse_tool_execution_identity_payload(terminal["owner"])
+    parent_run_id = "parent-run"
+    continuation = approval_continuation(
+        run_id=parent_run_id,
+        session_id=owner.session_id,
+        entity_name=owner.agent_name,
+        execution_identity=owner,
+        room_id=owner.room_id,
+        thread_id=owner.thread_id,
+        requester_id=owner.requester_id,
+        calls=answered_calls([f"{child.delegation_id}:{grandchild_path.stem}:write-report"], approved=True),
+    )
+    blockers: list[str] = []
+    async with _open_journal(tmp_path / "journal.db") as store:
+        await _save_pause(store, continuation)
+        with _without_parent_reads(parent_run_id, child.run_id):
+            await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
+
+    assert json.loads(child_path.read_text()) == {**terminal, "parent_run_id": parent_run_id}
+    assert await load_owned_subagent_turn(child, owners=(owner,), parent_run_id=parent_run_id, runtime_paths=paths) == (
+        child,
+        owner,
+    )
+    _assert_unbound_failure(grandchild_path)
+    assert not blockers
+    assert (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+
+
+@pytest.mark.asyncio
 async def test_startup_cancels_an_orphans_grandchild_when_its_caller_was_removed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1266,6 +1312,59 @@ async def test_a_legacy_pause_with_unhashable_status_withholds_the_receipt(tmp_p
     assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
     assert path.read_text() == legacy
     assert orphan_path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("owner", None, id="missing-owner"),
+        pytest.param("owner", {"channel": "matrix", "agent_name": "leader", "session_id": 123}, id="malformed-owner"),
+        pytest.param("parent_run_id", "", id="empty-parent-run-id"),
+        pytest.param("parent_run_id", 123, id="non-string-parent-run-id"),
+    ],
+)
+async def test_invalid_legacy_handle_withholds_the_receipt_and_stamp(tmp_path: Path, field: str, value: object) -> None:
+    """Malformed ownership data is neither an orphan to settle nor a cleanly migrated binding."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    path = await _legacy_audit_wait(config, paths, _leader_identity(), "unrelated-run")
+    payload = json.loads(path.read_text())
+    if value is None:
+        del payload[field]
+    else:
+        payload[field] = value
+    before = json.dumps(payload)
+    path.write_text(before)
+
+    blockers: list[str] = []
+    async with _open_journal(tmp_path / "journal.db") as store:
+        await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
+
+    assert path.read_text() == before
+    assert blockers == ["subagent_parent_runs: could not verify every legacy binding"]
+    assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert volume.status != "current"
+    assert not volume.stamp_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_backfill_receipt_write_withholds_the_stamp(tmp_path: Path) -> None:
+    """An otherwise clean migration cannot certify the storage format without a durable receipt."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
+    blockers: list[str] = []
+    async with _open_journal(tmp_path / "journal.db") as store:
+        with patch.object(legacy_parent_runs, "write_json_file_durable", side_effect=OSError("Receipt write failed")):
+            assert not await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
+
+    assert not receipt.exists()
+    [volume] = finalize_storage_format(paths, blockers=blockers)
+    assert volume.status != "current"
+    assert not volume.stamp_path.exists()
+    assert blockers == ["subagent_parent_runs: could not write backfill receipt"]
 
 
 @pytest.mark.asyncio

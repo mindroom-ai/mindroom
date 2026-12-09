@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
@@ -310,6 +311,47 @@ async def test_parent_metadata_cannot_mark_a_paused_child_exempt_from_cancellati
     retained = await load_retained_subagent_turn(child, paths)
     assert retained is not None
     assert (retained.status, retained.result) == ("cancelled", "Stopped")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["paused", "completed", ["completed"]], ids=["paused", "terminal", "unhashable"])
+async def test_cancellation_warns_only_for_unverified_nonterminal_children(tmp_path: Path, status: object) -> None:
+    """Do not cancel another parent's child or warn about superseded terminal turns."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    owner = _identity("leader", "parent-session")
+    child = replace(_child(), parent_requirement_id="parent-pause", status="paused")
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="another-parent")
+    parent = RunRecord(
+        run_id="parent-run",
+        metadata={DELEGATION_STATE_KEY: {"children": [{**asdict(child), "status": status}]}},
+    )
+
+    with capture_logs() as logs:
+        await _cancel_delegations(
+            parent,
+            parent_run_id=parent.run_id,
+            parent_owners=(owner,),
+            config=config,
+            runtime_paths=paths,
+            reason="Stopped",
+        )
+
+    warnings = [entry for entry in logs if entry["event"] == "delegation_cancel_unverified_child"]
+    if status == "completed":
+        assert not warnings
+    else:
+        assert warnings == [
+            {
+                "event": "delegation_cancel_unverified_child",
+                "log_level": "warning",
+                "parent_run_id": parent.run_id,
+                "subagent_id": child.subagent_id,
+                "delegation_id": child.delegation_id,
+            },
+        ]
+    retained = await load_retained_subagent_turn(child, paths)
+    assert retained is not None
+    assert retained.status == "paused"
 
 
 @pytest.mark.asyncio

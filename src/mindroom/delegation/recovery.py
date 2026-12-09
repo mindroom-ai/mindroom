@@ -40,6 +40,7 @@ from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -68,6 +69,8 @@ __all__ = [
 ]
 
 type ChildToolEvidence = dict[str, list[ToolExecution]]
+
+logger = get_logger(__name__)
 
 
 async def load_settled_subagent(
@@ -347,6 +350,7 @@ async def _cancel_delegations(
     state = DelegationState.from_metadata(response.metadata)
     verified: dict[str, tuple[DelegationChild, ToolExecutionIdentity]] = {}
     for index, child in enumerate(state.children):
+        child_is_terminal = isinstance(child.status, str) and child.status in TERMINAL_CHILD_STATUSES
         match = await load_owned_subagent_turn(
             child,
             owners=parent_owners,
@@ -354,14 +358,17 @@ async def _cancel_delegations(
             runtime_paths=runtime_paths,
         )
         if match is None:
+            if not child_is_terminal:
+                logger.warning(
+                    "delegation_cancel_unverified_child",
+                    parent_run_id=parent_run_id,
+                    subagent_id=child.subagent_id,
+                    delegation_id=child.delegation_id,
+                )
             continue
         retained, _ = match
         state.children[index] = retained
-        if (
-            retained.status not in TERMINAL_CHILD_STATUSES
-            or not isinstance(child.status, str)
-            or child.status not in TERMINAL_CHILD_STATUSES
-        ):
+        if retained.status not in TERMINAL_CHILD_STATUSES or not child_is_terminal:
             await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
         verified[retained.parent_requirement_id] = match
     for pause_id, hook_state in state.hooks.items():
