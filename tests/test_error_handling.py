@@ -496,6 +496,46 @@ def test_anthropic_quota_replies_use_the_message_not_the_sdk_envelope(
 
 
 @pytest.mark.parametrize(
+    ("body", "expected_detail"),
+    [
+        pytest.param(
+            {"detail": {"message": "Budget exceeded", "code": "proxy_budget_exceeded"}},
+            "proxy_budget_exceeded: Budget exceeded",
+            id="supported-detail",
+        ),
+        pytest.param({"custom": "Budget exceeded"}, None, id="unrecognized-envelope"),
+    ],
+)
+def test_anthropic_compatible_proxy_quota_replies_only_show_supported_detail(
+    body: dict[str, object],
+    expected_detail: str | None,
+) -> None:
+    """Keep the proxy's display detail when recognized, without exposing the SDK wrapper or diagnostics."""
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://proxy.test/v1/messages"),
+        json={**body, "diagnostics": {"API key": "example-opaque-value"}},
+    )
+    with anthropic.Anthropic(api_key="x") as client:
+        sdk_error = client._make_status_error_from_response(response)
+    error = anthropic_messages._provider_error(sdk_error, provider="Anthropic")
+
+    assert error.code == QUOTA_EXHAUSTED
+    assert error.retryable is False
+
+    info = describe_reply_error(error)
+    wire = info.to_wire()
+    assert info.detail == expected_detail
+    if expected_detail is None:
+        assert "detail" not in wire
+    else:
+        assert info.summary.endswith(f" Details: {expected_detail}")
+    for text in (info.plain_text, json.dumps(wire)):
+        for fragment in ("Error code:", "custom", "diagnostics", "example-opaque-value"):
+            assert fragment not in text
+
+
+@pytest.mark.parametrize(
     ("message", "expected_detail"),
     [
         pytest.param(

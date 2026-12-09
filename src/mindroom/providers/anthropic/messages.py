@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -773,8 +774,8 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     The Vertex client mints its Google access token inside the request. An ``error`` event inside the stream arrives
     with the stream's committed 200 status, so it is classified without a status. The body's error type and
     ``details.error_code`` name the failure for the classifier, which sees the SDK's text with the whole body.
-    Quota failures keep just the body's message when present. The SDK finds a client's credentials only when it
-    sends, so a client without any fails then, as the missing key it is.
+    Quota failures use the native message or response body for display, never the SDK wrapper. The SDK finds a
+    client's credentials only when it sends, so a client without any fails then, as the missing key it is.
     """
     if isinstance(error, TypeError) and str(error).startswith(_NO_CREDENTIALS_ERROR):
         return missing_api_key_error(PROVIDER_ENV_KEYS["anthropic"], provider=provider)
@@ -790,9 +791,20 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
             error_type=body.type,
             retry_after_seconds=retry_after_seconds(error.response.headers),
         )
-        if failure.code == QUOTA_EXHAUSTED and body.message:
+        if failure.code == QUOTA_EXHAUSTED:
+            if body.message and body.message.strip():
+                quota_message = body.message
+            elif isinstance(error.body, str):
+                quota_message = error.body
+            elif isinstance(error.body, dict | list):
+                try:
+                    quota_message = json.dumps(error.body)
+                except TypeError:
+                    quota_message = ""
+            else:
+                quota_message = ""
             return ProviderError(
-                body.message,
+                quota_message,
                 provider=provider,
                 status_code=failure.status_code,
                 code=QUOTA_EXHAUSTED,
