@@ -19,9 +19,6 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
 MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
 New migrations converge local formats before their runtime owners start, even when those features are disabled.
 Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/*.json`, `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
-Before approval signals or job recovery, startup backfills `parent_run_id` in `subagent_sessions/*.json` for live waits verified by current reply approval cards or primary-owned delegation audit snapshots; it settles orphaned waits after job runtime initialization and plugin lifespan startup.
-Successful orphan settlement allows the storage-format stamp on the same boot if no other migration is blocked.
-Malformed orphan records or unreadable child conversation storage leave the migration receipt and stamp unwritten without aborting startup.
 When multiple configured agents share a workspace, startup leaves history-dependent legacy cursors untouched and logs them as unresolved rather than guessing which agent's conversation database they track.
 Startup can still remove stale cursor metadata that does not depend on conversation history.
 Corrupt or unresolvable state is not replaced with a guess.
@@ -31,7 +28,7 @@ Chroma conversion is scheduled from existing publications for configured shared 
 
 `src/mindroom/storage_format.py` owns the storage-root compatibility gate. `CURRENT_STORAGE_FORMAT_VERSION` is the stamp written to each primary or dedicated session volume, `MIN_SUPPORTED_STORAGE_FORMAT_VERSION` is the oldest format startup opens, and `BRIDGE_RELEASES` maps older formats to the release and format at the next hop. These are distinct from per-database schema versions and migration receipts.
 
-1. The **Convergence Bridge** ships with `CURRENT=1`, `MIN=0`, and no bridge hops. Fresh and existing volumes get v1 only after startup migrations—including those run while holding the event journal—finish without blockers. Background Chroma knowledge conversion does not gate the stamp.
+1. The **Convergence Bridge** ships with `CURRENT=1`, `MIN=0`, and no bridge hops. Fresh and existing volumes get v1 only after the pre-config and configured migrations and event journal import finish without blockers. Background Chroma knowledge conversion does not gate the stamp.
 2. After active deployments have converged, a later change raises `MIN` to 1 and adds the published v1 bridge release to `BRIDGE_RELEASES[0]`. The gate then refuses unstamped existing storage and directs operators to that bridge before startup can mutate any volume. Legacy conversions may be retired at that point; the stamping release retains them.
 
 The bridge hop also applies when restoring a backup older than the floor. See [Storage format and upgrade hops](../deployment/upgrades.md#storage-format-and-upgrade-hops).

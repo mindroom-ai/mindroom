@@ -48,7 +48,6 @@ __all__ = [
     "reserve_subagent_turn",
     "resolve_subagent_id",
     "subagent_liveness",
-    "subagent_owner",
     "subagent_recovery_lock",
     "update_subagent_turn",
     "update_subagent_turn_sync",
@@ -94,7 +93,7 @@ def _path(subagent_id: str, paths: RuntimePaths) -> Path:
     return path
 
 
-def subagent_owner(identity: ToolExecutionIdentity) -> dict[str, object]:
+def _owner(identity: ToolExecutionIdentity) -> dict[str, object]:
     """Serialize a caller in the canonical scope stored on its subagent handles."""
     # A root event and a later thread reply have different raw thread IDs.
     # Their canonical conversation, requester, and transport scope are identical.
@@ -120,7 +119,7 @@ def matches_subagent_owner(payload: object, owner: ToolExecutionIdentity) -> boo
         return False
     return (
         bool(owner.session_id)
-        and subagent_owner(identity) == subagent_owner(owner)
+        and _owner(identity) == _owner(owner)
         # Hook delivery falls back to the raw thread if no resolved thread was available.
         and (identity.resolved_thread_id or identity.thread_id) == (owner.resolved_thread_id or owner.thread_id)
     )
@@ -130,7 +129,7 @@ def _read_owned_payload(path: Path, owner: ToolExecutionIdentity) -> dict[str, A
     if not owner.session_id or not path.exists():
         raise SubagentSessionError(_UNAVAILABLE)
     payload = json.loads(path.read_text())
-    if not isinstance(payload, dict) or payload.get("owner") != subagent_owner(owner):
+    if not isinstance(payload, dict) or payload.get("owner") != _owner(owner):
         raise SubagentSessionError(_UNAVAILABLE)
     return payload
 
@@ -271,7 +270,7 @@ async def load_owned_subagent_turn(
     runtime_paths: RuntimePaths,
 ) -> tuple[DelegationChild, ToolExecutionIdentity] | None:
     """Resolve a worker-stored reference through its primary-owned parent and requirement, returning its matched owner."""
-    expected_owners = [(subagent_owner(owner), owner) for owner in owners if owner.session_id]
+    expected_owners = [(_owner(owner), owner) for owner in owners if owner.session_id]
     if not isinstance(parent_run_id, str) or not parent_run_id or not expected_owners:
         return None
 
@@ -405,7 +404,7 @@ async def reserve_subagent_turn(  # noqa: C901
                 raise SubagentSessionError(_UNAVAILABLE)
             write_json_file_durable(
                 path,
-                {"owner": subagent_owner(owner), "parent_run_id": parent_run_id, "child": asdict(child)},
+                {"owner": _owner(owner), "parent_run_id": parent_run_id, "child": asdict(child)},
                 strict_atomic_replace=True,
             )
         return None

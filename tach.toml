@@ -6111,7 +6111,6 @@ depends_on = [
     "mindroom.approval.transport",
     "mindroom.bot",
     "mindroom.constants",
-    "mindroom.delegation.legacy_parent_runs",
     "mindroom.delegation.recovery",
     "mindroom.desktop.identity",
     "mindroom.embeddings.embedder_health",
@@ -13723,23 +13722,6 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.delegation.legacy_parent_runs"
-depends_on = [
-    "mindroom.background_tasks",
-    "mindroom.constants",
-    "mindroom.delegation.records",
-    "mindroom.delegation.recovery",
-    "mindroom.delegation.sessions",
-    "mindroom.delegation.state",
-    "mindroom.delegation.storage",
-    "mindroom.durable_write",
-    "mindroom.file_locks",
-    "mindroom.logging_config",
-    "mindroom.tool_system.worker_routing",
-]
-visibility = ["mindroom.orchestrator"]
-
-[[modules]]
 path = "mindroom.delegation.records"
 depends_on = [
     "mindroom.atomic_file",
@@ -13776,7 +13758,6 @@ depends_on = ["mindroom.config.agent", "mindroom.history.session_context", "mind
 visibility = [
     "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
-    "mindroom.delegation.legacy_parent_runs",
     "mindroom.delegation.sessions",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.recovery",
@@ -14321,7 +14302,6 @@ visibility = [
     "mindroom.orchestrator",
     "mindroom.approval.continuation_runner",
     "mindroom.delegation.execution",
-    "mindroom.delegation.legacy_parent_runs",
     "mindroom.delegation.targets",
     "mindroom.delegation.continuation",
     "mindroom.workflow_runs.agent_nodes",

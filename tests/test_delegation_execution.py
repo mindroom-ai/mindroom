@@ -84,7 +84,6 @@ from tests.delegation_helpers import (
     registered_report_tool,
     respond,
     resume,
-    strip_parent_run_binding,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -1600,7 +1599,9 @@ async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy
     full_id = child.subagent_id
     handle = subagent_sessions_dir(paths) / f"{full_id}.json"
     if prior == "legacy":
-        strip_parent_run_binding(handle)
+        payload = json.loads(handle.read_text())
+        del payload["parent_run_id"]
+        handle.write_text(json.dumps(payload))
 
     script = paths.config_path.parent / "check_subagent_id.py"
     script.write_text(

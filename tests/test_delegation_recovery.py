@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.constants import subagent_sessions_dir
 from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
     child_run_context,
@@ -41,7 +41,7 @@ from tests.test_delegation_audit import _child, _config, _identity, _record_dir,
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
-    from os import stat_result
+    from pathlib import Path
 
 
 @pytest.mark.asyncio
@@ -254,8 +254,9 @@ async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audi
     retained = replace(child, status="completed", result="Child finished")
     await update_subagent_turn(retained, paths)
     records = DelegationRecordOwner(config, paths)
-    locator = DelegationRecordLocator.from_dict(child.record_locator)
-    assert records.read_primary_run(locator)["status"] == "running"
+    handle = await records.reopen(DelegationRecordLocator.from_dict(child.record_locator))
+    state_file = handle.state_dir / "state.json"
+    assert json.loads(state_file.read_text())["run"]["status"] == "running"
 
     await _cancel_delegations(
         parent,
@@ -266,7 +267,7 @@ async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audi
         reason="Stopped after restart",
     )
 
-    run = records.read_primary_run(locator)
+    run = json.loads(state_file.read_text())["run"]
     assert (run["status"], run["output"]) == ("completed", "Child finished")
     [settled] = DelegationState.from_metadata(parent.metadata).children
     assert (settled.status, settled.result) == ("completed", "Child finished")
@@ -291,63 +292,43 @@ def test_delegation_snapshot_rejects_malformed_runner_shapes(malformed: dict[str
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["metadata", "tool-row", "unsearchable-sessions"])
-async def test_read_child_run_contains_store_failures(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-) -> None:
-    """Child preflight and row decoding failures stay within the child-store boundary."""
+async def test_read_child_run_rejects_non_object_metadata(tmp_path: Path) -> None:
+    """A worker-writable run's malformed metadata cannot be treated as empty delegation state."""
     paths, config = test_runtime_paths(tmp_path), _config()
     child = _child()
     identity = child_execution_identity(child)
     storage = open_child_storage(config, paths, identity)
-    if case == "unsearchable-sessions":
-        lstat = Path.lstat
-
-        def deny_child_stat(path: Path) -> stat_result:
-            if path == storage.path:
-                msg = "Cannot search child sessions directory"
-                raise PermissionError(msg)
-            return lstat(path)
-
-        monkeypatch.setattr(Path, "lstat", deny_child_stat)
-    else:
-        run = RunRecord(
-            run_id=child.run_id,
-            session_id=child.session_id,
-            user_id=identity.requester_id,
-            tools=[ToolExecution(tool_call_id="tool", tool_name="example")],
+    run = RunRecord(run_id=child.run_id, session_id=child.session_id, user_id=identity.requester_id)
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    storage.save_run(session, run, record_usage=False)
+    table = quote_identifier(storage.names.log_runs)
+    with storage.transaction(write=True, session_id=child.session_id) as connection:
+        assert (
+            connection.execute(
+                f"UPDATE {table} SET metadata = ? WHERE run_id = ?",  # noqa: S608
+                ('["bad"]', child.run_id),
+            ).rowcount
+            == 1
         )
-        storage.save_run(
-            new_scope_session(session_id=child.session_id, scope=child_scope(child)),
-            run,
-            record_usage=False,
-        )
-        table, column = (
-            (storage.names.log_runs, "metadata") if case == "metadata" else (storage.names.log_tools, "data")
-        )
-        query = f"UPDATE {quote_identifier(table)} SET {column} = ? WHERE run_id = ?"  # noqa: S608
-        with storage.transaction(write=True, session_id=child.session_id) as connection:
-            assert connection.execute(query, ('["bad"]', child.run_id)).rowcount == 1
 
-    if case == "metadata":
-        with pytest.raises(TypeError, match="Delegation run metadata must be a JSON object"):
-            await read_child_run(child, config, paths)
-    else:
-        with pytest.raises(RuntimeError, match="Cannot access child conversation storage") as caught:
-            await read_child_run(child, config, paths)
-        assert isinstance(caught.value.__cause__, AttributeError if case == "tool-row" else PermissionError)
+    with pytest.raises(TypeError, match="Delegation run metadata must be a JSON object"):
+        await read_child_run(child, config, paths)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("owns_turn", "status", "warns"),
-    [(True, "completed", False), (False, "paused", True), (False, "completed", False), (False, ["completed"], True)],
+    ("binding", "status", "warns"),
+    [
+        pytest.param("parent-run", "completed", False, id="owned"),
+        pytest.param("another-parent", "paused", True, id="foreign-paused"),
+        pytest.param("another-parent", "completed", False, id="foreign-terminal"),
+        pytest.param("another-parent", ["completed"], True, id="foreign-malformed"),
+        pytest.param(None, "paused", True, id="historical-unbound"),
+    ],
 )
 async def test_cancellation_uses_retained_ownership_and_status(
     tmp_path: Path,
-    owns_turn: bool,
+    binding: str | None,
     status: object,
     warns: bool,
 ) -> None:
@@ -355,8 +336,13 @@ async def test_cancellation_uses_retained_ownership_and_status(
     paths, config = test_runtime_paths(tmp_path), _config()
     owner = _identity("leader", "parent-session")
     child = replace(_child(), parent_requirement_id="parent-pause", status="paused")
-    binding = "parent-run" if owns_turn else "another-parent"
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=binding)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=binding or "parent-run")
+    path = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    if binding is None:
+        payload = json.loads(path.read_text())
+        del payload["parent_run_id"]
+        path.write_text(json.dumps(payload))
+    before = path.read_bytes()
     parent = RunRecord(
         run_id="parent-run",
         metadata={DELEGATION_STATE_KEY: {"children": [{**asdict(child), "status": status, "result": "Forged result"}]}},
@@ -378,7 +364,11 @@ async def test_cancellation_uses_retained_ownership_and_status(
     ] == ([context] if warns else [])
     retained = await load_retained_subagent_turn(child, paths)
     assert retained is not None
-    assert (retained.status, retained.result) == (("cancelled", "Stopped") if owns_turn else ("paused", None))
+    if binding == parent.run_id:
+        assert (retained.status, retained.result) == ("cancelled", "Stopped")
+    else:
+        assert path.read_bytes() == before
+        assert (retained.status, retained.result) == ("paused", None)
 
 
 @pytest.mark.asyncio
