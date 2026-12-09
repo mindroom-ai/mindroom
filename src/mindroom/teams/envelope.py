@@ -100,6 +100,7 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 
@@ -596,6 +597,7 @@ class _TeamTurn:
     members: ResolvedExactTeamMembers
     # The zone of the entity whose bot runs the turn, which dates all of it.
     timezone: str
+    member_toolkit_states: dict[str, InitialToolkitState] = field(default_factory=dict)
 
     @property
     def runtime_paths(self) -> RuntimePaths:
@@ -700,6 +702,9 @@ class _TeamTurn:
             owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
             owner_tool_offers=owner_effects.owner_tool_offers,
         )
+        for member in built.spec.members:
+            if (saved := self.member_toolkit_states.get(member.id)) is not None:
+                member.set_restored_state(saved)
         prepared = await _prepare_materialized_team_execution(
             replace(
                 self.ctx,
@@ -867,6 +872,7 @@ class _TeamTurn:
             # the reply and what the turn records show the reason.
             if (stored := attempt.records.record) is not None:
                 attempt.show_failure_reasons(stored)
+            self._carry_member_toolkit_states(attempt)
         record = attempt.terminal_record()
         if record.status is RunStatus.paused:
             paused = self.resolve_paused(attempt, record)
@@ -904,6 +910,15 @@ class _TeamTurn:
                 budget_stopped=run.model_call_budget is not None and run.model_call_budget.stops_response,
             ),
         )
+
+    def _carry_member_toolkit_states(self, attempt: TeamAttempt) -> None:
+        """Remember member toolkit state for the next attempt without building unused members."""
+        for member in attempt.team.members:
+            if (state := member.snapshot_reusable_state()) is not None:
+                self.member_toolkit_states[member.id] = InitialToolkitState(state)
+            elif member.built is not None and member.built.spec.toolkit_checkpoints:
+                # A refused state must not become a fresh toolkit when the member is rebuilt.
+                self.member_toolkit_states[member.id] = InitialToolkitState(None)
 
     def run_metadata_builder(
         self,

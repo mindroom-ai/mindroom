@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.tool_system.toolkit_run_state import adelete_toolkit_run_state, asave_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import asave_toolkit_run_state
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -164,5 +164,5 @@ class BatchCheckpoint:
                 agent_id=self.catalog.agent_name,
                 states=self.catalog.snapshot_run_state(),
             )
-        if await save_run_checkpoint(store, self.catalog.session, run) == "final":
-            await adelete_toolkit_run_state(runtime_paths, session_id=run.session_id, run_id=run.run_id)
+        # A final conversation row does not end the primary's ownership of the toolkit checkpoint.
+        await save_run_checkpoint(store, self.catalog.session, run)

@@ -18,12 +18,14 @@ import pytest
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.teams.members import resolve_exact_team_members
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
+from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call
 from tests.room_settings_helpers import set_room_model_override
 from tests.team_turn_helpers import (
@@ -58,6 +60,7 @@ def _team(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
+    extra_tools: Sequence[str] = (),
     default: Sequence[Sequence[ScriptStep]] = (),
     general: Sequence[Sequence[ScriptStep]] = (),
     large: Sequence[Sequence[ScriptStep]] = (),
@@ -72,7 +75,7 @@ def _team(
                 "display_name": "GeneralAgent",
                 "role": "Answers.",
                 "model": "general-model",
-                "tools": ["thread_model", PROBE_TOOL],
+                "tools": ["thread_model", PROBE_TOOL, *extra_tools],
             },
         },
         models=("default", "general-model", "large"),
@@ -250,6 +253,39 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
     # A member's tools run under the member's own model: its configured one first, the switched one after the rebuild.
     assert probe.active_models == ["general-model", "large"]
     assert len(team.models["large"].requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_member_keeps_its_daytona_sandbox_and_directory_after_a_model_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh delegation after a same-reply switch reuses the member's sandbox and working directory."""
+    sdk = FakeDaytona(monkeypatch)
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        extra_tools=("daytona",),
+        default=[delegate("call-team", "general", "Open the project and switch models"), answer("Switching.")],
+        general=[
+            calls(tool_call("daytona_files", "cd", action="change_directory", path="project")),
+            calls(_switch("after-toolcall")),
+        ],
+        large=[
+            delegate("call-again", "general", "Write in the project directory"),
+            calls(tool_call("daytona_files", "write", action="create_file", path="state.txt", content="written")),
+            answer("Written."),
+            answer("Finished with the new model."),
+        ],
+    )
+    get_runtime_credentials_manager(team.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+
+    text = await team.respond(message=PROMPT)
+
+    assert text.endswith("Finished with the new model.")
+    [sandbox_id] = sdk.created
+    assert sdk.lookups == [sandbox_id]
+    assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/state.txt": "written"}
 
 
 @pytest.mark.asyncio

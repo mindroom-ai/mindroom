@@ -1702,11 +1702,16 @@ async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mismatched_owner", [False, True])
+@pytest.mark.parametrize(
+    ("mismatched_owner", "stored_status"),
+    [(False, RunStatus.cancelled), (True, RunStatus.cancelled), (False, RunStatus.completed)],
+    ids=["matching-owner", "mismatched-owner", "final-row"],
+)
 async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a_cli_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mismatched_owner: bool,
+    stored_status: RunStatus,
 ) -> None:
     """The recovered relative write hits the original sandbox; only recovery owns its trusted checkpoint."""
     remote = FakeDaytona(monkeypatch)
@@ -1747,6 +1752,9 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
         files.update({"/home/daytona/state.txt": "root", "/home/daytona/project/state.txt": "before"})
         [waiting] = [event async for event in execute_agent_tool_call(await catalog.bind(key), "write", arguments)]
         assert isinstance(waiting, AgentToolCallWaiting)
+        if stored_status is RunStatus.completed:
+            # A final conversation row does not settle the primary's live approval wait.
+            assert store.save_run(session, replace(untouched, status=stored_status), record_usage=False) == "written"
         await checkpoint.persist_approval("parent")
         await catalog.close()
 
@@ -1754,7 +1762,7 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
     reloaded = store.load_session(session.session_id)
     assert isinstance(persisted, RunRecord)
     assert reloaded is not None
-    assert persisted.status is RunStatus.cancelled
+    assert persisted.status is stored_status
     assert persisted.metadata == record.metadata
     states = await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity)
     assert states is not None
