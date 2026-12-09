@@ -79,6 +79,25 @@ def test_uv_external_source_fails_closed(tmp_path: Path, capsys: pytest.CaptureF
     assert "pypi:example-lib@1.2.3" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("artifact", "allowed"),
+    [
+        ('sdist = { url = "https://files.pythonhosted.org.evil.example/example-lib.tar.gz" }', False),
+        ('wheels = [{ url = "http://files.pythonhosted.org/example-lib.whl" }]', False),
+        ('wheels = [{ url = "https://pypi.org@evil.example/example-lib.whl" }]', False),
+        ('sdist = { url = "https://files.pythonhosted.org/example-lib.tar.gz" }', True),
+        ('wheels = [{ url = "https://pypi.org/example-lib.whl" }]', True),
+    ],
+)
+def test_uv_checks_registry_artifact_urls(tmp_path: Path, artifact: str, allowed: bool) -> None:
+    """A PyPI registry declaration does not authorize artifacts from other origins."""
+    lock = _lock(tmp_path, "uv.lock", _uv("example-lib") + artifact)
+    packages, errors = checker._collect([lock])
+    assert not errors
+    issue = "" if allowed else "unsupported uv artifact URL"
+    assert list(packages) == [checker.Package("pypi", "example-lib", "1.2.3", issue)]
+
+
 def test_jsonc_preserves_strings_and_resolves_bun_aliases(tmp_path: Path) -> None:
     """The scanner removes JSONC syntax, not bytes in escaped strings or resolved names."""
     comments = r"""{
@@ -98,6 +117,31 @@ def test_jsonc_preserves_strings_and_resolves_bun_aliases(tmp_path: Path) -> Non
     # The same comment delimiters in entry[0] must not turn an external source into a registry lookup.
     external = _lock(tmp_path, "bun.lock", '{"packages":{"pkg":["pkg@https://ex.org/a,}.tgz"]}}')
     assert next(checker._bun_packages(external.read_text(encoding="utf-8"), external)).source_issue
+
+
+@pytest.mark.parametrize(
+    ("resolved", "local"),
+    [
+        ("@scope/pkg@workspace:packages/@scope/pkg", True),
+        ("@scope/pkg@workspace:../packages/@scope/pkg", False),
+        ("@scope/pkg@https://example.org/@workspace:packages/pkg", False),
+    ],
+)
+def test_bun_workspace_paths_with_at_signs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resolved: str,
+    local: bool,
+) -> None:
+    """An at-sign inside a scoped workspace path does not truncate the locator."""
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    text = json.dumps({"packages": {"@scope/pkg": [resolved]}})
+    lock = _lock(tmp_path, "bun.lock", text)
+    packages = list(checker._bun_packages(text, lock))
+    if local:
+        assert not packages
+    else:
+        assert packages == [checker.Package("npm", "@scope/pkg", "", "unsupported Bun source")]
 
 
 @pytest.mark.parametrize(
@@ -329,6 +373,9 @@ def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
             True,
         ),
         ({"license": "MIT License\n\nExample mentions GPL as a separate project."}, True),
+        ({"license": 'MIT License\n\nPermission is hereby granted.\n\n"Commons Clause" License Condition v1.0'}, False),
+        ({"license": "MIT License\n\nPermission is hereby granted.\n\nCommons Clause License Condition v1.0"}, False),
+        ({"license": "Apache License\nVersion 2.0\n\nThe Commons Clause License Condition v1.0"}, False),
         (
             {
                 "license": "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
@@ -391,6 +438,20 @@ def test_pypi_trove_classifier(title: str, allowed: bool) -> None:
     """Use standard classifier names without letting a conflicting label hide copyleft."""
     expression = checker._pypi_license({"classifiers": [f"License :: OSI Approved :: {title}"]})
     assert checker.license_allowed(expression) is allowed
+
+
+@pytest.mark.parametrize(
+    ("classifier", "expected"),
+    [
+        ("License :: OSI Approved :: PostgreSQL License", "PostgreSQL"),
+        ("License :: CC0 1.0 Universal (CC0 1.0) Public Domain Dedication", "CC0-1.0"),
+    ],
+)
+def test_pypi_permissive_trove_aliases(classifier: str, expected: str) -> None:
+    """Normalize the full Trove label to its SPDX identifier."""
+    expression = checker._pypi_license({"classifiers": [classifier]})
+    assert expression == expected
+    assert checker.license_allowed(expression)
 
 
 @pytest.mark.parametrize(

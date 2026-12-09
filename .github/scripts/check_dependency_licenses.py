@@ -66,6 +66,8 @@ LEGACY_NAMES = {
     "Artistic": r"artistic license",
     "ZPL": r"zope public license",
     "W3C": r"w3c license",
+    "PostgreSQL": r"postgresql license",
+    "CC0-1.0": r"cc0 1\.0 universal \(cc0 1\.0\) public domain dedication",
     "PSF-2.0": r"psfl?|python software foundation license",
     "Unlicense": r"the unlicense(?: \(unlicense\))?",
     "HPND": r"historical permission notice and disclaimer(?: \(hpnd\))?",
@@ -98,13 +100,10 @@ NEUTRAL_NAMES = {"COMMERCIAL", "PROPRIETARY", "CLOSED", "PRIVATE"}
 # An unknown addendum can add restrictions even to a permissive base.
 ALLOWED_EXCEPTIONS = frozenset(
     """
-    LLVM-exception Swift-exception Autoconf-exception-2.0 Autoconf-exception-3.0 Bison-exception-2.2
-    Font-exception-2.0 Libtool-exception OpenSSL-exception Universal-FOSS-exception-1.0 Classpath-exception-2.0
-    GCC-exception-2.0 GCC-exception-3.1 LGPL-3.0-linking-exception OCaml-LGPL-linking-exception
-    OpenJDK-assembly-exception-1.0 389-exception Asterisk-exception FLTK-exception
-    Freertos-exception-2.0 GNAT-exception Qt-GPL-exception-1.0 Qt-LGPL-exception-1.1 Qwt-exception-1.0
-    SHL-2.0 SHL-2.1 WxWindows-exception-3.1 eCos-exception-2.0 mif-exception u-boot-exception-2.0
-    Fawkes-Runtime-exception
+    LLVM-exception Swift-exception Font-exception-2.0 Libtool-exception OpenSSL-exception
+    Universal-FOSS-exception-1.0 Classpath-exception-2.0 GCC-exception-2.0 GCC-exception-3.1
+    LGPL-3.0-linking-exception OCaml-LGPL-linking-exception OpenJDK-assembly-exception-1.0 FLTK-exception
+    Qt-LGPL-exception-1.1 Qwt-exception-1.0 SHL-2.0 SHL-2.1 WxWindows-exception-3.1 mif-exception Fawkes-Runtime-exception
 """.upper().split(),
 )
 PRECEDENCE = {"OR": 1, "AND": 2}
@@ -127,6 +126,7 @@ DENIED = re.compile(
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
 PYPI_REGISTRY = re.compile(r"https://pypi\.org(?::443)?(?:/simple)?/?", re.IGNORECASE | re.ASCII)
+PYPI_ARTIFACT_ORIGINS = ("https://files.pythonhosted.org/", "https://pypi.org/")
 PYPI_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 PYPI_VERSION = re.compile(r"v?\d[a-z0-9.!+_-]*", re.IGNORECASE | re.ASCII)
 # Protect whole JSON strings before matching comments; then remove trailing commas the same way.
@@ -171,12 +171,13 @@ def _uv_packages(text: str, path: Path) -> Iterator[Package]:
         if not PYPI_NAME.fullmatch(name):
             msg = "invalid PyPI package name"
             raise ValueError(msg)
-        if not PYPI_VERSION.fullmatch(version):
-            version = ""
+        version = version if PYPI_VERSION.fullmatch(version) else ""
+        artifacts = (entry.get("sdist", {}), *entry.get("wheels", ()))
+        issue = "" if version else "missing or invalid PyPI version"
         if len(source) != 1 or not PYPI_REGISTRY.fullmatch(source.get("registry", "")):
             issue = f"unsupported uv source ({kind})"
-        else:
-            issue = "" if version else "missing or invalid PyPI version"
+        elif any(not item["url"].lower().startswith(PYPI_ARTIFACT_ORIGINS) for item in artifacts if "url" in item):
+            issue = "unsupported uv artifact URL"
         yield Package("pypi", name, version, issue)
 
 
@@ -187,10 +188,10 @@ def _bun_packages(text: str, path: Path) -> Iterator[Package]:
         if not isinstance(entry, list):
             msg = "expected a Bun package array"
             raise TypeError(msg)
-        resolved = entry[0]
-        name, sep, version = resolved.rpartition("@")
-        if resolved.startswith("workspace:") or (sep and version.startswith("workspace:")):
-            workspace = (resolved if resolved.startswith("workspace:") else version).removeprefix("workspace:")
+        ref = entry[0]
+        name, sep, version = ref.partition("@workspace:") if "@workspace:" in ref else ref.rpartition("@")
+        if ref.startswith("workspace:") or (sep == "@workspace:" and NPM_NAME.fullmatch(name)):
+            workspace = ref.removeprefix("workspace:") if ref.startswith("workspace:") else version
             if ":" not in workspace and _local_path(workspace, path):
                 continue
         if not NPM_NAME.fullmatch(name):
@@ -297,6 +298,8 @@ def _legacy_declarations(text: str) -> list[str]:
     first, _, body = text.partition("\n")
     heading = _normalize(first)
     headers = [_normalize(match[1]) for match in HEADER.finditer(text) if match[1].strip()]
+    if re.search(r"""(?im)^[ \t]*["']?(?:the )?commons clause\b""", text):
+        headers.append("Commons-Clause")
     if re.match(rf"(?i)(?:\(|\S+ {OPERATOR})", heading) or re.match(rf"(?i)\s*(?:\(|{OPERATOR})", body):
         return [declaration]  # Don't discard part of an apparent expression.
     # Read recognizable titles and boilerplate, not incidental GPL mentions in their prose.
