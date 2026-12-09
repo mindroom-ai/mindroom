@@ -233,11 +233,13 @@ def test_daytona_without_namespace_keeps_working_without_cross_reply_reuse(optio
     ] * 2
 
 
-def test_daytona_namespace_fallback_respects_disabled_creation() -> None:
-    """Missing a namespace must not silently override an explicit no-create policy."""
-    client = Mock(spec=Daytona)
-    with pytest.raises(ValueError, match="sandbox_namespace or sandbox_id"):
-        _tool(client, auto_create_sandbox=False)
+def test_daytona_namespace_fallback_respects_disabled_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A no-create policy blocks the tool before SDK use, but does not prevent agent construction."""
+    monkeypatch.setattr("daytona.Daytona", lambda *_: pytest.fail("Daytona client constructed"))
+    tool = cast("Any", _REGISTRY.factory("daytona")())(api_key="test-key", auto_create_sandbox=False)
+    result = json.loads(tool.daytona_run("shell", command="pwd"))
+    assert result["status"] == "error"
+    assert "sandbox_namespace or sandbox_id" in result["message"]
 
 
 def test_daytona_namespaces_isolate_installations_with_the_same_worker_key() -> None:
@@ -456,13 +458,18 @@ def test_daytona_ephemeral_cache_does_not_cross_replies(identity: str) -> None:
     assert client.create.call_count == 2
 
 
-def test_daytona_ephemeral_realtime_replies_do_not_share_a_sandbox() -> None:
-    """Direct Realtime tools have no turn ID and bind the same run context on every reply."""
+@pytest.mark.parametrize(
+    ("options", "expected", "creations"),
+    [({}, "first", 1), ({"persistent": False}, "second", 2)],
+    ids=["default", "ephemeral"],
+)
+def test_daytona_realtime_calls_without_namespace(options: dict[str, object], expected: str, creations: int) -> None:
+    """Only explicit ephemeral mode creates per invocation when Realtime has no turn ID."""
     client = Mock(spec=Daytona)
     first, second = _sandbox("first"), _sandbox("second")
     client.create.side_effect = [first, second]
     client.get.return_value = first
-    tool = _tool(client, persistent=False)
+    tool = _tool(client, **options)
     runtime = Mock(spec=ToolRuntimeContext, turn_id=None)
     context = ToolCallContext(run_id="same-session:voice", session_id="same-session", user_id=None)
     call = Mock(spec=ToolCall, context=context)
@@ -470,11 +477,14 @@ def test_daytona_ephemeral_realtime_replies_do_not_share_a_sandbox() -> None:
     with tool_runtime_context(runtime), bind_current_tool_call(call):
         assert tool.daytona_run("shell", command="pwd") == "first"
     with tool_runtime_context(runtime), bind_current_tool_call(call):
-        assert tool.daytona_run("shell", command="pwd") == "second"
+        assert tool.daytona_run("shell", command="pwd") == expected
 
-    client.get.assert_not_called()
+    if creations == 1:
+        client.get.assert_called_once_with("first", request_timeout=300)
+    else:
+        client.get.assert_not_called()
     client.list.assert_not_called()
-    assert client.create.call_count == 2
+    assert client.create.call_count == creations
 
 
 def test_daytona_parallel_first_calls_share_one_sandbox() -> None:

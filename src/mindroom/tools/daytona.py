@@ -129,15 +129,14 @@ class _DaytonaTools(Toolkit):
         self.auto_create_sandbox = resolve_bool_toggle(auto_create_sandbox, default=True)
         # Keep TLS certificate verification enabled unless explicitly disabled with False.
         self.verify_ssl = verify_ssl is not False
-        wants_reuse = resolve_bool_toggle(persistent, default=True)
-        self._reuse_namespace = sandbox_namespace.strip() if wants_reuse and isinstance(sandbox_namespace, str) else ""
-        if wants_reuse and not self._reuse_namespace and self.sandbox_id is None:
-            if not self.auto_create_sandbox:
-                msg = "daytona needs a sandbox_namespace or sandbox_id when auto_create_sandbox is disabled"
-                raise ValueError(msg)
+        self.persistent = resolve_bool_toggle(persistent, default=True)
+        self._reuse_namespace = (
+            sandbox_namespace.strip() if self.persistent and isinstance(sandbox_namespace, str) else ""
+        )
+        if self.persistent and not self._reuse_namespace and self.sandbox_id is None and self.auto_create_sandbox:
             logger.warning(
                 "daytona_persistent_reuse_disabled",
-                detail="Using a fresh sandbox per reply; set sandbox_namespace to enable cross-reply reuse.",
+                detail="Using a sandbox scoped to the reply or Realtime call; set sandbox_namespace for worker reuse.",
             )
         self._reuse_key = normal_worker_key(worker_target) if worker_target is not None else None
 
@@ -289,6 +288,9 @@ class _DaytonaTools(Toolkit):
         raise RuntimeError(msg)
 
     def _select_sandbox(self) -> Sandbox:
+        if self.persistent and not self._reuse_namespace and not self.auto_create_sandbox:
+            msg = "daytona needs a sandbox_namespace or sandbox_id when auto_create_sandbox is disabled"
+            raise ValueError(msg)
         labels = self._labels()
         client = self._get_client()
         sandbox = self._find_sandbox(client, labels) if self._reuse_namespace else None
@@ -316,8 +318,8 @@ class _DaytonaTools(Toolkit):
         with self._sandbox_lock:
             if self.sandbox_id is not None:
                 return self._get_existing_sandbox(self.sandbox_id)
-            # Direct Realtime tools have no turn ID, and their run ID spans the entire call.
-            if runtime is not None and runtime.turn_id is None and not self._reuse_namespace:
+            # The Realtime run ID spans the voice call. Keep that scope only when persistence was requested.
+            if runtime is not None and runtime.turn_id is None and not self.persistent:
                 return self._select_sandbox()
             if self._cached_sandbox is not None and self._cached_sandbox[0] == turn_id:
                 return self._get_existing_sandbox(self._cached_sandbox[1])
