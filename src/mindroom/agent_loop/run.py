@@ -34,7 +34,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context, turn_disallows_tools
 from mindroom.tool_system.tool_function import close_toolkits, connect_toolkits
-from mindroom.tool_system.toolkit_run_state import RunToolkitCheckpoint
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState, RunToolkitCheckpoint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -402,6 +402,8 @@ async def drive_run[R: AnyRunRecord](
             if hooks.turn_control is not None:
                 hooks.turn_control.discard_unsent()
         await toolkit_checkpoint.finish(paused=paused, resuming=resuming)
+        if not paused and hooks.on_toolkit_state is not None:
+            hooks.on_toolkit_state(InitialToolkitState.capture(toolkit_checkpoint.toolkits))
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)

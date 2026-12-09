@@ -327,7 +327,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             if recovery_owner is not None:
                 controls = recovery_owner.control_calls
         if catalog is not None:
-            carry = catalog.snapshot_run_state()
+            carry_state = catalog.capture_initial_state()
         else:
             # Denying a call or refusing to replay the outer Bash did not build a live catalog.
             carry = await aload_toolkit_run_state(
@@ -336,6 +336,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 run_id=run.run_id,
                 agent_id=build.spec.id,
             )
+            declared_state = bool(build.spec.toolkit_checkpoints) or any(
+                toolkit.checkpoints_run_state for toolkit in build.surface.deferred
+            )
+            carry_state = InitialToolkitState(carry) if carry is not None or declared_state else None
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:
@@ -416,7 +420,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             prompt=prompt if switch is None else switch.prompt,
             reusable_build=build if switch is None else None,
             # The driver may discard even a reusable build (e.g. an active goal adds owner tools).
-            initial_toolkit_state=InitialToolkitState(carry),
+            initial_toolkit_state=carry_state,
             delegation_depth=payload.delegation_depth,
             media=MediaInputs(
                 images=(

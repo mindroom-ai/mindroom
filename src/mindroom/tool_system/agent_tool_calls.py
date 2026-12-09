@@ -233,6 +233,18 @@ class PreparedAgentToolCatalog:
         restore_toolkit_states(self._checkpoints.values(), states)
         self._restored_states = InitialToolkitState(None if states is None else dict(states))
 
+    def has_refused_run_state(self) -> bool:
+        """Whether a bound toolkit refused restore or a declared deferred checkpoint is missing."""
+        return any(checkpoint.is_refused() for checkpoint in self._checkpoints.values()) or (
+            self._restored_states is not None
+            and self._restored_states.states is None
+            and self._has_deferred_checkpoints
+        )
+
+    def capture_initial_state(self) -> InitialToolkitState | None:
+        """Carry state into a new attempt only when this catalog has a stateful toolkit."""
+        return InitialToolkitState(self.snapshot_run_state()) if self.has_stateful_toolkits else None
+
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Carry state of both bound and still-deferred toolkits through a checkpoint."""
         if not self.has_stateful_toolkits:

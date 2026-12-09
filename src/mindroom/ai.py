@@ -137,10 +137,7 @@ from mindroom.tool_system.events import (
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
-from mindroom.tool_system.toolkit_run_state import (
-    InitialToolkitState,
-    restore_toolkit_states,
-)
+from mindroom.tool_system.toolkit_run_state import restore_toolkit_states
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
@@ -171,6 +168,7 @@ if TYPE_CHECKING:
     from mindroom.response_turn import TurnRunState
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
@@ -724,11 +722,13 @@ async def _start_agent_run(
         ),
     )
     spec = prepared.spec
-    hooks = _agent_loop_hooks(
-        run_context,
-        storage,
-        on_usage_updated=on_usage_updated,
-        on_login_fallback=on_login_fallback,
+
+    def capture_toolkit_state(snapshot: InitialToolkitState | None) -> None:
+        state.toolkit_state = snapshot
+
+    hooks = replace(
+        _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated, on_login_fallback=on_login_fallback),
+        on_toolkit_state=capture_toolkit_state,
     )
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
@@ -791,7 +791,6 @@ async def _start_agent_run(
     async with closing_async_stream(driven):
         async for event in driven:
             yield event
-    state.toolkit_state = InitialToolkitState.capture(spec.toolkit_checkpoints)
 
 
 @dataclass(frozen=True)

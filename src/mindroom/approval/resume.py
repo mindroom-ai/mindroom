@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.run_storage import RunStorage
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 
 type ResumeEvents = Callable[[RunEvent], None]
 
@@ -281,6 +282,7 @@ class ResumeRunner:
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
     on_login_fallback: Callable[[ModelSelected], None] | None = None
+    on_toolkit_state: Callable[[InitialToolkitState | None], None] | None = None
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
@@ -307,7 +309,7 @@ class ResumeRunner:
             if on_usage is not None:
                 on_usage(state.record, state.messages)
 
-        return agent_loop_hooks(
+        hooks = agent_loop_hooks(
             self.build,
             HookTurn(
                 config=self.config,
@@ -325,6 +327,7 @@ class ResumeRunner:
             ),
             steering=self.steering,
         )
+        return replace(hooks, on_toolkit_state=self.on_toolkit_state) if self.on_toolkit_state is not None else hooks
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""

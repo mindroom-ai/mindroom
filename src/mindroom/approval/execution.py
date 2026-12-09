@@ -13,7 +13,7 @@ from uuid import uuid4
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.cli_approval_recovery import CliFollowUpTurn, continue_cli_approval
 from mindroom.agent_cli.events import stream_cli_events
-from mindroom.agent_cli.lifetime import cli_control_calls, response_cli_lifetime
+from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_documents
 from mindroom.agent_cli.session import reload_stop_text
 from mindroom.agent_loop.build import tool_owners_by_agent
@@ -89,7 +89,6 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -116,6 +115,7 @@ if TYPE_CHECKING:
     from mindroom.streaming import ProgressPublisher
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
     from mindroom.turn_model import TurnModel
 
 __all__ = ["AgentApprovalExecution", "continuation_model", "note_reply_model"]
@@ -373,6 +373,14 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         on_usage_updated = _note_resumed_usage
     login_fallback = FallbackLoginCapture()
     cli_enabled = ctx.agent_mode == "minimal" and not tool_context.turn_restrictions.no_tools
+    toolkit_state: InitialToolkitState | None = None
+
+    def capture_toolkit_state(snapshot: InitialToolkitState | None) -> None:
+        nonlocal toolkit_state
+        lifetime = current_cli_lifetime() if cli_enabled else None
+        owner = lifetime.owner if lifetime is not None else None
+        toolkit_state = owner.catalog.capture_initial_state() if owner is not None else snapshot
+
     if proposal is not None:
         storage = replace(storage, before_persist=partial(_stamp_goal_start, *proposal))
     runner = ResumeRunner(
@@ -404,6 +412,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
         on_login_fallback=login_fallback.note,
+        on_toolkit_state=capture_toolkit_state,
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
     events = drive_delegation_stream(
@@ -437,14 +446,6 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
                 progress=progress,
             )
             controls = cli_control_calls(continuation.run_id) if cli_enabled else ()
-            if lifetime is not None:
-                # Deferred toolkits live in the catalog, which the lifetime closes on exit.
-                cli_owner = lifetime.owner
-                toolkit_state = InitialToolkitState(
-                    cli_owner.catalog.snapshot_run_state() if cli_owner is not None else None,
-                )
-            else:
-                toolkit_state = InitialToolkitState.capture(build.spec.toolkit_checkpoints)
     except ResponsePausedForApproval as error:
         return replace(error.paused, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
     except Exception as error:

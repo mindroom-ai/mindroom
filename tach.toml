@@ -1743,7 +1743,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
-    "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.events",
     "mindroom.agent_cli.lifetime",
@@ -13559,7 +13558,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
-    "mindroom.tool_system.toolkit_run_state",
     "mindroom.agent_loop",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",

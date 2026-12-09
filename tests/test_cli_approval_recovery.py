@@ -102,7 +102,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState, aload_toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import (
+    InitialToolkitState,
+    adelete_toolkit_run_state,
+    aload_toolkit_run_state,
+)
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
@@ -618,6 +622,7 @@ DENIED_WITHOUT_A_REASON = (False, None, "Not approved by requester")
 async def test_restart_resolves_hidden_call_and_never_replays_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    project_plugin: PluginEntryConfig,
     approved: bool,
     reason: str | None,
     denial: str | None,
@@ -645,7 +650,9 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         return control_result if control else "action result: " + "x" * 600
 
     name = "thread_model" if control else "action"
-    runtime = _helper_runtime(tmp_path, tools=["shell"])
+    runtime = _helper_runtime(tmp_path, tools=["shell", {"project": {"defer": True}}])
+    runtime.config.plugins = [project_plugin]
+    runtime = replace(runtime, plugins=publish_test_plugins(runtime.config, runtime.runtime_paths))
     catalog = AsyncMock(side_effect=AssertionError("Must not prepare CLI tools during a no-tools recovery"))
     if no_tools:
         runtime = replace(runtime, turn_restrictions=TurnRestrictions(no_tools=True))
@@ -755,6 +762,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             progress=publish,
         )
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    # Neither executing an unrelated call nor denying it should ask the unused plugin to restore missing state.
+    assert follow_up.ctx.initial_toolkit_state is None
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
@@ -1462,7 +1471,8 @@ async def test_deferred_daytona_restore_distinguishes_missing_and_empty_checkpoi
         try:
             assert catalog.has_stateful_toolkits
             assert catalog.is_deferred("daytona")
-            assert catalog.snapshot_run_state() == states
+            assert catalog.capture_initial_state() == InitialToolkitState(states)
+            assert catalog.has_refused_run_state() == (states is None)
             await catalog.bind(ToolKey("daytona", "daytona_run"))
             assert catalog.snapshot_run_state() == {"daytona": {"version": 1, "legacy_missing": True}}
         finally:
@@ -1516,13 +1526,9 @@ async def test_deferred_toolkit_restores_saved_state_even_without_registration_f
     assert not remote.lookups
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-async def test_native_approval_preserves_flagless_deferred_plugin_state(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bash binds a deferred plugin before a native goal pause; its cwd survives the approved goal's rebuild."""
+@pytest.fixture
+def project_plugin(tmp_path: Path) -> PluginEntryConfig:
+    """A flagless stateful toolkit whose live working directory is cleared on close."""
     plugin = tmp_path / "plugin"
     plugin.mkdir()
     (plugin / "mindroom.plugin.json").write_text(
@@ -1535,12 +1541,16 @@ from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
 
 class ProjectTools(Toolkit):
+    requires_connect = True
+
     def __init__(self):
         super().__init__(name="project", tools=[self.project_directory])
         self.cwd = "/workspace"
 
     def project_directory(self, path: str | None = None) -> str:
         """Change or report the project working directory."""
+        if self.run_state_refused():
+            raise RuntimeError("Missing project checkpoint")
         if path is not None:
             self.cwd = path
             return "Changed directory"
@@ -1550,8 +1560,13 @@ class ProjectTools(Toolkit):
         return {"working_directory": self.cwd}
 
     def restore_run_state(self, state):
-        if state is not None:
-            self.cwd = state["working_directory"]
+        self.cwd = None if state is None else state["working_directory"]
+
+    def run_state_refused(self):
+        return self.cwd is None
+
+    def close(self):
+        self.cwd = "closed"
 
 @register_tool_with_metadata(name="project", display_name="Project", description="Project paths",
     category=ToolCategory.DEVELOPMENT, file_access=ToolFileAccess.NONE)
@@ -1560,36 +1575,51 @@ def project():
 ''',
         encoding="utf-8",
     )
+    return PluginEntryConfig(path=str(plugin))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("mode", ["standard", "minimal"])
+async def test_native_approval_carries_connected_plugin_state_through_goal_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project_plugin: PluginEntryConfig,
+    mode: Literal["standard", "minimal"],
+) -> None:
+    """The goal's new attempt receives the working directory before the approved run closes its toolkit."""
     registry = TurnToolRegistry()
-    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", {"project": {"defer": True}}])
+    minimal = mode == "minimal"
+    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", {"project": {"defer": minimal}}])
     config, paths = runtime.config, runtime.runtime_paths
-    config.plugins = [PluginEntryConfig(path=str(plugin))]
+    config.plugins = [project_plugin]
     runtime = replace(runtime, plugins=publish_test_plugins(config, paths))
     persist_entity_accounts(config, paths)
 
     async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(registry)
-        queued = await owner.operation(
+        call_id = uuid4()
+        await owner.operation(
             window=cli_window(),
             operation=ToolCallOperation(
                 operation="tools.call",
-                call_id=uuid4(),
+                call_id=call_id,
                 toolkit="project",
                 function="project_directory",
                 arguments={"path": "/workspace/project"} if args == "cd" else {},
             ),
         )
-        receipt = await settled_receipt(owner, queued["call_id"])
+        receipt = await settled_receipt(owner, str(call_id))
         assert receipt["status"] == "completed"
         return str(receipt["outcome"])
 
     install_scripted_shell(monkeypatch, shell)
-    proposal = {"goal": "Verify the project directory."}
+    proposal: dict[str, object] = {"goal": "Verify the project directory."}
     provider = ScriptedProvider(
         steps=[
-            [("bash", {"command": "cd"})],
+            [("bash", {"command": "cd"}) if minimal else ("project_directory", {"path": "/workspace/project"})],
             [("start_goal", proposal)],
-            [("bash", {"command": "pwd"}), ("complete_goal", {})],
+            [("bash", {"command": "pwd"}) if minimal else ("project_directory", {}), ("complete_goal", {})],
             "Finished",
         ],
     )
@@ -1598,7 +1628,7 @@ def project():
     ctx = replace(
         _turn_context(),
         prompt="Open the project directory.",
-        agent_mode="minimal",
+        agent_mode=mode,
         execution_identity=runtime.execution_identity,
         supports_native_tool_approval=True,
         goal_start_invocation=sources.delivery_id,
@@ -1650,6 +1680,57 @@ def project():
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Finished")
     assert "cwd=/workspace/project" in str(provider.requests[-1].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_model_switch_does_not_refuse_unused_deferred_plugin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project_plugin: PluginEntryConfig,
+) -> None:
+    """The first bind after a switch is fresh if the earlier attempt had no toolkit state."""
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell", "thread_model", {"project": {"defer": True}}],
+    )
+    config, paths = runtime.config, runtime.runtime_paths
+    config.plugins = [project_plugin]
+    config.models["other"] = config.models["default"].model_copy(update={"id": "other-model"})
+    runtime = replace(runtime, plugins=publish_test_plugins(config, paths))
+    persist_entity_accounts(config, paths)
+
+    async def shell(args: str) -> str:
+        owner = shell_cli_owner(registry)
+        switching = args == "switch"
+        call = ToolCallOperation(
+            operation="tools.call",
+            call_id=uuid4(),
+            toolkit="thread_model" if switching else "project",
+            function="thread_model" if switching else "project_directory",
+            arguments={"action": "switch", "model_name": "other", "when": "after-toolcall"} if switching else {},
+        )
+        await owner.operation(window=cli_window(), operation=call)
+        return str((await settled_receipt(owner, str(call.call_id)))["outcome"])
+
+    install_scripted_shell(monkeypatch, shell)
+    other = ScriptedProvider(steps=[[("bash", {"command": "pwd"})], "Finished"])
+    install_model_providers(
+        monkeypatch,
+        {"default": ScriptedProvider(steps=[[("bash", {"command": "switch"})]]), "other": other},
+    )
+    ctx = replace(
+        _turn_context(),
+        prompt="Switch and check the project.",
+        execution_identity=runtime.execution_identity,
+        agent_mode="minimal",
+    )
+    with tool_runtime_context(runtime):
+        result = await ai.ai_response(ctx, paths, config)
+    assert result.text.endswith("Finished")
+    assert "cwd=/workspace" in str(other.requests[-1].messages)
 
 
 @pytest.mark.asyncio
@@ -2525,11 +2606,13 @@ async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_first_deferred_daytona_call_refuses_reloaded_config_after_unrelated_approval(
+@pytest.mark.parametrize("checkpoint", ["config-changed", "missing-approved", "missing-denied"])
+async def test_first_deferred_daytona_call_requires_valid_checkpoint_after_unrelated_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    checkpoint: str,
 ) -> None:
-    """Resume a minimal reply after approving a calculator call; Daytona must not contact the new sandbox."""
+    """After a recovered calculator decision, an unused Daytona still requires a valid checkpoint."""
     remote = FakeDaytona(monkeypatch)
     for sandbox_id in ("sandbox-a", "sandbox-b"):
         remote.add_sandbox(sandbox_id)
@@ -2598,6 +2681,8 @@ async def test_first_deferred_daytona_call_refuses_reloaded_config_after_unrelat
     assert states is not None
     assert states["daytona"]["config_binding"]["sandbox_id"] == "sandbox-a"
     assert not remote.lookups
+    if checkpoint.startswith("missing"):
+        await adelete_toolkit_run_state(runtime.runtime_paths, session_id=paused.session_id, run_id=paused.run_id)
     [waiting] = paused.requirements
     continuation = approval_continuation(
         state="claimed",
@@ -2612,7 +2697,7 @@ async def test_first_deferred_daytona_call_refuses_reloaded_config_after_unrelat
         calls=approval_calls_for_cli_pause(
             paused,
             "helper",
-            (RunRequirement(replace(waiting.tool_execution, confirmed=True)),),
+            (RunRequirement(replace(waiting.tool_execution, confirmed=checkpoint != "missing-denied")),),
         ),
     )
     reloaded = replace(runtime, config=runtime.config.model_copy(deep=True))
@@ -2634,7 +2719,8 @@ async def test_first_deferred_daytona_call_refuses_reloaded_config_after_unrelat
         )
 
     assert result.response_text.endswith("\n\nDone")
-    assert "sandbox configuration changed" in str(provider.requests[-1].messages)
+    refusal = "sandbox configuration changed" if checkpoint == "config-changed" else "no valid sandbox state checkpoint"
+    assert refusal in str(provider.requests[-1].messages)
     assert not remote.lookups
     assert not remote.created
 

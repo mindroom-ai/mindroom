@@ -101,7 +101,6 @@ from mindroom.tool_system.tool_function import (
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     normalize_output_path_argument,
 )
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workers.placements import placement_for_session
@@ -127,6 +126,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -347,7 +347,7 @@ def _require_child_context(
     return context
 
 
-async def _execute_child(
+async def _execute_child(  # noqa: C901 - resume a paused child and settle its possible follow-up
     child: DelegationChild,
     *,
     observation: ChildRunObservation,
@@ -466,6 +466,12 @@ async def _execute_child(
     )
     toolkit_owners = tool_owners_by_agent(build)
     validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
+    toolkit_state: InitialToolkitState | None = None
+
+    def capture_toolkit_state(snapshot: InitialToolkitState | None) -> None:
+        nonlocal toolkit_state
+        toolkit_state = snapshot
+
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -476,6 +482,7 @@ async def _execute_child(
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
+        on_toolkit_state=capture_toolkit_state,
     )
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
@@ -513,7 +520,7 @@ async def _execute_child(
                 prior_usage=prior_usage_by_run(response.metadata) | spent,
                 model_calls=model_calls,
                 include_folded_tool_outputs=False,
-                initial_toolkit_state=InitialToolkitState.capture(build.spec.toolkit_checkpoints),
+                initial_toolkit_state=toolkit_state,
             )
     return _ChildOutcome(response, toolkit_owners)
 

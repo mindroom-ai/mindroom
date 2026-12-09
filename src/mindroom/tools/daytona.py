@@ -162,6 +162,8 @@ class _DaytonaTools(Toolkit):
             "organization_id": self.organization_id,
             "sandbox_target": self.sandbox_target,
             "sandbox_id": self.sandbox_id,
+            "sandbox_public": self.sandbox_public,
+            "verify_ssl": self.verify_ssl,
             "persistent": self.persistent,
         }
 

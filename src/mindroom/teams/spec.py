@@ -123,8 +123,12 @@ class TeamMember:
         return replace(resumed, _hooks_by_run=built._hooks_by_run)
 
     def adopt_resumed_build(self, build: MemberBuild) -> None:
-        """Carry a healthy resumed member build into later delegations of the same team reply."""
-        if not any(checkpoint.is_refused() for checkpoint in build.spec.toolkit_checkpoints):
+        """Carry resumed state into later delegations, letting a refusal win across runs of this member."""
+        build_refused = any(checkpoint.is_refused() for checkpoint in build.spec.toolkit_checkpoints)
+        already_refused = self.built is not None and any(
+            checkpoint.is_refused() for checkpoint in self.built.spec.toolkit_checkpoints
+        )
+        if build_refused or not already_refused:
             self.built = build
             self._restored_state = None
 

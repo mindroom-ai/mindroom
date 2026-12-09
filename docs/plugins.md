@@ -433,7 +433,7 @@ Tool functions cannot accept reserved framework parameters (`agent`, `team`, `ru
 A primary-process toolkit can carry state, such as a remote working directory, across an approval pause.
 Implement `Toolkit.snapshot_run_state()` to return a JSON-serializable mapping with no credentials or other secrets, or `None` to omit its state.
 Implement `Toolkit.restore_run_state(state)` to validate and restore that mapping in memory before any resumed calls; `None` means the checkpoint or toolkit entry is missing or invalid, not that it is safe to start fresh.
-If the toolkit refuses an unsafe restore, its calls should report the refusal and `Toolkit.run_state_refused()` should return `True` so MindRoom does not reuse that instance in later team delegations.
+If the toolkit refuses an unsafe restore, its calls should report the refusal and `Toolkit.run_state_refused()` should return `True` so later team delegations in the same reply stay refused instead of falling back to a stale or fresh instance.
 For deferred tools, use `@register_tool_with_metadata(..., checkpoints_run_state=True)` so a pause captures their initial state even before the first call; the snapshot must work without connecting to a service.
 
 ### Approval aliases

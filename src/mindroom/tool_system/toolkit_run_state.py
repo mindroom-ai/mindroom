@@ -47,7 +47,10 @@ class InitialToolkitState:
     @classmethod
     def capture(cls, checkpoints: tuple[ToolkitRunState, ...]) -> InitialToolkitState | None:
         """Carry the live state only when this build has stateful toolkits."""
-        return cls(snapshot_toolkit_states(checkpoints)) if checkpoints else None
+        states = snapshot_toolkit_states(checkpoints)
+        if states is None and not any(checkpoint.is_refused() for checkpoint in checkpoints):
+            return None
+        return cls(states)
 
 
 def _not_refused() -> bool:

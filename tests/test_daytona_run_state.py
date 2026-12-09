@@ -82,10 +82,12 @@ def test_daytona_untouched_snapshot_round_trip() -> None:
     assert client.mock_calls == []
 
 
-def test_daytona_untouched_snapshot_detects_sandbox_config_change() -> None:
-    """Approving a first call must not authorize it on a different configured sandbox."""
-    original = _tool(Mock(), sandbox_id="sandbox-a")
-    _assert_latched(original.snapshot_run_state(), "config_changed", sandbox_id="sandbox-b")
+@pytest.mark.parametrize("change", [{"sandbox_id": "sandbox-b"}, {"sandbox_public": True}])
+def test_daytona_untouched_snapshot_detects_sandbox_config_change(change: dict[str, object]) -> None:
+    """Approving a first call must not authorize it on a different or newly public sandbox."""
+    config = {"sandbox_id": "sandbox-a", "sandbox_public": False}
+    original = _tool(Mock(), **config)
+    _assert_latched(original.snapshot_run_state(), "config_changed", **(config | change))
 
 
 @pytest.mark.parametrize("sandbox_id", [None, "named-sandbox"])
@@ -223,11 +225,19 @@ def _assert_latched(state: dict[str, Any] | None, marker: str, **config: object)
         {"organization_id": "other-org"},
         {"sandbox_target": "other-target"},
         {"persistent": False},
+        {"verify_ssl": False},
     ],
 )
 def test_daytona_latches_config_drift_even_if_config_changes_back(config: dict[str, object]) -> None:
     """Once a resume fails configuration validation, chained pauses cannot re-enable the call."""
     _assert_latched(_checkpoint(), "config_changed", **config)
+
+
+def test_daytona_rejects_older_binding_without_visibility_and_tls() -> None:
+    """An older checkpoint cannot attest to visibility or TLS verification."""
+    checkpoint = _checkpoint()
+    del checkpoint["config_binding"]["sandbox_public"], checkpoint["config_binding"]["verify_ssl"]
+    _assert_latched(checkpoint, "config_changed")
 
 
 @pytest.mark.asyncio
