@@ -43,9 +43,12 @@ if TYPE_CHECKING:
 
 
 def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path) -> None:
-    """The delegate model and workflow source parameters describe the same configured default."""
+    """Only tools that can start self-copies describe the configured default."""
     config = Config(
-        agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])},
+        agents={
+            "leader": AgentConfig(display_name="Leader", delegate_to=["leader"]),
+            "worker": AgentConfig(display_name="Worker"),
+        },
         models={"default": ModelConfig(provider="openai", id="worker")},
     )
     paths = _runtime_paths(tmp_path)
@@ -63,6 +66,8 @@ def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path
     config.agents["leader"].default_subagent_model = "default"
     note = "Omit model on self-copies to use default unless the profile sets it."
     assert descriptions() == (f"{delegate} {note}", f"{workflow}\n{note}")
+    config.agents["leader"].delegate_to = ["worker"]
+    assert descriptions() == (delegate, f"{workflow}\n{note}")
 
 
 @pytest.mark.asyncio

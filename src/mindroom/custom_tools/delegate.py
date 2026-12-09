@@ -144,7 +144,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
         default = self._config.get_agent(self._agent_name).default_subagent_model
         catalog = self._model_catalog()
-        note = f"Omit model on self-copies to use {default} unless the profile sets it." if default is not None else ""
+        note = (
+            f"Omit model on self-copies to use {default} unless the profile sets it."
+            if self._authoring and default is not None
+            else ""
+        )
         if additions := " ".join(filter(None, (catalog, note))):
             model = properties["model"]
             properties["model"] = {**model, "description": f"{model['description']} {additions}"}
