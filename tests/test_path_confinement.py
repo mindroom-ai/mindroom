@@ -7,7 +7,6 @@ import pytest
 
 from mindroom.path_confinement import (
     LinuxMount,
-    linux_mountpoints,
     linux_mounts,
     open_directory_within_root,
     open_regular_file_at,
@@ -30,7 +29,6 @@ def test_linux_mounts_decodes_backing_roots_and_mountpoints(monkeypatch: pytest.
         LinuxMount("8:1", Path(r"/agents/team notes/space\name"), Path("/mnt/session state")),
         LinuxMount("0:4", Path("/net:[42]"), Path("/run/netns/default")),
     ]
-    assert linux_mountpoints() == [Path("/mnt/pvc"), Path("/mnt/session state"), Path("/run/netns/default")]
 
 
 @pytest.mark.parametrize(

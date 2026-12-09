@@ -17,7 +17,7 @@ from mindroom.config.agent import is_reserved_private_root_part
 from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT, AGENT_STATE_MIGRATION_STAGING
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
-    linux_mountpoints,
+    linux_mounts,
     open_directory_within_root,
     open_durable_directory_within_root,
     open_regular_file_at,
@@ -25,11 +25,13 @@ from mindroom.path_confinement import (
 )
 from mindroom.private_storage.legacy_private_storage import is_preserved_private_storage_alias
 from mindroom.storage_format import StorageFormatError, check_storage_format
+from mindroom.workspaces import linked_agents_directory
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from mindroom.constants import RuntimePaths
+    from mindroom.path_confinement import LinuxMount
 
 __all__ = [
     "agent_state_prerequisites_error",
@@ -62,8 +64,13 @@ def _agent_state_migration_complete(storage_root: Path) -> bool:
 
 
 def needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
-    """Validate the storage format and check whether the legacy namespace still needs sealing."""
+    """Validate the storage format and workspace boundaries before deciding whether to relocate state."""
     primary, *_ = check_storage_format(runtime_paths)
+    try:
+        _check_workspace_namespaces(primary.root)
+    except (OSError, ValueError) as exc:
+        msg = f"Invalid workspace namespace: {exc}"
+        raise StorageFormatError(msg) from exc
     return primary.status != "current" and not _agent_state_migration_complete(primary.root)
 
 
@@ -79,8 +86,9 @@ def migrate_agent_state(storage_root: Path) -> None:
     storage_root.mkdir(parents=True, exist_ok=True)
     try:
         with open_directory_within_root(storage_root) as root:
-            linked_agents = _linked_agents_directory(storage_root) if (storage_root / "agents").is_symlink() else None
-            selected = _preflight(storage_root, root, linked_agents)
+            mounts = linux_mounts() if sys.platform == "linux" else []
+            linked_agents = _check_workspace_namespaces(storage_root, mounts=mounts)
+            selected = _preflight(storage_root, root, linked_agents, frozenset(mount.mountpoint for mount in mounts))
             with open_durable_directory_within_root(root, AGENT_STATE_MIGRATION_STAGING, mode=0o700) as staging:
                 # A crash before publication can leave a partial payload here, never in the final destination.
                 with suppress(FileNotFoundError):
@@ -138,9 +146,8 @@ def _reject(relative: Path, detail: str) -> NoReturn:
     raise ValueError(msg)
 
 
-def _preflight(storage_root: Path, root: int, linked_agents: Path | None) -> list[Path]:
+def _preflight(storage_root: Path, root: int, linked_agents: Path | None, mounts: frozenset[Path]) -> list[Path]:
     """Find and validate every selected tree before changing anything in the source or destination."""
-    mounts = frozenset(linux_mountpoints()) if sys.platform == "linux" else frozenset()
     selected: list[Path] = []
 
     def mount_checker(base: Path, directory: int, prefix: Path = Path()) -> Callable[[Path, os.stat_result], None]:
@@ -171,15 +178,10 @@ def _preflight(storage_root: Path, root: int, linked_agents: Path | None) -> lis
     return selected
 
 
-def _linked_agents_directory(storage_root: Path) -> Path:
-    namespace = Path("agents")
-    try:
-        target = (storage_root / namespace).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        _reject(namespace, f"invalid linked agents directory: {exc}")
-    if target.is_relative_to(storage_root) or storage_root.is_relative_to(target):
-        _reject(namespace, "linked agents directory overlaps the primary storage root")
-    return target  # The no-follow directory open also rejects non-directory targets.
+def _check_workspace_namespaces(storage_root: Path, *, mounts: list[LinuxMount] | None = None) -> Path | None:
+    if (storage_root / "private_instances").is_symlink():
+        _reject(Path("private_instances"), "workspace namespace must be a directory without symlinks")
+    return linked_agents_directory(storage_root, mounts=mounts)
 
 
 def _scan_destination(root: int, path: Path, check_mount: Callable[[Path, os.stat_result], None]) -> None:

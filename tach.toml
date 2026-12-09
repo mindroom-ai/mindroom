@@ -15416,6 +15416,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.storage_format",
+    "mindroom.workspaces",
 ]
 visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
 

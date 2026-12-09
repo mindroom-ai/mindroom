@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools, _profile_dir
+from mindroom.headless import _prepare_persistent_storage
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -24,6 +26,7 @@ from mindroom.memory.config import _get_memory_config
 from mindroom.orchestration import agent_state_migration
 from mindroom.orchestration.config_lifecycle import load_startup_config
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
+from mindroom.path_confinement import LinuxMount
 from mindroom.private_storage.private_instance_identity_store import (
     PRIVATE_INSTANCE_RECORD_FILENAME,
     load_private_instance_identity,
@@ -39,8 +42,6 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from mindroom.constants import RuntimePaths
     from mindroom.session_storage.schema import TableNames
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -326,6 +327,85 @@ def test_bridge_refuses_linked_agents_inside_storage_before_moving_state(tmp_pat
         assert path.read_bytes() == contents
 
 
+def _mock_primary_bind_mount(monkeypatch: pytest.MonkeyPatch, root: Path, alias: Path) -> None:
+    read_text = Path.read_text
+
+    def read(path: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None) -> str:
+        if str(path) == "/proc/self/mountinfo":
+            return (
+                "1 0 8:1 / / rw - ext4 /dev/root rw\n"
+                f"2 1 8:2 /pvc {root} rw - ext4 /dev/pvc rw\n"
+                f"3 1 8:2 /pvc {alias} rw - ext4 /dev/pvc rw\n"
+            )
+        return read_text(path, encoding, errors, newline)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "read_text", read)
+
+
+def _mock_mountpoints(monkeypatch: pytest.MonkeyPatch, *points: Path) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(agent_state_migration, "linux_mounts", lambda: [LinuxMount("8:1", p, p) for p in points])
+
+
+def test_bridge_refuses_bind_mounted_teams_before_moving_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Distinct endpoint inodes cannot hide overlap through a second mount of the primary PVC."""
+    paths, config = _setup(tmp_path)
+    root = paths.storage_root
+    store = create_scope_session_storage(
+        scope=HistoryScope(kind="team", scope_id="crew"),
+        config=config,
+        runtime_paths=paths,
+        execution_identity=None,
+    )
+    seed_session(store, ConversationSession(kind="team", owner_id="crew", session_id="team-history"))
+    original = store.path.read_bytes()
+    alias = tmp_path / "other-mount-of-pvc"
+    alias_database = _write(alias / store.path.relative_to(root), original)
+    link = root / "agents"
+    link.symlink_to(alias / "teams", target_is_directory=True)
+    _mock_primary_bind_mount(monkeypatch, root, alias)
+
+    with pytest.raises(StorageFormatError, match="linked agents directory overlaps the primary storage root"):
+        agent_state_migration.migrate_agent_state(root)
+
+    assert store.path.read_bytes() == alias_database.read_bytes() == original
+    assert not (root / "agent_state").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect", ["agents", "bind-mounted-agents", "private_instances"])
+async def test_current_storage_refuses_redirected_workspace_namespaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    redirect: str,
+) -> None:
+    """The workspace boundary stays in force after relocation and the v2 stamp."""
+    paths, config = _setup(tmp_path)
+    root = paths.storage_root
+    agent_state_migration.migrate_agent_state(root)
+    [volume] = finalize_storage_format(paths, blockers=())
+    assert volume.status == "current"
+    namespace = "private_instances" if redirect == "private_instances" else "agents"
+    base = root
+    if redirect == "bind-mounted-agents":
+        base = tmp_path / "other-mount-of-pvc"
+        _mock_primary_bind_mount(monkeypatch, root, base)
+    target = base / "agent_state" / namespace
+    target.mkdir(parents=True)
+    (root / namespace).symlink_to(target, target_is_directory=True)
+    reason = "private_instances.*without symlinks" if namespace == "private_instances" else "overlaps the primary"
+
+    with pytest.raises(StorageFormatError, match=reason):
+        await prepare_runtime_storage(paths)
+    with pytest.raises(StorageFormatError, match=reason):
+        await _prepare_persistent_storage(paths)
+    if namespace == "agents":
+        with pytest.raises(ValueError, match=reason):
+            resolve_agent_runtime("shared", config, paths, None, create=True)
+    assert not list(target.iterdir())
+
+
 @pytest.mark.parametrize("mounted", ["nested-source", "destination", "destination-agents"])
 def test_bridge_checks_mounts_when_agents_is_linked(
     tmp_path: Path,
@@ -345,8 +425,7 @@ def test_bridge_checks_mounts_when_agents_is_linked(
         "destination": destination.parent,
         "destination-agents": destination,
     }[mounted]
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target, mounted_path])
+    _mock_mountpoints(monkeypatch, target, mounted_path)
 
     with pytest.raises(StorageFormatError, match="nested mount in agent state migration"):
         agent_state_migration.migrate_agent_state(root)
@@ -388,8 +467,7 @@ def test_bridge_checks_all_mounts_before_any_mutation(
     early = _write(tmp_path / "agents/alpha/chroma/index", b"untouched")
     nested = _write(tmp_path / "agents/zulu/sessions/deep-mount/saved.db", b"untouched")
     if mount_type == "bind":
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [tmp_path, nested.parent])
+        _mock_mountpoints(monkeypatch, tmp_path, nested.parent)
     else:
         original = agent_state_migration._entry
 
@@ -418,8 +496,7 @@ def test_bridge_rejects_mounts_only_when_selected_state_would_move(
 ) -> None:
     """A workspace mount is untouched, but the same boundary around legacy state blocks all changes."""
     workspace = _write(tmp_path / "agents/code/workspace/notes.txt", b"workspace")
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [tmp_path, tmp_path / mount])
+    _mock_mountpoints(monkeypatch, tmp_path, tmp_path / mount)
     if has_state:
         session_file = _write(tmp_path / "agents/code/sessions/code.db", b"legacy")
         with pytest.raises(StorageFormatError, match=f"{mount}: nested mount"):
@@ -446,8 +523,7 @@ def test_bridge_checks_destination_mounts_before_any_mutation(
     late = _write(tmp_path / "agents/zulu/sessions/code.db", b"legacy")
     staged = _write(tmp_path / "agent_state/.migration-v2/payload", b"partial copy")
     published = _write(tmp_path / "agent_state/agents/zulu/sessions/published", b"primary data")
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [tmp_path / mount])
+    _mock_mountpoints(monkeypatch, tmp_path / mount)
 
     with pytest.raises(StorageFormatError, match="nested mount in agent state migration"):
         agent_state_migration.migrate_agent_state(tmp_path)
@@ -632,8 +708,7 @@ async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_sepa
         )
         assert store.path == legacy_database
         assert legacy_database.is_file()
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target])
+    _mock_mountpoints(monkeypatch, target)
 
     assert not await prepare_runtime_storage(paths)
     assert agent_state_migration._agent_state_migration_complete(paths.storage_root)

@@ -250,7 +250,8 @@ knowledgeStorage:
 ```
 
 On an existing install, these volumes start empty, so copy the data first as described for [Runtime State Storage](#runtime-state-storage).
-For storage format v2, copy `agent_state/agents/<name>/sessions/` and `agent_state/private_instances/<scope>/<name>/sessions/` from the primary volume to `agents/<name>/sessions/` and `private_instances/<scope>/<name>/sessions/` on the sessions volume. Omit the `agent_state/` prefix on the destination; v1 and unstamped primary volumes did not have that prefix on the source either.
+For storage format v2, copy `agent_state/agents/<name>/sessions/` and `agent_state/private_instances/<scope>/<name>/sessions/` from the primary volume to `agents/<name>/sessions/` and `private_instances/<scope>/<name>/sessions/` on the sessions volume. Omit the `agent_state/` prefix on the destination; volumes not yet relocated do not have that prefix on the source either.
+If another startup migration withheld the v2 stamp, check `tracking/agent_state_migrated.json` and `agent_state/` for completed relocation before copying sessions.
 Copy other `sessions/` directories, such as `teams/<name>/sessions/` and `system/sessions/`, to the same relative paths on the sessions volume. Without these copies, MindRoom starts new databases and leaves the old sessions unused on `storage`.
 Copy the contents of `knowledge_db/` to the root of the knowledge volume too, or MindRoom rebuilds each index from its sources and repeats every embedding call, as described in [Rebuildable data](../../../docs/deployment/kubernetes.md#rebuildable-data).
 

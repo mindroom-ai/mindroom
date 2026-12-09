@@ -22,7 +22,13 @@ from dotenv.variables import parse_variables
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
-from mindroom.path_confinement import LinuxMount, linux_mounts
+from mindroom.path_confinement import (
+    LinuxMount,
+    linux_mounts,
+    mount_backing,
+    mount_backings_overlap,
+    mount_tree_backings,
+)
 from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 
@@ -587,37 +593,16 @@ def _filesystem_identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def _mount_backing(path: Path, mounts: list[LinuxMount]) -> tuple[str, Path] | None:
-    # max() keeps the first equal key; reverse mountinfo order so a later stacked mount wins.
-    mount = max(
-        (mount for mount in reversed(mounts) if path.is_relative_to(mount.mountpoint)),
-        key=lambda entry: len(entry.mountpoint.parts),
-        default=None,
-    )
-    return (mount.device, mount.root / path.relative_to(mount.mountpoint)) if mount else None
-
-
-def _visible_tree_backings(root: Path, mounts: list[LinuxMount]) -> list[tuple[str, Path]]:
-    points = {root, *(mount.mountpoint for mount in mounts if mount.mountpoint.is_relative_to(root))}
-    return [backing for point in points if (backing := _mount_backing(point, mounts)) is not None]
-
-
 def _overlaps_worker_mount_backing(
     path: Path,
     storage_root: Path,
     worker_mounts: tuple[Path, ...],
     mounts: list[LinuxMount],
 ) -> bool:
-    session_backings = _visible_tree_backings(path.resolve(), mounts)
-    primary_backing = _mount_backing(storage_root, mounts)
-    if primary_backing is not None and primary_backing in session_backings:
-        return True
-    worker_backings = [backing for mount in worker_mounts for backing in _visible_tree_backings(mount, mounts)]
-    return any(
-        session_device == worker_device
-        and (session_path.is_relative_to(worker_path) or worker_path.is_relative_to(session_path))
-        for session_device, session_path in session_backings
-        for worker_device, worker_path in worker_backings
+    session_backings = mount_tree_backings(path.resolve(), mounts)
+    return mount_backing(storage_root, mounts) in session_backings or mount_backings_overlap(
+        session_backings,
+        (backing for mount in worker_mounts for backing in mount_tree_backings(mount, mounts)),
     )
 
 

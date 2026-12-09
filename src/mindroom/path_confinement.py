@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from mindroom.atomic_file import atomic_write_bytes_at
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator, Sequence
     from re import Pattern
 
 __all__ = [
@@ -31,8 +31,10 @@ __all__ = [
     "OS_NOISE_ENTRY_NAMES",
     "LinuxMount",
     "is_git_metadata_path",
-    "linux_mountpoints",
     "linux_mounts",
+    "mount_backing",
+    "mount_backings_overlap",
+    "mount_tree_backings",
     "open_directory_within_root",
     "open_durable_directory_within_root",
     "open_regular_file_at",
@@ -68,11 +70,6 @@ class LinuxMount(NamedTuple):
     device: str
     root: Path
     mountpoint: Path
-
-
-def linux_mountpoints() -> list[Path]:
-    """Read the mountpoints from one Linux mount snapshot."""
-    return [mount.mountpoint for mount in linux_mounts()]
 
 
 def linux_mounts() -> list[LinuxMount]:
@@ -117,6 +114,32 @@ def _mount_path(field: str) -> Path:
         msg = "Linux mount table contains an unnormalized path"
         raise ValueError(msg)
     return path
+
+
+def mount_backing(path: Path, mounts: Sequence[LinuxMount]) -> tuple[str, Path] | None:
+    """Resolve a canonical path into its device and path on that device."""
+    # max() keeps the first equal key; reverse mountinfo order so a later stacked mount wins.
+    mount = max(
+        (mount for mount in reversed(mounts) if path.is_relative_to(mount.mountpoint)),
+        key=lambda entry: len(entry.mountpoint.parts),
+        default=None,
+    )
+    return (mount.device, mount.root / path.relative_to(mount.mountpoint)) if mount else None
+
+
+def mount_tree_backings(root: Path, mounts: Sequence[LinuxMount]) -> list[tuple[str, Path]]:
+    """Resolve the backing paths of a canonical root and all mounts below it without walking it."""
+    points = {root, *(mount.mountpoint for mount in mounts if mount.mountpoint.is_relative_to(root))}
+    return [backing for point in points if (backing := mount_backing(point, mounts)) is not None]
+
+
+def mount_backings_overlap(left: Sequence[tuple[str, Path]], right: Iterable[tuple[str, Path]]) -> bool:
+    """Check whether either tree exposes a subtree of the other on the same device."""
+    return any(
+        left_device == right_device and (left_path.is_relative_to(right_path) or right_path.is_relative_to(left_path))
+        for right_device, right_path in right
+        for left_device, left_path in left
+    )
 
 
 def sweep_generated_output(

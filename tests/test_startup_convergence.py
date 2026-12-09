@@ -981,22 +981,11 @@ async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
     flush, graph = _legacy_progress_files(paths, config, "removed", history="covered")
     del config.agents["removed"]
     before = (flush.read_bytes(), graph.read_bytes())
-    lstat = Path.lstat
-    load = private_instance_identity_store.load_private_instance_record_payload
-
-    def deny_owner(path: Path, *, dir_fd_root: Path | None = None) -> object | None:
-        if dir_fd_root is not None and dir_fd_root / path == owner:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), owner)
-        return load(path, dir_fd_root=dir_fd_root)
-
-    def stat_owner(path: Path) -> os.stat_result:
-        if path == owner:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
-        return lstat(path)
-
-    monkeypatch.setattr(Path, "lstat", stat_owner)
+    deny_owner = Mock(wraps=_deny_owner_record(owner))
+    monkeypatch.setattr(private_instance_identity_store, "load_private_instance_record_payload", deny_owner)
     blockers = await prepare_configured_storage(paths, config)
     [volume] = finalize_storage_format(paths, blockers=blockers)
+    deny_owner.assert_any_call(owner.relative_to(paths.storage_root), dir_fd_root=paths.storage_root)
     assert not blockers
     assert volume.stamp_path.exists()
     assert (flush.read_bytes(), graph.read_bytes()) == before

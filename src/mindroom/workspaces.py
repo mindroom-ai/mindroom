@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import sys
 import threading
 from dataclasses import dataclass
 from errno import EACCES, EINVAL, ELOOP, ENODATA, ENOTDIR, ENOTSUP, EPERM
@@ -15,6 +16,9 @@ from mindroom.atomic_file import atomic_write_file_at
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import RuntimePaths, config_relative_path
 from mindroom.path_confinement import (
+    linux_mounts,
+    mount_backings_overlap,
+    mount_tree_backings,
     open_directory_within_root,
     open_regular_file_within_root,
     resolve_path_within_root,
@@ -23,9 +27,10 @@ from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import private_root_name
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Mapping, Sequence
 
     from mindroom.config.main import Config
+    from mindroom.path_confinement import LinuxMount
 
 __all__ = [
     "MIND_TEMPLATE_CONTEXT_FILES",
@@ -35,6 +40,7 @@ __all__ = [
     "ensure_workspace_knowledge_links",
     "ensure_workspace_template",
     "iter_local_copy_source_entries",
+    "linked_agents_directory",
     "resolve_agent_workspace_from_scope",
     "resolve_relative_path_within_root_preserving_leaf",
     "resolve_workspace_relative_path",
@@ -399,6 +405,48 @@ def confined_directory_path(
     return root / relative
 
 
+def linked_agents_directory(storage_root: Path, *, mounts: Sequence[LinuxMount] | None = None) -> Path | None:
+    """Resolve the operator-owned agents link only if its target is disjoint from primary storage."""
+    agents = storage_root / "agents"
+    if not agents.is_symlink():
+        return None
+    msg = f"agent workspace root must stay within the workspace or state namespace without symlinks: {agents}"
+    try:
+        target = agents.resolve(strict=True)
+        target_info = target.stat()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(msg) from exc
+    if not stat.S_ISDIR(target_info.st_mode):
+        raise ValueError(msg)
+    if _linked_target_overlaps_storage(storage_root, target, target_info, mounts):
+        msg = f"agents: linked agents directory overlaps the primary storage root: {target}"
+        raise ValueError(msg)
+    return target
+
+
+def _linked_target_overlaps_storage(
+    storage_root: Path,
+    target: Path,
+    target_info: os.stat_result,
+    mounts: Sequence[LinuxMount] | None,
+) -> bool:
+    if target.is_relative_to(storage_root) or storage_root.is_relative_to(target):
+        return True
+    root_info = storage_root.stat()
+    if (
+        os.path.samestat(target_info, root_info)
+        or any(os.path.samestat(target_info, ancestor.stat()) for ancestor in storage_root.parents)
+        or any(os.path.samestat(root_info, ancestor.stat()) for ancestor in target.parents)
+    ):
+        return True
+    if mounts is None and sys.platform == "linux":
+        mounts = linux_mounts()
+    return mounts is not None and mount_backings_overlap(
+        mount_tree_backings(target, mounts),
+        mount_tree_backings(storage_root, mounts),
+    )
+
+
 def resolve_agent_workspace_from_scope(
     agent_name: str,
     config: Config,
@@ -415,20 +463,11 @@ def resolve_agent_workspace_from_scope(
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     relative_parent = scope_root.expanduser().relative_to(storage_root)
     if private_config is None:
-        workspace_base = storage_root
-        agents = storage_root / "agents"
-        if agents.is_symlink():
-            # Operators own this mountpoint. Workers can only change entries below it.
-            msg = f"agent workspace root must stay within the workspace or state namespace without symlinks: {agents}"
-            try:
-                workspace_base = agents.resolve(strict=True)
-            except (OSError, RuntimeError) as exc:
-                raise ValueError(msg) from exc
-            if not workspace_base.is_dir():
-                raise ValueError(msg)
+        workspace_base = linked_agents_directory(storage_root)
+        if workspace_base is not None:
             relative_parent = relative_parent.relative_to("agents")
         root = confined_directory_path(
-            workspace_base,
+            workspace_base or storage_root,
             relative_parent / "workspace",
             field_name="agent workspace root",
             create=create,
