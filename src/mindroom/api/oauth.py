@@ -1644,7 +1644,12 @@ async def _atlassian_verification_tool_settings(
         entry = next((entry for entry in authored_tool_entries(config, agent_name) if entry.name == tool_name), None)
         # Requester-scoped tokens can span agents. Resolve settings for this agent using the requester's identity.
         identity = context.worker_target.execution_identity if context.worker_target is not None else None
-        worker_target = resolve_agent_execution(agent_name, config, context.runtime_paths, identity).worker_target
+        worker_target = resolve_agent_execution(
+            agent_name,
+            config,
+            context.runtime_paths,
+            execution_identity=identity,
+        ).worker_target
         # Dashboard Tools can save settings before the toolkit has an authored entry.
         overrides = entry.tool_config_overrides if entry is not None else None
         if worker_target.worker_scope is not None:
