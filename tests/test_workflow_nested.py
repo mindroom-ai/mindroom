@@ -949,18 +949,20 @@ async def test_attempt_revocation_of_a_script_waiting_inline(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("job_id", "parent_state"),
+    ("job_id", "parent_state", "already_cancelled"),
     [
-        pytest.param(None, WorkflowRunState.INTERRUPTED, id="idle-resume-limit"),
-        pytest.param("job:parent", WorkflowRunState.CANCELLED, id="stopped-job"),
+        pytest.param(None, WorkflowRunState.INTERRUPTED, False, id="idle-resume-limit"),
+        pytest.param("job:parent", WorkflowRunState.CANCELLED, False, id="stopped-job"),
+        pytest.param("job:parent", WorkflowRunState.CANCELLED, True, id="already-cancelled-stopped-job"),
     ],
 )
 async def test_recovery_does_not_restart_the_inline_child_of_an_ending_parent(
     stack: WorkflowStack,
     job_id: str | None,
     parent_state: WorkflowRunState,
+    already_cancelled: bool,
 ) -> None:
-    """A reload must not start another child attempt when its parent cannot resume."""
+    """A reload must stop the child when its parent cannot resume, even if the parent already ended."""
     parent = await stack.start(_SOURCE, owner=job_id, job_id=job_id)
     await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
     child = await _nested(stack, parent.run_id)
@@ -970,6 +972,9 @@ async def test_recovery_does_not_restart_the_inline_child_of_an_ending_parent(
     # Reconcile the interrupted processes into runs waiting for their next attempts.
     for run in (child, parent):
         assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+    if already_cancelled:
+        set_run(stack.store, parent.run_id, state=WorkflowRunState.CANCELLED)
+        assert all(run.run_id != parent.run_id for run in stack.store.list_runs(include_finished=False))
     launched = list(stack.scripts.launched)
 
     recovered = await recover_runs(
@@ -988,6 +993,40 @@ async def test_recovery_does_not_restart_the_inline_child_of_an_ending_parent(
         assert saved_parent.error.startswith("Stopped resuming after ")
     assert recovered == []
     assert stack.scripts.launched == launched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_idle_limit", [True, False], ids=["idle-resume-limit", "eligible"])
+async def test_recovery_waits_for_a_held_parent_job_to_resume(stack: WorkflowStack, at_idle_limit: bool) -> None:
+    """A held job must pass its own replay admission before recovery can restart its child."""
+    job_id = "job:parent"
+    parent = await stack.start(_SOURCE, owner=job_id, job_id=job_id)
+    await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+    child = await _nested(stack, parent.run_id)
+    if at_idle_limit:
+        parent = set_run(stack.store, parent.run_id, idle_resumes=engine_module._MAX_IDLE_RESUMES)
+    await _retire_attempts(stack, child, parent, reason=PLUGIN_TOOLS_CHANGED)
+
+    def job_standing(job: str) -> str:
+        return "held" if job == job_id else "ended"
+
+    recovered = await recover_runs(stack.engine, job_standing, lambda _job: asyncio.Lock())
+
+    for run in (parent, child):
+        saved = stack.store.get_run(run.run_id)
+        assert (saved.state, saved.attempt) == (WorkflowRunState.STARTING, 1)
+    assert recovered == []
+
+    resumed = await stack.engine.launch(parent.run_id)
+    if at_idle_limit:
+        assert (resumed.state, resumed.attempt) == (WorkflowRunState.INTERRUPTED, 1)
+        expected = (WorkflowRunState.CANCELLED, 1)
+    else:
+        assert (resumed.state, resumed.attempt) == (WorkflowRunState.RUNNING, 2)
+        assert await recover_runs(stack.engine, job_standing, lambda _job: asyncio.Lock()) == [child.run_id]
+        expected = (WorkflowRunState.RUNNING, 2)
+    saved_child = stack.store.get_run(child.run_id)
+    assert (saved_child.state, saved_child.attempt) == expected
 
 
 @pytest.mark.asyncio
@@ -1141,13 +1180,17 @@ async def test_plugin_reload_of_a_reply_whose_script_waits_inline(stack: Workflo
             with pytest.raises(asyncio.CancelledError):
                 await reply
         recovered = await stack.maintain(reply_open=reply_open)
-        nested = stack.store.get_run(child.run_id)
         if bot_replaced:
+            nested = stack.store.get_run(child.run_id)
             assert (recovered, nested.state, nested.attempt) == ([], WorkflowRunState.STARTING, 1)
             assert stack.store.get_run(parent.run_id).state is WorkflowRunState.STARTING
         else:
-            assert (recovered, nested.state, nested.attempt) == ([child.run_id], WorkflowRunState.RUNNING, 2)
             await stack.until(lambda: stack.store.get_run(parent.run_id).attempt == 2)
+            if not recovered:
+                recovered = await stack.maintain(reply_open=reply_open)
+            nested = stack.store.get_run(child.run_id)
+            assert recovered == [child.run_id]
+            assert (nested.state, nested.attempt) == (WorkflowRunState.RUNNING, 2)
     finally:
         if not reply.done():
             request_task_cancel(reply, process_shutdown=True)

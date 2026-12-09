@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
-from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState, nested_owner_parent
+from mindroom.workflow_runs.models import LIVE_RUN_STATES, SERVED_RUN_STATES, WorkflowRunState, nested_owner_parent
 from mindroom.workflow_runs.replay import RUN_ENDED
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -39,18 +39,20 @@ def _owners_first(runs: list[WorkflowRun]) -> list[WorkflowRun]:
     return ordered
 
 
-async def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
-    """Follow nested ownership, not ancestry left by a run resumed as its own job."""
+async def _owner_chain(engine: WorkflowEngine, run: WorkflowRun) -> list[WorkflowRun] | None:
+    """Find nested owners from parent to root, ignoring ancestry left by independent resumes."""
+    owners: list[WorkflowRun] = []
     seen = {run.run_id}
     while run.owner and (parent := nested_owner_parent(run.owner, run.parent_run_id)) is not None:
         if parent in seen:
             return None
         seen.add(parent)
         run = await asyncio.to_thread(engine.store.get_run, parent)
+        owners.append(run)
     if engine.store.is_postgres and (run.owner or "").startswith("inline:") and run.room_id.startswith("headless:"):
         # Only the headless supervisor with a local owner lock can reclaim detached work.
         return None
-    return run
+    return owners
 
 
 async def recover_runs(  # noqa: C901, PLR0912
@@ -71,8 +73,9 @@ async def recover_runs(  # noqa: C901, PLR0912
             run = await asyncio.to_thread(engine.store.get_run, listed.run_id)
             if run.state not in LIVE_RUN_STATES:
                 continue
-            if (owner_run := await _owning_run(engine, run)) is None:
+            if (owners := await _owner_chain(engine, run)) is None:
                 continue
+            owner_run = owners[-1] if owners else run
             reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
             if reply_owner is not None and not engine.attended(reply_owner):
                 reply_id, _, delivery_id = reply_owner.removeprefix("turn:").partition(":")
@@ -95,13 +98,13 @@ async def recover_runs(  # noqa: C901, PLR0912
                         ),
                     )
                 continue
-            if owner_run.run_id != run.run_id:
-                owner_standing = "ended" if owner_run.job_id is None else job_standing(owner_run.job_id)
-                if owner_standing == "stopped" or engine.is_stopping(owner_run.run_id):
-                    # Its owner will stop it; do not start an attempt before that stop lands.
-                    continue
-                if owner_run.state not in LIVE_RUN_STATES:
+            if owners:
+                if any(owner.state not in LIVE_RUN_STATES for owner in owners):
                     ending.append(engine.cancel_as_task(run.run_id, owner=run.owner, epoch=run.epoch, reason=RUN_ENDED))
+                    continue
+                owner_standing = "ended" if owner_run.job_id is None else job_standing(owner_run.job_id)
+                if owner_standing == "stopped" or any(engine.is_stopping(owner.run_id) for owner in owners):
+                    # Its owner will stop it; do not start an attempt before that stop lands.
                     continue
             standing = "ended" if run.job_id is None else job_standing(run.job_id)
             if standing == "stopped":
@@ -122,7 +125,9 @@ async def recover_runs(  # noqa: C901, PLR0912
                     and settled.owner == run.owner
                     and not engine.attended(run.owner)
                 )
-                may_launch = reply_owner is None or engine.attended(reply_owner)
+                may_launch = (reply_owner is None or engine.attended(reply_owner)) and all(
+                    owner.state in SERVED_RUN_STATES for owner in owners
+                )
                 launched = (
                     mine
                     and may_launch
