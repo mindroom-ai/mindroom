@@ -7,6 +7,7 @@ model: the call's answer, the job a handle or listing names, its approval cards,
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import time
 from contextlib import asynccontextmanager
@@ -21,7 +22,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.constants import primary_records_dir, subagent_sessions_dir
+from mindroom.constants import primary_records_dir, subagent_sessions_dir, tracking_dir
 from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
@@ -32,6 +33,7 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
 from mindroom.delegation.legacy_parent_runs import backfill_legacy_subagent_parent_runs
 from mindroom.delegation.lifecycle import reserve_child_turn
+from mindroom.delegation.records import DelegationRecordOwner
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
@@ -1445,7 +1447,7 @@ async def test_a_subagent_that_waited_for_its_own_subagent_is_not_continued_afte
 
 @pytest.mark.asyncio
 async def test_recovery_settles_a_legacy_nested_job_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A detached job card has no reply continuation; its nested wait is bound from the primary audit snapshot."""
+    """A job with no reply continuation needs its primary audit snapshot before its nested wait can settle."""
     config = _config()
     config.agents["code"].delegate_to = ["helper"]
     config.agents["helper"] = AgentConfig(display_name="Helper", tools=["report"])
@@ -1478,6 +1480,20 @@ async def test_recovery_settles_a_legacy_nested_job_wait(tmp_path: Path, monkeyp
             audit_file = audit_root / "delegations" / locator["started_date"] / locator["delegation_id"] / "state.json"
             audit = json.loads(audit_file.read_text())["run"]
             assert audit["status"] == "paused"
+
+            before = {path: path.read_bytes() for path in (grandchild_path, audit_file)}
+            saved = (await saved_jobs(tmp_path))[job_id]
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    DelegationRecordOwner,
+                    "read_primary_run",
+                    MagicMock(side_effect=OSError(errno.EIO, "Audit read failed")),
+                )
+                with pytest.raises(OSError, match="Audit read failed"):
+                    await conversation.kill(settle=False, upgrade=True)
+            assert (await saved_jobs(tmp_path))[job_id] == saved
+            assert {path: path.read_bytes() for path in before} == before
+            assert not (tracking_dir(conversation.paths) / "subagent_parent_runs_backfilled.json").exists()
 
             await conversation.kill(settle=False, upgrade=True)
 

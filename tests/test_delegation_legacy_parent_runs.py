@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +15,7 @@ from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.delegation import legacy_parent_runs
 from mindroom.delegation.legacy_parent_runs import backfill_legacy_subagent_parent_runs
 from mindroom.delegation.recovery import cancel_approval_delegations
+from mindroom.delegation.sessions import subagent_owner
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.types import HistoryScope
@@ -42,6 +43,7 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.reply_span_helpers import paused_for_approval
+from tests.test_delegation_audit import _child
 from tests.test_delegation_execution import _child_script, _config, _leader_identity
 
 if TYPE_CHECKING:
@@ -438,6 +440,27 @@ async def test_failed_binding_write_aborts_startup_with_ready_approval_intact(
         )
         assert isinstance(resumed, CompletedApprovalRun)
         assert report.written == ["written"]
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_pause_without_a_record_does_not_block_the_receipt(tmp_path: Path) -> None:
+    """A pre-record wait has no audit claim and is left alone, not treated as malformed."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    child = replace(_child(), parent_requirement_id="wait", status="paused")
+    assert child.record_locator == {}
+    path = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    path.parent.mkdir(parents=True)
+    legacy = json.dumps({"owner": subagent_owner(_leader_identity()), "child": asdict(child)})
+    path.write_text(legacy)
+
+    blockers: list[str] = []
+    async with _open_journal(tmp_path / "journal.db") as store:
+        await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
+
+    assert not blockers
+    assert (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+    assert path.read_text() == legacy
 
 
 @pytest.mark.asyncio

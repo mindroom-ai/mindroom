@@ -78,17 +78,13 @@ def _read_session(path: Path) -> _Session:
 
 def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
     try:
-        try:
-            mode = root.lstat().st_mode
-        except FileNotFoundError:
-            return {}, True
-        if not stat.S_ISDIR(mode):
-            logger.warning("subagent_parent_run_backfill_unusable_directory", path=str(root))
-            return {}, False
-        paths = [path for path in root.iterdir() if path.suffix == ".json"]
-    except OSError as error:
-        logger.warning("subagent_parent_run_backfill_skipped", path=str(root), error=str(error))
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        return {}, True
+    if not stat.S_ISDIR(mode):
+        logger.warning("subagent_parent_run_backfill_unusable_directory", path=str(root))
         return {}, False
+    paths = [path for path in root.iterdir() if path.suffix == ".json"]
 
     sessions: dict[str, _Session] = {}
     duplicates: set[str] = set()
@@ -96,7 +92,7 @@ def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
     for path in paths:
         try:
             entry = _read_session(path)
-        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        except (ValueError, TypeError, KeyError, RecursionError) as error:
             logger.warning("subagent_parent_run_backfill_skipped", path=str(path), error=str(error))
             clean = False
             continue
@@ -172,7 +168,7 @@ def _audit_claims(
             "parent_run_id" in entry.payload
             or not child.parent_requirement_id
             or child.status in TERMINAL_CHILD_STATUSES
-            or child.record_locator is None
+            or not child.record_locator
         ):
             continue
         try:
@@ -182,7 +178,7 @@ def _audit_claims(
         except FileNotFoundError:
             # Pre-record waits may still have a journal claim.
             continue
-        except (OSError, TypeError, ValueError, KeyError, RuntimeError) as error:
+        except (TypeError, ValueError, KeyError, RuntimeError, RecursionError) as error:
             logger.warning("subagent_parent_run_backfill_audit_unreadable", path=str(entry.path), error=str(error))
             clean = False
             continue
@@ -238,8 +234,10 @@ def _write_backfills(
 # Last legacy release: v2026.12.306; the replacement writes `parent_run_id` at reservation (null for unbound turns).
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
 # primary audit snapshots corroborated by the live parent handle. Never read workspace exports or conversation DBs.
-# Conflicting or unreadable records withhold the startup receipt; a failed binding write aborts startup for retry.
+# Malformed or conflicting records withhold the receipt; operational read errors or failed binding writes abort startup
+# for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
+# tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_without_a_record_does_not_block_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
 # tests/test_background_subagent_behavior.py::test_recovery_settles_a_legacy_nested_job_wait.
 async def backfill_legacy_subagent_parent_runs(
