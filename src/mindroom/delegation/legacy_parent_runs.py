@@ -1,17 +1,23 @@
-"""Bind pre-upgrade subagent waits to their parents using only primary-owned records."""
+"""Bind legacy subagent waits using primary-owned records and settle the ones we cannot bind."""
 
 from __future__ import annotations
 
 import json
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.sessions import continuation_owners, subagent_owner
-from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, child_execution_identity
+from mindroom.delegation.recovery import interrupt_child
+from mindroom.delegation.sessions import continuation_owners, subagent_owner, update_subagent_turn
+from mindroom.delegation.state import (
+    RESTART_INTERRUPTION_REASON,
+    TERMINAL_CHILD_STATUSES,
+    DelegationChild,
+    child_execution_identity,
+)
 from mindroom.delegation.storage import delegation_storage_config
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
@@ -252,14 +258,40 @@ def _write_backfill(entry: _Session, parent_run_id: str) -> None:
         write_json_file_durable(path, {**payload, "parent_run_id": parent_run_id}, strict_atomic_replace=True)
 
 
-def _write_backfills(backfills: Iterable[tuple[_Session, str]], receipt: Path, clean: bool) -> None:
+def _write_backfills(backfills: Iterable[tuple[_Session, str]]) -> None:
     for entry, parent_run_id in backfills:
         _write_backfill(entry, parent_run_id)
-    if clean:
+
+
+async def _settle_orphans(orphans: Iterable[_Session], config: Config, runtime_paths: RuntimePaths) -> bool:
+    clean = True
+    for entry in orphans:
+        child = replace(entry.child)
         try:
-            write_json_file_durable(receipt, _VERSION, strict_atomic_replace=True)
-        except OSError as error:
-            logger.warning("subagent_parent_run_backfill_skipped", path=str(receipt), error=str(error))
+            if child.child_agent_name in config.agents and all(
+                name in config.agents for name in child.storage_bindings
+            ):
+                await interrupt_child(
+                    child,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                    reason=RESTART_INTERRUPTION_REASON,
+                    status="failed",
+                )
+            else:
+                child.status, child.result = "failed", RESTART_INTERRUPTION_REASON
+                await update_subagent_turn(child, runtime_paths)
+        except (ValueError, TypeError, KeyError, RuntimeError) as error:
+            logger.warning("subagent_parent_run_backfill_orphan_unsettled", path=str(entry.path), error=str(error))
+            clean = False
+    return clean
+
+
+def _write_receipt(receipt: Path) -> None:
+    try:
+        write_json_file_durable(receipt, _VERSION, strict_atomic_replace=True)
+    except OSError as error:
+        logger.warning("subagent_parent_run_backfill_skipped", path=str(receipt), error=str(error))
 
 
 # LEGACY_COMPAT: Legacy inline subagent turns without a parent run binding.
@@ -267,12 +299,15 @@ def _write_backfills(backfills: Iterable[tuple[_Session, str]], receipt: Path, c
 # Last legacy release: v2026.12.307; the replacement writes `parent_run_id` at reservation (null for unbound turns).
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
 # primary audit snapshots corroborated by a journaled root owner, member run proven by a journaled card and its
-# root child's audit, or live parent handle. Never read workspace exports or conversation DBs.
-# Malformed or conflicting records withhold the receipt; operational read errors or failed binding writes abort startup
-# for retry. Missing session directories and pre-record waits are not errors.
+# root child's audit, or live parent handle. Never use workspace exports or parent conversation DBs as evidence.
+# After all bindings are written, settle unclaimed live waits on a clean scan, reading only their own child runs as
+# needed. Malformed or conflicting records withhold the receipt; operational read, binding, or settlement errors
+# abort startup for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_binds_a_sibling_paused_before_the_journal_advanced,
+# tests/test_delegation_legacy_parent_runs.py::test_startup_settles_another_members_child_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_without_a_record_does_not_block_the_receipt,
+# tests/test_delegation_legacy_parent_runs.py::test_startup_orphan_settlement_error_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_with_unhashable_status_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
 # tests/test_background_subagent_behavior.py::test_recovery_settles_a_legacy_nested_job_wait.
@@ -317,6 +352,14 @@ async def backfill_legacy_subagent_parent_runs(
             claim(entry, parent_run_id)
         clean = clean and audit_clean
     bindings = (binding for binding in backfills.values() if binding is not None)
-    await run_blocking_until_complete(_write_backfills, bindings, receipt, clean)
-    if blockers is not None and not clean:
+    await run_blocking_until_complete(_write_backfills, bindings)
+    # Bind any proven descendants first, so interrupting their orphaned parent can cancel them too.
+    orphans = (
+        entry
+        for entry in sessions.values()
+        if "parent_run_id" not in entry.payload and entry.has_live_wait and entry.path not in backfills
+    )
+    if clean and await _settle_orphans(orphans, config, runtime_paths):
+        await run_blocking_until_complete(_write_receipt, receipt)
+    elif blockers is not None:
         blockers.append("subagent_parent_runs: could not verify every legacy binding")
