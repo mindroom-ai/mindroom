@@ -334,12 +334,26 @@ def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHo
     return hooks
 
 
-def _capture_failed_toolkit_state(hooks: LoopHooks, checkpoint: RunToolkitCheckpoint) -> None:
+async def _finish_toolkit_state(
+    spec: AgentSpec,
+    hooks: LoopHooks,
+    checkpoint: RunToolkitCheckpoint | None,
+    *,
+    paused: bool,
+    resuming: bool,
+) -> None:
+    if checkpoint is not None:
+        await checkpoint.finish(paused=paused, resuming=resuming)
+    if hooks.on_toolkit_state is not None:
+        hooks.on_toolkit_state(InitialToolkitState.capture(spec.toolkit_checkpoints))
+
+
+def _capture_failed_toolkit_state(hooks: LoopHooks, spec: AgentSpec, run_id: str) -> None:
     if hooks.on_toolkit_state is not None:
         try:
-            hooks.on_toolkit_state(InitialToolkitState.capture(checkpoint.toolkits))
+            hooks.on_toolkit_state(InitialToolkitState.capture(spec.toolkit_checkpoints))
         except Exception:
-            logger.warning("toolkit_state_capture_failed", run_id=checkpoint.run_id, exc_info=True)
+            logger.warning("toolkit_state_capture_failed", run_id=run_id, exc_info=True)
 
 
 async def drive_run[R: AnyRunRecord](
@@ -372,17 +386,23 @@ async def drive_run[R: AnyRunRecord](
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
     runtime = get_tool_runtime_context()
-    toolkit_checkpoint = RunToolkitCheckpoint(
-        runtime_paths=ctx.runtime_paths or (runtime.runtime_paths if runtime is not None else None),
-        session_id=ctx.session_id,
-        run_id=ctx.run_id,
-        agent_id=spec.id if isinstance(record, RunRecord) else None,
-        toolkits=spec.toolkit_checkpoints,
+    toolkit_checkpoint = (
+        RunToolkitCheckpoint(
+            runtime_paths=ctx.runtime_paths or (runtime.runtime_paths if runtime is not None else None),
+            session_id=ctx.session_id,
+            run_id=ctx.run_id,
+            agent_id=spec.id if isinstance(record, RunRecord) else None,
+            toolkits=spec.toolkit_checkpoints,
+        )
+        if hooks.persist_toolkit_state
+        else None
     )
+    discard = toolkit_checkpoint.discard if toolkit_checkpoint is not None else None
     # Only a team resume supplies entry; it can have no leader calls to resume.
     resuming = resumed is not None or entry is not None
     try:
-        await toolkit_checkpoint.restore(resuming=resuming)
+        if toolkit_checkpoint is not None:
+            await toolkit_checkpoint.restore(resuming=resuming)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes)
         if entry is not None:
             await entry()
@@ -409,9 +429,7 @@ async def drive_run[R: AnyRunRecord](
         finally:
             if hooks.turn_control is not None:
                 hooks.turn_control.discard_unsent()
-        await toolkit_checkpoint.finish(paused=paused, resuming=resuming)
-        if not paused and hooks.on_toolkit_state is not None:
-            hooks.on_toolkit_state(InitialToolkitState.capture(toolkit_checkpoint.toolkits))
+        await _finish_toolkit_state(spec, hooks, toolkit_checkpoint, paused=paused, resuming=resuming)
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)
@@ -424,7 +442,7 @@ async def drive_run[R: AnyRunRecord](
             started,
             persist,
             error=None,
-            discard_checkpoint=partial(toolkit_checkpoint.discard, hooks.preserve_cancelled_toolkit_state),
+            discard_checkpoint=partial(discard, hooks.preserve_cancelled_toolkit_state) if discard else None,
         )
         raise
     except Exception as error:
@@ -434,9 +452,9 @@ async def drive_run[R: AnyRunRecord](
             started,
             persist,
             error=error,
-            discard_checkpoint=toolkit_checkpoint.discard,
+            discard_checkpoint=discard,
         )
-        _capture_failed_toolkit_state(hooks, toolkit_checkpoint)
+        _capture_failed_toolkit_state(hooks, spec, ctx.run_id)
         # A failed run's record ends its stream as a finished run's does, so a reader such as a delegated child's
         # observer takes every record it can report from the stream; the failure follows on the next read.
         yield RunFinished(record)

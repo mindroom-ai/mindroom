@@ -170,6 +170,7 @@ def continue_team(
         template=request_template,
         entry=entry,
         resumed=decided,
+        paused_members=frozenset(plan.member.id for plan in plans),
         on_usage_updated=on_usage_updated,
         member_tool_output_readers=member_tool_output_readers,
     )
@@ -285,23 +286,28 @@ def _answer_delegation(
             return
 
 
-def _leader_spec(spec: TeamSpec, record: TeamRunRecord, run_member: MemberRunner) -> AgentSpec:
+def _leader_spec(
+    spec: TeamSpec,
+    record: TeamRunRecord,
+    run_member: MemberRunner,
+    paused_members: frozenset[str],
+) -> AgentSpec:
     """Return the leader as the loop runs it: the team's own tools, then the delegation tool bound to this run."""
 
     def snapshot_members() -> dict[str, Any]:
-        return {member.id: state for member in spec.members if (state := member.snapshot_reusable_state()) is not None}
+        return {
+            member.id: state.durable_states()
+            for member in spec.members
+            if (state := member.capture_continuation_state()) is not None
+        }
 
     def restore_members(saved: Mapping[str, Any] | None) -> None:
-        prior_completed = {
-            run.agent_id
-            for run in record.ended_member_runs
-            if run.status is not RunStatus.paused and run.agent_id is not None
-        }
+        prior_members = {run.agent_id for run in record.ended_member_runs if run.agent_id is not None} | paused_members
         for member in spec.members:
             if saved is not None and member.id in saved:
                 state = saved[member.id]
                 member.set_restored_state(InitialToolkitState(dict(state) if isinstance(state, Mapping) else None))
-            elif member.id in prior_completed:
+            elif member.id in prior_members:
                 # A member that already ran cannot assume a missing snapshot means untouched toolkits.
                 member.set_restored_state(InitialToolkitState(None))
 
@@ -355,7 +361,7 @@ class _MemberRuns:
             if on_toolkit_state is not None:
                 on_toolkit_state(state)
 
-        hooks = replace(hooks, on_toolkit_state=record_toolkit_state)
+        hooks = replace(hooks, on_toolkit_state=record_toolkit_state, persist_toolkit_state=False)
         if self.on_usage_updated is None:
             return hooks
         return replace(hooks, on_usage_updated=_compose_usage_hooks(hooks.on_usage_updated, self._note_member_usage))
@@ -408,19 +414,23 @@ class _MemberRuns:
 
     async def resume(self, planned: _MemberResume) -> RunRecord:
         """Resume a member's paused run, under that run's hooks, from its stored messages, which hold no history."""
-        build = planned.member.built
-        assert build is not None
+        member = planned.member
+        assert member.built is not None
+        build = await member.acquire_run_build()
         paused = planned.paused
-        stream = resume_planned(
-            build.spec,
-            planned.plan,
-            build_resume_request(paused=paused.messages, summary=None, history=[]),
-            context=self._member_context,
-            hooks=self._member_hooks(planned.member, build, paused.run_id),
-            persist=self._persist,
-            request_template=build.request_template,
-        )
-        return await self._finish(planned.member, paused.run_id, stream)
+        try:
+            stream = resume_planned(
+                build.spec,
+                planned.plan,
+                build_resume_request(paused=paused.messages, summary=None, history=[]),
+                context=self._member_context,
+                hooks=self._member_hooks(member, build, paused.run_id),
+                persist=self._persist,
+                request_template=build.request_template,
+            )
+            return await self._finish(member, paused.run_id, stream)
+        finally:
+            member.release_run_build()
 
     def _member_context(self, run_id: str) -> RunContext:
         """Return a member run's context: the team run's, so its tools share the team's state, under its own run id."""
@@ -485,6 +495,7 @@ async def _drive_team(
     template: ModelRequest,
     entry: Callable[[_MemberRuns], Awaitable[None]] | None = None,
     resumed: Sequence[RunRequirement] | None = None,
+    paused_members: frozenset[str] = frozenset(),
     on_usage_updated: TeamUsageHook | None = None,
     member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
 ) -> AsyncIterator[TeamRunEvent]:
@@ -533,7 +544,7 @@ async def _drive_team(
                 on_usage_updated=_compose_usage_hooks(hooks.on_usage_updated, note_leader_usage),
             )
         )
-        leader = _leader_spec(spec, record, members.run)
+        leader = _leader_spec(spec, record, members.run, paused_members)
         events = drive_run(
             leader,
             record,

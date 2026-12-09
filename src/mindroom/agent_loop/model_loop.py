@@ -307,7 +307,8 @@ class LoopHooks:
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
-    - ``on_toolkit_state``: hands off state before the toolkits close on unpaused completion or failure.
+    - ``on_toolkit_state``: hands off state before the toolkits close on completion, pause, or failure.
+    - ``persist_toolkit_state``: own the durable checkpoint for this run; team members use the team's checkpoint.
     - ``preserve_cancelled_toolkit_state``: after tool dispatch drains, keep the persisted checkpoint if the cancelled
       run hands an unsettled approval to recovery. Ordinary cancellations leave no toolkit state.
     """
@@ -328,6 +329,7 @@ class LoopHooks:
     on_usage_updated: TurnProgressHook | None = None
     on_login_fallback: Callable[[ModelSelected], None] | None = None
     on_toolkit_state: Callable[[InitialToolkitState | None], None] | None = None
+    persist_toolkit_state: bool = True
     preserve_cancelled_toolkit_state: Callable[[], bool] | None = None
     model_call_budget: ModelCallBudget | None = None
     turn_control: TurnLoopControl | None = None

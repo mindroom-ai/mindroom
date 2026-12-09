@@ -11,7 +11,6 @@ from mindroom.background_tasks import run_blocking_until_complete
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
-    from typing import Any
 
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec
@@ -68,8 +67,8 @@ class TeamMember:
     ``id`` is the member id the leader delegates to and the stored ``agent_id``, ``name`` the roster name and stored
     ``agent_name``, and ``role`` the member's authored role, which the leader's roster shows; all three come from
     config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking.
-    Every run and resume shares ``built``. Checkpointed toolkits restore each paused run's checkpoint on resume,
-    and the pre-close state before the next ordinary delegation when the member is idle. An unused member is never built.
+    Every run and resume shares ``built`` and its pre-close toolkit state, saved only in the team's checkpoint.
+    When idle, the member restores that state before its next delegation or resume. An unused member is never built.
     """
 
     id: str
@@ -91,10 +90,6 @@ class TeamMember:
         self._toolkit_state = state
         if self.built is not None and self._active_runs == 0:
             state.restore(self.built.spec.toolkit_checkpoints)
-
-    def snapshot_reusable_state(self) -> dict[str, Any] | None:
-        """Return toolkit snapshots and refusals for the team's durable checkpoint."""
-        return None if self._toolkit_state is None else self._toolkit_state.durable_states()
 
     def capture_continuation_state(self) -> InitialToolkitState | None:
         """Carry the member's state or refusal to the next attempt."""
@@ -124,7 +119,7 @@ class TeamMember:
             return built
 
     def release_run_build(self) -> None:
-        """Release one ordinary delegation after its toolkits have closed."""
+        """Release one delegation or resume after its toolkits have closed."""
         self._active_runs -= 1
         assert self._active_runs >= 0
 

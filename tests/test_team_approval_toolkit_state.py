@@ -119,16 +119,13 @@ def _checker(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("missing", "pinned"),
-    [(None, True), ("member", True), ("legacy", True), ("legacy", False)],
-    ids=["checkpoint", "missing-member", "legacy", "legacy-unpinned"],
-)
+@pytest.mark.parametrize("missing", [False, True], ids=["checkpoint", "missing"])
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "unpinned"])
 async def test_team_member_daytona_resume(  # noqa: PLR0915 - two approvals in the same reply
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    missing: str | None,
     *,
+    missing: bool,
     pinned: bool,
 ) -> None:
     """Later delegations preserve the resumed member's sandbox or refusal, even across another pause."""
@@ -201,12 +198,13 @@ async def test_team_member_daytona_resume(  # noqa: PLR0915 - two approvals in t
     assert isinstance(paused, TeamRunRecord)
     assert paused.metadata is None
     [child] = paused.member_responses  # SQLite loads this from the child's own row.
-    checkpoint = await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker")
+    assert (
+        await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker") is None
+    )
+    checkpoint = await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=paused.run_id, agent_id=None)
     assert checkpoint is not None
-    assert checkpoint["daytona"]["working_directory"] == "/home/daytona/project"
+    assert checkpoint["team:members"]["checker"]["daytona"]["working_directory"] == "/home/daytona/project"
     if missing:
-        await adelete_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id)
-    if missing == "legacy":
         await adelete_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=paused.run_id)
 
     approved = replace(approval("write", "daytona_files", write, agent="checker"), toolkit_name="daytona")
@@ -216,9 +214,6 @@ async def test_team_member_daytona_resume(  # noqa: PLR0915 - two approvals in t
     assert isinstance(stored, RunRecord)
     assert stored.status is RunStatus.completed
     assert stored.metadata is None
-    assert (
-        await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker") is None
-    )
     write_result = next(tool for tool in stored.tools or () if tool.tool_call_id == "write")
     _, fresh = completed.ended_member_runs
     assert fresh.tools is not None
@@ -228,6 +223,9 @@ async def test_team_member_daytona_resume(  # noqa: PLR0915 - two approvals in t
         assert refusal in json.loads(str(write_result.result))["message"]
         assert refusal in json.loads(str(read_result.result))["message"]
         assert completed.status is RunStatus.paused
+        checkpoint = await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=paused.run_id, agent_id=None)
+        assert checkpoint is not None
+        assert checkpoint["team:members"]["checker"] is None
         completed = await resume(completed, None, approval("math", "multiply", math, agent="squad"))
         tools = completed.ended_member_runs[-1].tools
         assert tools is not None
@@ -236,8 +234,9 @@ async def test_team_member_daytona_resume(  # noqa: PLR0915 - two approvals in t
     else:
         assert read_result.result == "updated"
     assert completed.status is RunStatus.completed
+    assert await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=paused.run_id, agent_id=None) is None
     assert sdk.sandboxes[sandbox_id].files == {root: "root", project: "before" if missing else "updated"}
-    assert sdk.lookups == [sandbox_id] * (int(pinned) if missing else 3)
+    assert sdk.lookups == [sandbox_id] * (int(pinned) + (0 if missing else 2))
     assert sdk.created == ([] if pinned else [sandbox_id])
 
 
@@ -465,7 +464,7 @@ async def test_two_resumed_delegations_keep_both_dataframes_and_the_sandbox(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The third delegation sees state from both resumes, even when Daytona also restores a checkpoint."""
+    """Both resumes write to one sandbox, and the third delegation reads both files and DataFrames."""
     sdk = FakeDaytona(monkeypatch)
     frames = {
         name: {"dataframe_name": name, "create_using_function": "DataFrame", "function_parameters": {"data": data}}
@@ -479,17 +478,19 @@ async def test_two_resumed_delegations_keep_both_dataframes_and_the_sandbox(
                 for name in frames
             ),
         ),
-        calls(tool_call("delegate_task_to_member", "read", member_id="checker", task="Read both frames and the file.")),
+        calls(tool_call("delegate_task_to_member", "read", member_id="checker", task="Read both frames and files.")),
         answer("Done."),
     )
     checker = scripted(
         "checker",
         *(calls(tool_call("pandas_create_dataframe", name, **args)) for name, args in frames.items()),
-        answer("Created the first frame."),
-        calls(tool_call("daytona_files", "write", action="create_file", path="state.txt", content="from-resume")),
-        answer("Created the second frame and wrote the file."),
+        calls(tool_call("daytona_files", "write-first", action="create_file", path="first.txt", content="first")),
+        answer("Created the first frame and wrote the first file."),
+        calls(tool_call("daytona_files", "write-second", action="create_file", path="second.txt", content="second")),
+        answer("Created the second frame and wrote the second file."),
         calls(
-            tool_call("daytona_inspect", "read-file", action="read_file", path="state.txt"),
+            tool_call("daytona_inspect", "read-first", action="read_file", path="first.txt"),
+            tool_call("daytona_inspect", "read-second", action="read_file", path="second.txt"),
             *(
                 tool_call("pandas_run_operation", f"read-{name}", dataframe_name=name, operation="shape")
                 for name in frames
@@ -526,10 +527,11 @@ async def test_two_resumed_delegations_keep_both_dataframes_and_the_sandbox(
     )
     assert completed.status is RunStatus.completed
     [sandbox_id] = sdk.created
-    assert sdk.lookups == [sandbox_id]
+    assert set(sdk.lookups) == {sandbox_id}
     _, _, fresh = completed.ended_member_runs
     assert {tool.tool_call_id: tool.result for tool in fresh.tools or ()} == {
-        "read-file": "from-resume",
+        "read-first": "first",
+        "read-second": "second",
         "read-sales": "(2, 1)",
         "read-costs": "(1, 1)",
     }
