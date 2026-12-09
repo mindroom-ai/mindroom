@@ -285,7 +285,8 @@ def resolve_agent_storage(
 ) -> ResolvedAgentStorage:
     """Resolve canonical state roots without creating or reconciling workspace content.
 
-    A confined shared state root may alias a sibling, but must stay directly under the real ``agents/`` directory.
+    A confined shared state root must be a direct child of the resolved ``agents/`` directory.
+    This permits an operator symlink for ``agents/`` and aliases between siblings within it.
     """
     resolved_execution = resolve_agent_execution(
         agent_name,
@@ -309,9 +310,9 @@ def resolve_agent_storage(
             base_storage_path=runtime_paths.storage_root,
         )
         state_root = state_path.resolve()
-        agents_root = state_path.parent
-        if confine_shared_state_root and (agents_root.is_symlink() or state_root.parent != agents_root):
-            msg = f"Shared state root must resolve to a direct child of a non-symlink agents directory: {state_path}"
+        agents_root = state_path.parent.resolve()
+        if confine_shared_state_root and state_root.parent != agents_root:
+            msg = f"Shared state root must resolve to a direct child of the resolved agents/ directory: {state_path}"
             raise ValueError(msg)
     return ResolvedAgentStorage(
         execution=resolved_execution,

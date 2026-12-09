@@ -100,22 +100,38 @@ async def test_read_private_children_in_one_sessions_directory(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", ["sibling", "outside", "agents"])
-async def test_read_child_through_shared_agent_alias(tmp_path: Path, target: str) -> None:
-    """A stored run is readable through an agent alias only when the target stays in the agents namespace."""
+@pytest.mark.parametrize("linked_agents", [False, True], ids=["plain-agents", "linked-agents"])
+@pytest.mark.parametrize("target", ["direct", "sibling", "outside", "agents"])
+async def test_read_child_in_shared_agents_directory(tmp_path: Path, target: str, linked_agents: bool) -> None:
+    """A read stays under the resolved agents directory, even when the operator links it to another volume."""
     config, paths = _config(), test_runtime_paths(tmp_path)
-    alias = "alias_agent"
-    config.agents.update({name: AgentConfig(display_name=name) for name in ("agent_a", alias)})
+    agent_name = {"direct": "agent_a", "outside": "escape"}.get(target, "alias_agent")
+    config.agents[agent_name] = AgentConfig(display_name=agent_name)
     agents_root = paths.storage_root / "agents"
-    agents_root.mkdir(parents=True)
-    workspace = {"sibling": agents_root / "agent_a", "outside": tmp_path / "outside", "agents": agents_root}[target]
-    workspace.mkdir(exist_ok=True)
-    (agents_root / alias).symlink_to(workspace, target_is_directory=True)
+    agents_root.parent.mkdir(parents=True, exist_ok=True)
+    if linked_agents:
+        volume = tmp_path / "agents-volume"
+        volume.mkdir()
+        agents_root.symlink_to(volume, target_is_directory=True)
+    else:
+        agents_root.mkdir()
+    if target != "direct":
+        alias_targets = {"sibling": agents_root / "agent_a", "outside": tmp_path / "outside", "agents": agents_root}
+        state_root = alias_targets[target]
+        state_root.mkdir(exist_ok=True)
+        (agents_root / agent_name).symlink_to(state_root, target_is_directory=True)
 
-    child = replace(_child(), child_agent_name=alias)
-    identity = _identity(alias, child.session_id)
+    child = replace(_child(), child_agent_name=agent_name)
+    identity = _identity(agent_name, child.session_id)
     child.execution_identity = serialize_tool_execution_identity(identity)
-    child.storage_bindings = freeze_delegation_storage(config, (alias,))
+    child.storage_bindings = freeze_delegation_storage(config, (agent_name,))
+    if target in ("outside", "agents"):
+        before = sorted(tmp_path.rglob("*"))
+        with pytest.raises(ValueError, match="Shared state root"):
+            await read_child_run(child, config, paths)
+        assert sorted(tmp_path.rglob("*")) == before
+        return
+
     store = open_child_storage(config, paths, identity)
     store.save_run(
         new_scope_session(session_id=child.session_id, scope=child_scope(child)),
@@ -123,13 +139,9 @@ async def test_read_child_through_shared_agent_alias(tmp_path: Path, target: str
         record_usage=False,
     )
 
-    if target != "sibling":
-        with pytest.raises(ValueError, match="Shared state root"):
-            await read_child_run(child, config, paths)
-    else:
-        run = await read_child_run(child, config, paths)
-        assert run is not None
-        assert (run.run_id, run.content) == (child.run_id, "retained")
+    run = await read_child_run(child, config, paths)
+    assert run is not None
+    assert (run.run_id, run.content) == (child.run_id, "retained")
 
 
 @pytest.mark.asyncio
@@ -165,18 +177,40 @@ async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["database", "sessions", "state", "agents"])
+@pytest.mark.parametrize("entry", ["database", "sessions", "state"])
 async def test_read_child_refuses_linked_storage(tmp_path: Path, entry: str) -> None:
     """A read refuses links at the database, sessions directory, or out of the shared agents namespace."""
     config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
     path = agent_session_database_path("child", config, paths, _identity("child", child.session_id))
-    link = {"database": path, "sessions": path.parent, "state": path.parents[1], "agents": path.parents[2]}[entry]
+    link = {"database": path, "sessions": path.parent, "state": path.parents[1]}[entry]
     link.parent.mkdir(parents=True)
     link.symlink_to(tmp_path / "missing", target_is_directory=entry != "database")
 
     with pytest.raises(ValueError, match="link"):
         await read_child_run(child, config, paths)
     assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_is_file", [False, True], ids=["dangling", "file"])
+async def test_read_child_in_unusable_linked_agents_directory(tmp_path: Path, target_is_file: bool) -> None:
+    """A broken operator link is not repaired or used to create storage during a read."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    agents_root = paths.storage_root / "agents"
+    target = tmp_path / "agents-volume"
+    if target_is_file:
+        target.write_bytes(b"Not a directory")
+    agents_root.parent.mkdir(parents=True, exist_ok=True)
+    agents_root.symlink_to(target, target_is_directory=True)
+    before = sorted(tmp_path.rglob("*"))
+
+    if target_is_file:
+        with pytest.raises(NotADirectoryError):
+            await read_child_run(child, config, paths)
+        assert target.read_bytes() == b"Not a directory"
+    else:
+        assert await read_child_run(child, config, paths) is None
+    assert sorted(tmp_path.rglob("*")) == before
 
 
 @pytest.mark.asyncio
