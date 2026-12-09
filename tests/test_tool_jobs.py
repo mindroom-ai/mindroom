@@ -37,7 +37,14 @@ from mindroom.tool_jobs.control import job_checkpoint, pending_human_messages_co
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError, ToolJobRuntime, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    BackgroundJob,
+    BackgroundOutcome,
+    JobAccessError,
+    ToolJobRuntime,
+    format_job_handle,
+    register_background_runtime,
+)
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
@@ -79,6 +86,22 @@ async def test_wait_rejects_unrepresentable_timeout_before_lookup(tmp_path: Path
             await runtime.wait("unknown", owner=job_owner(), depth=0, timeout=10**400)
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.parametrize("service", [False, True], ids=["work", "service"])
+def test_access_pending_handle_only_promises_reports_for_work(service: bool) -> None:
+    """Both jobs support retrieval after access is confirmed, but only work jobs report back automatically."""
+    job = BackgroundJob(
+        job_id="job-1",
+        owner=job_owner(),
+        tool_name="run_shell_command",
+        depth=0,
+        adapter={"service": True} if service else {},
+    )
+    handle = json.loads(format_job_handle(job, access_pending=True))
+    assert handle["access"] == "pending"
+    assert 'you can retrieve a saved result with job(action="wait")' in handle["note"]
+    assert ("uncollected results are reported here or " in handle["note"]) is not service
 
 
 @pytest.mark.asyncio

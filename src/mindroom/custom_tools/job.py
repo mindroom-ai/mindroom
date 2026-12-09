@@ -198,7 +198,8 @@ class JobTools(Toolkit):
         Args:
             action: Operation; list reports status, saved summaries, and the latest progress of running work; wait
                 retrieves the stored result or, when it times out, the job's progress; cancel requests an asynchronous
-                stop (the next notice reports how it ended); collect returns and acknowledges every ended job.
+                stop (the next notice reports how a work job ended); collect returns and acknowledges ended work job
+                results, not service jobs. Check a service by ID with wait and wait_timeout=0.
             job_id: Job ID (or a unique prefix of at least 8 hex characters), required for wait and cancel.
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
@@ -242,7 +243,7 @@ class JobTools(Toolkit):
                 if waited.claim is not None:
                     return await _claimed_result(runtime, waited.job, waited.claim)
                 return waited.handle()
-            # The job stops on its own time; the next notice reports how it ended.
+            # The job stops on its own time; the next notice reports how a work job ended.
             return format_job_handle(await runtime.cancel(job_id, owner=owner, depth=0))
         except JobUnavailableError:
             return _UNAVAILABLE

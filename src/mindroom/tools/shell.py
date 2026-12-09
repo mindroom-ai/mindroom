@@ -105,7 +105,12 @@ _WORKING_METHOD_NOTE = (
 _KILL_AFTER_GUIDANCE = "Omit `kill_after` (null) unless the command may hang; setting it hard-kills the command."
 _MANAGED_RUN_NOTE = (
     "Waits up to `background_after` (default 120s); if still running, returns a managed job handle (`job_id`). "
-    'The command continues until done, `kill_after`, or `job(action="cancel")`.'
+    'The command continues until done, `kill_after`, or `job(action="cancel")`. '
+    "Use `service=True` only when the running process itself is the deliverable (e.g., a preview server). "
+    "Leave it false for tests, builds, migrations, or scripts whose output or exit is the deliverable, even with "
+    "`background_after=0`. Services default to `background_after=0` and do not report back automatically on exit. "
+    "Run the server in the foreground (no `nohup` or `&`). For Computer previews use the default browser worker, "
+    "not a named worker. Before reporting ready, verify it responds (browser or curl) and the job is still running."
 )
 _UNMANAGED_RUN_NOTE = (
     "Outside a managed shell job, turn-scoped calls wait up to 120s in the foreground. "
@@ -498,6 +503,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
+                offer_service=True,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )

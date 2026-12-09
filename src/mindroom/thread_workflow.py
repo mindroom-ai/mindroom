@@ -143,6 +143,14 @@ def _published_jobs(events: list[dict[str, Any]], bot_ids: Collection[str]) -> l
     ]
 
 
+def _add_thread_job_facts(facts: defaultdict[str, dict[str, Any]], jobs: list[dict[str, Any]]) -> None:
+    for job in jobs:
+        if job["status"] == "awaiting_approval":
+            facts[job["thread_id"]]["has_background_approval"] = True
+        elif job.get("service") is not True:
+            facts[job["thread_id"]]["has_background_job"] = True
+
+
 def _visible_active_room_triggers(
     room_id: str,
     runtime_paths: RuntimePaths,
@@ -255,9 +263,7 @@ def room_thread_facts(
             facts[thread_id]["is_resolved"] = True
         elif tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None:
             facts[thread_id]["snoozed_until_ts"] = int(until.timestamp() * 1000)
-    for job in _published_jobs(events, bot_ids):
-        waits = job["status"] == "awaiting_approval"
-        facts[job["thread_id"]]["has_background_approval" if waits else "has_background_job"] = True
+    _add_thread_job_facts(facts, _published_jobs(events, bot_ids))
     runs: defaultdict[str, list[int | None]] = defaultdict(list)
     for task in task_records(room_id, state, runtime_paths):
         workflow = task.workflow

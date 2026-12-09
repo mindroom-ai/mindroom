@@ -33,10 +33,12 @@ from mindroom.tool_system.output_files import saved_output_envelope
 from mindroom.tool_system.runtime_context import tool_runtime_model_context
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
+    SERVICE_ARGUMENT,
     ToolOutcome,
     ToolValue,
     media_reference,
     normalize_output_path_argument,
+    read_service,
     read_tool_value,
     tool_outcome,
 )
@@ -159,6 +161,18 @@ def _call_result(value: object) -> CallResult:
 
 type ToolNext = Callable[[dict[str, Any]], Awaitable[object]]
 type ToolMiddleware = Callable[[ToolCall, ToolNext], Awaitable[object]]
+
+
+@dataclass(frozen=True, slots=True)
+class JobAdmission:
+    """Middleware that admits jobs before policy hooks, possibly inside an identity scope."""
+
+    admit: ToolMiddleware
+
+    async def __call__(self, call: ToolCall, call_next: ToolNext) -> object:
+        """Run admission before the rest of the call chain."""
+        return await self.admit(call, call_next)
+
 
 # One way a parameter schema admits a value: its allowed JSON types and its choices, each None when unrestricted.
 type _Alternative = tuple[frozenset[str] | None, tuple[object, ...] | None]
@@ -286,7 +300,12 @@ def parse_tool_arguments(
         return None
     if not isinstance(decoded, dict):
         return ToolArgumentError(_NOT_AN_OBJECT_ERROR_TEXT, "not_object")
-    cleaned = {name: _argument_value(name, value, function.parameters) for name, value in decoded.items()}
+    cleaned = {
+        name: value
+        if function.offer_service and name == SERVICE_ARGUMENT
+        else _argument_value(name, value, function.parameters)
+        for name, value in decoded.items()
+    }
     return model_arguments(cleaned, function)
 
 
@@ -312,6 +331,9 @@ async def run_tool_call(
         msg = f"{OUTPUT_PATH_ARGUMENT} is not available in this turn; the result stays in the call's answer."
         return CallResult("failed", error=ValueError(msg))
     try:
+        # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
+        has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
+        read_service(function, call.arguments, allow=has_job_admission)
         with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
             value = await _run_chain(call, middleware)
     except Exception as error:
@@ -394,6 +416,10 @@ async def _run_entrypoint(function: ToolFunction, arguments: dict[str, Any]) -> 
     # Arguments skip ``parse_tool_arguments`` when a paused call resumes from its stored arguments or middleware
     # rewrites them, so values for reserved names are dropped here as well.
     kwargs = model_arguments(arguments, function)
+    # Job admission strips service metadata. No middleware may send service intent straight to the tool body.
+    read_service(function, kwargs, allow=False)
+    if function.offer_service:
+        kwargs.pop(SERVICE_ARGUMENT, None)
     if inspect.iscoroutinefunction(entrypoint) or inspect.isasyncgenfunction(entrypoint):
         result = entrypoint(**kwargs)
     else:
@@ -440,6 +466,7 @@ __all__ = [
     "MISSING_TOOL_ERROR_TEXT",
     "CallResult",
     "CallStatus",
+    "JobAdmission",
     "ToolArgumentError",
     "ToolCall",
     "ToolCallContext",

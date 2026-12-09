@@ -61,6 +61,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
 from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.invocation import JobAdmission
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, live_config_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -183,7 +184,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     assert agent.rewrite_tool_calls is resolve_call_tool_calls
     assert leader.rewrite_tool_calls is None
     # The agent's calls run through its tool-call policy behind the admission of its tool jobs.
-    assert _stages(agent.tool_middleware) == ["with_job_admission", "_middleware"]
+    assert isinstance(agent.tool_middleware[0], JobAdmission)
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
     for hooks in (agent, leader):
         assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
