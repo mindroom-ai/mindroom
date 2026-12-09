@@ -520,13 +520,12 @@ def _definition_time(node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.Functi
 
 
 def _without_passive_refs(tree: ast.Module) -> ast.Module:
-    """Neutralize only literal keys of audited, already-loaded module checks."""
+    """Neutralize only literal module names passed to audited isolation calls."""
     tree = deepcopy(tree)
     for node in ast.walk(tree):
         match node:
             case ast.Call(
-                func=ast.Attribute(value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"), attr="get")
-                | ast.Name(id="when_loaded" | "patch_when_loaded"),
+                func=ast.Name(id="when_loaded" | "patch_when_loaded" | "_loaded_module_for_isolation"),
                 args=[arg, *_],
             ):
                 pass
@@ -534,19 +533,6 @@ def _without_passive_refs(tree: ast.Module) -> ast.Module:
                 func=ast.Attribute(value=ast.Name(id="watch"), attr="when_loaded")
                 | ast.Name(id="_isolate_loaded_module_state"),
                 args=[_, arg, *_],
-            ):
-                pass
-            case (
-                ast.Compare(
-                    left=arg,
-                    ops=[ast.In()],
-                    comparators=[ast.Attribute(value=ast.Name(id="sys"), attr="modules")],
-                )
-                | ast.Subscript(
-                    value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"),
-                    slice=arg,
-                    ctx=ast.Load(),
-                )
             ):
                 pass
             case _:
@@ -747,6 +733,9 @@ def _python_tests(
             pending.extend((p, via_call) for p in module_level.get(module, ()))
             # Cross a runtime edge only to seed initializer calls, including through re-exports.
             callees = {module} if via_call else importers - tests
+            # Imports and calls are indexed by conftest's file, not its probe owners.
+            if any(callee.startswith(f"{_CONFTEST}::") for callee in callees):
+                callees = callees | {_CONFTEST}
             if not via_call:
                 reexports = list(callees)
                 while reexports:

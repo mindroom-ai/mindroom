@@ -69,6 +69,11 @@ _HOST_TEMP_ROOT_WORKER_KEY = "mindroom_host_temp_root"
 _STRUCTLOG_CONFIGURE = structlog.configure
 
 
+def _loaded_module_for_isolation(name: str) -> "ModuleType | None":
+    """Return an already-imported module solely for test isolation/cleanup, not as a static TIA dependency."""
+    return sys.modules.get(name)
+
+
 def _configure_quiet_structlog() -> None:
     """Keep incidental test logging cheap and silent."""
     _STRUCTLOG_CONFIGURE(
@@ -199,7 +204,7 @@ def pytest_configure_node(node: "WorkerController") -> None:
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
     """Release the shared Postgres server once every xdist worker has finished."""
-    if (postgres := sys.modules.get("tests.support.postgres")) is not None:
+    if (postgres := _loaded_module_for_isolation("tests.support.postgres")) is not None:
         postgres.finish_postgres_session(session)
 
 
@@ -353,9 +358,9 @@ def _restore_published_plugins() -> Iterator[None]:
 
     The probe modules a test's plugins read go too.
     """
-    plugins = sys.modules.get("mindroom.tool_system.plugins")
-    plugin_imports = sys.modules.get("mindroom.tool_system.plugin_imports")
-    registry = sys.modules.get("mindroom.tool_system.registry")
+    plugins = _loaded_module_for_isolation("mindroom.tool_system.plugins")
+    plugin_imports = _loaded_module_for_isolation("mindroom.tool_system.plugin_imports")
+    registry = _loaded_module_for_isolation("mindroom.tool_system.registry")
     published = plugins._PUBLISHED if plugins is not None else None
     root_packages = dict(plugins._ROOT_PACKAGES) if plugins is not None else {}
     module_cache = dict(plugin_imports.MODULE_IMPORT_CACHE) if plugin_imports is not None else {}
@@ -367,7 +372,7 @@ def _restore_published_plugins() -> Iterator[None]:
     )
     imported = set(sys.modules)
     yield
-    if (plugins := sys.modules.get("mindroom.tool_system.plugins")) is not None:
+    if (plugins := _loaded_module_for_isolation("mindroom.tool_system.plugins")) is not None:
         # The modules the test's package plugins loaded under their package names go too.
         test_packages = tuple(set(plugins._ROOT_PACKAGES) - root_packages.keys())
         if test_packages:
@@ -377,15 +382,15 @@ def _restore_published_plugins() -> Iterator[None]:
         plugins._PROCESS_STATE.clear()
         plugins._ROOT_PACKAGES.clear()
         plugins._ROOT_PACKAGES.update(root_packages)
-    if (plugin_imports := sys.modules.get("mindroom.tool_system.plugin_imports")) is not None:
+    if (plugin_imports := _loaded_module_for_isolation("mindroom.tool_system.plugin_imports")) is not None:
         plugin_imports.MODULE_IMPORT_CACHE.clear()
         plugin_imports.MODULE_IMPORT_CACHE.update(module_cache)
         plugin_imports.PLUGIN_CACHE.clear()
         plugin_imports.PLUGIN_CACHE.update(manifest_cache)
     prefixes: tuple[str, ...] = ()
-    if (registry := sys.modules.get("mindroom.tool_system.registry")) is not None:
+    if (registry := _loaded_module_for_isolation("mindroom.tool_system.registry")) is not None:
         prefixes = (registry.PLUGIN_MODULE_PREFIX, registry.CANDIDATE_PLUGIN_MODULE_PREFIX)
-    if (plugin_support := sys.modules.get("tests.support.plugins")) is not None:
+    if (plugin_support := _loaded_module_for_isolation("tests.support.plugins")) is not None:
         prefixes += (plugin_support._TEST_PROBE_PREFIX,)
     if prefixes:
         for name in tuple(sys.modules):
@@ -471,7 +476,7 @@ async def aioresponse(aioresponse_factory: type["aioresponses"]) -> AsyncGenerat
 
 def _flush_queued_stderr_records() -> None:
     """Write the records `setup_logging` still holds for stderr, whose writer thread would add them later."""
-    if sys.modules.get("mindroom.logging_config") is None:
+    if _loaded_module_for_isolation("mindroom.logging_config") is None:
         return
     for handler in logging.getLogger().handlers:
         # The log file's handler is left alone, so a test can stall it while reading stderr.
@@ -522,7 +527,7 @@ def _isolate_structlog_configuration(
     structlog_config = structlog.get_config()
     _configure_quiet_structlog()
     # A headless run turns on library logging for the whole process, which would hide every later test's logs.
-    if (logging_config := sys.modules.get("mindroom.logging_config")) is not None:
+    if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
         logging_config._library_logging = False
     if request.node.path.name != "test_logging_config.py":
         monkeypatch.setattr(structlog, "configure", _configure_uncached_structlog)
@@ -538,7 +543,7 @@ def _isolate_structlog_configuration(
     root_logger.handlers[:] = root_handlers
     root_logger.setLevel(root_level)
     _STRUCTLOG_CONFIGURE(**structlog_config)
-    if (logging_config := sys.modules.get("mindroom.logging_config")) is not None:
+    if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
         logging_config._library_logging = False
 
 
@@ -598,7 +603,7 @@ def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> Generat
 def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
     """Withdraw a runtime a test lent the shared dashboard app, so each test binds the runtime it needs."""
     yield
-    api_main = sys.modules.get("mindroom.api.main")
+    api_main = _loaded_module_for_isolation("mindroom.api.main")
     if api_main is None:
         return
     state = api_main.app.state
@@ -621,11 +626,11 @@ def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
 @pytest.fixture(autouse=True)
 def _clear_shared_tls_context() -> Generator[None]:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
-    if (tls_trust := sys.modules.get("mindroom.tls_trust")) is not None:
+    if (tls_trust := _loaded_module_for_isolation("mindroom.tls_trust")) is not None:
         tls_trust._shared_context.cache_clear()
         tls_trust._cached_httpx_context.cache_clear()
     yield
-    if (tls_trust := sys.modules.get("mindroom.tls_trust")) is not None:
+    if (tls_trust := _loaded_module_for_isolation("mindroom.tls_trust")) is not None:
         tls_trust._shared_context.cache_clear()
         tls_trust._cached_httpx_context.cache_clear()
 
@@ -676,7 +681,7 @@ def _restore_gc_thresholds() -> Generator[None]:
 def _reopen_primary_worker_manager() -> Generator[None]:
     """Reopen the process-wide primary worker manager after a test runs a real shutdown."""
     yield
-    if (runtime := sys.modules.get("mindroom.workers.runtime")) is not None and not (
+    if (runtime := _loaded_module_for_isolation("mindroom.workers.runtime")) is not None and not (
         runtime._PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS
     ):
         runtime.reset_primary_worker_manager()
@@ -1011,7 +1016,7 @@ def pytest_configure(config: pytest.Config) -> None:
     if host_temp_root is not None:
         global _HOST_TEMP_ROOT
         _HOST_TEMP_ROOT = Path(host_temp_root)
-        if (postgres := sys.modules.get("tests.support.postgres")) is not None:
+        if (postgres := _loaded_module_for_isolation("tests.support.postgres")) is not None:
             postgres._OWNER_PIPE_ROOT = _HOST_TEMP_ROOT
     gcloud_config = tempfile.mkdtemp(prefix="mindroom-test-gcloud-")
     config.add_cleanup(lambda: shutil.rmtree(gcloud_config, ignore_errors=True))
@@ -1044,9 +1049,9 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, "Result[bool]"
             interrupted = outcome.exception is not None
     finally:
         try:
-            if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
+            if (subagents := _loaded_module_for_isolation("mindroom.live_frames.subagents")) is not None:
                 subagents._RELAY_OFF_UNTIL.clear()
-            if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
+            if (connectivity := _loaded_module_for_isolation("mindroom.providers.pipeline.connectivity")) is not None:
                 connectivity._homeserver_probes.clear()
         finally:
             if interrupted:
@@ -1206,12 +1211,12 @@ def _never_freeze_the_test_heap(monkeypatch: pytest.MonkeyPatch) -> None:
 def _reset_runtime_paths() -> Generator[None]:
     """Restore process env and bound test runtime mappings after each test."""
     original_env = os.environ.copy()
-    helpers = sys.modules.get("tests.runtime_fixture_helpers")
+    helpers = _loaded_module_for_isolation("tests.runtime_fixture_helpers")
     original_bound_configs = dict(helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID) if helpers is not None else {}
     yield
     os.environ.clear()
     os.environ.update(original_env)
-    if (helpers := sys.modules.get("tests.runtime_fixture_helpers")) is not None:
+    if (helpers := _loaded_module_for_isolation("tests.runtime_fixture_helpers")) is not None:
         helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID.clear()
         helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID.update(original_bound_configs)
 
@@ -1241,28 +1246,28 @@ def _reset_model_media_capabilities(monkeypatch: pytest.MonkeyPatch) -> Generato
 @pytest.fixture(autouse=True)
 def _reset_oversized_nonterminal_streaming_edit_rate_limit() -> Generator[None]:
     """Keep the process-global oversized streaming-edit cadence isolated per test, even when one fails."""
-    if (module := sys.modules.get("mindroom.matrix.large_messages")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.matrix.large_messages")) is not None:
         module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
     yield
-    if (module := sys.modules.get("mindroom.matrix.large_messages")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.matrix.large_messages")) is not None:
         module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
 
 
 def _clear_matrix_tool_rate_limits() -> None:
     """Clear the sliding windows of already-imported Matrix tools."""
-    if (module := sys.modules.get("mindroom.custom_tools.matrix_api")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_api")) is not None:
         with module.MatrixApiTools._rate_limit_lock:
             module.MatrixApiTools._recent_write_units.clear()
-    if (module := sys.modules.get("mindroom.custom_tools.matrix_message")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_message")) is not None:
         with module.MatrixMessageTools._rate_limit_lock:
             module.MatrixMessageTools._recent_actions.clear()
-    if (module := sys.modules.get("mindroom.custom_tools.matrix_room")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_room")) is not None:
         with module.MatrixRoomTools._rate_limit_lock:
             module.MatrixRoomTools._recent_actions.clear()
-    if (module := sys.modules.get("mindroom.custom_tools.matrix_user_writes")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_user_writes")) is not None:
         with module._RATE_LIMIT_LOCK:
             module._RECENT_WRITES.clear()
-    if (module := sys.modules.get("mindroom.custom_tools.matrix_voice_message")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_voice_message")) is not None:
         with module.MatrixVoiceMessageTools._rate_limit_lock:
             module.MatrixVoiceMessageTools._recent_actions.clear()
 
@@ -1278,10 +1283,10 @@ def _reset_matrix_tool_rate_limits() -> Generator[None]:
 @pytest.fixture(autouse=True)
 def _reset_turn_claims() -> Generator[None]:
     """Give every test an empty claim registry: it is process-global, shared by every turn store of an agent."""
-    if (module := sys.modules.get("mindroom.turn_store")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.turn_store")) is not None:
         module._CLAIM_REGISTRIES.clear()
     yield
-    if (module := sys.modules.get("mindroom.turn_store")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.turn_store")) is not None:
         module._CLAIM_REGISTRIES.clear()
 
 
@@ -1298,20 +1303,20 @@ def _reset_approval_manager_runtime() -> Generator[None]:
     message callback nothing is watching, which surfaces as an unrelated test
     hanging until its timeout rather than as a failure here.
     """
-    if (module := sys.modules.get("mindroom.approval.manager")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.approval.manager")) is not None:
         module._MANAGER = None
     yield
-    if (module := sys.modules.get("mindroom.approval.manager")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.approval.manager")) is not None:
         module._MANAGER = None
 
 
 @pytest.fixture(autouse=True)
 def _reset_voice_transcript_locks() -> Generator[None]:
     """Keep the per-voice-message transcript locks, and their loop bindings, per test."""
-    if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.voice.visible_voice_echo")) is not None:
         module._posting.clear()
     yield
-    if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.voice.visible_voice_echo")) is not None:
         module._posting.clear()
 
 
