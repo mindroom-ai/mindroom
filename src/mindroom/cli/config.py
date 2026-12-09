@@ -41,6 +41,7 @@ from mindroom.cli.setup_matrix import (
     unconfigured_self_hosted_matrix_selection,
 )
 from mindroom.cli.setup_wizard import (
+    CODEX_CONNECTION_GUIDANCE,
     PROVIDER_CHOICES,
     StarterModelSelection,
     WizardIO,
@@ -404,25 +405,27 @@ def _print_config_init_next_steps(
     *,
     env_changed: bool,
     matrix_selection: StarterMatrixSelection,
-    selected_preset: _ProviderPreset,
-    model_selection: StarterModelSelection | None = None,
+    model_selection: StarterModelSelection,
 ) -> None:
     """Print post-init guidance for the selected Matrix server and provider."""
-    provider_ready = model_selection is not None and model_selection.ready
-    uses_detected_ollama = model_selection is not None and model_selection.uses_detected_ollama_models
+    selected_preset, setup_hint = model_selection.primary_preset, model_selection.setup_hint
+    if selected_preset == "codex" and not model_selection.ready and not setup_hint:
+        setup_hint = f"Open {CODEX_CONNECTION_GUIDANCE}"
     console.print("\nNext steps:")
     if env_changed:
-        if provider_ready:
+        if model_selection.ready or setup_hint:
             if not matrix_selection.configured:
                 print_literal("  [cyan]Edit[/cyan] ", env_path, "  Set your Matrix homeserver")
         else:
             env_hint = _config_init_env_hint(matrix_selection, selected_preset)
             print_literal("  [cyan]Edit[/cyan] ", env_path, f"  {env_hint}")
-    if not provider_ready and not uses_detected_ollama:
+    if not model_selection.ready and not model_selection.uses_detected_ollama_models:
         _print_local_model_commands(selected_preset)
     console.print("  [cyan]mindroom config edit[/cyan]      Customize your config")
     console.print("  [cyan]mindroom config validate[/cyan]  Verify it's valid")
     console.print("  [cyan]mindroom run[/cyan]              Start the system")
+    if setup_hint:
+        print_literal("  ", setup_hint)
     if matrix_selection.is_hosted:
         console.print("  On first run, MindRoom prints a link to approve with your MindRoom Chat account.")
     elif matrix_selection.uses_provisioning:
@@ -641,8 +644,7 @@ def config_init(
         env_path,
         env_changed=env_changed,
         matrix_selection=resolved.matrix,
-        selected_preset=resolved.models.primary_preset,
-        model_selection=resolved.models if resolved.interactive_provider_wizard else None,
+        model_selection=resolved.models,
     )
 
 
@@ -680,9 +682,7 @@ def _resolve_config_init_selections(
         else False
     )
     # When overwriting `.env`, detect/check against process env only so keys about to be wiped do not skip prompts.
-    detection_runtime = (
-        replace(runtime_paths, env_file_values={}) if interactive_wizard and replace_env_file else runtime_paths
-    )
+    detection_runtime = replace(runtime_paths, env_file_values={}) if replace_env_file else runtime_paths
 
     if prompt_matrix_server:
         console.print(section("Matrix server"))
@@ -699,6 +699,16 @@ def _resolve_config_init_selections(
     if interactive_wizard and not replace_env_file and matrix_selection.configured:
         ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
+    if can_prompt_provider and not interactive_provider_wizard and matrix_selection.preset == "self-hosted":
+        explicit_preset = prompt_provider_preset(select_fn=io.select)
+
+    if not print_config and not interactive_wizard:
+        replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
+        if replace_env_file:
+            detection_runtime = replace(runtime_paths, env_file_values={})
+        elif not preserve_existing_matrix_env and matrix_selection.configured:
+            ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
+
     if interactive_provider_wizard:
         console.print(section("Model provider"))
         selection, provider_api_key = resolve_interactive_setup(
@@ -708,17 +718,17 @@ def _resolve_config_init_selections(
             for_config_init=True,
             io=io,
         )
-    elif can_prompt_provider and matrix_selection.preset == "self-hosted":
-        selection = default_model_selection(prompt_provider_preset(select_fn=io.select))
-        provider_api_key = None
+    elif explicit_preset == "codex" and not print_config:
+        selection, provider_api_key = resolve_interactive_setup(
+            detection_runtime,
+            explicit_preset=explicit_preset,
+            interactive=False,
+            for_config_init=True,
+            io=io,
+        )
     else:
         selection = default_model_selection(explicit_preset or "openai")
         provider_api_key = None
-
-    if not print_config and not interactive_wizard:
-        replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
-        if not replace_env_file and not preserve_existing_matrix_env and matrix_selection.configured:
-            ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
     return _ConfigInitSelection(
         matrix=matrix_selection,
@@ -786,7 +796,7 @@ def create_first_run_config(
     print_setup_summary(selection, io=wizard_io, matrix_label=matrix_selection.summary_label)
     if not selection.ready and (setup := _PROVIDER_PRESETS[selection.primary_preset].setup) is not None:
         console.print("\nMindRoom keeps starting; your agents can answer once you:")
-        print_literal("  ", setup.first_run.format(env_path=runtime_paths.env_path))
+        print_literal("  ", selection.setup_hint or setup.first_run.format(env_path=runtime_paths.env_path))
         if not selection.uses_detected_ollama_models:
             _print_local_model_commands(selection.primary_preset)
 
@@ -1789,7 +1799,7 @@ def _ollama_env_template(*, uses_detected_models: bool, ollama_host: str | None)
     )
 
 
-def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
+def _provider_env_template(  # noqa: C901, PLR0911
     provider_preset: _ProviderPreset,
     provider_api_key: str | None,
     *,
@@ -1800,21 +1810,20 @@ def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
 
     Without a `provider_api_key` typed at first run, the preset's key is an uncommented placeholder to edit.
     """
-    if model_selection is not None and model_selection.combined_claude_codex:
-        return textwrap.dedent("""\
-        # Claude subscription through Claude Code + Codex CLI ChatGPT authentication
-        # Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).
-        # Codex CLI: `codex login` (MindRoom reads ChatGPT OAuth tokens from ~/.codex/auth.json by default).
+    combined = model_selection is not None and model_selection.combined_claude_codex
+    if combined or provider_preset == "codex":
+        codex = textwrap.dedent(f"""\
+        # Codex ChatGPT authentication
+        # Start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}.
+        # Optional host fallback: run `codex login` as the user that runs MindRoom.
+        # CODEX_HOME changes where MindRoom looks for the host CLI login (default: ~/.codex).
         # CODEX_HOME=~/.codex
         """).rstrip()
-
-    if provider_preset == "codex":
-        return textwrap.dedent("""\
-        # Codex CLI ChatGPT authentication
-        # Run `codex login` before starting MindRoom.
-        # MindRoom reads ChatGPT OAuth tokens from ~/.codex/auth.json by default.
-        # CODEX_HOME=~/.codex
-        """).rstrip()
+        return (
+            f"# Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).\n\n{codex}"
+            if combined
+            else codex
+        )
 
     if provider_preset == "claude_code":
         return textwrap.dedent("""\

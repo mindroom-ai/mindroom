@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import stat
 import time
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -37,12 +39,13 @@ from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
     _read_codex_auth,
-    borrow_user_codex_key,
-    borrow_user_codex_login,
+    borrow_managed_codex_login,
     codex_account_id,
     codex_login_owner,
     codex_login_status,
     delete_codex_auth,
+    resolve_shared_codex_home,
+    shared_codex_home,
     user_codex_home,
     write_codex_auth,
 )
@@ -53,6 +56,7 @@ from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline import fallback
 from mindroom.token_counting.counts import count
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.usage.limit_store import get_passive_windows
 from mindroom.usage.provider_accounts import discover_accounts
 from tests.providers.golden_support import encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
@@ -71,6 +75,7 @@ _BOB = "@bob:example.org"
 _CODEX = ModelConfig(provider="codex", id="gpt-6.2-sol", extra_kwargs={"auth_scope": "user"})
 _REQUEST = ModelRequest(messages=(Message(role="user", content="Hello"),))
 _OWNER_KEY = "mindroom_codex_account"
+_borrow_personal = partial(borrow_managed_codex_login, credentials_manager=None, user_scoped=True)
 
 
 def _payload(*, exp: int = 4102444800) -> dict[str, object]:
@@ -184,7 +189,7 @@ def test_codex_login_owner_includes_fresh_login_id_and_upstream_owner(tmp_path: 
         :16
     ]
     assert codex_login_owner(codex_home=home, credentials_manager=manager) == owner
-    assert borrow_user_codex_login(str(home), credentials_manager=manager).owner == owner
+    assert _borrow_personal(str(home), credentials_manager=manager).owner == owner
 
     # Reconnect with an identical payload: neither a workspace ID nor a JWT subject is needed to invalidate replay.
     write_codex_auth(home, auth, credentials_manager=manager)
@@ -216,11 +221,13 @@ def test_encrypted_login_can_be_read_refreshed_and_conditionally_deleted(
     assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
     assert codex_login_status(codex_home=home, credentials_manager=manager).signed_in
     assert codex_account_id(codex_home=home, credentials_manager=manager) == "acct"
-    assert borrow_user_codex_key(str(home), credentials_manager=manager) == (old, "acct")
+    login = _borrow_personal(str(home), credentials_manager=manager)
+    assert (login.access_token, login.account_id) == (old, "acct")
 
     refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "refresh_token": "new-refresh"}))
     monkeypatch.setattr(httpx, "post", refresh)
-    assert borrow_user_codex_key(str(home), rejected_access_token=old, credentials_manager=manager) == (fresh, "acct")
+    refreshed_login = _borrow_personal(str(home), rejected_access_token=old, credentials_manager=manager)
+    assert (refreshed_login.access_token, refreshed_login.account_id) == (fresh, "acct")
     refresh.assert_called_once()
     updated = auth_path.read_bytes()
     assert updated.startswith(b"MINDROOM-CREDENTIALS-V1\n")
@@ -228,7 +235,7 @@ def test_encrypted_login_can_be_read_refreshed_and_conditionally_deleted(
     assert fresh.encode() not in updated
     assert b"new-refresh" not in updated
     assert not delete_codex_auth(home, rejected_access_token=old, credentials_manager=manager)
-    assert borrow_user_codex_key(str(home), credentials_manager=manager) == (fresh, "acct")
+    assert _borrow_personal(str(home), credentials_manager=manager) == refreshed_login
     assert delete_codex_auth(home, rejected_access_token=fresh, credentials_manager=manager)
     assert not auth_path.exists()
 
@@ -243,7 +250,7 @@ def test_unreadable_encrypted_store_fails_closed_and_can_be_reconnected(tmp_path
     original = auth_path.read_bytes()
     assert not codex_login_status(codex_home=home, credentials_manager=manager).signed_in
     with pytest.raises(AuthenticationFailed, match=r"^Codex sign-in required$") as error:
-        borrow_user_codex_key(str(home), credentials_manager=manager)
+        _borrow_personal(str(home), credentials_manager=manager)
     assert error.value.code == PROVIDER_LOGIN_REQUIRED
     assert auth_path.read_bytes() == original
 
@@ -269,7 +276,7 @@ def test_expired_user_login_without_refresh_token_is_preserved(
 
     assert not codex_login_status(codex_home=home).signed_in
     with pytest.raises(AuthenticationFailed) as error:
-        borrow_user_codex_key(str(home))
+        _borrow_personal(str(home))
     assert error.value.code == PROVIDER_LOGIN_REQUIRED
     assert auth_path.read_bytes() == original
     refresh.assert_not_called()
@@ -304,7 +311,7 @@ def test_user_refresh_only_forgets_a_definitively_rejected_login(
     monkeypatch.setattr(httpx, "post", Mock(return_value=response))
 
     with pytest.raises(AuthenticationFailed if rejected else ProviderUnavailable) as error:
-        borrow_user_codex_key(str(home))
+        _borrow_personal(str(home))
 
     if rejected:
         assert error.value.code == PROVIDER_LOGIN_REQUIRED
@@ -344,9 +351,18 @@ async def test_user_scope_fails_closed_even_with_host_login(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("scope", "account_id"), [("user", "acct-user"), ("user", None), ("shared", "acct-shared")])
+@pytest.mark.parametrize(
+    ("scope", "account_id"),
+    [
+        ("user", "acct-user"),
+        ("user", None),
+        ("dashboard", "acct-managed"),
+        ("dashboard", None),
+        ("host", "acct-shared"),
+    ],
+)
 @pytest.mark.parametrize("raw_request", [False, True], ids=["extra-headers", "request-params"])
-async def test_personal_codex_login_owns_authentication_and_account_routing(
+async def test_managed_codex_login_owns_authentication_and_account_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scope: str,
@@ -358,9 +374,13 @@ async def test_personal_codex_login_owns_authentication_and_account_routing(
         "aUtHoRiZaTiOn: Bearer ambient\nCHatGPT-Account-ID: acct-ambient\nX-Ambient: kept",
     )
     paths = _encrypted_paths(tmp_path)
-    personal = scope == "user"
-    home = user_codex_home(tmp_path, _ALICE) if personal else tmp_path / "shared-codex"
-    manager = get_runtime_credentials_manager(paths) if personal else None
+    managed = scope != "host"
+    home = {
+        "user": user_codex_home(tmp_path, _ALICE),
+        "dashboard": shared_codex_home(tmp_path),
+        "host": tmp_path / "shared-codex",
+    }[scope]
+    manager = get_runtime_credentials_manager(paths) if managed else None
     token = unsigned_jwt({"exp": 4102444800})
     tokens = {"access_token": token}
     if account_id is not None:
@@ -369,7 +389,7 @@ async def test_personal_codex_login_owns_authentication_and_account_routing(
 
     authored_request = {"authorization": "Bearer wrong2", "chatgpt-account-id": "acct-wrong2", "X-Request": "kept"}
     extra_kwargs = {
-        "auth_scope": scope,
+        "auth_scope": "user" if scope == "user" else "shared",
         "client_params": {
             "api_key": "sk-wrong",
             "default_headers": {
@@ -388,7 +408,7 @@ async def test_personal_codex_login_owns_authentication_and_account_routing(
             if raw_request
             else {"extra_headers": authored_request}
         ),
-        **({} if personal else {"codex_home": str(home)}),
+        **({} if managed else {"codex_home": str(home)}),
     }
     bound = {"AuThOrIzAtIoN": "Bearer injected", "CHATGPT-ACCOUNT-ID": "acct-injected", "X-Injected": "kept"}
     sent: list[httpx2.Headers] = []
@@ -415,20 +435,20 @@ async def test_personal_codex_login_owns_authentication_and_account_routing(
         assert isinstance(adapter, ResponsesAdapter)
         client = await adapter.clients.client()
         defaults = {name.casefold(): value for name, value in client.default_headers.items()}
-        assert client.api_key == (token if personal else "sk-wrong")
-        assert defaults["authorization"] == (f"Bearer {token}" if personal else "Bearer wrong")
-        assert defaults.get("chatgpt-account-id") == (account_id if personal else "acct-wrong")
+        assert client.api_key == (token if managed else "sk-wrong")
+        assert defaults["authorization"] == (f"Bearer {token}" if managed else "Bearer wrong")
+        assert defaults.get("chatgpt-account-id") == (account_id if managed else "acct-wrong")
         with bind_request_headers(lambda: bound):
             turn = await complete(adapter, _REQUEST)
-        if personal:
+        if managed:
             assert adapter._routing_headers().get("chatgpt-account-id") == account_id
             assert turn.message.meta.cache_routing == adapter.cache_route_key
 
     [headers] = sent
-    assert headers.get_list("authorization") == [f"Bearer {token}" if personal else "Bearer injected"]
-    expected_account = account_id if personal else "acct-injected"
+    assert headers.get_list("authorization") == [f"Bearer {token}" if managed else "Bearer injected"]
+    expected_account = account_id if managed else "acct-injected"
     assert headers.get_list("chatgpt-account-id") == ([expected_account] if expected_account else [])
-    assert headers.get("x-defaults") == ("kept" if personal else None)
+    assert headers.get("x-defaults") == ("kept" if managed else None)
     assert headers["x-ambient"] == headers["x-client"] == headers["x-request"] == headers["x-injected"] == "kept"
 
 
@@ -452,14 +472,16 @@ def _save_account(
     *,
     requester: str = _ALICE,
     shared_home: Path | None = None,
+    managed: bool = False,
 ) -> None:
     write_codex_auth(
         shared_home or user_codex_home(paths.storage_root, requester),
         {
             "auth_mode": "chatgpt",
+            **({"mindroom_shared_login": True} if managed else {}),
             "tokens": {"account_id": account, "access_token": unsigned_jwt({"exp": 4102444800, "sub": account})},
         },
-        credentials_manager=get_runtime_credentials_manager(paths) if shared_home is None else None,
+        credentials_manager=get_runtime_credentials_manager(paths) if shared_home is None or managed else None,
     )
 
 
@@ -880,17 +902,21 @@ async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", [False, True], ids=["connections", "raw-auth-json"])
+@pytest.mark.parametrize("scope", ["user", "user-raw", "shared"])
 @pytest.mark.parametrize("compact", [False, True], ids=["stored-response", "native-checkpoint"])
-async def test_same_requester_codex_reconnect_rebuilds_history(
+async def test_managed_codex_reconnect_rebuilds_history(
     tmp_path: Path,
     *,
-    raw: bool,
+    scope: str,
     compact: bool,
 ) -> None:
-    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={}) if raw else _encrypted_paths(tmp_path)
+    paths = (
+        resolve_runtime_paths(storage_path=tmp_path, process_env={})
+        if scope == "user-raw"
+        else _encrypted_paths(tmp_path)
+    )
     manager = get_runtime_credentials_manager(paths)
-    home = user_codex_home(tmp_path, _ALICE)
+    home = shared_codex_home(tmp_path) if scope == "shared" else user_codex_home(tmp_path, _ALICE)
     text = "I will check the forecast."
     call = {
         "id": "fc_1",
@@ -912,7 +938,7 @@ async def test_same_requester_codex_reconnect_rebuilds_history(
             "account_id": "same-workspace",
         }
         auth = {"auth_mode": "chatgpt", "tokens": tokens}
-        if raw:
+        if scope == "user-raw":
             home.mkdir(parents=True, exist_ok=True)
             (home / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
         else:
@@ -931,7 +957,9 @@ async def test_same_requester_codex_reconnect_rebuilds_history(
         return encoded_response(_responses_reply(*_text_events("Sunny."), _completed()))
 
     connect("first")
-    model = _CODEX if compact else _CODEX.model_copy(update={"extra_kwargs": {"auth_scope": "user", "store": True}})
+    model = _CODEX.model_copy(
+        update={"extra_kwargs": {"auth_scope": scope.split("-", maxsplit=1)[0], "store": not compact}},
+    )
     async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
         adapter = build_provider(model, _replay_runtime(paths, client))
         assert isinstance(adapter, ResponsesAdapter)
@@ -1033,14 +1061,16 @@ async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refreshed_reply", ["accepted", "rejected", "reconnected"])
+@pytest.mark.parametrize("scope", ["user", "shared"])
 async def test_official_401_tries_refresh_once_before_forgetting_login(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     refreshed_reply: str,
+    scope: str,
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
-    home = user_codex_home(tmp_path, _ALICE)
+    home = shared_codex_home(tmp_path) if scope == "shared" else user_codex_home(tmp_path, _ALICE)
     old, fresh, new_login = (unsigned_jwt({"exp": 4102444800, "sub": tag}) for tag in ("old", "fresh", "new"))
     write_codex_auth(
         home,
@@ -1062,11 +1092,11 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
                     {"auth_mode": "chatgpt", "tokens": {"access_token": new_login}},
                     credentials_manager=manager,
                 )
-        return httpx.Response(401, json={"error": {"message": "Access denied"}})
+        return httpx.Response(401, json={"error": {"message": "upstream-private-body"}})
 
     async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as http_client:
         adapter = build_provider(
-            _CODEX,
+            _CODEX.model_copy(update={"extra_kwargs": {"auth_scope": scope}}),
             ProviderRuntime(
                 runtime_paths=paths,
                 execution_identity=build_requester_execution_identity(
@@ -1084,7 +1114,208 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
         else:
             with pytest.raises(AuthenticationFailed) as error:
                 await complete(adapter, _REQUEST)
-            assert error.value.code == (PROVIDER_LOGIN_REQUIRED if refreshed_reply == "rejected" else None)
+            assert error.value.code == (
+                PROVIDER_LOGIN_REQUIRED if scope == "user" and refreshed_reply == "rejected" else None
+            )
+            if scope == "shared":
+                assert "dashboard" in str(error.value)
+                assert "upstream-private-body" not in str(error.value)
     refresh.assert_called_once()
     assert sent == [f"Bearer {old}", f"Bearer {fresh}"]
     assert codex_login_status(codex_home=home, credentials_manager=manager).signed_in == (refreshed_reply != "rejected")
+    assert (home / "auth.json").exists() == (scope == "shared" or refreshed_reply != "rejected")
+
+
+@pytest.mark.asyncio
+async def test_retained_shared_adapter_switches_sources_but_never_sends_dashboard_login_to_proxy(
+    tmp_path: Path,
+) -> None:
+    host, explicit = tmp_path / "host", tmp_path / "explicit"
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    shared = shared_codex_home(tmp_path)
+    model = ModelConfig(provider="openai_codex", id="gpt-6.2-sol", extra_kwargs={"prompt_cache_key": "shared-cache"})
+    config = Config(models={"default": model})
+    _save_account(paths, "host", shared_home=host)
+    _save_account(paths, "explicit", shared_home=explicit)
+    (host / "installation_id").write_text("host-installation\n", encoding="utf-8")
+    sent: list[tuple[str, str | None]] = []
+    installation_ids: list[str | None] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append((request.url.host, request.headers.get("ChatGPT-Account-ID")))
+        installation_ids.append(json.loads(request.content).get("client_metadata", {}).get("x-codex-installation-id"))
+        response = encoded_response(_responses_reply(*_text_events("Answer"), _completed()))
+        response.headers["X-Codex-Primary-Used-Percent"] = "20"
+        return response
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        runtime = _replay_runtime(paths, client)
+        adapter = build_provider(model, runtime)
+        first = await complete(adapter, _REQUEST)
+        assert _OWNER_KEY not in (first.message.provider_data or {})
+        _save_account(paths, "dashboard", shared_home=shared, managed=True)
+        (shared / "installation_id").write_text("dashboard-installation\n", encoding="utf-8")
+        dashboard = await complete(adapter, _REQUEST)
+        assert _OWNER_KEY in (dashboard.message.provider_data or {})
+        [account] = discover_accounts(config, paths)
+        assert account.managed_credentials
+        assert get_passive_windows("codex", account.scope_key) is not None
+
+        for extra in (
+            {"base_url": "https://proxy.example.net/codex"},
+            {"client_params": {"base_url": "https://proxy.example.net/codex"}},
+            {"codex_home": str(explicit)},
+        ):
+            await complete(build_provider(model.model_copy(update={"extra_kwargs": extra}), runtime), _REQUEST)
+        unsafe = model.model_copy(
+            update={
+                "extra_kwargs": {
+                    "base_url": "https://proxy.example.net/codex",
+                    "codex_home": str(shared),
+                },
+            },
+        )
+        with pytest.raises(AuthenticationFailed, match="managed by the MindRoom dashboard"):
+            await complete(build_provider(unsafe, runtime), _REQUEST)
+
+        (shared / "auth.json").write_bytes(b"corrupt")
+        with pytest.raises(AuthenticationFailed, match="administrator") as error:
+            await complete(adapter, _REQUEST)
+        assert error.value.code is None
+        assert str(tmp_path) not in str(error.value)
+        assert delete_codex_auth(shared)
+        assert (shared / "auth.json.lock").exists()
+        last = await complete(adapter, _REQUEST)
+        assert _OWNER_KEY not in (last.message.provider_data or {})
+
+    assert sent == [
+        ("chatgpt.com", "host"),
+        ("chatgpt.com", "dashboard"),
+        ("proxy.example.net", "host"),
+        ("proxy.example.net", "host"),
+        ("chatgpt.com", "explicit"),
+        ("chatgpt.com", "host"),
+    ]
+    assert installation_ids == [
+        "host-installation",
+        "dashboard-installation",
+        "host-installation",
+        "host-installation",
+        None,  # The explicit override has no installation ID.
+        "host-installation",
+    ]
+
+
+def test_unstatable_dashboard_auth_still_shadows_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = tmp_path / "host"
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    _save_account(paths, "host", shared_home=host)
+    home = shared_codex_home(tmp_path)
+    stat_path = Path.stat
+
+    def denied(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == home / "auth.json":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return stat_path(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    resolved = resolve_shared_codex_home(paths)
+    assert resolved.source == "dashboard"
+    assert resolved.managed
+    assert resolved.codex_home == str(home)
+    status = codex_login_status(
+        codex_home=resolved.codex_home,
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    assert status.has_credentials
+    assert not status.signed_in
+
+
+@pytest.mark.parametrize("invalid_home", [123, False])
+def test_malformed_codex_home_is_not_dashboard_eligible(tmp_path: Path, invalid_home: object) -> None:
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
+    default = ModelConfig(provider="codex", id="gpt-6.2-sol")
+    malformed = default.model_copy(update={"extra_kwargs": {"codex_home": invalid_home}})
+    config = Config(models={"default": default, "malformed": malformed})
+    _save_account(paths, "shared", shared_home=shared_codex_home(tmp_path), managed=True)
+    assert resolve_shared_codex_home(paths, invalid_home).source == "explicit"
+    [account] = discover_accounts(config, paths)
+    assert account.managed_credentials
+    assert account.model_keys == ("default",)
+    assert not registry._cooldown_key(config, "malformed", runtime_paths=paths).endswith(":codex:shared")
+
+
+@pytest.mark.asyncio
+async def test_inaccessible_dashboard_home_does_not_abort_planning_or_borrow_host_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, shared = tmp_path / "host", shared_codex_home(tmp_path)
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    _save_account(paths, "host", shared_home=host)
+    _save_account(paths, "dashboard", shared_home=shared, managed=True)
+    auth_path, installation_path = shared / "auth.json", shared / "installation_id"
+    installation_path.write_text("dashboard-installation\n", encoding="utf-8")
+    original_stat, original_read = Path.stat, Path.read_bytes
+
+    def denied_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path in {auth_path, installation_path}:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    def denied_read(path: Path) -> bytes:
+        if path == auth_path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "stat", denied_stat)
+    monkeypatch.setattr(Path, "read_bytes", denied_read)
+    upstream = Mock(side_effect=AssertionError("An inaccessible dashboard login must not fall back to the host"))
+    model = ModelConfig(provider="codex", id="gpt-6.2-sol", extra_kwargs={"session_id": "shared-session"})
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(model, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        assert adapter.context_key(_REQUEST)
+        assert adapter.request_tokens(_REQUEST) > 0
+        with pytest.raises(AuthenticationFailed, match="administrator must reconnect shared Codex") as raised:
+            await complete(adapter, _REQUEST)
+
+    assert raised.value.code is None
+    assert str(tmp_path) not in str(raised.value)
+    upstream.assert_not_called()
+
+
+def test_dangling_dashboard_auth_shadows_host_until_disconnected(tmp_path: Path) -> None:
+    host = tmp_path / "host"
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    _save_account(paths, "host", shared_home=host)
+    home = shared_codex_home(paths.storage_root)
+    home.mkdir(parents=True)
+    auth_path = home / "auth.json"
+    auth_path.symlink_to(home / "missing.json")
+
+    assert resolve_shared_codex_home(paths).source == "dashboard"
+    status = codex_login_status(codex_home=home, credentials_manager=get_runtime_credentials_manager(paths))
+    assert status.has_credentials
+    assert not status.signed_in
+    assert delete_codex_auth(home)
+    assert not auth_path.is_symlink()
+    assert resolve_shared_codex_home(paths).source == "host"
+
+
+@pytest.mark.asyncio
+async def test_shared_credential_manager_failure_is_deferred_to_dispatch(tmp_path: Path) -> None:
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"})
+    _save_account(paths, "dashboard", shared_home=shared_codex_home(paths.storage_root))
+    upstream = Mock(side_effect=AssertionError("Unavailable dashboard credentials must not reach the upstream"))
+    model = ModelConfig(provider="codex", id="gpt-6.2-sol")
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(model, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        assert adapter.cache_route_key
+        assert adapter.context_key(_REQUEST)
+        assert adapter.request_tokens(_REQUEST) > 0
+        with pytest.raises(AuthenticationFailed, match="administrator must reconnect shared Codex") as raised:
+            await complete(adapter, _REQUEST)
+    assert raised.value.code is None
+    upstream.assert_not_called()

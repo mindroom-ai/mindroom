@@ -13,13 +13,14 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
+from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
-from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key
+from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
@@ -28,9 +29,13 @@ from mindroom.usage.limit_store import (
     codex_window_metadata,
     finite_float,
     format_utc_iso,
+    normalize_codex_scope_key,
     parse_reset_timestamp,
     sort_windows,
 )
+
+if TYPE_CHECKING:
+    from mindroom.credentials.manager import CredentialsManager
 
 __all__ = [
     "ProbeResult",
@@ -159,10 +164,29 @@ def _is_transient_codex_auth_error(exc: CodexAuthError) -> bool:
     return "token refresh returned" in message or "token refresh response" in message
 
 
-async def probe_codex(codex_home: str | None, now: datetime) -> ProbeResult:
-    """Probe Codex ChatGPT usage windows via ``borrow_codex_key`` and ``wham/usage``."""
+async def probe_codex(
+    codex_home: str | None,
+    now: datetime,
+    *,
+    credentials_manager: CredentialsManager | None = None,
+    expected_scope: str | None = None,
+) -> ProbeResult:
+    """Probe Codex usage for CLI or managed credentials, never for a replacement login."""
     try:
-        token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
+        if credentials_manager is None:
+            token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
+        else:
+            assert codex_home is not None
+            login = await asyncio.to_thread(
+                borrow_managed_codex_login,
+                codex_home,
+                credentials_manager=credentials_manager,
+            )
+            if expected_scope is not None and normalize_codex_scope_key(codex_home, login.owner) != expected_scope:
+                return ProbeResult(unavailable_reason="not_signed_in")
+            token, account_id = login.access_token, login.account_id
+    except AuthenticationFailed:
+        return ProbeResult(unavailable_reason="not_signed_in")
     except CodexAuthError as exc:
         reason: UnavailableReason = "probe_failed" if _is_transient_codex_auth_error(exc) else "not_signed_in"
         return ProbeResult(unavailable_reason=reason)

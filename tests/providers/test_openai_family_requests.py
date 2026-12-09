@@ -745,6 +745,7 @@ def _request(adapter: ResponsesAdapter, messages: list[Message], **request: Any)
         settings=adapter.settings,
         wire=adapter.wire,
         provider=adapter.identity.provider,
+        codex_home=adapter.settings.codex_home,
     )
     return {**kwargs.pop("extra_body", {}), **kwargs}
 

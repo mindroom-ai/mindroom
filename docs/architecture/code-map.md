@@ -219,6 +219,7 @@ Matrix sync callback
 | `api/connections_session.py` | Connections portal sign-in: exchanges a Matrix OpenID token from MindRoom Chat for a portal session cookie |
 | `api/connections_contacts.py` | Contacts page routes under `/api/connections/contacts`: the signed-in owner's contacts with their own side's rules and tools, and accepting, declining, editing, and removing them without an approval card |
 | `api/connections_model_accounts.py` | Model Accounts routes under `/api/connections/model-accounts`: list, connect, cancel, and disconnect the signed-in user's personal Codex account |
+| `api/shared_model_accounts.py` | Admin Dashboard routes under `/api/model-accounts`: list, connect, cancel, and disconnect the shared Codex account |
 | `api/connections_native.py` | Connections portal sign-in from the iOS app: the browser gets a pending cookie, and the app confirms it with its own token before the session starts |
 | `api/connections_session_cookie.py` | Signed, process-local portal session cookies with a fixed one-hour lifetime |
 | `api/egress_credentials.py` | Personal `/api/connections/egress` routes: per-agent services and keys, user services, account connections and opt-ins, and the caller's request log |

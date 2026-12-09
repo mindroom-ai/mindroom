@@ -58,13 +58,17 @@ from mindroom.providers.openai.codex_auth import (
     CODEX_BASE_URL,
     CodexAuthError,
     borrow_codex_key,
-    borrow_user_codex_login,
+    borrow_managed_codex_login,
     login_required_error,
+    resolve_shared_codex_home,
+    shared_login_required_error,
     user_codex_home,
+    uses_dashboard_shared_codex,
+    uses_official_codex_endpoint,
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
-from mindroom.providers.openai.responses import ResponsesAdapter, recover_sticky_replay
+from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
     CEREBRAS_FIELDS,
@@ -90,7 +94,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -594,32 +597,51 @@ def _validate_codex_scope(extra: Mapping[str, object]) -> None:
         msg = 'auth_scope "user" cannot be combined with codex_home'
         raise ValueError(msg)
     # The host's shared login may be intentionally proxied; users only sign in to OpenAI.
-    params = extra.get("client_params")
-    endpoint = (params.get("base_url") if isinstance(params, Mapping) else None) or extra.get("base_url")
-    if endpoint and (not isinstance(endpoint, str) or endpoint.rstrip("/") != CODEX_BASE_URL):
+    if not uses_official_codex_endpoint(extra):
         msg = 'auth_scope "user" must use the official Codex endpoint'
         raise ValueError(msg)
 
 
-def _populate_codex_settings(extra_kwargs: dict[str, Any], runtime: ProviderRuntime) -> None:
+def _populate_codex_settings(
+    extra_kwargs: dict[str, Any],
+    runtime: ProviderRuntime,
+    *,
+    allow_dashboard: bool,
+) -> Callable[[], CodexClientAuth]:
     _validate_codex_scope(extra_kwargs)
-    if extra_kwargs.get("auth_scope") == "user":
-        if (
-            runtime.execution_identity is not None
-            and runtime.execution_identity.requester_id
-            and runtime.codex_requester_id is not None
-        ):
-            extra_kwargs["codex_home"] = str(
-                user_codex_home(runtime.runtime_paths.storage_root, runtime.codex_requester_id),
-            )
-    else:
-        _with_env_setting(extra_kwargs, "codex_home", "CODEX_HOME", runtime)
+    personal = extra_kwargs.get("auth_scope") == "user"
+    paths = runtime.runtime_paths
+    if (
+        personal
+        and runtime.execution_identity is not None
+        and runtime.execution_identity.requester_id
+        and runtime.codex_requester_id is not None
+    ):
+        extra_kwargs["codex_home"] = str(user_codex_home(paths.storage_root, runtime.codex_requester_id))
+    configured_home = extra_kwargs.get("codex_home")
+    if configured_home is not None and not isinstance(configured_home, str):
+        msg = "codex_home must be a path string"
+        raise ValueError(msg)
+
+    def resolve() -> CodexClientAuth:
+        # Adapters can be retained by fallback chains. Resolve again for every request, not just at build time.
+        if personal:
+            return CodexClientAuth(configured_home, get_runtime_credentials_manager(paths))
+        login = resolve_shared_codex_home(paths, configured_home, allow_dashboard=allow_dashboard)
+        if not login.managed:
+            return CodexClientAuth(login.codex_home)
+        try:
+            return CodexClientAuth(login.codex_home, get_runtime_credentials_manager(paths))
+        except (OSError, ValueError):
+            raise shared_login_required_error() from None
+
     _with_agent_cache_key(extra_kwargs, runtime)
     if runtime.execution_identity is not None:
         extra_kwargs["session_id"] = derive_session_routing_key(
             runtime.execution_identity,
             storage_root=runtime.runtime_paths.storage_root,
         )
+    return resolve
 
 
 def _codex_clients(
@@ -628,33 +650,36 @@ def _codex_clients(
     http_client: httpx2.AsyncClient,
     *,
     provider: str,
-    credentials_manager: CredentialsManager | None,
-) -> tuple[SDKClients, Callable[[AsyncOpenAI], str | None] | None]:
-    if settings.auth_scope == "user":
-        owners: WeakKeyDictionary[AsyncOpenAI, str] = WeakKeyDictionary()
+    resolve: Callable[[], CodexClientAuth],
+) -> tuple[SDKClients, Callable[[AsyncOpenAI], CodexClientAuth | None]]:
+    auth_by_client: WeakKeyDictionary[AsyncOpenAI, CodexClientAuth] = WeakKeyDictionary()
 
-        def personal_client() -> AsyncOpenAI:
-            if settings.codex_home is None:
+    def client_for_request() -> AsyncOpenAI:
+        auth = resolve()
+        if auth.manager is not None:
+            if auth.home is None:
                 raise login_required_error()
-            login = borrow_user_codex_login(settings.codex_home, credentials_manager=credentials_manager)
-            client = _personal_codex_client(login.access_token, login.account_id, settings, options, http_client)
-            owners[client] = login.owner
-            return client
+            login = borrow_managed_codex_login(
+                auth.home,
+                credentials_manager=auth.manager,
+                user_scoped=settings.auth_scope == "user",
+            )
+            client = _managed_codex_client(login.access_token, login.account_id, settings, options, http_client)
+            auth = replace(auth, owner=login.owner)
+        else:
+            try:
+                token, account_id = borrow_codex_key(codex_home=auth.home)
+            except CodexAuthError as error:
+                raise _cli_login_error(error, provider=provider) from error
+            headers = merge_headers(settings.default_headers, {"ChatGPT-Account-ID": account_id} if account_id else {})
+            client = _openai_client(token, {**options, "default_headers": headers or None}, settings, http_client)
+        auth_by_client[client] = auth
+        return client
 
-        return SDKClients(personal_client, per_request=True), owners.get
-
-    def shared_client() -> AsyncOpenAI:
-        try:
-            token, account_id = borrow_codex_key(codex_home=settings.codex_home)
-        except CodexAuthError as error:
-            raise _cli_login_error(error, provider=provider) from error
-        headers = merge_headers(settings.default_headers, {"ChatGPT-Account-ID": account_id} if account_id else {})
-        return _openai_client(token, {**options, "default_headers": headers or None}, settings, http_client)
-
-    return SDKClients(shared_client, per_request=True), None
+    return SDKClients(client_for_request, per_request=True), auth_by_client.get
 
 
-def _personal_codex_client(
+def _managed_codex_client(
     token: str,
     account_id: str | None,
     settings: ResponsesSettings,
@@ -666,7 +691,7 @@ def _personal_codex_client(
     auth_headers = {"Authorization": f"Bearer {token}"}
     if account_id:
         auth_headers["ChatGPT-Account-ID"] = account_id
-    headers = merge_headers(without_codex_auth_headers(settings.client_default_headers()), auth_headers)
+    headers = merge_headers(without_codex_auth_headers(settings.merged_client_default_headers()), auth_headers)
     kwargs = _sdk_client_kwargs(options, settings, http_client)
     kwargs["api_key"] = token
     kwargs["default_headers"] = headers
@@ -682,8 +707,11 @@ def _build_responses(
     runtime: ProviderRuntime,
 ) -> ResponsesAdapter:
     extra_kwargs = dict(model_config.extra_kwargs or {})
-    if route_key == "codex":
-        _populate_codex_settings(extra_kwargs, runtime)
+    codex_auth = (
+        _populate_codex_settings(extra_kwargs, runtime, allow_dashboard=uses_dashboard_shared_codex(model_config))
+        if route_key == "codex"
+        else None
+    )
     settings = settings_from_extra_kwargs(
         ResponsesSettings,
         extra_kwargs,
@@ -743,17 +771,14 @@ def _build_responses(
     )
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)
-    codex_credentials_manager = None
-    client_owner = None
-    if route_key == "codex":
-        if settings.auth_scope == "user":
-            codex_credentials_manager = get_runtime_credentials_manager(runtime.runtime_paths)
-        clients, client_owner = _codex_clients(
+    client_auth = None
+    if codex_auth is not None:
+        clients, client_auth = _codex_clients(
             settings,
             options,
             http_client,
             provider=identity.provider,
-            credentials_manager=codex_credentials_manager,
+            resolve=codex_auth,
         )
     else:
         clients = SDKClients(
@@ -775,8 +800,8 @@ def _build_responses(
         wire=wire,
         settings=settings,
         clients=clients,
-        codex_credentials_manager=codex_credentials_manager,
-        client_owner=client_owner,
+        codex_auth=codex_auth,
+        client_auth=client_auth,
     )
 
 

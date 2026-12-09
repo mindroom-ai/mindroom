@@ -122,8 +122,14 @@ export interface ModelAccount {
   challenge: ModelAccountChallenge | null;
 }
 
-export interface ModelAccountsResponse {
-  accounts: ModelAccount[];
+export interface ModelAccountsResponse<A extends ModelAccount = ModelAccount> {
+  accounts: A[];
+}
+
+export interface SharedModelAccount extends ModelAccount {
+  active_source: "dashboard" | "host" | "none";
+  host_fallback_connected: boolean;
+  host_fallback_plan_type: string | null;
 }
 
 /** The account a service can use instead of an API key. */

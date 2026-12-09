@@ -25,6 +25,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -32,8 +33,8 @@ from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
-from mindroom.providers.openai.codex_auth import CodexAuthError
-from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.openai.codex_auth import CodexAuthError, delete_codex_auth, shared_codex_home, write_codex_auth
+from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -58,6 +59,7 @@ from mindroom.usage.stats import (
     UsageDailyBreakdownRow,
     UsageModelBreakdownRow,
 )
+from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs
 
@@ -442,12 +444,15 @@ async def test_passive_hooks_codex_stream_and_claude_active_and_parked(tmp_path:
         default_headers={},
         responses=SimpleNamespace(create=AsyncMock(return_value=_FakeStream())),
     )
+    auth = CodexClientAuth(codex_home)
     adapter = ResponsesAdapter(
         identity=ModelIdentity(id="gpt-5.4", provider="OpenAI Codex", endpoint="https://chatgpt.com/backend-api/codex"),
         capabilities=Capabilities(structured_output="native"),
         wire=ResponsesWire(route="codex", store=False, explicit_breakpoint=False, default_instructions=""),
-        settings=ResponsesSettings(codex_home=codex_home),
+        settings=ResponsesSettings(),
         clients=SDKClients(lambda: fake_client, per_request=True),
+        codex_auth=lambda: auth,
+        client_auth=lambda _: auth,
     )
     events = [event async for event in adapter.stream(ModelRequest(messages=[]))]
     assert events == []
@@ -1777,6 +1782,70 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
     assert snap_revoked.accounts[0].windows == ()
 
 
+@pytest.mark.asyncio
+async def test_dashboard_codex_changes_invalidate_usage_without_reusing_other_login_readings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both active and passive quota readings belong to a login generation, not just the dashboard slot."""
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    home = shared_codex_home(paths.storage_root)
+    manager = get_runtime_credentials_manager(paths)
+    config = Config(models={"default": ModelConfig(provider="openai_codex", id="gpt-6.2-sol")})
+    calls = []
+
+    def payload(account: str) -> dict[str, object]:
+        return {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "account_id": account},
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["ChatGPT-Account-Id"]
+        calls.append(account)
+        if account == "next":
+            return httpx.Response(503)
+        used = 20 if account == "host" else 40
+        return httpx.Response(
+            200,
+            json={
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": used,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1795475160,
+                    },
+                },
+            },
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    monkeypatch.setattr(provider_limits, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_: _empty_daily_usage())
+
+    async def snapshot() -> ProviderLimitAccount:
+        result = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
+        [account] = result.accounts
+        return account
+
+    write_codex_auth(host, payload("host"))
+    assert (await snapshot()).windows[0].used_percent == 20
+    write_codex_auth(home, payload("first"), credentials_manager=manager)
+    assert (await snapshot()).windows[0].used_percent == 40
+    [first] = discover_accounts(config, paths)
+    limit_store.record_codex_headers(first.scope_key, {"x-codex-primary-used-percent": "60"}, now=FIXED_NOW)
+    write_codex_auth(home, payload("next"), credentials_manager=manager)
+    [next_login] = discover_accounts(config, paths)
+    assert first.scope_key != next_login.scope_key
+    failed = await snapshot()
+    assert failed.windows == ()
+    assert failed.unavailable_reason == "probe_failed"
+    assert delete_codex_auth(home)
+    assert (await snapshot()).windows[0].used_percent == 20
+    assert calls == ["host", "first", "next", "host"]
+
+
 def _haiku_day_report(tokens: int) -> _DailyScan:
     totals = TokenCounts(input_tokens=tokens, output_tokens=0, total_tokens=tokens)
     row = UsageDailyBreakdownRow(
@@ -2661,3 +2730,24 @@ async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_t
     # Priced cost uses full 400k uncached input (400k*3 + 900k*0.3 + 100k*15 = 1.2 + 0.27 + 1.5 = $2.97).
     assert _acct(priced_snap, "vertexai_claude:default").cost_usd_7d == pytest.approx(2.97)
     assert _acct(underscored_snap, "vertexai_claude:default").cost_usd_7d == pytest.approx(2.97)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_shared_codex_credentials_manager_does_not_fall_back_to_host(tmp_path: Path) -> None:
+    """Discovery and quota probing keep an unreadable dashboard login separate from host credentials."""
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(
+        storage_path=tmp_path,
+        process_env={"CODEX_HOME": str(host), "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"},
+    )
+    home = shared_codex_home(paths.storage_root)
+    token = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
+    write_codex_auth(host, token)
+    write_codex_auth(home, token)
+    config = Config(models={"default": ModelConfig(provider="codex", id="gpt-6.2-sol")})
+    [spec] = discover_accounts(config, paths)
+    assert spec.managed_credentials
+    assert spec.target == str(home)
+    snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=paths)
+    [account] = snapshot.accounts
+    assert account.unavailable_reason == "not_signed_in"

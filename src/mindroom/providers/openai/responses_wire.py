@@ -421,7 +421,13 @@ def _with_encrypted_reasoning(params: dict[str, Any]) -> None:
     params["include"] = include
 
 
-def _codex_params(params: dict[str, Any], settings: ResponsesSettings, wire: ResponsesWire) -> None:
+def _codex_params(
+    params: dict[str, Any],
+    settings: ResponsesSettings,
+    wire: ResponsesWire,
+    *,
+    codex_home: str | None,
+) -> None:
     """Add what the Codex endpoint requires and drop what it rejects."""
     params.setdefault("instructions", wire.default_instructions)
     # Like the Codex CLI, ask for the reasoning summary unless the model sets one; without it a reply shows no reasoning.
@@ -431,9 +437,9 @@ def _codex_params(params: dict[str, Any], settings: ResponsesSettings, wire: Res
     if settings.session_id:
         params["extra_headers"] = merge_headers(codex_session_headers(settings.session_id), params.get("extra_headers"))
     if (
-        settings.has_codex_home
+        codex_home is not None
         and (settings.prompt_cache_key or settings.session_id)
-        and (client_metadata := codex_installation_metadata(codex_home=settings.codex_home))
+        and (client_metadata := codex_installation_metadata(codex_home=codex_home))
     ):
         extra_body = dict(params.get("extra_body") or {})
         existing = extra_body.get("client_metadata")
@@ -512,6 +518,7 @@ def responses_request_kwargs(
     wire: ResponsesWire,
     provider: str,
     replay: ResponsesReplay | None = None,
+    codex_home: str | None = None,
 ) -> dict[str, Any]:
     """Return the ``responses.create`` keyword arguments for one streamed request.
 
@@ -533,7 +540,7 @@ def responses_request_kwargs(
         request.tool_choice,
     )
     if wire.route == "codex":
-        _codex_params(params, settings, wire)
+        _codex_params(params, settings, wire, codex_home=codex_home)
     if request.overrides.plain_text:
         params = _without_text_format(params)
         if isinstance(body := params.get("extra_body"), dict):
