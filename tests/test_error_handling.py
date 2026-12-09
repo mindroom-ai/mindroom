@@ -31,6 +31,7 @@ from mindroom.llm.errors import (
     MISSING_API_KEY,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
@@ -732,6 +733,22 @@ def test_stream_stalled_formats_duration_and_model_label(error_text: str, expect
         "fallback": f"⚠️ Neon stopped responding — {expected_summary}",
     }
     assert info.plain_text == f"⚠️ Neon stopped responding — {expected_summary}"
+
+
+def test_repeating_stream_explains_why_the_reply_stopped_and_offers_continue() -> None:
+    """The repetition code keeps the wire kind stable while explaining why the stream ended."""
+    error = ProviderUnavailable("period 1, 16384 chars streamed", provider="OpenRouter", code=STREAM_DEGENERATE)
+    info = describe_reply_error(error, model_label="Neon")
+
+    assert info.title == "Neon got stuck repeating itself"
+    assert info.summary == "MindRoom stopped the reply because the model kept repeating the same output."
+    wire = info.to_wire()
+    assert (wire["kind"], wire["code"], wire["retryable"], wire["action"]) == (
+        "provider_unavailable",
+        STREAM_DEGENERATE,
+        True,
+        "continue",
+    )
 
 
 def test_describe_reply_error_covers_every_kind_and_omits_empty_wire_fields() -> None:

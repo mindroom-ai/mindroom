@@ -760,6 +760,12 @@ def _progress(event: Any) -> StreamProgress:  # noqa: ANN401 - SDK stream event
     A server tool is named by its ``server_tool_use`` block, and any other server block, such as a tool search
     result or a compaction, by its type.
     """
+    if event.type == "content_block_delta" and getattr(delta := event.delta, "type", None) == "input_json_delta":
+        return StreamProgress(
+            produced_work=True,
+            tool_args=getattr(delta, "partial_json", "") or "",
+            tool_call_key=getattr(event, "index", None),
+        )
     if event.type != "content_block_start":
         return StreamProgress(produced_work=event.type == "content_block_delta")
     block = event.content_block

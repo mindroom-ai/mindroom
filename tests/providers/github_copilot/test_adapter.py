@@ -38,9 +38,11 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.usage import TokenCounts
+from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
 from tests.providers.bare_adapter import completed, drain, drain_into, patch_turn_clock
@@ -79,6 +81,22 @@ def _user(text: str) -> Message:
 
 def _result(call_id: str, text: str, *, error: bool = False) -> Message:
     return Message(role="tool", content=text, tool_call_id=call_id, tool_name="lookup", tool_call_error=error)
+
+
+async def test_closing_a_partial_stream_releases_its_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    provider = fake_cli(tmp_path, {"text": ["Hello."]}, {"text": ["Hello again."]}).provider()
+    request = ModelRequest(messages=[_user("Say hello.")])
+    events = provider.stream(request)
+
+    async with closing_async_stream(events):
+        async for event in events:
+            if isinstance(event, TextDelta):
+                break
+
+    assert isinstance(event, TextDelta)
+    assert SESSIONS._slots == 0
+    assert (await complete(provider, request)).content == "Hello again."
 
 
 async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(

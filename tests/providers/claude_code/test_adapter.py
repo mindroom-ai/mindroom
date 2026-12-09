@@ -31,6 +31,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.claude_sdk_process import ClaudeProcess
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
     ProviderError,
@@ -44,6 +45,7 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -249,6 +251,10 @@ async def test_a_tool_turn_parks_the_process_and_its_results_continue_the_same_t
         tool_call("lookup", "toolu_b", key="b"),
     ]
     assert [event.call for event in events if isinstance(event, ToolCallReady)] == asked.message.tool_calls
+    assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
+        StreamProgress(produced_work=True, tool_args='{"key": "a"}', tool_call_key="toolu_a"),
+        StreamProgress(produced_work=True, tool_args='{"key": "b"}', tool_call_key="toolu_b"),
+    ]
     assert asked.message.metrics.tokens.output_tokens == 20
     assert cli.events("tool_result") == []
 
@@ -892,6 +898,54 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
     await _closed()
     assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
     assert len(cli.events("spawn")) == len(cli.events("exit")) == 2
+
+
+@pytest.mark.parametrize("with_parked", [True, False], ids=["parked-conversation", "no-eviction-candidate"])
+async def test_repetition_retry_waits_for_its_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_parked: bool,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 2 if with_parked else 1)
+    request = ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP])
+    if with_parked:
+        other = fake_cli(tmp_path / "other", {"turns": [[{"tools": [call("toolu_parked", "a")]}]]})
+        await complete(other.provider(), request)
+    parked = SESSIONS.resting.copy()
+    looping = {**call("toolu_loop", "a"), "input_deltas": [" " * 16_384]}
+    cli = fake_cli(tmp_path / "request", {"turns": [[{"tools": [looping]}]]}, {"turns": [text_turn("Done.")]})
+    closing, release = asyncio.Event(), asyncio.Event()
+    original_close = ClaudeProcess.close
+    idle_limit = 1.0
+
+    async def hold_first_close(process: ClaudeProcess) -> None:
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await original_close(process)
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_first_close)
+    provider = pipeline_provider(cli.provider(), idle_timeout_seconds=idle_limit)
+    with capture_logs() as logs:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            turn = tasks.create_task(complete(provider, request))
+            try:
+                await closing.wait()
+                # Retirement deliberately outlasts the full idle limit, not just the rest of the current read's limit.
+                await asyncio.sleep(idle_limit + 0.1)
+                early_retry = any(entry["event"] == "provider_request_retried" for entry in logs)
+            finally:
+                release.set()
+
+    assert turn.result().content == "Done."
+    assert SESSIONS.resting == parked
+    retries = [
+        (entry["reason"], entry["delay_seconds"]) for entry in logs if entry["event"] == "provider_request_retried"
+    ]
+    assert retries == [(STREAM_DEGENERATE, 0.0)]
+    assert not early_retry
+    assert len(cli.events("spawn")) == 2
 
 
 # --- failures ---------------------------------------------------------------------------------------------------------
@@ -1542,6 +1596,28 @@ async def test_a_call_to_a_tool_mindroom_did_not_offer_is_left_to_claude_code(
         == f"Saw <tool_use_error>Error: No such tool available: {expected}</tool_use_error>"
     )
     assert completed[0].message.tool_calls in (None, [])
+
+
+@pytest.mark.parametrize("start", [{}, {"id": None}], ids=["tool id", "message index"])
+async def test_guard_keeps_arguments_separate_after_an_unoffered_call(tmp_path: Path, start: dict[str, object]) -> None:
+    # Both calls use block index 0, and neither call's JSON fills a guard window on its own.
+    spaces = " " * 8_192
+    unoffered = {
+        "id": "toolu_unoffered",
+        "raw_name": "lookup",
+        "input": {"key": "ignored"},
+        "unknown": True,
+        "start": start,
+        "input_deltas": ['{"key":"ignored"}', spaces],
+    }
+    offered = {**call("toolu_offered", "a"), "start": start, "input_deltas": [spaces, '{"key":"a"}']}
+    cli = fake_cli(tmp_path, {"turns": [[{"tools": [unoffered]}, {"tools": [offered]}]]})
+    request = ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP])
+
+    events = await asyncio.wait_for(drain(pipeline_provider(cli.provider()), request), 10)
+
+    ready = [event.call for event in events if isinstance(event, ToolCallReady)]
+    assert ready == [tool_call("lookup", "toolu_offered", key="a")]
 
 
 async def test_a_mixed_batch_continues_the_parked_process_after_an_unoffered_call_refusal(tmp_path: Path) -> None:

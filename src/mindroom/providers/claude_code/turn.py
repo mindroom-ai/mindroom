@@ -23,7 +23,7 @@ from claude_agent_sdk import (
 
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import stored_tool_call
-from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported
+from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.wire import parse_claude_usage, stop_reason_of
@@ -75,7 +75,8 @@ class _Step:
 
     ``usage`` sums the model messages that ended and ``current`` is the usage of the one still streaming. ``seen``
     holds each model message's id with whether it streams, ``streaming`` the id of the one that streams now, ``ended``
-    why it ended, and ``spoke`` the id of the one whose text came last. ``error`` is a failed request's kind, and
+    why it ended, and ``spoke`` the id of the one whose text came last. ``tool_ids`` maps the current message's block
+    indexes to tool-use IDs. ``error`` is a failed request's kind, and
     ``unoffered_rounds`` counts model messages with unoffered tool calls, grouped by ``unoffered_message``.
     """
 
@@ -86,6 +87,7 @@ class _Step:
     current: dict[str, Any] | None = None
     seen: dict[str | None, bool] = field(default_factory=dict)
     streaming: str | None = None
+    tool_ids: dict[int, str] = field(default_factory=dict)
     ended: str | None = None
     spoke: str | None = None
     error: str | None = None
@@ -176,6 +178,7 @@ class _Step:
         if kind == "message_start":
             message = event["message"]
             self.streaming = message["id"]
+            self.tool_ids.clear()
             self.seen[self.streaming] = True
             self.current, self.error, self.ended = dict(message["usage"]), None, None
             return self._reported()
@@ -192,6 +195,13 @@ class _Step:
             piece_type = piece.get("type")
             if piece_type in {"text", "text_delta"} and piece.get("text"):
                 return self._say(piece["text"], self.streaming)
+            if piece_type == "tool_use" and (tool_id := piece.get("id")):
+                self.tool_ids[event["index"]] = tool_id
+            if piece_type == "input_json_delta" and (partial_json := piece.get("partial_json")):
+                index = event["index"]
+                # A rejected call has no ToolCallReady, so a bare index could mix it with the next message's call.
+                key = self.tool_ids.get(index) or f"{self.streaming}:{index}"
+                return [StreamProgress(produced_work=True, tool_args=partial_json, tool_call_key=key)]
             if piece_type in {"thinking", "thinking_delta", "redacted_thinking"}:
                 self.saw_thinking = True
                 if piece_type != "redacted_thinking" and piece.get("thinking"):

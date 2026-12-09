@@ -580,7 +580,7 @@ class ResponsesTurnParts:
     incomplete_reason: str | None = None
 
 
-def _function_call(item: ResponseFunctionToolCall) -> dict[str, Any]:
+def _function_call(item: ResponseFunctionToolCall, arguments: str) -> dict[str, Any]:
     """Return a function-call output item as the turn's tool call, with the ``call_`` id its result references.
 
     A call to a tool that a hosted search loaded under a namespace keeps its ``namespace``, which its replay must name.
@@ -589,7 +589,7 @@ def _function_call(item: ResponseFunctionToolCall) -> dict[str, Any]:
         "id": item.id,
         "call_id": item.call_id or item.id,
         "type": "function",
-        "function": {"name": item.name, "arguments": item.arguments},
+        "function": {"name": item.name, "arguments": arguments},
     }
     if item.namespace:
         call["namespace"] = item.namespace
@@ -642,7 +642,8 @@ class ResponsesStream:
     ended: bool = False
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
-    _tool_use: dict[str, Any] = field(default_factory=dict)
+    _pending_calls: dict[int, tuple[ResponseFunctionToolCall, list[str]]] = field(default_factory=dict)
+    _completed_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
     _items: dict[int, dict[str, Any]] = field(default_factory=dict)
     _reasoning_started_at: float | None = None
     _summary_part: tuple[str, int] | None = None
@@ -687,29 +688,42 @@ class ResponsesStream:
             self._summary_part = part
             self._reasoning.append(text)
             events.append(ReasoningDelta(text, started_at=self._reasoning_started_at))
-        elif event.type == "response.output_item.added" and current.item.type == "function_call":
-            self._tool_use = _function_call(current.item)
-            events.append(StreamProgress(produced_work=True))
-        elif event.type == "response.function_call_arguments.delta" and self._tool_use and current.delta:
-            self._tool_use["function"]["arguments"] += current.delta
-            events.append(StreamProgress(produced_work=True))
+        elif event.type == "response.output_item.added" and event.item.type == "function_call":
+            item = event.item
+            arguments = item.arguments
+            self._pending_calls[event.output_index] = (item, [arguments] if arguments else [])
+            key = (item.id or event.output_index) if arguments else None
+            events.append(StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=key))
+        elif (
+            event.type == "response.function_call_arguments.delta"
+            and event.delta
+            and (pending := self._pending_calls.get(event.output_index))
+        ):
+            item, fragments = pending
+            fragments.append(event.delta)
+            events.append(
+                StreamProgress(produced_work=True, tool_args=event.delta, tool_call_key=item.id or event.output_index),
+            )
         elif event.type == "response.output_item.done":
-            ready = self._ready_call()
-            events.extend(ready or ([StreamProgress(produced_work=True)] if current.item.type == "reasoning" else []))
-            self._items[current.output_index] = current.item.model_dump(mode="json", exclude_none=True)
+            ready = self._ready_calls((event.output_index,))
+            events.extend(ready or ([StreamProgress(produced_work=True)] if event.item.type == "reasoning" else []))
+            self._items[event.output_index] = event.item.model_dump(mode="json", exclude_none=True)
         elif event.type in _ENDED_EVENT_TYPES:
-            # A call the response ended in the middle of is kept, as the ended response lists it too.
-            events.extend(self._ready_call())
+            # The ended response can include calls whose individual done events never arrived.
+            events.extend(self._ready_calls(sorted(self._pending_calls)))
             self._end(current.response)
         return events
 
-    def _ready_call(self) -> list[StreamEvent]:
-        """Add the function call in progress, if any, to the turn and return its ready event."""
-        if not self._tool_use:
-            return []
-        call, self._tool_use = self._tool_use, {}
-        self.parts.tool_calls.append(call)
-        return [ToolCallReady(call)]
+    def _ready_calls(self, indexes: Sequence[int]) -> list[StreamEvent]:
+        """Finish any pending function calls at these output indexes."""
+        ready: list[StreamEvent] = []
+        for index in indexes:
+            if (pending := self._pending_calls.pop(index, None)) is not None:
+                item, fragments = pending
+                call = _function_call(item, "".join(fragments))
+                self._completed_calls[index] = call
+                ready.append(ToolCallReady(call))
+        return ready
 
     def _end(self, response: Response) -> None:
         """Record what the ended response says about its turn.
@@ -760,6 +774,7 @@ class ResponsesStream:
         """Return the finished turn after the response ended."""
         self.parts.content = "".join(self._content) or None
         self.parts.reasoning = "".join(self._reasoning) or None
+        self.parts.tool_calls = [self._completed_calls[index] for index in sorted(self._completed_calls)]
         return self.parts
 
 

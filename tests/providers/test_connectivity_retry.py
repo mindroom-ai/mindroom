@@ -23,6 +23,7 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TLS_CERTIFICATE_ERROR,
     TRANSPORT_TIMEOUT,
@@ -294,6 +295,7 @@ async def test_homeserver_probe_coalesces_ssl_verify_and_classifies_responses(
     [
         AuthenticationFailed("bad key", provider="openai", status_code=401),
         ProviderUnavailable("quota", provider="openai", code=QUOTA_EXHAUSTED),
+        ProviderUnavailable("model repeating", provider="openai", code=STREAM_DEGENERATE),
         RateLimited("slow down", provider="openai", status_code=429),
         ContextWindowExceeded("too big", provider="openai", status_code=400),
         ProviderUnavailable("503 overloaded", provider="openai", status_code=503, code=None),
