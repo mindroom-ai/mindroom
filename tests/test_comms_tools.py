@@ -376,6 +376,29 @@ def test_telegram_download_stays_in_configured_directory(
     assert caplog.text.count("[REDACTED]") == 2
 
 
+@pytest.mark.parametrize(
+    ("status", "content"),
+    [
+        pytest.param(204, b"", id="no-content"),
+        pytest.param(206, b'{"ok": true, "result": {}}', id="partial-json"),
+    ],
+)
+def test_telegram_does_not_save_incomplete_downloads(
+    telegram_http: _TelegramHTTP,
+    tmp_path: Path,
+    status: int,
+    content: bytes,
+) -> None:
+    """Non-200 downloads must not save files, even when the body looks like API success."""
+    requests, responses = telegram_http
+    info = {"file_id": "abc", "file_path": "files/report.txt"}
+    responses.extend([httpx.Response(200, json={"ok": True, "result": info}), httpx.Response(status, content=content)])
+    tools = telegram_tools()(token=_TELEGRAM_KEY, output_directory=str(tmp_path), enable_get_file=True)
+    assert json.loads(tools.telegram_read("get_file", file_id="abc"))["status"] == "error"
+    assert [request.method for request in requests] == ["POST", "GET"]
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("path", [None, "", 123])
 def test_telegram_skips_download_without_a_remote_path(telegram_http: _TelegramHTTP, path: object) -> None:
     """A successful getFile reply must still provide a nonempty string path."""
@@ -419,9 +442,12 @@ def test_telegram_rejects_invalid_tokens(invalid: str) -> None:
         telegram_tools()(token=f"{_TELEGRAM_KEY}{invalid}")
 
 
-@pytest.mark.parametrize("token", ["123456", ":secret", "123456:", "123:abc:def"])
+@pytest.mark.parametrize(
+    "token",
+    ["123456", ":secret", "123456:", "123:abc:def", "bot123:dummy", "\u0661\u0662\u0663:secret"],
+)
 def test_telegram_rejects_malformed_tokens(token: str) -> None:
-    """A bot token must contain two non-empty parts separated by one colon."""
+    """A bot token must contain an ASCII numeric ID and a secret separated by one colon."""
     with pytest.raises(ValueError, match=r"^Invalid Telegram bot token\.$"):
         telegram_tools()(token=token)
 

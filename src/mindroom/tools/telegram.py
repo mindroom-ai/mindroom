@@ -148,7 +148,7 @@ class _TelegramTools(Toolkit):
             raise ValueError(msg)
         bot_id, _, secret = token.partition(":")
         if (
-            not bot_id
+            not (bot_id.isascii() and bot_id.isdigit())
             or not secret
             or ":" in secret
             or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "/\\?#@%" for ch in token)
@@ -251,7 +251,7 @@ class _TelegramTools(Toolkit):
             timeout=_TELEGRAM_TIMEOUT,
             follow_redirects=False,
         )
-        if download and response.is_success:
+        if download and response.status_code == httpx.codes.OK:
             return response.content
         try:
             body = response.json()
@@ -263,7 +263,12 @@ class _TelegramTools(Toolkit):
             if isinstance(code, int) and isinstance(description, str):
                 raise _TelegramApiError(code, description)
         response.raise_for_status()
-        if isinstance(body, dict) and body.get("ok") is True and isinstance(result := body.get("result"), result_type):
+        if (
+            not download
+            and isinstance(body, dict)
+            and body.get("ok") is True
+            and isinstance(result := body.get("result"), result_type)
+        ):
             return result
         raise ValueError(_INVALID_RESPONSE)
 
