@@ -22,6 +22,7 @@ from mindroom.config.legacy_fields import (
     RETIRED_IDLE_SWEEP_FIELDS,
     drop_retired_fields,
     reject_legacy_defaults_fields,
+    retired_tool_message,
 )
 from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.participation import ParticipationConfig  # noqa: TC001
@@ -232,11 +233,14 @@ class BackgroundToolJobsConfig(BaseModel):
 
     @field_validator("exclude_toolkits")
     @classmethod
-    def reject_retired_workflow_exclusion(cls, names: list[str]) -> list[str]:
-        """Reject the retired alias rather than silently dropping its exclusion."""
-        if "dynamic_workflow" in names:
-            msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
-            raise ValueError(msg)
+    def reject_retired_toolkit_exclusions(cls, names: list[str]) -> list[str]:
+        """Reject retired toolkits rather than silently dropping their exclusions."""
+        for name in names:
+            if name.partition(".")[0] == "dynamic_workflow":
+                msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
+                raise ValueError(msg)
+            if guidance := retired_tool_message(name):
+                raise ValueError(guidance)
         return names
 
 

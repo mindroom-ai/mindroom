@@ -297,6 +297,11 @@ jina = [
   "httpx>=0.27",
   "pydantic>=2",
 ]
+# Optional spreadsheet readers for semantic knowledge bases.
+knowledge_excel = [
+  "openpyxl>=3.1.5",
+  "xlrd>=2.0.2",
+]
 knowledge_graph = [
   # Our RelateDB adapter subclasses the driver and rewrites its generated queries.
   "graphiti-core[relate]==0.32.1",
@@ -359,11 +364,6 @@ numpy = [
 oauth_connections = []
 openai = [
   "openai",
-]
-openbb = [
-  "openbb",
-  "polars",
-  "pyarrow",
 ]
 openclaw_compat = []
 openweather = [

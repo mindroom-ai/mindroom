@@ -3609,6 +3609,7 @@ depends_on = [
     "mindroom.credentials.sync",
     "mindroom.embeddings.embedder_health",
     "mindroom.embeddings.factory",
+    "mindroom.tool_system.settings",
     "mindroom.tool_system.worker_routing",
     "mindroom.credentials.service_names",
 ]
@@ -3655,6 +3656,7 @@ depends_on = [
     "mindroom.agent_policy",
     "mindroom.api.config_lifecycle",
     "mindroom.api.dashboard_credential_scope",
+    "mindroom.config.legacy_fields",
     "mindroom.config.tool_aliases",
     "mindroom.credentials.policy",
     "mindroom.tool_system.placement",
@@ -13426,7 +13428,7 @@ depends_on = ["mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.config.ai_policy"
-depends_on = ["mindroom.config.tool_aliases"]
+depends_on = ["mindroom.config.legacy_fields", "mindroom.config.tool_aliases"]
 
 [[modules]]
 path = "mindroom.ai_policy"
@@ -18485,7 +18487,6 @@ visibility = [
     "mindroom.tools.mem0",
     "mindroom.tools.neo4j",
     "mindroom.tools.notion",
-    "mindroom.tools.openbb",
     "mindroom.tools.openweather",
     "mindroom.tools.oxylabs",
     "mindroom.tools.pandas",
@@ -18542,17 +18543,6 @@ depends_on = [
     "mindroom.custom_tools.oauth_connections",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-]
-
-[[modules]]
-path = "mindroom.tools.openbb"
-depends_on = [
-    "mindroom.tool_system.authoring",
-    "mindroom.tool_system.declarations",
-    "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
-    "mindroom.file_locks",
-    "mindroom.logging_config",
 ]
 
 [[modules]]
@@ -19612,6 +19602,7 @@ path = "mindroom.custom_tools.script"
 depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.settings",
     "mindroom.tools.native_helpers",
     "mindroom.workers.models",
     "mindroom.script_runs.manager",
@@ -20177,7 +20168,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.config.triggers"
-depends_on = ["mindroom.config.schema_hints"]
+depends_on = ["mindroom.config.legacy_fields", "mindroom.config.schema_hints"]
 
 [[modules]]
 path = "mindroom.config.validation"
