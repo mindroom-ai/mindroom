@@ -103,6 +103,7 @@ Recheck approval rules and any saved scripts that called the old functions.
 MindRoom removed the built-in `openbb` toolkit and its optional extra.
 Before upgrading, remove `openbb` from `tools` and `worker_tools`, including defaults and personal agent templates, and update any toolkit allowlists or exclusions that name it.
 If you still need financial data, explicitly configure [`yfinance`](../tools/data-and-databases.md#yfinance) or [`financial_datasets_api`](../tools/data-and-databases.md#financial_datasets_api) instead.
+Recheck [`tool_approval`](../tool-approval.md) rules and any saved scripts that matched `openbb_get` before enabling a replacement, since unmatched calls use your configured default approval decision.
 Update **Background Scripts → Allowed Tools** in the dashboard if you saved the allowlist there.
 An empty `script.allowed_tools` list does not restrict script tool calls, so if it listed only `openbb`, name the toolkits you intend to allow or remove `script` from the agent.
 If you install only selected extras, include `mindroom[knowledge_excel]` to index `.xlsx` and `.xls` files.
