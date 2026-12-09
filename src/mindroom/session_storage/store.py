@@ -86,6 +86,7 @@ if TYPE_CHECKING:
 # How long an operation waits for another connection's write lock on the database, its conversion included.
 BUSY_TIMEOUT_SECONDS = 30.0
 _PREPARED_READ_TIMEOUT_SECONDS = 1.0
+_SQLITE_HEADER_BYTES = 100  # https://sqlite.org/fileformat.html#the_database_header
 _NON_VISIBLE = frozenset(NON_VISIBLE_RUN_STATUS_VALUES)
 _RUN_ID_CONFLICT = "Run ID already belongs to another session in this conversation store"
 # The run-row columns a run's stored dict fills: ``RunColumns``' fields, in their order.
@@ -155,8 +156,12 @@ def connect_read_only_by_name(
     if not stat.S_ISREG(file_stat.st_mode):
         msg = f"Refusing to open non-regular conversation database: {path}"
         raise ValueError(msg)
-    if rollback_only and file_stat.st_size == 0:
-        return None
+    if rollback_only and file_stat.st_size < _SQLITE_HEADER_BYTES:
+        # SQLite can treat a one-byte file as empty and unlink its WAL on the first schema read.
+        if file_stat.st_size == 0:
+            return None
+        msg = "file is not a database"
+        raise sqlite3.DatabaseError(msg)
     uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)

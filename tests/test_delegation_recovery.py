@@ -133,13 +133,17 @@ async def test_read_child_through_shared_agent_alias(tmp_path: Path, target: str
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layout", ["empty", "empty-with-wal", "older", "missing-meta", "corrupt", "wal"])
+@pytest.mark.parametrize(
+    "layout",
+    ["empty", "empty-with-wal", "1-byte-with-wal", "older", "missing-meta", "corrupt", "wal"],
+)
 async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, layout: str) -> None:
     """An unusable database and its sidecars stay byte-for-byte unchanged, with no new files."""
     config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
     path = create_session_storage("child", config, paths, _identity("child", child.session_id)).path
-    if layout in ("empty", "empty-with-wal", "corrupt"):
-        path.write_bytes(b"Not a database" if layout == "corrupt" else b"")
+    raw_databases = {"empty": b"", "empty-with-wal": b"", "1-byte-with-wal": b"\x00", "corrupt": b"Not a database"}
+    if layout in raw_databases:
+        path.write_bytes(raw_databases[layout])
     else:
         with closing(sqlite3.connect(path, isolation_level=None)) as connection:
             if layout == "older":
@@ -148,11 +152,11 @@ async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, 
                 connection.execute("DELETE FROM child_sessions_log_meta")
             else:
                 assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
-    if layout == "empty-with-wal":
+    if layout in ("empty-with-wal", "1-byte-with-wal"):
         path.with_name(f"{path.name}-wal").write_bytes(b"Existing WAL bytes")
     before = {entry.name: entry.read_bytes() for entry in path.parent.iterdir()}
 
-    if layout in ("corrupt", "wal"):
+    if layout in ("1-byte-with-wal", "corrupt", "wal"):
         with pytest.raises(sqlite3.DatabaseError):
             await read_child_run(child, config, paths)
     else:
