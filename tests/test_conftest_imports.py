@@ -598,6 +598,50 @@ def test_teardown_resets_state_from_lazy_imports(tmp_path: Path) -> None:
     )
 
 
+def test_matrix_tool_rate_limits_are_reset_between_tests(tmp_path: Path) -> None:
+    """Setup and teardown both clear all Matrix rate limits on the same worker."""
+    test_file = tmp_path / "test_matrix_tool_rate_limits.py"
+    test_file.write_text(
+        dedent("""
+            from collections import deque
+            from time import monotonic
+
+            import pytest
+
+            from mindroom.custom_tools import matrix_user_writes
+            from mindroom.custom_tools.matrix_api import MatrixApiTools
+            from mindroom.custom_tools.matrix_message import MatrixMessageTools
+            from mindroom.custom_tools.matrix_room import MatrixRoomTools
+            from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools
+
+            def record_actions(stores):
+                for store in stores.values():
+                    store[("general", "@user:localhost", "!room:localhost")] = deque([monotonic()])
+
+            @pytest.fixture(scope="module")
+            def rate_limit_stores():
+                stores = {
+                    "matrix_api": MatrixApiTools._recent_write_units,
+                    "matrix_message": MatrixMessageTools._recent_actions,
+                    "matrix_room": MatrixRoomTools._recent_actions,
+                    "matrix_user_writes": matrix_user_writes._RECENT_WRITES,
+                    "matrix_voice_message": MatrixVoiceMessageTools._recent_actions,
+                }
+                # Seed before function-scoped setup; inspect after the last function teardown.
+                record_actions(stores)
+                yield stores
+                assert not any(stores.values()), stores
+
+            @pytest.mark.parametrize("_attempt", [1, 2])
+            def test_each_case_gets_fresh_limits(rate_limit_stores, _attempt):
+                assert not any(rate_limit_stores.values()), rate_limit_stores
+                record_actions(rate_limit_stores)
+        """),
+        encoding="utf-8",
+    )
+    _run_python(_CHILD_PYTEST, str(test_file))
+
+
 def test_teardown_only_unbinds_apps_with_embedded_runtime_state() -> None:
     """Any binding, including one first imported during the test, is cleared; an untouched app is not rebound."""
     _run_python("""

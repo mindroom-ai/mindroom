@@ -1265,6 +1265,33 @@ def _reset_oversized_nonterminal_streaming_edit_rate_limit() -> Generator[None]:
         module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
 
 
+def _clear_matrix_tool_rate_limits() -> None:
+    """Clear the sliding windows of already-imported Matrix tools."""
+    if (module := sys.modules.get("mindroom.custom_tools.matrix_api")) is not None:
+        with module.MatrixApiTools._rate_limit_lock:
+            module.MatrixApiTools._recent_write_units.clear()
+    if (module := sys.modules.get("mindroom.custom_tools.matrix_message")) is not None:
+        with module.MatrixMessageTools._rate_limit_lock:
+            module.MatrixMessageTools._recent_actions.clear()
+    if (module := sys.modules.get("mindroom.custom_tools.matrix_room")) is not None:
+        with module.MatrixRoomTools._rate_limit_lock:
+            module.MatrixRoomTools._recent_actions.clear()
+    if (module := sys.modules.get("mindroom.custom_tools.matrix_user_writes")) is not None:
+        with module._RATE_LIMIT_LOCK:
+            module._RECENT_WRITES.clear()
+    if (module := sys.modules.get("mindroom.custom_tools.matrix_voice_message")) is not None:
+        with module.MatrixVoiceMessageTools._rate_limit_lock:
+            module.MatrixVoiceMessageTools._recent_actions.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_matrix_tool_rate_limits() -> Generator[None]:
+    """Keep the worker's Matrix tool rate limits isolated per test."""
+    _clear_matrix_tool_rate_limits()
+    yield
+    _clear_matrix_tool_rate_limits()
+
+
 @pytest.fixture(autouse=True)
 def _reset_turn_claims() -> Generator[None]:
     """Give every test an empty claim registry: it is process-global, shared by every turn store of an agent."""
