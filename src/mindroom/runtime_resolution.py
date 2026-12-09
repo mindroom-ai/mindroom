@@ -92,6 +92,16 @@ class ResolvedAgentStorage:
     state_root: Path
     session_state_root: Path
 
+    def with_workspace(self, workspace: ResolvedAgentWorkspace) -> ResolvedAgentRuntime:
+        """Combine these storage roots with a resolved workspace."""
+        return ResolvedAgentRuntime(
+            self.execution,
+            self.scope_path,
+            self.state_root,
+            self.session_state_root,
+            workspace,
+        )
+
     def workspace(
         self,
         config: Config,
@@ -118,15 +128,6 @@ class ResolvedKnowledgeBinding:
     storage_root: Path
     knowledge_path: Path
     incremental_sync_on_access: bool
-
-
-def _knowledge_refresh_enabled(
-    *,
-    file_watch_enabled: bool,
-    has_git_sync: bool,
-) -> bool:
-    """Return whether a knowledge base has any refresh mechanism available."""
-    return file_watch_enabled or has_git_sync
 
 
 def resolve_agent_execution(
@@ -203,7 +204,6 @@ def resolve_agent_runtime(
         execution_identity=execution_identity,
     )
     resolved_execution = resolved_storage.execution
-    state_root = resolved_storage.state_root
     if create:
         record_private_instance_owner(agent_name, resolved_execution, runtime_paths)
 
@@ -237,13 +237,7 @@ def resolve_agent_runtime(
             knowledge_paths=knowledge_paths,
             protected_paths=protected_knowledge_paths,
         )
-    return ResolvedAgentRuntime(
-        execution=resolved_execution,
-        scope_path=resolved_storage.scope_path,
-        state_root=state_root,
-        session_state_root=resolved_storage.session_state_root,
-        workspace=workspace,
-    )
+    return resolved_storage.with_workspace(workspace)
 
 
 def resolve_agent_storage(
@@ -309,10 +303,7 @@ def resolve_knowledge_binding(
 ) -> ResolvedKnowledgeBinding:
     """Resolve one knowledge base to its effective storage and workspace-derived path."""
     base_config = config.get_knowledge_base_config(base_id)
-    refresh_enabled = _knowledge_refresh_enabled(
-        file_watch_enabled=base_config.watch,
-        has_git_sync=base_config.git is not None,
-    )
+    refresh_enabled = base_config.watch or base_config.git is not None
     effective_agent_name = config.get_private_knowledge_base_agent(base_id)
     if effective_agent_name is None:
         knowledge_path = shared_knowledge_path(base_config.path, runtime_paths)

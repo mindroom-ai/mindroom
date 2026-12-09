@@ -69,18 +69,16 @@ _PrivateWorkerScope = Literal["user", "user_agent"]
 RoomReplyMode = Literal["auto", "mentions"]
 # Names the primary used beside private workspaces before storage format v2. Keep reserving them so
 # the migration can distinguish state from workspaces, even for agents no longer in the config.
-# LEGACY_COMPAT: Agno Learning databases left in private state roots.
+# LEGACY_COMPAT: Agno Learning databases left beside private workspaces.
 # Legacy format: `learning/<agent>.db` holding requester profiles and memories, written while Learning was enabled.
 # Last legacy release: v2026.10.498; replacement: v2026.10.499 retired Learning and writes no learning databases.
-# Handling: Nothing reads or removes these databases, so `learning` stays reserved and a worker never mounts a leftover
-#   learning database as a private workspace.
+# Handling: Storage v2 relocates these databases; `learning` stays reserved to distinguish them from workspaces.
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
 # LEGACY_COMPAT: File memory left in `memory_files/` beside a private workspace.
 # Legacy format: `memory_files/<scope>/`, the file-memory root of a scope whose agent had no workspace file-memory path,
-#   which the primary could write into a private state root.
+#   which the primary could write beside a private workspace.
 # Last legacy release: v2026.10.732; replacement: unreleased; file memory lives only in workspaces and team roots.
-# Handling: Nothing reads or removes these files, so `memory_files` stays reserved and a worker never mounts leftover
-#   primary-written memory as a private workspace.
+# Handling: Storage v2 relocates these files; `memory_files` stays reserved to distinguish them from workspaces.
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
 _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
     {
@@ -197,7 +195,7 @@ class AgentPrivateConfig(BaseModel):
     )
     root: str | None = Field(
         default=None,
-        description="Private root path relative to the canonical private-instance state root; defaults to <agent_name>_data",
+        description="Workspace path relative to the private-instance agent directory under private_instances/; defaults to <agent_name>_data",
     )
     template_dir: str | None = Field(
         default=None,

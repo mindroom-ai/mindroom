@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 from mindroom import debug_report as debug_report_module
 from mindroom.cli.debug_report import _resolve_sources
 from mindroom.cli.main import app
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.debug_report import (
     DebugReportSources,
     _postgres_query,
@@ -47,6 +47,7 @@ from mindroom.session_storage.agent_storage import (
 from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
+from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION
 from mindroom.tool_system import tool_calls
 from mindroom.tool_system.worker_routing import (
     agent_scope_root_path,
@@ -142,7 +143,6 @@ _OUTBOX_INSERT = (
 
 def test_runtime_names_and_paths_copied_by_the_reader_match_the_runtime(tmp_path: Path) -> None:
     """The reader stays stdlib-only, so its copies of runtime names and file layouts are pinned to the originals."""
-    assert debug_report_module._AI_RUN_KEY == AI_RUN_METADATA_KEY
     assert collect_ids(None, room_id=ROOM, thread_id="$root").session_ids == {create_session_id(ROOM, "$root")}
     assert collect_ids(None, room_id=ROOM).session_ids == {create_session_id(ROOM, None)}
     assert debug_report_module._TOOL_CALL_ROTATIONS == tool_calls._TOOL_CALL_LOG_BACKUPS
@@ -358,7 +358,7 @@ def test_read_runs_matches_session_and_decodes_its_rows(tmp_path: Path) -> None:
     """Runs match by session id, and each run row comes with its message and tool rows, JSON columns as nested objects."""
     _seed_general_runs(tmp_path)
     ids = collect_ids(None, room_id=ROOM, thread_id="$root")
-    result = _read_runs(tmp_path, ids)
+    result = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
     assert result.status == "ok"
     [item] = result.items
     assert item["run_id"] == "run-1"
@@ -378,7 +378,11 @@ def test_read_runs_names_the_fold_that_took_a_message(tmp_path: Path) -> None:
     scope = HistoryScope(kind="agent", scope_id="general")
     fold_id = store_fold(storage, f"{ROOM}:$root", scope, "run-1", tool_call_ids=["call-1"])
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    result = _read_runs(
+        tmp_path,
+        collect_ids(None, room_id=ROOM, thread_id="$root"),
+        agent_root=tmp_path / "agent_state",
+    )
 
     [item] = result.items
     assert [(message["folded_by"], message["data"].get("tool_call_id")) for message in item["messages"]] == [
@@ -453,7 +457,7 @@ def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_p
         session_ids=frozenset(session_id for store in goldens for session_id in store.sessions),
     )
 
-    unconverted = _read_runs(tmp_path, ids)
+    unconverted = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
 
     assert unconverted.status == "error"
     assert unconverted.error is not None
@@ -462,7 +466,7 @@ def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_p
     for store, database in zip(goldens, databases, strict=True):
         prepare_conversation_database(database, store.names, recorded_owner(database))
         assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").is_file()
-    converted = _read_runs(tmp_path, ids)
+    converted = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
 
     assert converted.status == "ok"
     assert converted.error is None
@@ -486,7 +490,7 @@ def test_read_runs_matches_a_run_id_alone(tmp_path: Path) -> None:
     _seed_general_runs(tmp_path)
     ids = dataclasses.replace(collect_ids(None, event_ids=["$x"]), run_ids=frozenset({"run-other"}))
     assert ids.session_ids == frozenset()
-    result = _read_runs(tmp_path, ids)
+    result = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
     assert [item["run_id"] for item in result.items] == ["run-other"]
 
 
@@ -503,7 +507,7 @@ def test_read_runs_keeps_the_newest_runs_across_databases(tmp_path: Path, monkey
     )
     _seed_runs(tmp_path / "teams" / "crew", ROOM, [("run-250", 250)])
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM))
+    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM), agent_root=tmp_path / "agent_state")
 
     assert result.status == "ok"
     assert [item["run_id"] for item in result.items] == ["run-250", "run-300"]
@@ -527,7 +531,7 @@ def test_read_runs_reads_only_the_runtime_session_database_layouts(tmp_path: Pat
     for state_root in [*state_roots, agent_workspace_root_path(root, "general")]:
         _seed_runs(state_root, f"{ROOM}:$root", [(f"run-{state_root.name}", 1_723_837_600)])
 
-    result = _read_runs(root, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    result = _read_runs(root, collect_ids(None, room_id=ROOM, thread_id="$root"), agent_root=root / "agent_state")
 
     assert result.paths == sorted(str(state_root / "sessions" / f"{state_root.name}.db") for state_root in state_roots)
     assert sorted(item["run_id"] for item in result.items) == ["run-crew", "run-general", "run-helper", "run-system"]
@@ -535,7 +539,7 @@ def test_read_runs_reads_only_the_runtime_session_database_layouts(tmp_path: Pat
 
 def test_read_runs_reports_missing_databases(tmp_path: Path) -> None:
     """A session root without databases is reported as missing."""
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM))
+    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM), agent_root=tmp_path / "agent_state")
     assert result.status == "missing"
 
 
@@ -812,6 +816,29 @@ def test_debug_report_explains_pending_agent_state_relocation(tmp_path: Path, re
     assert "Agent state v2 relocation is pending" in result["error"]
 
 
+@pytest.mark.parametrize("current", [False, True], ids=["staging-only", "stamped-v2"])
+def test_debug_report_checks_staging_and_format_stamp(tmp_path: Path, current: bool) -> None:
+    """An interrupted copy can outlast the source DB; a v2 stamp makes stray legacy files irrelevant."""
+    session_id = f"{ROOM}:$root"
+    _seed_runs(tmp_path / "agent_state/agents/example", session_id, [("relocated", 1)])
+    if current:
+        _seed_runs(tmp_path / "agents/example", session_id, [("stray", 2)])
+        stamp = tmp_path / "tracking/storage_format.json"
+        stamp.parent.mkdir()
+        stamp.write_text(json.dumps({"format_version": CURRENT_STORAGE_FORMAT_VERSION}), encoding="utf-8")
+    else:
+        (tmp_path / "agent_state/.migration-v2").mkdir()
+    ids = collect_ids(None, room_id=ROOM, thread_id="$root")
+    result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
+    if current:
+        assert result["status"] == "ok"
+        assert [item["run_id"] for item in result["items"]] == ["relocated"]
+        assert result["error"] is None
+    else:
+        assert result["status"] == "error"
+        assert "relocation is pending" in result["error"]
+
+
 @pytest.mark.parametrize("safe_db", ["teams/ops", "system", "corrupt"])
 def test_pending_relocation_still_reads_non_agent_runs(
     tmp_path: Path,
@@ -856,7 +883,11 @@ def test_read_runs_keeps_healthy_databases_when_one_fails(tmp_path: Path) -> Non
     broken = tmp_path / "agent_state" / "agents" / "x" / "sessions" / "x.db"
     _write_corrupt_database(broken)
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    result = _read_runs(
+        tmp_path,
+        collect_ids(None, room_id=ROOM, thread_id="$root"),
+        agent_root=tmp_path / "agent_state",
+    )
 
     assert result.status == "ok"
     assert [item["run_id"] for item in result.items] == ["run-1"]

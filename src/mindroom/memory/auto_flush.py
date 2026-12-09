@@ -163,7 +163,7 @@ def _flush_scope(
         or not is_recorded_private_instance(storage_root, worker_key, requester_id, strict=strict)
     ):
         return None
-    # The state root is unique per agent and per private instance, and stable across restarts.
+    # The logical scope path is unique per agent and per private instance, and stable across restarts.
     return FlushScope(agent_name, identity, resolved.scope_path.as_posix())
 
 

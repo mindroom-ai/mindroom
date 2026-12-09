@@ -335,4 +335,4 @@ async def test_neither_the_startup_sweep_nor_the_debug_report_takes_a_backup_for
     with closing(sqlite3.connect(database)) as connection:
         assert connection.execute("SELECT count(*) FROM code_sessions_usage").fetchone() == (3,)
     assert backup.read_bytes() == backup_bytes
-    assert _session_databases(root) == [database]
+    assert _session_databases(root, agent_root=root / "agent_state") == [database]

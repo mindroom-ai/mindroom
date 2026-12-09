@@ -6181,6 +6181,7 @@ depends_on = [
     "mindroom.orchestration.rooms",
     "mindroom.orchestration.runtime",
     "mindroom.orchestration.script_runtime",
+    "mindroom.orchestration.agent_state_migration",
     "mindroom.orchestration.storage_preparation",
     "mindroom.orchestration.thread_auto_reopen_runtime",
     "mindroom.orchestration.thread_snooze_runtime",
@@ -7018,7 +7019,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.memory.legacy_auto_flush"
 depends_on = [
-    "mindroom.constants",
     "mindroom.durable_write",
     "mindroom.history.session_runs",
     "mindroom.logging_config",
@@ -13425,6 +13425,7 @@ depends_on = [
     "mindroom.postgres_utils",
     "mindroom.session_storage.postgres_backend",
     "mindroom.session_storage.schema",
+    "mindroom.storage_format",
 ]
 visibility = ["mindroom.cli.debug_report"]
 
@@ -15353,8 +15354,8 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 
 [[modules]]
 path = "mindroom.storage_format"
-depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.runtime_env_policy", "mindroom.startup_errors"]
-visibility = ["mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestrator"]
+depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
+visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestrator"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -15370,6 +15371,7 @@ expose = [
     "VolumeFormatStatus",
     "check_storage_format",
     "finalize_storage_format",
+    "inspect_primary_storage_format",
     "inspect_storage_format",
     "resolve_upgrade_path",
     "validate_storage_format_config",
@@ -15386,7 +15388,7 @@ depends_on = [
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.storage_format",
 ]
-visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.orchestration.storage_preparation"

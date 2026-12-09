@@ -833,7 +833,10 @@ def private_instance_scope_root_path(base_storage_path: Path, worker_key: str) -
     return _scoped_root(base_storage_path, _PRIVATE_INSTANCE_ROOT_DIRNAME, worker_dir_name(worker_key))
 
 
-def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("workers")) -> bool:
+def written_by_other_workers(
+    relative_path: Path,
+    worker_roots: Path = Path(DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX),
+) -> bool:
     """Return whether sandbox workers can write below this storage-relative path."""
     parts = relative_path.parts
     return (
@@ -844,7 +847,7 @@ def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("wor
 
 
 def private_root_name(agent_name: str, authored_root: str | None) -> str:
-    """Return the private workspace path below one private state root."""
+    """Return the private workspace path below the private instance's agent directory."""
     return authored_root or f"{agent_name}_data"
 
 

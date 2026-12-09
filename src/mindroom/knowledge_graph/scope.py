@@ -73,8 +73,7 @@ def graph_scope(
     execution_identity: ToolExecutionIdentity | None,
 ) -> GraphScope:
     """Return the graph of one agent, or of the private instance the identity resolves to."""
-    scope_key = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).scope_path.as_posix()
-    is_private = config.get_agent(agent_name).private is not None
+    resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity)
     embedder_signature = graph_embedder_signature(config)
     # Rebuild both the graph and its ingestion progress on a backend or incompatible format change.
     signature = (_GRAPH_BACKEND, *embedder_signature)
@@ -82,8 +81,8 @@ def graph_scope(
         signature = (*signature, f"generation {generation}")
     return GraphScope(
         agent_name=agent_name,
-        execution_identity=execution_identity if is_private else None,
-        graph_name=_graph_name(scope_key, signature),
+        execution_identity=execution_identity if resolved.execution.is_private else None,
+        graph_name=_graph_name(resolved.scope_path.as_posix(), signature),
         embedder_signature=embedder_signature,
     )
 

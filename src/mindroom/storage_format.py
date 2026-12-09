@@ -12,7 +12,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from mindroom import __version__
-from mindroom.constants import kubernetes_worker_storage_subpath_prefix, resolve_session_state_root
+from mindroom.constants import (
+    PRIMARY_STORAGE_DIRS,
+    configured_kubernetes_worker_storage_subpath_prefix,
+    resolve_session_state_root,
+)
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
@@ -20,7 +24,6 @@ from mindroom.path_confinement import (
     read_regular_file_within_root,
     write_file_within_root,
 )
-from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
@@ -39,6 +42,7 @@ __all__ = [
     "VolumeFormatStatus",
     "check_storage_format",
     "finalize_storage_format",
+    "inspect_primary_storage_format",
     "inspect_storage_format",
     "resolve_upgrade_path",
     "validate_storage_format_config",
@@ -53,39 +57,6 @@ _STAMP = Path("tracking") / STORAGE_FORMAT_FILENAME
 _PRIMARY_TRACKING_LOCKS = frozenset({"runtime.lock", "personal_agents.lock", "contacts.lock"})
 _UPGRADE_SENTINEL = ".mindroom-storage-upgrade.json"
 _PRIMARY_SENTINELS = ("matrix_state.yaml", "memory_flush_state.json", "memory_flush_state.json.tmp", _UPGRADE_SENTINEL)
-_PRIMARY_DIRS = (
-    "agent_state",
-    "private_instances",
-    "teams",
-    "system",
-    "team_memory",
-    "encryption_keys",
-    "sync_continuity",
-    "knowledge_db",
-    "knowledge_git",
-    "knowledge_graph",
-    "subagent_sessions",
-    "credentials",
-    "private_oauth",
-    "oauth_state",
-    "temporary_secrets",
-    "plugins",
-    "primary_runtime_scoped_credentials",
-    "accounts",
-    "workers",
-    "control_state",
-    "egress_broker",
-    "mcp_gateway",
-    "attachments",
-    "incoming_media",
-    "budgets",
-    "todo",
-    "call_transcripts",
-    "report_publishing",
-    "thread_exports",
-    "desktop_bridge",
-    "tool_jobs",
-)
 _SESSION_DIRS = ("agents", "private_instances", "teams", "system")
 logger = get_logger(__name__)
 
@@ -224,7 +195,7 @@ def _find_state_indicator(root_fd: int, label: _Volume) -> str | None:  # noqa: 
     for name in _PRIMARY_SENTINELS if primary else (_UPGRADE_SENTINEL,):
         if probe(_entry_mode, root_fd, name) is not None:
             return name
-    for name in _PRIMARY_DIRS if primary else _SESSION_DIRS:
+    for name in PRIMARY_STORAGE_DIRS if primary else _SESSION_DIRS:
         if probe(_dir_has_non_noise_entries, root_fd, name):
             return f"{name}/"
     if primary and (match := probe(find_agent_state)) is not None:
@@ -293,17 +264,21 @@ def _inspect_volume(root: Path, label: _Volume, *, skip_root: Path | None = None
         return VolumeFormatStatus(label, root, root / _STAMP, "corrupt", detail=str(exc))
 
 
+def inspect_primary_storage_format(root: Path) -> VolumeFormatStatus:
+    """Inspect just the primary volume without requiring a runtime configuration."""
+    primary = _inspect_volume(root, "storage")
+    assert primary is not None  # No deduplication for the first volume.
+    return primary
+
+
 def inspect_storage_format(runtime_paths: RuntimePaths) -> tuple[VolumeFormatStatus, ...]:
     """Inspect the primary and any distinct session volume without creating or modifying anything."""
     root = runtime_paths.storage_root
     try:
-        kubernetes_worker_storage_subpath_prefix(
-            runtime_paths.env_value(KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"]),
-        )
+        configured_kubernetes_worker_storage_subpath_prefix(runtime_paths)
     except ValueError as exc:
         return (VolumeFormatStatus("storage", root, root / _STAMP, "corrupt", detail=str(exc)),)
-    primary = _inspect_volume(root, "storage")
-    assert primary is not None  # No deduplication for the first volume.
+    primary = inspect_primary_storage_format(root)
     try:
         session_root = resolve_session_state_root(root, runtime_paths)
     except (OSError, RuntimeError, ValueError) as exc:

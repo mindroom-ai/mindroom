@@ -27,7 +27,6 @@ from mindroom.runtime_env_policy import (
     KUBERNETES_POD_CPU_LIMIT_ENV,
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     KUBERNETES_POD_MEMORY_LIMIT_BYTES_ENV,
-    KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY,
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SHARED_CREDENTIALS_PATH_ENV,
     is_trusted_tool_runtime_env_file_name,
@@ -75,7 +74,6 @@ _WORKSPACE_ENV_HOOK_MAX_SCRIPT_BYTES = 64 * 1024
 _WORKSPACE_ENV_HOOK_MAX_OUTPUT_BYTES = 256 * 1024
 _WORKSPACE_ENV_HOOK_MAX_VALUE_BYTES = 32 * 1024
 _WORKSPACE_ENV_HOOK_MAX_OVERLAY_BYTES = 128 * 1024
-_KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"]
 _WORKER_CPUS_ENV = "MINDROOM_WORKER_CPUS"
 _WORKER_MEMORY_BYTES_ENV = "MINDROOM_WORKER_MEMORY_BYTES"
 _DERIVED_WORKER_CPU_ENV_NAMES = (
@@ -142,7 +140,7 @@ def _shared_root_from_dedicated_worker_root(
     if resolved_dedicated_root.name != worker_dir_name(worker_key):
         return None
 
-    prefix_parts = tuple(Path(storage_subpath_prefix.strip("/")).parts)
+    prefix_parts = Path(storage_subpath_prefix).parts
     parent = resolved_dedicated_root.parent
     for expected_part in reversed(prefix_parts):
         if parent.name != expected_part:
@@ -161,9 +159,7 @@ def _runner_shared_storage_root(runtime_paths: RuntimePaths) -> Path | None:
     if worker_key is None:
         return None
 
-    storage_subpath_prefix = constants.kubernetes_worker_storage_subpath_prefix(
-        runtime_paths.env_value(_KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV),
-    )
+    storage_subpath_prefix = constants.configured_kubernetes_worker_storage_subpath_prefix(runtime_paths)
     return _shared_root_from_dedicated_worker_root(
         dedicated_root=runner_dedicated_worker_root(runtime_paths),
         worker_key=worker_key,

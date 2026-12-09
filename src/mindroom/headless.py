@@ -91,7 +91,11 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
-from mindroom.orchestration.agent_state_migration import migrate_agent_state, needs_agent_state_migration
+from mindroom.orchestration.agent_state_migration import (
+    agent_state_prerequisites_error,
+    migrate_agent_state,
+    needs_agent_state_migration,
+)
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
@@ -698,22 +702,21 @@ def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[Non
 
 async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
     root = paths.storage_root
-    while needs_agent_state_migration(paths):
+    while await run_blocking_until_complete(needs_agent_state_migration, paths):
         # Concurrent invocations in this process wait for the first one to seal the store. The file lock
         # still fails fast if a different process owns the runtime.
+        owned: Future[None] = Future()
         with _STORAGE_MIGRATIONS_LOCK:
-            pending = _STORAGE_MIGRATIONS.get(root)
-            if pending is None:
-                _STORAGE_MIGRATIONS[root] = Future()
-        if pending is not None:
+            pending = _STORAGE_MIGRATIONS.setdefault(root, owned)
+        if pending is not owned:
             await asyncio.shield(asyncio.wrap_future(pending))
             continue
         try:
             await _migrate_persistent_storage(paths)
         finally:
             with _STORAGE_MIGRATIONS_LOCK:
-                completed = _STORAGE_MIGRATIONS.pop(root)
-            completed.set_result(None)
+                del _STORAGE_MIGRATIONS[root]
+            owned.set_result(None)
         return
 
 
@@ -724,14 +727,14 @@ async def _migrate_persistent_storage(paths: RuntimePaths) -> None:
         msg = f"Agent state v2 migration requires exclusive access; another MindRoom process holds {lock_path}"
         raise StorageFormatError(msg)
     try:
-        if needs_agent_state_migration(paths):
-            await migrate_private_storage(paths)
-            blockers: list[str] = []
-            await migrate_state_root_records(paths, blockers=blockers)
-            if blockers:
-                msg = "Agent state v2 migration prerequisites did not converge:\n" + "\n".join(blockers)
-                raise StorageFormatError(msg)
-            await run_blocking_until_complete(migrate_agent_state, paths.storage_root)
+        if not await run_blocking_until_complete(needs_agent_state_migration, paths):
+            return
+        await migrate_private_storage(paths)
+        blockers: list[str] = []
+        await migrate_state_root_records(paths, blockers=blockers)
+        if blockers:
+            raise agent_state_prerequisites_error(blockers)
+        await run_blocking_until_complete(migrate_agent_state, paths.storage_root)
     finally:
         release_file_lock(lock)
 
@@ -748,7 +751,7 @@ async def _open_session(
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
         if storage is not None:
             await _prepare_persistent_storage(paths)
-        if storage is None and "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
+        elif "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
             # Closing the invocation can delete its SQLite files, not rows in a shared database.
             config = config.model_copy(
                 update={"session_storage": StoreDatabaseConfig(), "workflow_runs": StoreDatabaseConfig()},

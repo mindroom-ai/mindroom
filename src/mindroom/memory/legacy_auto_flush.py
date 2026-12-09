@@ -7,7 +7,6 @@ import sqlite3
 import stat
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import agent_session_namespace
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history.session_runs import matrix_turns, start_seq
 from mindroom.logging_config import get_logger
@@ -132,7 +131,7 @@ def _migration_database_path(
         and name not in config.agents
         and runtime_paths.env_value(SESSION_STORAGE_PATH_ENV) is None
     ):
-        agents = agent_session_namespace(runtime_paths) / "agents"
+        agents = runtime_paths.storage_root / "agent_state" / "agents"
         root = agents / name
         if not agents.is_symlink() and not root.is_symlink():
             return TableNames(name).database_path(root)

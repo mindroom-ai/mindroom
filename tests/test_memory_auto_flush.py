@@ -8,7 +8,6 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -68,6 +67,7 @@ from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     import httpx
 
@@ -256,24 +256,27 @@ def _entry(tmp_path: Path, session_id: str) -> dict[str, object]:
 
 
 @contextmanager
+def _deny_owner_record(blocked: Path) -> Iterator[None]:
+    from mindroom.private_storage import private_instance_identity_store  # noqa: PLC0415
+
+    load = private_instance_identity_store.load_private_instance_record_payload
+
+    def denied_owner(path: Path, *, dir_fd_root: Path | None = None) -> object | None:
+        if dir_fd_root is not None and dir_fd_root / path == blocked:
+            msg = "owner record could not be read"
+            raise PermissionError(msg)
+        return load(path, dir_fd_root=dir_fd_root)
+
+    with patch.object(private_instance_identity_store, "load_private_instance_record_payload", denied_owner):
+        yield
+
+
+@contextmanager
 def _deny_path_operation(
     blocked: Path,
     operation: str = "lstat",
     message: str = "owner record could not be read",
 ) -> Iterator[None]:
-    if blocked.name == ".mindroom-private-instance.json":
-        from mindroom.private_storage import private_instance_identity_store  # noqa: PLC0415
-
-        load = private_instance_identity_store.load_private_instance_record_payload
-
-        def denied_owner(path: Path, *, dir_fd_root: Path | int | None = None) -> object:
-            if isinstance(dir_fd_root, Path) and dir_fd_root / path == blocked:
-                raise PermissionError(message)
-            return load(path, dir_fd_root=dir_fd_root)
-
-        with patch.object(private_instance_identity_store, "load_private_instance_record_payload", denied_owner):
-            yield
-        return
     original = getattr(type(blocked), operation)
 
     def denied(path: Path, **kwargs: object) -> object:
@@ -545,7 +548,7 @@ async def test_private_scope_retries_owner_read_error(tmp_path: Path, extractor:
         patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
         patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
     ):
-        with _deny_path_operation(owner_record):
+        with _deny_owner_record(owner_record):
             await worker._run_cycle()
             await worker._run_cycle()
         open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
@@ -984,7 +987,7 @@ async def test_startup_migrates_healthy_private_cursor_despite_unreadable_siblin
     owner_record = progress.parent / alice_scope / ".mindroom-private-instance.json"
 
     blockers: list[str] = []
-    with _deny_path_operation(owner_record):
+    with _deny_owner_record(owner_record):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
 
     assert _entry(tmp_path, session) == {"updated_at": 0, "seq": 1, "failures": 0, "failing_since": 0, "retry_at": 0}
@@ -1008,8 +1011,6 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
         },
     )
     paths = runtime_paths_for(config)
-    root = paths.storage_root / "agents" / "agent_a"
-    root.mkdir(parents=True)
     worker = await _started(config)
     session = _thread("shared")
     _seed(config, session, [_run(f"old-{i}", session, T0 + i + 1) for i in range(12)], agent="agent_a")

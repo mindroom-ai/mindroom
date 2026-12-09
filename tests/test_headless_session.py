@@ -15,7 +15,7 @@ from mindroom import ai, headless, logging_config
 from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS
-from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
+from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.messages import Message
@@ -153,12 +153,22 @@ async def test_headless_session_relocates_v1_history_under_runtime_lock(
     async with headless.HeadlessSession(config, agent="coder", storage=storage, session_id=session_id) as reopened:
         assert not v1.exists()
         assert (v2 / "coder.db").is_file()
-        lock = try_exclusive_file_lock(lock_path)
-        assert lock is not None
-        release_file_lock(lock)
+        assert not file_lock_is_held(lock_path)
         assert (await reopened.send("Continue")).text == "Continued"
     assert "Remember this v1 request" in _sent(model.requests[-1], "user")
     assert "Persisted answer" in _sent(model.requests[-1], "assistant")
+
+
+@pytest.mark.asyncio
+async def test_headless_rejects_a_dangling_storage_symlink(tmp_path: Path) -> None:
+    """The format gate sees the dangling link, not a supposedly fresh target."""
+    storage = tmp_path / "storage"
+    target = tmp_path / "missing"
+    storage.symlink_to(target, target_is_directory=True)
+    with pytest.raises(StorageFormatError, match="failed storage format validation"):
+        async with headless.HeadlessSession(_config(tools=[]), agent="coder", storage=storage):
+            pytest.fail("opened a session on a dangling storage link")
+    assert not target.exists()
 
 
 @pytest.mark.asyncio

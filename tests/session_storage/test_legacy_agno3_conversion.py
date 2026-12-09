@@ -1929,7 +1929,8 @@ async def test_the_startup_sweep_does_not_follow_a_linked_root(tmp_path: Path) -
     paths, root = _runtime(tmp_path)
     healthy = _team_store_at(root / "teams")
     outside = _store_at(tmp_path / "outside/agents/code")
-    (root / "agents").symlink_to(tmp_path / "outside/agents", target_is_directory=True)
+    (root / "agent_state").mkdir()
+    (root / "agent_state/agents").symlink_to(tmp_path / "outside/agents", target_is_directory=True)
 
     await migrate_conversation_storage(paths)
 

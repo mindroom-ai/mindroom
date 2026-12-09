@@ -30,6 +30,7 @@ __all__ = [
     "AGENT_AUTHORED_KEY",
     "AGENT_NAME_PATTERN",
     "AGENT_STATE_MIGRATION_RECEIPT",
+    "AGENT_STATE_MIGRATION_STAGING",
     "AI_RUN_METADATA_KEY",
     "AI_RUN_METADATA_VERSION",
     "ATTACHMENT_IDS_KEY",
@@ -94,6 +95,7 @@ __all__ = [
     "OWNER_RUN_METADATA_KEY",
     "PER_FIRE_THREAD_ROOT_EVENT_ID_KEY",
     "PER_FIRE_THREAD_ROOT_KEY",
+    "PRIMARY_STORAGE_DIRS",
     "PRIOR_USAGE_BY_RUN_METADATA_KEY",
     "PRIOR_USAGE_RUN_METADATA_KEY",
     "PROMPT_CACHE_IDLE_SECONDS",
@@ -182,6 +184,7 @@ __all__ = [
     "build_execution_tool_env",
     "config_relative_path",
     "config_search_locations",
+    "configured_kubernetes_worker_storage_subpath_prefix",
     "deserialize_runtime_paths",
     "deserialize_startup_manifest",
     "encryption_keys_dir",
@@ -245,47 +248,47 @@ CONFIG_CONFIRMATION_REACTION_KEY = "com.mindroom.config_confirmation_reaction"
 DEFAULT_MINDROOM_URL = "http://127.0.0.1:8765"
 DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
 AGENT_STATE_MIGRATION_RECEIPT = Path("tracking/agent_state_migrated.json")
+AGENT_STATE_MIGRATION_STAGING = Path("agent_state/.migration-v2")
 _KUBERNETES_SCRATCH_PREFIX_ENV = runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY[
     "storage_subpath_prefix"
 ]
 _WORKER_MOUNT_NAMES = ("agents", "private_instances", "shared_directories", "sandbox-runner")
+PRIMARY_STORAGE_DIRS = (
+    "agent_state",
+    "private_instances",
+    "teams",
+    "system",
+    "team_memory",
+    "encryption_keys",
+    "sync_continuity",
+    "knowledge_db",
+    "knowledge_git",
+    "knowledge_graph",
+    "subagent_sessions",
+    "credentials",
+    "private_oauth",
+    "oauth_state",
+    "temporary_secrets",
+    "plugins",
+    "primary_runtime_scoped_credentials",
+    "accounts",
+    "workers",
+    "control_state",
+    "egress_broker",
+    "mcp_gateway",
+    "attachments",
+    "incoming_media",
+    "budgets",
+    "todo",
+    "call_transcripts",
+    "report_publishing",
+    "thread_exports",
+    "desktop_bridge",
+    "tool_jobs",
+)
 _RESERVED_KUBERNETES_SCRATCH_ROOTS = frozenset(
-    {
-        *_WORKER_MOUNT_NAMES,
-        "accounts",
-        "agent_state",
-        "attachments",
-        "browser-profiles",
-        "budgets",
-        "call_transcripts",
-        "control_state",
-        "credentials",
-        "desktop_bridge",
-        "egress_broker",
-        "encryption_keys",
-        "incoming_media",
-        "knowledge_db",
-        "knowledge_git",
-        "knowledge_graph",
-        "logs",
-        "mcp_gateway",
-        "oauth_state",
-        "plugins",
-        "primary_runtime_scoped_credentials",
-        "private_oauth",
-        "report_publishing",
-        "sessions",
-        "subagent_sessions",
-        "sync_continuity",
-        "system",
-        "team_memory",
-        "teams",
-        "temporary_secrets",
-        "thread_exports",
-        "todo",
-        "tool_jobs",
-        "tracking",
-    },
+    {*PRIMARY_STORAGE_DIRS, *_WORKER_MOUNT_NAMES, "browser-profiles", "logs", "sessions", "tracking"}
+    - {DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX},
 )
 DEFAULT_MATRIX_HOMESERVER = "https://mindroom.chat"
 # Raise the per-room Classic Sync timeline limit above the homeserver default
@@ -613,6 +616,11 @@ def kubernetes_worker_storage_subpath_prefix(value: str | None) -> str:
     return prefix
 
 
+def configured_kubernetes_worker_storage_subpath_prefix(runtime_paths: RuntimePaths) -> str:
+    """Read and validate the effective Kubernetes scratch prefix."""
+    return kubernetes_worker_storage_subpath_prefix(runtime_paths.env_value(_KUBERNETES_SCRATCH_PREFIX_ENV))
+
+
 def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
     """Map primary state into optional dedicated session storage using its unchanged logical scope."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
@@ -620,9 +628,7 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
         return state_root
 
     storage_root = runtime_paths.storage_root.expanduser().resolve()
-    kubernetes_scratch = kubernetes_worker_storage_subpath_prefix(
-        runtime_paths.env_value(_KUBERNETES_SCRATCH_PREFIX_ENV),
-    )
+    kubernetes_scratch = configured_kubernetes_worker_storage_subpath_prefix(runtime_paths)
     # Both charts mount the sidecar scratch directory and workspace trees. Docker always uses workers/;
     # Kubernetes can mount its scratch space below a different prefix on the same volume.
     worker_mounts = tuple(

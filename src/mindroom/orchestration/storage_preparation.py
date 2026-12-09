@@ -77,7 +77,7 @@ async def prepare_runtime_storage(
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
     await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
-    if relocate_agents and relocation_blockers:
+    if relocation_blockers:
         return tuple(relocation_blockers)
     if start_probes is not None:
         start_probes()

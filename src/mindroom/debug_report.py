@@ -21,7 +21,13 @@ if sys.version_info >= (3, 14):
 else:
     from backports import zstd
 
-from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT, agent_session_namespace_for_roots
+from mindroom.constants import (
+    AGENT_STATE_MIGRATION_RECEIPT,
+    AGENT_STATE_MIGRATION_STAGING,
+    AI_RUN_METADATA_KEY,
+    agent_session_namespace_for_roots,
+)
+from mindroom.storage_format import inspect_primary_storage_format
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -30,7 +36,6 @@ if TYPE_CHECKING:
 
 __all__ = ["DebugReportSources", "build_debug_report", "collect_ids"]
 
-_AI_RUN_KEY = "io.mindroom.ai_run"
 _JOURNAL_SOURCES = ("turns", "event_redactions", "journal_events", "delivery_outbox")
 _MAX_JSONL_RECORDS = 1000
 _MAX_RUNS = 100
@@ -39,9 +44,8 @@ _RUN_JSON_COLUMNS = frozenset({"record", "requirements", "metadata", "data"})
 _MAX_LOG_LINES = 2000
 _MAX_LOG_LINE_CHARS = 4000
 _TOOL_CALL_ROTATIONS = 5
-# Where the runtime keeps the state roots of its conversation databases under the session root: shared agents, teams,
-# private instances (`<worker>/<agent>`), and system usage. Agent workspaces are never walked, so a planted sessions/
-# folder is not read.
+# Agent SQLite stores use the relocated namespace on the primary volume. Team and system stores do not move.
+# These patterns do not descend into workspace contents.
 _AGENT_STATE_ROOT_GLOBS = ("agents/*", "private_instances/*/*")
 _OTHER_STATE_ROOT_GLOBS = ("teams/*", "system")
 
@@ -77,7 +81,7 @@ def _ai_runs(value: object) -> Iterator[Mapping[str, Any]]:
     """Yield every AI run block nested anywhere in an event; streaming edits carry it in m.new_content."""
     if isinstance(value, Mapping):
         for key, child in cast("Mapping[str, object]", value).items():
-            if key == _AI_RUN_KEY and isinstance(child, Mapping):
+            if key == AI_RUN_METADATA_KEY and isinstance(child, Mapping):
                 yield cast("Mapping[str, Any]", child)
             yield from _ai_runs(child)
     elif isinstance(value, list):
@@ -279,13 +283,12 @@ def _session_databases_in(root: Path, patterns: tuple[str, ...]) -> set[Path]:
 def _session_databases(
     session_root: Path,
     *,
-    agent_root: Path | None = None,
-    include_agents: bool = True,
+    agent_root: Path | None,
 ) -> list[Path]:
-    """Return every conversation database in the state roots under `session_root`, whatever its storage name."""
+    """Find team and system databases, plus agent databases if their namespace is safe to read."""
     databases = _session_databases_in(session_root, _OTHER_STATE_ROOT_GLOBS)
-    if include_agents:
-        databases.update(_session_databases_in(agent_root or session_root / "agent_state", _AGENT_STATE_ROOT_GLOBS))
+    if agent_root is not None:
+        databases.update(_session_databases_in(agent_root, _AGENT_STATE_ROOT_GLOBS))
     return sorted(databases)
 
 
@@ -293,8 +296,7 @@ def _read_runs(
     session_root: Path,
     ids: _DebugReportIds,
     *,
-    agent_root: Path | None = None,
-    include_agents: bool = True,
+    agent_root: Path | None,
 ) -> _SourceResult:
     """Read stored runs by run ID or session ID from every conversation database under the session root.
 
@@ -306,7 +308,7 @@ def _read_runs(
     the failure is recorded as `<path>: <error>` in `error`. The status is "error" only when every database
     failed, and a database that fails part-way contributes none of its rows.
     """
-    databases = _session_databases(session_root, agent_root=agent_root, include_agents=include_agents)
+    databases = _session_databases(session_root, agent_root=agent_root)
     if not databases:
         return _SourceResult("missing", [str(session_root)])
     result = _SourceResult("ok", [str(database) for database in databases])
@@ -591,9 +593,13 @@ def _read_sqlite_session_source(sources: DebugReportSources, ids: _DebugReportId
     if (
         sources.session_root == sources.storage_root
         and not (sources.storage_root / AGENT_STATE_MIGRATION_RECEIPT).exists()
-        and _session_databases_in(sources.storage_root, _AGENT_STATE_ROOT_GLOBS)
+        and (
+            (sources.storage_root / AGENT_STATE_MIGRATION_STAGING).is_dir()
+            or _session_databases_in(sources.storage_root, _AGENT_STATE_ROOT_GLOBS)
+        )
+        and inspect_primary_storage_format(sources.storage_root).status != "current"
     ):
-        result = _read_runs(sources.session_root, ids, include_agents=False)
+        result = _read_runs(sources.session_root, ids, agent_root=None)
         pending = f"{agent_root}: Agent state v2 relocation is pending; start MindRoom to migrate storage."
         if result.status == "missing":
             return _SourceResult("error", [str(agent_root)], error=pending)

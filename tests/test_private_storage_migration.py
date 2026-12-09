@@ -431,7 +431,7 @@ async def test_entries_planted_after_the_receipt_are_never_read(tmp_path: Path, 
         planted.write_text("not a scope")
     elif plant == "record":
         planted = current
-        (paths.storage_root / "tracking" / current.relative_to(paths.storage_root) / _RECORD).write_text("{")
+        _owner_record(paths, current).write_text("{")
     elif plant == "intent":
         planted = current
         (current / _INTENT).write_text('{"unrelated": true}')
@@ -1236,7 +1236,7 @@ async def test_completed_aliases_reject_tampering(tmp_path: Path, damage: str) -
         old.unlink()
         old.symlink_to(new)
     elif damage == "owner":
-        record = paths.storage_root / "tracking" / new.relative_to(paths.storage_root) / _RECORD
+        record = _owner_record(paths, new)
         payload = json.loads(record.read_text())
         payload["requester_id"] = "@other:example.org"
         record.write_text(json.dumps(payload))
@@ -1340,7 +1340,7 @@ async def test_recovery_aliases_require_recorded_publication_state(
         if damage == "primary_before_session":
             old_mirror.unlink()
         else:
-            record = paths.storage_root / "tracking" / new.relative_to(paths.storage_root) / _RECORD
+            record = _owner_record(paths, new)
             payload = json.loads(record.read_text())
             payload["worker_key"] = _OLD
             record.write_text(json.dumps(payload))

@@ -351,7 +351,8 @@ def validated_config(
         raise HeadlessConfigError(["workflow=True cannot be combined with minimal=True; select minimal on agent nodes"])
     # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
     use_library_logging()
-    storage = Path(storage).expanduser().resolve()
+    storage_path = Path(storage).expanduser()
+    storage = storage_path if storage_path.is_symlink() and not storage_path.exists() else storage_path.resolve()
     config_dir = None if config_dir is None else Path(config_dir).expanduser().resolve()
     workdir = None if workdir is None else Path(workdir).expanduser().resolve()
     runtime_paths = resolve_runtime_paths(
@@ -361,14 +362,13 @@ def validated_config(
     )
     if temporary_storage:
         # Ambient session storage must not outlive the invocation-owned root.
+        def without_session_storage(values: Mapping[str, str]) -> dict[str, str]:
+            return {name: value for name, value in values.items() if name != SESSION_STORAGE_PATH_ENV}
+
         runtime_paths = replace(
             runtime_paths,
-            process_env={
-                name: value for name, value in runtime_paths.process_env.items() if name != SESSION_STORAGE_PATH_ENV
-            },
-            env_file_values={
-                name: value for name, value in runtime_paths.env_file_values.items() if name != SESSION_STORAGE_PATH_ENV
-            },
+            process_env=without_session_storage(runtime_paths.process_env),
+            env_file_values=without_session_storage(runtime_paths.env_file_values),
         )
     flat_team_grants = team and bool(toolkits) and not isinstance(toolkits, Mapping)
     local = _local_extensions(agent, toolkits, hooks)

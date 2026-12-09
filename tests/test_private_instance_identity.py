@@ -79,7 +79,14 @@ def test_ensure_initializes_a_new_empty_private_scope(tmp_path: Path) -> None:
 
     identity = ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="requester-a")
 
-    assert load_private_instance_identity(tmp_path, scope_root) == identity
+    assert (
+        identity
+        == load_private_instance_identity(tmp_path, scope_root)
+        == PrivateInstanceIdentity(
+            worker_key=worker_key,
+            requester_id="requester-a",
+        )
+    )
 
 
 @pytest.mark.parametrize("requester_id", ["requester/a", "requester_a"])
@@ -255,7 +262,14 @@ def test_round_trips_colon_bearing_requester_ids(
         requester_id=requester_id,
     )
 
-    assert load_private_instance_identity(tmp_path, scope_root) == identity
+    assert (
+        identity
+        == load_private_instance_identity(tmp_path, scope_root)
+        == PrivateInstanceIdentity(
+            worker_key=worker_key,
+            requester_id=requester_id,
+        )
+    )
 
 
 def test_ensure_rejects_a_symlinked_private_instance_namespace(tmp_path: Path) -> None:

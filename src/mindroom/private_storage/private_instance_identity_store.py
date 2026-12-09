@@ -36,23 +36,24 @@ __all__ = [
     "PrivateInstanceIdentity",
     "PrivateInstanceIdentityError",
     "PrivateInstanceListing",
-    "decode_private_instance_record",
     "ensure_private_instance_identity",
     "is_recorded_private_instance",
     "load_private_instance_identity",
     "load_private_instance_record_payload",
+    "load_private_instance_tracking_payload",
     "parse_private_instance_identity_payload",
+    "private_instance_identity_payload",
     "private_instance_record_path",
     "private_instances_for_agent",
     "reconstruct_private_instance_worker_key",
     "scan_private_instances_for_agent",
-    "validate_private_instance_identity",
 ]
 
 PRIVATE_INSTANCE_RECORD_FILENAME: Final = ".mindroom-private-instance.json"
 _LOCK_FILENAME: Final = ".mindroom-private-instance.lock"
 _RECORD_FORMAT: Final = "mindroom-private-instance"
 _RECORD_VERSION: Final = 1
+_MAX_RECORD_BYTES = 65536
 _RECORD_FIELDS: Final = frozenset({"format", "version", "worker_key", "requester_id"})
 
 
@@ -213,15 +214,20 @@ def _worker_key_scope(worker_key: str) -> str:
     return worker_key.split(":")[2]
 
 
+def load_private_instance_tracking_payload(base: Path, scope_root: Path) -> object | None:
+    """Read the primary-owned record for a scope without yet interpreting its payload."""
+    record_path = private_instance_record_path(base, scope_root)
+    return load_private_instance_record_payload(record_path.relative_to(base), dir_fd_root=base)
+
+
 def load_private_instance_identity(base_storage_path: Path, scope_root: Path) -> PrivateInstanceIdentity | None:
     """Load and validate the identity record for one private scope, if it exists."""
     base = shared_storage_root(base_storage_path)
-    record_path = private_instance_record_path(base, scope_root)
-    payload = load_private_instance_record_payload(record_path.relative_to(base), dir_fd_root=base)
+    payload = load_private_instance_tracking_payload(base, scope_root)
     if payload is None:
         return None
     identity = parse_private_instance_identity_payload(payload)
-    validate_private_instance_identity(identity, base, scope_root)
+    _validate_identity(identity, base, scope_root)
     return identity
 
 
@@ -240,11 +246,11 @@ def ensure_private_instance_identity(
 ) -> PrivateInstanceIdentity | None:
     """Create, validate, or deliberately leave undiscoverable one private scope record."""
     requested_identity = parse_private_instance_identity_payload(
-        {"format": _RECORD_FORMAT, "version": _RECORD_VERSION, "worker_key": worker_key, "requester_id": requester_id},
+        private_instance_identity_payload(worker_key, requester_id),
     )
     trusted_base_path = shared_storage_root(base_storage_path)
     scope_root = private_instance_scope_root_path(trusted_base_path, worker_key)
-    validate_private_instance_identity(requested_identity, trusted_base_path, scope_root)
+    _validate_identity(requested_identity, trusted_base_path, scope_root)
     existing_identity = load_private_instance_identity(trusted_base_path, scope_root)
     if existing_identity is not None:
         return _matching_identity(existing_identity, requested_identity)
@@ -262,7 +268,7 @@ def ensure_private_instance_identity(
         )
         if legacy is not None:
             legacy_identity = parse_private_instance_identity_payload(legacy)
-            validate_private_instance_identity(legacy_identity, trusted_base_path, scope_root)
+            _validate_identity(legacy_identity, trusted_base_path, scope_root)
             _matching_identity(legacy_identity, requested_identity)
         elif any(
             _scope_has_preexisting_data(trusted_base_path, relative)
@@ -273,7 +279,9 @@ def ensure_private_instance_identity(
         ):
             return None
         record = private_instance_record_path(trusted_base_path, scope_root)
-        payload = (json.dumps(_identity_payload(requested_identity), indent=2, sort_keys=True) + "\n").encode()
+        payload = (
+            json.dumps(private_instance_identity_payload(worker_key, requester_id), indent=2, sort_keys=True) + "\n"
+        ).encode()
         with open_durable_directory_within_root(
             trusted_base_path,
             record.parent.relative_to(trusted_base_path),
@@ -311,12 +319,13 @@ def _scope_has_preexisting_data(base: Path, scope: Path) -> bool:
         _raise_unreadable_record(exc)
 
 
-def _identity_payload(identity: PrivateInstanceIdentity) -> dict[str, object]:
+def private_instance_identity_payload(worker_key: str, requester_id: str) -> dict[str, object]:
+    """Build the current owner-record payload."""
     return {
         "format": _RECORD_FORMAT,
         "version": _RECORD_VERSION,
-        "worker_key": identity.worker_key,
-        "requester_id": identity.requester_id,
+        "worker_key": worker_key,
+        "requester_id": requester_id,
     }
 
 
@@ -339,8 +348,7 @@ def parse_private_instance_identity_payload(payload: object) -> PrivateInstanceI
 def load_private_instance_record_payload(
     record_path: Path,
     *,
-    dir_fd_root: Path | int | None = None,
-    max_bytes: int = 65536,
+    dir_fd_root: Path | None = None,
 ) -> object | None:
     """Read bounded, strict JSON without following links below the supplied root."""
     root = record_path.parent if dir_fd_root is None else dir_fd_root
@@ -350,17 +358,17 @@ def load_private_instance_record_payload(
             info = os.stat(relative.name, dir_fd=directory, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 _raise_invalid_record("must be a regular file")
-            raw_payload = read_regular_file_within_root(directory, relative.name, max_bytes=max_bytes)
+            raw_payload = read_regular_file_within_root(directory, relative.name, max_bytes=_MAX_RECORD_BYTES)
     except FileNotFoundError:
         return None
     except PrivateInstanceIdentityError:
         raise
     except (OSError, ValueError) as error:
         _raise_unreadable_record(error)
-    return decode_private_instance_record(raw_payload)
+    return _decode_record(raw_payload)
 
 
-def decode_private_instance_record(raw_payload: bytes) -> object:
+def _decode_record(raw_payload: bytes) -> object:
     """Decode the exact bytes of a size-bounded owner record."""
     try:
         payload = json.loads(raw_payload.decode("utf-8"), object_pairs_hook=object_with_unique_keys)
@@ -373,7 +381,7 @@ def decode_private_instance_record(raw_payload: bytes) -> object:
     return payload
 
 
-def validate_private_instance_identity(
+def _validate_identity(
     identity: PrivateInstanceIdentity,
     base_storage_path: Path,
     scope_root: Path,

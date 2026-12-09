@@ -458,7 +458,7 @@ def test_private_coverage_does_not_count_verified_alias_as_missing(tmp_path: Pat
 @pytest.mark.parametrize("damage", ["unverified_name", "absolute_target", "missing_primary", "different_target"])
 def test_private_coverage_preserves_warning_for_unverified_alias(tmp_path: Path, damage: str) -> None:
     """A readable symlink target alone must not suppress discovery warnings."""
-    data = private_usage_data(tmp_path, separate_sessions=True)
+    data = private_usage_data(tmp_path)
     primary_alias, session_alias = _publish_legacy_usage_alias(data)
     target = session_alias.resolve()
     if damage == "unverified_name":

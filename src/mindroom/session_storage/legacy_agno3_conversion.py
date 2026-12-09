@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
     AGENT_NAME_PATTERN,
-    agent_session_namespace,
+    agent_session_namespace_for_roots,
     normalize_worker_dir_part,
     resolve_session_state_root,
 )
@@ -257,7 +257,7 @@ def _migrate_configured_databases(
 
 def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, *, defer: bool) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
-    agent_root = agent_session_namespace(runtime_paths)
+    agent_root = agent_session_namespace_for_roots(runtime_paths.storage_root, root)
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
         (directory, names, HistoryScope(kind="agent", scope_id=names.storage_name))
         for directory in _directories(agent_root / "agents", blockers)

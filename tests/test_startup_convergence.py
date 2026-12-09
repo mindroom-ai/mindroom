@@ -567,7 +567,7 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
     paths = _paths(tmp_path)
     agents = {
         "agent_a": AgentConfig(display_name="Agent A", memory_backend="none", knowledge_graph=False),
-        "agent_a_": AgentConfig(display_name="Agent B", memory_backend="file", knowledge_graph=True),
+        "agent_a_": AgentConfig(display_name="agent_a_", memory_backend="file", knowledge_graph=True),
     }
     config = Config(
         agents={name: agents[name] for name in agent_order},
@@ -575,8 +575,6 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
         knowledge_graph=KnowledgeGraphConfig(model="test"),
     )
     config.memory.auto_flush.enabled = True
-    workspace = paths.storage_root / "agents" / "agent_a"
-    workspace.mkdir(parents=True)
     owner = create_session_storage("agent_a", config, paths, None)
     _seed_turns(owner, "history", "covered", "later")
     peer_db = agent_session_database_path("agent_a_", config, paths, None)
@@ -658,7 +656,7 @@ async def test_post_config_sweep_upgrades_a_database_discovered_after_pre_config
 ) -> None:
     """The configured pass handles a known store that was absent at pre-config discovery."""
     paths = _paths(tmp_path)
-    config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "alias_agent")})
+    config = Config(agents={"alias_agent": AgentConfig(display_name="alias_agent")})
     await prepare_runtime_storage(paths)
     database = agent_session_database_path("alias_agent", config, paths, None)
     database.parent.mkdir(parents=True)

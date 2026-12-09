@@ -32,7 +32,6 @@ __all__ = [
     "MIND_WORKSPACE_TEMPLATE",
     "ResolvedAgentWorkspace",
     "confined_directory_path",
-    "control_plane_owns_private_templates",
     "ensure_workspace_knowledge_links",
     "ensure_workspace_template",
     "iter_local_copy_source_entries",
@@ -147,18 +146,17 @@ def validate_local_copy_source_dir(
     return resolved_source_dir
 
 
-def _resolve_relative_path_within_root(
+def resolve_workspace_relative_path(
     root: Path,
     relative_path: str | Path,
     *,
     field_name: str,
-    root_label: str = "canonical root",
 ) -> Path:
-    """Resolve one relative path under a canonical root and reject symlink escapes."""
+    """Resolve one workspace-relative path and reject symlink escapes."""
     try:
         return resolve_path_within_root(root.expanduser(), relative_path, symlinks="reject")
     except ValueError:
-        msg = f"{field_name} must stay within the {root_label}: {root.expanduser().resolve()}"
+        msg = f"{field_name} must stay within the workspace root: {root.expanduser().resolve()}"
         raise ValueError(msg) from None
 
 
@@ -177,21 +175,6 @@ def resolve_relative_path_within_root_preserving_leaf(
         msg = f"{field_name} must stay within the {root_label}: {lexical_root.resolve()}"
         raise ValueError(msg) from None
     return resolved if Path(relative_path) == Path() else lexical_root / relative_path
-
-
-def resolve_workspace_relative_path(
-    root: Path,
-    relative_path: str | Path,
-    *,
-    field_name: str,
-) -> Path:
-    """Resolve one workspace-relative path and reject symlink escapes."""
-    return _resolve_relative_path_within_root(
-        root,
-        relative_path,
-        field_name=field_name,
-        root_label="workspace root",
-    )
 
 
 def validate_workspace_template_dir(template_dir: Path) -> Path:
@@ -218,11 +201,10 @@ def _copy_workspace_template(
         open_directory_within_root(resolved_template_dir) as template_fd,
     ):
         for source_path, relative_path in iter_local_copy_source_entries(resolved_template_dir):
-            _resolve_relative_path_within_root(
+            resolve_workspace_relative_path(
                 workspace_path,
                 relative_path,
                 field_name="workspace template destination",
-                root_label="workspace root",
             )
             if source_path.is_dir():
                 with open_directory_within_root(workspace_fd, relative_path, create=True):
@@ -387,19 +369,9 @@ def runs_in_sandbox_runner(runtime_paths: RuntimePaths) -> bool:
     return runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
 
 
-def control_plane_owns_private_templates(runtime_paths: RuntimePaths) -> bool:
-    """Return whether this runtime is a sandbox runner that relies on the control plane's private templates.
-
-    The primary validates private template paths against its own config directory
-    and seeds requester workspaces from them; a runner resolves the same paths
-    against its own config location, where they need not exist.
-    """
-    return runs_in_sandbox_runner(runtime_paths)
-
-
 def _template_unavailable_in_sandbox_runner(template_dir: Path, runtime_paths: RuntimePaths) -> bool:
     """Return whether a sandbox runner should rely on the control plane's existing scaffold."""
-    return control_plane_owns_private_templates(runtime_paths) and not template_dir.expanduser().is_dir()
+    return runs_in_sandbox_runner(runtime_paths) and not template_dir.expanduser().is_dir()
 
 
 def confined_directory_path(root: Path, relative: Path, *, field_name: str, create: bool = False) -> Path:

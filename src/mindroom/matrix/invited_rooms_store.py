@@ -62,8 +62,8 @@ def pending_room_invites_path(runtime_paths: RuntimePaths, agent_name: str) -> P
 def _records_dir(runtime_paths: RuntimePaths, agent_name: str) -> Path:
     key = (runtime_paths.storage_root, agent_name)
     if (directory := _RECORDS_DIRECTORIES.get(key)) is None:
-        state_root = agent_scope_root_path(runtime_paths.storage_root, agent_name)
-        directory = _RECORDS_DIRECTORIES[key] = primary_records_dir(state_root, runtime_paths)
+        scope_root = agent_scope_root_path(runtime_paths.storage_root, agent_name)
+        directory = _RECORDS_DIRECTORIES[key] = primary_records_dir(scope_root, runtime_paths)
     return directory
 
 

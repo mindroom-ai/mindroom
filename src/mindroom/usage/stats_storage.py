@@ -409,7 +409,7 @@ def _private_agent_sources(
     root: Path,
     namespace: Path,
     config: Config,
-    state_root: Path,
+    storage_root: Path,
 ) -> list[UsageStorageSource | UsageStorageDiagnostic]:
     entries = _directory_entries(root / namespace / "private_instances")
     if isinstance(entries, UsageStorageDiagnostic):
@@ -419,7 +419,7 @@ def _private_agent_sources(
     for worker_directory in entries:
         if _WORKER_DIRECTORY.fullmatch(worker_directory.name) is None:
             continue
-        if worker_directory.is_symlink() and is_verified_private_instance_alias(state_root, worker_directory):
+        if worker_directory.is_symlink() and is_verified_private_instance_alias(storage_root, worker_directory):
             continue  # Its canonical directory is scanned separately.
         if worker_directory.is_symlink() or not worker_directory.is_dir():
             sources.append(_discovery_unavailable(worker_directory.relative_to(root).as_posix(), "private_agent"))
@@ -427,8 +427,8 @@ def _private_agent_sources(
         # Ownership lives in primary tracking, even when sessions use a separate volume.
         try:
             owner = load_private_instance_identity(
-                state_root,
-                state_root / "private_instances" / worker_directory.name,
+                storage_root,
+                storage_root / "private_instances" / worker_directory.name,
             )
         except (PrivateInstanceIdentityError, OSError):
             owner = None

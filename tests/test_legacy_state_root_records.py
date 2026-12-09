@@ -40,10 +40,6 @@ _ALICE = "@alice:example.org"
 _MODE_KEY = json.dumps(["helper", "session"], separators=(",", ":"))
 
 
-class _MigrationRanError(Exception):
-    pass
-
-
 def _runtime(tmp_path: Path) -> RuntimePaths:
     return resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
 
@@ -118,23 +114,6 @@ async def test_planted_entries_stay_behind_without_stopping_startup(tmp_path: Pa
     assert resolve_agent_mode(paths, agent, "helper", "session") == "standard"
     assert read_personal_room(personal_room_record_path(paths, "helper", _ALICE)) is None
     assert len(list(agent.rglob("*.json"))) == 5
-
-
-@pytest.mark.asyncio
-async def test_startup_moves_records_before_serving(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Startup moves the records before anything reads them."""
-    paths = _runtime(tmp_path)
-
-    async def migration(runtime_paths: RuntimePaths, **_kwargs: object) -> None:
-        assert runtime_paths == paths
-        raise _MigrationRanError
-
-    monkeypatch.setattr(storage_preparation, "migrate_state_root_records", migration)
-    with pytest.raises(_MigrationRanError):
-        await storage_preparation.prepare_runtime_storage(paths)
 
 
 @pytest.mark.asyncio

@@ -54,12 +54,22 @@ if TYPE_CHECKING:
 _STAMP = f"tracking/{STORAGE_FORMAT_FILENAME}"
 
 
-def _paths(root: Path, session_root: Path | None = None) -> RuntimePaths:
-    return resolve_runtime_paths(
-        config_path=root.parent / "config.yaml",
-        storage_path=root,
-        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(session_root)} if session_root else {},
-    )
+def _paths(root: Path, session_root: Path | None = None, *, scratch_prefix: str | None = None) -> RuntimePaths:
+    overrides: dict[str, str] = {}
+    if session_root is not None:
+        overrides["MINDROOM_SESSION_STORAGE_PATH"] = str(session_root)
+    if scratch_prefix is not None:
+        overrides["MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX"] = scratch_prefix
+    return resolve_runtime_paths(config_path=root.parent / "config.yaml", storage_path=root, process_env=overrides)
+
+
+def _alias_stat(monkeypatch: pytest.MonkeyPatch, alias: Path, target: Path) -> None:
+    original = Path.stat
+
+    def bind_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        return original(target if path == alias else path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", bind_stat)
 
 
 def _write(path: Path, content: bytes = b"") -> Path:
@@ -76,7 +86,7 @@ def _stamp(root: Path, version: int, **extra: object) -> Path:
 def test_storage_gate_rejects_unsafe_kubernetes_scratch_without_a_session_override(tmp_path: Path, prefix: str) -> None:
     """Reject mount plans that expose primary storage before running any upgrade migrations."""
     root = tmp_path / "storage"
-    paths = replace(_paths(root), process_env={"MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": prefix})
+    paths = _paths(root, scratch_prefix=prefix)
     with pytest.raises(StorageFormatError, match="MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX"):
         check_storage_format(paths)
     assert not root.exists()
@@ -87,11 +97,7 @@ def test_blank_kubernetes_scratch_does_not_reserve_entire_volume(tmp_path: Path,
     """An empty override uses workers/, not the PVC root."""
     root = tmp_path / "storage"
     dedicated = root / "session-volume"
-    paths = _paths(root, dedicated)
-    paths = replace(
-        paths,
-        process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": prefix},
-    )
+    paths = _paths(root, dedicated, scratch_prefix=prefix)
     assert check_storage_format(paths)[1].root == dedicated
     assert resolve_session_state_root(root, paths) == dedicated
 
@@ -132,17 +138,8 @@ def test_session_volume_projects_alternate_pvc_paths_back_to_primary(
     alternate = tmp_path / "same-pvc"
     alternate.mkdir()
     session_root = alternate / suffix
-    paths = _paths(root, session_root)
-    paths = replace(
-        paths,
-        process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": "scratch/jobs"},
-    )
-    original = Path.stat
-
-    def bind_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-        return original(root if path == alternate else path, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(Path, "stat", bind_stat)
+    paths = _paths(root, session_root, scratch_prefix="scratch/jobs")
+    _alias_stat(monkeypatch, alternate, root)
     if suffix == "session-volume":
         assert check_storage_format(paths)[1].root == session_root
     else:
@@ -165,18 +162,8 @@ def test_dual_mount_identity_rejects_an_overlapping_session_volume(
     mount = tmp_path / "same-pvc"
     sessions = mount if alias_of == "worker-mount-parent" else mount / "session-volume"
     sessions.mkdir(parents=True)
-    paths = _paths(root, sessions)
-    paths = replace(
-        paths,
-        process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": "scratch/jobs"},
-    )
-    original = Path.stat
-    target = worker.parent if alias_of == "worker-mount-parent" else worker
-
-    def bind_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-        return original(target if path == mount else path, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(Path, "stat", bind_stat)
+    paths = _paths(root, sessions, scratch_prefix="scratch/jobs")
+    _alias_stat(monkeypatch, mount, worker.parent if alias_of == "worker-mount-parent" else worker)
     with pytest.raises(StorageFormatError, match="overlap a worker mount by filesystem identity"):
         check_storage_format(paths)
     with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):

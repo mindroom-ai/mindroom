@@ -1662,43 +1662,9 @@ def test_resolve_agent_runtime_shared_create_does_not_create_private_instance_id
     assert not (runtime_paths.storage_root / "private_instances").exists()
 
 
-def test_resolve_agent_workspace_rejects_private_root_symlink_escape(tmp_path: Path) -> None:
-    """Private roots must not resolve outside the canonical private-instance state root."""
-    config = _test_config()
-    config.agents["general"].private = AgentPrivateConfig(per="user", root="mind_data")
-    runtime_paths = _runtime_paths(tmp_path, config_path=tmp_path / "cfg" / "config.yaml")
-    bound_config = _bind_runtime_paths(config, runtime_paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="$thread",
-    )
-    state_root = resolve_agent_runtime(
-        "general",
-        bound_config,
-        runtime_paths,
-        execution_identity=identity,
-    ).workspace.root.parent
-    state_root.mkdir(parents=True, exist_ok=True)
-    outside_root = tmp_path / "outside"
-    outside_root.mkdir(parents=True, exist_ok=True)
-    (state_root / "mind_data").symlink_to(outside_root, target_is_directory=True)
-
-    with pytest.raises(ValueError, match=r"private\.root.*without symlinks"):
-        resolve_agent_runtime(
-            "general",
-            bound_config,
-            runtime_paths,
-            execution_identity=identity,
-        )
-
-
-def test_resolve_agent_workspace_rejects_private_state_root_symlink_escape(tmp_path: Path) -> None:
-    """Private state roots must not be symlinked outside their canonical scope root."""
+@pytest.mark.parametrize("relative", [".", "general", "general/mind_data"])
+def test_resolve_agent_workspace_rejects_private_symlink_escape(tmp_path: Path, relative: str) -> None:
+    """No component of a private workspace path may redirect it outside the storage root."""
     config = _test_config()
     config.agents["general"].private = AgentPrivateConfig(per="user", root="mind_data")
     runtime_paths = _runtime_paths(tmp_path, config_path=tmp_path / "cfg" / "config.yaml")
@@ -1714,51 +1680,14 @@ def test_resolve_agent_workspace_rejects_private_state_root_symlink_escape(tmp_p
     )
     worker_key = resolve_worker_key("user", identity, agent_name="general")
     assert worker_key is not None
-    canonical_state_root = private_instance_scope_root_path(runtime_paths.storage_root, worker_key) / "general"
-    canonical_state_root.parent.mkdir(parents=True, exist_ok=True)
-    outside_root = tmp_path / "outside"
-    outside_root.mkdir(parents=True, exist_ok=True)
-    canonical_state_root.symlink_to(outside_root, target_is_directory=True)
+    link = private_instance_scope_root_path(runtime_paths.storage_root, worker_key) / relative
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link.symlink_to(outside, target_is_directory=True)
 
     with pytest.raises(ValueError, match=r"private\.root.*without symlinks"):
-        resolve_agent_runtime(
-            "general",
-            bound_config,
-            runtime_paths,
-            execution_identity=identity,
-        )
-
-
-def test_resolve_agent_runtime_rejects_private_scope_root_symlink_escape(tmp_path: Path) -> None:
-    """Private state roots must stay under the resolved storage root even if the scope root is symlinked."""
-    config = _test_config()
-    config.agents["general"].private = AgentPrivateConfig(per="user", root="mind_data")
-    runtime_paths = _runtime_paths(tmp_path, config_path=tmp_path / "cfg" / "config.yaml")
-    bound_config = _bind_runtime_paths(config, runtime_paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="$thread",
-    )
-    worker_key = resolve_worker_key("user", identity, agent_name="general")
-    assert worker_key is not None
-    scope_root = private_instance_scope_root_path(runtime_paths.storage_root, worker_key)
-    scope_root.parent.mkdir(parents=True, exist_ok=True)
-    outside_root = tmp_path / "outside"
-    outside_root.mkdir(parents=True, exist_ok=True)
-    scope_root.symlink_to(outside_root, target_is_directory=True)
-
-    with pytest.raises(ValueError, match=r"private.root"):
-        resolve_agent_runtime(
-            "general",
-            bound_config,
-            runtime_paths,
-            execution_identity=identity,
-        )
+        resolve_agent_runtime("general", bound_config, runtime_paths, execution_identity=identity)
 
 
 def test_resolve_agent_workspace_rejects_private_context_symlink_escape(tmp_path: Path) -> None:

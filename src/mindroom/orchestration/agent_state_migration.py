@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, NoReturn
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.browser.profile_locks import CHROMIUM_SINGLETON_LOCK_NAMES
 from mindroom.config.agent import is_reserved_private_root_part
-from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
+from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT, AGENT_STATE_MIGRATION_STAGING
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
     linux_mountpoints,
@@ -27,22 +27,25 @@ from mindroom.private_storage.legacy_private_storage import is_preserved_private
 from mindroom.storage_format import StorageFormatError, check_storage_format
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["agent_state_migration_complete", "migrate_agent_state", "needs_agent_state_migration"]
+__all__ = [
+    "agent_state_migration_complete",
+    "agent_state_prerequisites_error",
+    "migrate_agent_state",
+    "needs_agent_state_migration",
+]
 
 _RECEIPT_PAYLOAD = b'{"version": 2}\n'
-_STAGING = Path("agent_state/.migration-v2")
+_AGENT_STATE_ROOT = AGENT_STATE_MIGRATION_STAGING.parent
+_NONREGULAR = "expected a regular file or directory, not a symlink or special file"
 _CHUNK_BYTES = 1 << 20
 # preflight._archive_sessions renames the sessions directory using uuid4().hex.
 _SESSION_ARCHIVE_NAME = re.compile(r"sessions\.incompatible-[0-9a-f]{32}")
-# These paths belong to migrate_state_root_records, including its intentionally retained inputs.
-# The old mode lock is also tracking bookkeeping, not agent state.
-_LEGACY_AUTHORITY_ENTRIES = frozenset(
-    {"agent_modes.json", "agent_modes.lock", "invited_rooms.json", "pending_room_invites.json", "personal_rooms"},
-)
+# Other state-root authority entries are not reserved private workspace names.
+_LEGACY_AUTHORITY_ENTRIES = {"agent_modes.json", "agent_modes.lock"}
 
 
 def agent_state_migration_complete(storage_root: Path) -> bool:
@@ -77,9 +80,8 @@ def migrate_agent_state(storage_root: Path) -> None:
     storage_root.mkdir(parents=True, exist_ok=True)
     try:
         with open_directory_within_root(storage_root) as root:
-            mounts = frozenset(linux_mountpoints()) if sys.platform == "linux" else frozenset()
-            selected = _preflight(storage_root, root, mounts)
-            with open_durable_directory_within_root(root, _STAGING, mode=0o700) as staging:
+            selected = _preflight(storage_root, root)
+            with open_durable_directory_within_root(root, AGENT_STATE_MIGRATION_STAGING, mode=0o700) as staging:
                 # A crash before publication can leave a partial payload here, never in the final destination.
                 with suppress(FileNotFoundError):
                     os.unlink("payload", dir_fd=staging)
@@ -88,20 +90,25 @@ def migrate_agent_state(storage_root: Path) -> None:
                         open_directory_within_root(root, relative.parent) as source,
                         open_durable_directory_within_root(
                             root,
-                            Path("agent_state") / relative.parent,
+                            _AGENT_STATE_ROOT / relative.parent,
                             mode=0o700,
                         ) as destination,
                     ):
                         _move_entry(staging, source, destination, relative)
                         os.fsync(source)
-            with open_directory_within_root(root, _STAGING.parent) as state:
-                os.rmdir(_STAGING.name, dir_fd=state)
+            with open_directory_within_root(root, _AGENT_STATE_ROOT) as state:
+                os.rmdir(AGENT_STATE_MIGRATION_STAGING.name, dir_fd=state)
                 os.fsync(state)
             with open_durable_directory_within_root(root, AGENT_STATE_MIGRATION_RECEIPT.parent, mode=0o700) as tracking:
                 atomic_write_bytes_at(tracking, AGENT_STATE_MIGRATION_RECEIPT.name, _RECEIPT_PAYLOAD)
                 os.fsync(tracking)
     except (OSError, ValueError) as exc:
         raise _migration_error(str(exc)) from exc
+
+
+def agent_state_prerequisites_error(blockers: Sequence[str]) -> StorageFormatError:
+    """Explain why startup cannot relocate or open v2 agent state."""
+    return StorageFormatError("Agent state v2 migration prerequisites did not converge:\n" + "\n".join(blockers))
 
 
 def _migration_error(detail: str) -> StorageFormatError:
@@ -127,8 +134,9 @@ def _reject(relative: Path, detail: str) -> NoReturn:
     raise ValueError(msg)
 
 
-def _preflight(storage_root: Path, root: int, mounts: frozenset[Path]) -> list[Path]:
+def _preflight(storage_root: Path, root: int) -> list[Path]:
     """Find and validate every selected tree before changing anything in the source or destination."""
+    mounts = frozenset(linux_mountpoints()) if sys.platform == "linux" else frozenset()
     device = os.fstat(root).st_dev
     selected: list[Path] = []
 
@@ -139,17 +147,17 @@ def _preflight(storage_root: Path, root: int, mounts: frozenset[Path]) -> list[P
     for namespace in (Path("agents"), Path("private_instances")):
         if (info := _entry(root, namespace.name)) is not None:
             with open_directory_within_root(root, namespace) as directory:
-                selected.extend(_scan_namespace(storage_root, directory, namespace, ((namespace, info),), check_mount))
+                selected.extend(_scan_namespace(storage_root, directory, ((namespace, info),), check_mount))
     return selected
 
 
 def _scan_namespace(
     storage_root: Path,
     directory: int,
-    relative: Path,
     ancestors: tuple[tuple[Path, os.stat_result], ...],
     check_mount: Callable[[Path, os.stat_result], None],
 ) -> Iterator[Path]:
+    relative = ancestors[-1][0]
     for name in _entries(directory):
         path = relative / name
         info = _require_entry(directory, path)
@@ -162,7 +170,7 @@ def _scan_namespace(
         with open_directory_within_root(directory, name) as child:
             lineage = (*ancestors, (path, info))
             if relative == Path("private_instances"):
-                yield from _scan_namespace(storage_root, child, path, lineage, check_mount)
+                yield from _scan_namespace(storage_root, child, lineage, check_mount)
                 continue
             selected = [entry for entry in _entries(child) if _is_legacy_agent_state(child, entry)]
             if not selected:
@@ -186,7 +194,7 @@ def _scan_tree(directory: int, relative: Path, check_mount: Callable[[Path, os.s
             for name in _entries(child):
                 _scan_tree(child, relative / name, check_mount)
     elif not stat.S_ISREG(info.st_mode) and not _is_chromium_lock(relative, info):
-        _reject(relative, "expected a regular file or directory, not a symlink or special file")
+        _reject(relative, _NONREGULAR)
 
 
 def _is_chromium_lock(relative: Path, info: os.stat_result) -> bool:
@@ -227,16 +235,15 @@ def _move_entry(staging: int, source: int, destination: int, relative: Path) -> 
                 _move_entry(staging, child, target, relative / entry)
             os.fsync(child)
         current = _entry(source, name)
-        if current is None or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        if current is None or not os.path.samestat(current, info):
             _reject(relative, "legacy directory changed during migration")
         os.rmdir(name, dir_fd=source)
-    elif stat.S_ISREG(info.st_mode):
+        return
+    if stat.S_ISREG(info.st_mode):
         _copy_file(staging, source, destination, relative, info)
-        _unlink_copied(source, relative, info)
-    elif _is_chromium_lock(relative, info):
-        _unlink_copied(source, relative, info)
-    else:
-        _reject(relative, "expected a regular file or directory, not a symlink or special file")
+    elif not _is_chromium_lock(relative, info):
+        _reject(relative, _NONREGULAR)
+    _unlink_copied(source, relative, info)
 
 
 def _copy_file(staging: int, source: int, destination: int, relative: Path, info: os.stat_result) -> None:
@@ -270,14 +277,11 @@ def _copy_file(staging: int, source: int, destination: int, relative: Path, info
 
 
 def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
-    return (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
-        after.st_dev,
-        after.st_ino,
-        after.st_mode,
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ctime_ns,
-    )
+    return _file_fingerprint(before) == _file_fingerprint(after)
+
+
+def _file_fingerprint(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _unlink_copied(source: int, relative: Path, info: os.stat_result) -> None:
