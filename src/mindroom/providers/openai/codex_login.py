@@ -170,16 +170,18 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
         login.saving = True
         if owner.scope == "shared":
             payload["mindroom_shared_login"] = True
-        await asyncio.to_thread(
+        written = await asyncio.to_thread(
             write_codex_auth,
             owner.codex_home,
             payload,
             credentials_manager=get_runtime_credentials_manager(paths),
+            before_write=login.can_publish,
         )
-        _credentials_changed(owner)
+        if written:
+            _credentials_changed(owner)
     except (httpx.HTTPError, CodexAuthError, OSError, ValueError, RecursionError):
         return "failed"
-    return "completed"
+    return "completed" if written else "failed"
 
 
 class _CodexLoginManager:

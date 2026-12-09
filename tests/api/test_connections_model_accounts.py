@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -30,7 +32,7 @@ from tests.test_codex_login import device_auth as device_auth  # noqa: PLC0414
 from tests.test_codex_login import mock_auth as mock_auth  # noqa: PLC0414
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from os import stat_result
 
     from mindroom.constants import RuntimePaths
 
@@ -64,6 +66,36 @@ def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
         for name in ("alice", "alicealias", "bob", "carol")
     }
     return paths, headers
+
+
+@pytest.mark.parametrize("deny_home", [True, False])
+@pytest.mark.asyncio
+async def test_shared_disconnect_reports_inaccessible_credentials(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    deny_home: bool,
+) -> None:
+    paths, headers = portal
+    publish_api_payload(main.app, {"administrators": [_ALICE]})
+    home = shared_codex_home(paths.storage_root)
+    auth_path = home / "auth.json"
+    home.mkdir(parents=True)
+    auth_path.write_bytes(b"stored credentials")
+    denied = home if deny_home else auth_path
+    original_stat = Path.stat
+
+    def blocked_stat(path: Path, *, follow_symlinks: bool = True) -> stat_result:
+        if path == denied:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", blocked_stat)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+            response = await client.post(f"{_SHARED_PATH}/codex/disconnect", headers=headers["alice"])
+    assert response.status_code == 503
+    assert auth_path.is_file()
 
 
 @pytest.mark.asyncio

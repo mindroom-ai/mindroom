@@ -23,6 +23,8 @@ from mindroom.providers.names import provider_route
 from mindroom.providers.openai.cli_login import post_token_refresh, write_private_bytes, write_private_json
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import httpx
 
     from mindroom.config.models import ModelConfig
@@ -274,14 +276,18 @@ def write_codex_auth(
     auth_payload: Mapping[str, Any],
     *,
     credentials_manager: CredentialsManager | None = None,
-) -> None:
-    """Validate and atomically replace the user's OAuth login under the refresh lock."""
+    before_write: Callable[[], bool] | None = None,
+) -> bool:
+    """Atomically replace the login unless the guard refuses publication under the refresh lock."""
     _validated_tokens(auth_payload)
     payload = dict(auth_payload)
     payload["mindroom_login_id"] = secrets.token_hex(16)
     _mkdir_private(codex_home)
     with advisory_file_lock(codex_home / "auth.json.lock"):
+        if before_write is not None and not before_write():
+            return False
         _write_auth(codex_home / "auth.json", payload, credentials_manager)
+    return True
 
 
 def delete_codex_auth(
@@ -292,16 +298,17 @@ def delete_codex_auth(
 ) -> bool:
     """Delete the user's login without racing a refresh or replacing the lock's inode."""
     auth_path = codex_home / "auth.json"
-    if not codex_home.is_dir():
+    try:
+        codex_home.stat()
+        with advisory_file_lock(codex_home / "auth.json.lock"):
+            auth_path.stat()
+            if rejected_access_token is not None:
+                _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
+                if tokens is None or tokens["access_token"] != rejected_access_token:
+                    return False  # A concurrent reconnect or refresh already replaced the rejected token.
+            auth_path.unlink()
+    except FileNotFoundError:
         return False
-    with advisory_file_lock(codex_home / "auth.json.lock"):
-        if not auth_path.exists():
-            return False
-        if rejected_access_token is not None:
-            _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
-            if tokens is None or tokens["access_token"] != rejected_access_token:
-                return False  # A concurrent reconnect or refresh already replaced the rejected token.
-        auth_path.unlink()
     return True
 
 
