@@ -484,11 +484,7 @@ class ScriptToolBroker:
         handoff = (
             run is not None and run.run_kind == "workflow" and run.cancellation_reason in WORKFLOW_AUTO_RESUME_REASONS
         )
-        active = [task for key, task in self._tasks.items() if key[0] == run_id and not task.done()]
-        for task in active:
-            request_task_cancel(task, process_shutdown=handoff)
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
+        await self._cancel_active_calls(run_id, handoff=handoff)
         pending = await asyncio.to_thread(self.store.pending_calls, run_id)
         for record in pending:
             await asyncio.to_thread(
@@ -502,6 +498,27 @@ class ScriptToolBroker:
                 run_id,
                 reason="Background script ownership was cancelled.",
             )
+
+    async def _cancel_active_calls(self, run_id: str, *, handoff: bool) -> None:
+        """Drain cancelled calls, retaining unfinished work if this waiter is cancelled."""
+        active = [task for key, task in self._tasks.items() if key[0] == run_id and not task.done()]
+        if not active:
+            return
+        for task in active:
+            request_task_cancel(task, process_shutdown=handoff)
+        try:
+            # Unlike gather(), wait() lets a shutdown deadline stop waiting without cancelling its children again.
+            await asyncio.wait(active)
+        except asyncio.CancelledError:
+            for task in active:
+                if not task.done():
+                    self._cleanups.retain(task)
+                elif not task.cancelled():
+                    task.exception()
+            raise
+        for task in active:
+            if not task.cancelled():
+                task.exception()
 
     async def accept_authenticated(
         self,
