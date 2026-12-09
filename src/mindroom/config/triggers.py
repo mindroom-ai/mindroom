@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from mindroom.config.legacy_fields import retired_tool_message
 from mindroom.config.schema_hints import dashboard_hint
 
 __all__ = [
@@ -516,12 +517,14 @@ class TriggersConfig(BaseModel):
     @field_validator("script_check_allowed_tools")
     @classmethod
     def validate_script_check_allowed_tools(cls, values: list[str] | None) -> list[str] | None:
-        """Require non-empty stripped toolkit names when script_check_allowed_tools is set."""
-        return (
-            None
-            if values is None
-            else _validate_non_empty_list_items(values, field_name="script_check_allowed_tools entry")
-        )
+        """Require non-empty stripped toolkit names and reject retired toolkits."""
+        if values is None:
+            return None
+        names = _validate_non_empty_list_items(values, field_name="script_check_allowed_tools entry")
+        for name in names:
+            if guidance := retired_tool_message(name):
+                raise ValueError(guidance)
+        return names
 
     @field_validator("event_sources")
     @classmethod
