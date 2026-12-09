@@ -4296,9 +4296,6 @@ supabase = [
 tavily = [
     { name = "tavily-python" },
 ]
-telegram = [
-    { name = "pytelegrambotapi" },
-]
 todoist = [
     { name = "todoist-api-python" },
 ]
@@ -4534,7 +4531,6 @@ requires-dist = [
     { name = "pyobjc-framework-cocoa", marker = "sys_platform == 'darwin' and extra == 'desktop'", specifier = ">=12.2.1" },
     { name = "pyobjc-framework-screencapturekit", marker = "sys_platform == 'darwin' and extra == 'desktop'", specifier = ">=12.2.1" },
     { name = "pypdf", specifier = ">=6.21.4" },
-    { name = "pytelegrambotapi", marker = "extra == 'telegram'", specifier = ">=4.32" },
     { name = "python-docx", marker = "extra == 'file-generation'", specifier = ">=1.2" },
     { name = "python-dotenv", specifier = ">=1" },
     { name = "python-multipart", specifier = ">=0.0.27" },
@@ -7357,19 +7353,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/bd/11/293dd436aea955d45fc4e8a35b6ae7270f5b8e00b53cf6c024c83b657a11/PySocks-1.7.1.tar.gz", hash = "sha256:3f8804571ebe159c380ac6de37643bb4685970655d3bba243530d6558b799aa0", size = 284429, upload-time = "2019-09-20T02:07:35.714Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8d/59/b4572118e098ac8e46e399a1dd0f2d85403ce8bbaad9ec79373ed6badaf9/PySocks-1.7.1-py3-none-any.whl", hash = "sha256:2725bd0a9925919b9b51739eea5f9e2bae91e83288108a9ad338b2e3a4435ee5", size = 16725, upload-time = "2019-09-20T02:06:22.938Z" },
-]
-
-[[package]]
-name = "pytelegrambotapi"
-version = "4.37.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "requests" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/56/a1/a451e1907123d23c8d9d5d4bee1baf8fa151d48b29dab4cfe6570ba765da/pytelegrambotapi-4.37.1.tar.gz", hash = "sha256:349c06a4cce8f82d10cfc1bdc3395f750e19ea1413d445e944147d7736f58b59", size = 1434176, upload-time = "2026-10-17T13:14:14.619Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/21/8b8962cde18def7cb2bff73b6aa53fa4790a8d6e42c893ee5515de53a7c3/pytelegrambotapi-4.37.1-py3-none-any.whl", hash = "sha256:6d1741c6a3b66c2fb8fbfb5b64cc9f06824408a5c7811d9fe3e5fadd51c37d15", size = 341874, upload-time = "2026-10-17T13:14:12.734Z" },
 ]
 
 [[package]]

@@ -447,9 +447,7 @@ supabase = [
 tavily = [
   "tavily-python",
 ]
-telegram = [
-  "pytelegrambotapi>=4.32",
-]
+telegram = []
 temporary_secrets = []
 terminal = []
 thread_model = []

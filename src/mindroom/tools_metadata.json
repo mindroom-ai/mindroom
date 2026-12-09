@@ -911,9 +911,7 @@
       ],
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
-      "dependencies": [
-        "pytelegrambotapi"
-      ],
+      "dependencies": [],
       "description": "Send messages and media, manage messages, and read chat details via a Telegram bot",
       "display_name": "Telegram",
       "docs_url": "https://docs.mindroom.chat/tools/messaging-and-social/#telegram",

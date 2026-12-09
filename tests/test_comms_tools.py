@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+from email import policy
+from email.parser import BytesParser
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -27,11 +30,16 @@ from mindroom.tools.x import x_tools
 from mindroom.tools.zoom import zoom_tools
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+    from typing import Literal
 
 
 _CREDENTIAL = "fixture-credential"
 _TELEGRAM_KEY = "0:fixture-credential"
+_TELEGRAM_CHAT = {"id": 42, "type": "private", "first_name": "Ada"}
+_TELEGRAM_MESSAGE = {"message_id": 8, "date": 1, "chat": _TELEGRAM_CHAT}
+type _TelegramHTTP = tuple[list[httpx.Request], list[httpx.Response]]
 
 
 def test_smtp_sends_only_to_configured_recipient() -> None:
@@ -146,62 +154,324 @@ def test_discord_routes_reads_sends_and_deletes_separately() -> None:
     ]
 
 
-def test_telegram_opt_in_media_is_absent_from_default_schema() -> None:
+@pytest.fixture
+def telegram_http(monkeypatch: pytest.MonkeyPatch) -> Iterator[_TelegramHTTP]:
+    """Capture real wire requests and require explicit timeout and redirect settings."""
+    requests: list[httpx.Request] = []
+    responses: list[httpx.Response] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return responses.pop(0)
+
+    with httpx.Client(transport=httpx.MockTransport(handle), timeout=0, follow_redirects=True) as client:
+        monkeypatch.setattr(httpx, "request", client.request)
+        yield requests, responses
+    assert not responses
+    for request in requests:
+        assert request.url.scheme == "https"
+        assert request.url.host == "api.telegram.org"
+        assert all(value > 0 for value in request.extensions["timeout"].values())
+
+
+def test_telegram_opt_in_media_is_absent_from_default_schema(telegram_http: _TelegramHTTP) -> None:
     """Disabled media never reaches the Telegram bot, even with a direct action dispatch."""
-    pytest.importorskip("telebot")
-    with patch("telebot.TeleBot") as bot:
-        tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234")
-        [send] = adapt_toolkit(tools).functions
-        assert send.name == "telegram_send"
-        assert send.parameters["properties"]["action"]["enum"] == ["message"]
-        assert set(send.parameters["properties"]) == {"action", "message"}
-        assert "disabled" in tools.telegram_send("document", media_base64="SGVsbG8=", filename="example.txt")
-        bot.return_value.send_document.assert_not_called()
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234")
+    [send] = adapt_toolkit(tools).functions
+    assert send.name == "telegram_send"
+    assert send.parameters["properties"]["action"]["enum"] == ["message"]
+    assert set(send.parameters["properties"]) == {"action", "message"}
+    assert "disabled" in tools.telegram_send("document", media_base64="SGVsbG8=", filename="example.txt")
+    assert not telegram_http[0]
+
+
+def test_telegram_posts_json_actions(telegram_http: _TelegramHTTP) -> None:
+    """Each JSON action posts the exact Bot API payload and returns the public result."""
+    requests, responses = telegram_http
+    responses.extend(
+        httpx.Response(200, json={"ok": True, "result": reply})
+        for reply in [_TELEGRAM_CHAT, _TELEGRAM_MESSAGE, _TELEGRAM_MESSAGE, True, True, True]
+    )
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
+    success = {"status": "success"}
+    assert json.loads(tools.telegram_read("get_chat")) == {
+        **success,
+        **_TELEGRAM_CHAT,
+        "title": None,
+        "username": None,
+        "last_name": None,
+        "description": None,
+    }
+    assert json.loads(tools.telegram_send("message", message="Hello")) == {**success, "message_id": 8}
+    assert json.loads(tools.telegram_manage("edit", 8, text="Hi")) == {**success, "message_id": 8}
+    assert json.loads(tools.telegram_manage("delete", 8)) == {**success, "deleted": True}
+    assert json.loads(tools.telegram_manage("react", 8, emoji="👍")) == {**success, "message_id": 8, "emoji": "👍"}
+    assert json.loads(tools.telegram_manage("pin", 8, disable_notification=True)) == {
+        **success,
+        "message_id": 8,
+        "pinned": True,
+    }
+    expected: list[tuple[str, dict[str, object]]] = [
+        ("getChat", {}),
+        ("sendMessage", {"text": "Hello"}),
+        ("editMessageText", {"message_id": 8, "text": "Hi"}),
+        ("deleteMessage", {"message_id": 8}),
+        ("setMessageReaction", {"message_id": 8, "reaction": [{"type": "emoji", "emoji": "👍"}]}),
+        ("pinChatMessage", {"message_id": 8, "disable_notification": True}),
+    ]
+    for request, (method, payload) in zip(requests, expected, strict=True):
+        assert (request.method, request.url.path) == ("POST", f"/bot{_TELEGRAM_KEY}/{method}")
+        assert request.headers["content-type"] == "application/json"
+        assert json.loads(request.content) == {"chat_id": "1234", **payload}
 
 
 @pytest.mark.parametrize(
-    ("sdk_method", "function", "arguments"),
+    ("reply", "expected_status"),
     [
-        ("get_chat", "telegram_read", {"action": "get_chat"}),
-        ("send_message", "telegram_send", {"action": "message", "message": "Hello"}),
-        ("delete_message", "telegram_manage", {"action": "delete", "message_id": 8}),
+        (True, "success"),
+        (False, "error"),
+        ({}, "error"),
+        ({"message_id": 8}, "error"),
+        ({"message_id": 8, "date": 1, "chat": {}}, "error"),
+    ],
+)
+def test_telegram_validates_edit_result(telegram_http: _TelegramHTTP, reply: object, expected_status: str) -> None:
+    """An edit cannot succeed with False or an incomplete Message object."""
+    telegram_http[1].append(httpx.Response(200, json={"ok": True, "result": reply}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", enable_edit_message=True)
+    assert json.loads(tools.telegram_manage("edit", 8, text="Hi"))["status"] == expected_status
+
+
+@pytest.mark.parametrize("action", ["delete", "react", "pin"])
+def test_telegram_manage_requires_acknowledgment(
+    telegram_http: _TelegramHTTP,
+    action: Literal["delete", "react", "pin"],
+) -> None:
+    """An ok response with a false result must not report the action as successful."""
+    telegram_http[1].append(httpx.Response(200, json={"ok": True, "result": False}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
+    assert json.loads(tools.telegram_manage(action, 8, emoji="👍" if action == "react" else None)) == {
+        "status": "error",
+        "message": "Invalid Telegram API response.",
+    }
+
+
+@pytest.mark.parametrize("action", ["photo", "document", "video", "audio", "animation", "sticker"])
+def test_telegram_uploads_media_as_multipart(
+    telegram_http: _TelegramHTTP,
+    action: Literal["photo", "document", "video", "audio", "animation", "sticker"],
+) -> None:
+    """Upload exactly one named file, preserving only the applicable optional fields."""
+    requests, responses = telegram_http
+    responses.append(httpx.Response(200, json={"ok": True, "result": _TELEGRAM_MESSAGE}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
+    caption = None if action == "video" else ""
+    result = tools.telegram_send(
+        action,
+        media_base64="SGVsbG8=",
+        filename=r"C:\drop\report.txt ",
+        caption=caption,
+        title="Tune",
+    )
+    assert json.loads(result) == {"status": "success", "message_id": 8}
+    [request] = requests
+    assert (request.method, request.url.path) == ("POST", f"/bot{_TELEGRAM_KEY}/send{action.title()}")
+    mime_header = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+    body = BytesParser(policy=policy.default).parsebytes(mime_header + request.content)
+    expected = {"chat_id": (None, b"1234"), action: ("report.txt" if action == "document" else action, b"Hello")}
+    if action not in {"video", "sticker"}:
+        expected["caption"] = (None, b"")
+    if action == "audio":
+        expected["title"] = (None, b"Tune")
+    assert {
+        part.get_param("name", header="content-disposition"): (part.get_filename(), part.get_payload(decode=True))
+        for part in body.iter_parts()
+    } == expected
+
+
+@pytest.mark.parametrize("status", [200, 429])
+def test_telegram_redacts_api_error_description(telegram_http: _TelegramHTTP, status: int) -> None:
+    """Telegram error envelopes get the same sanitized result regardless of HTTP status."""
+    error = {"ok": False, "error_code": 429, "description": f"Retry {_TELEGRAM_KEY}"}
+    telegram_http[1].append(httpx.Response(status, json=error))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234")
+    assert json.loads(tools.telegram_send("message", message="Hello")) == {
+        "status": "error",
+        "message": "Telegram API error (429): Retry [REDACTED]",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, f"not JSON {_TELEGRAM_KEY}"),
+        (200, ["raw body"]),
+        (200, {"result": _TELEGRAM_MESSAGE}),
+        (200, {"ok": True, "result": True}),
+        (200, {"ok": True, "result": {}}),
+        pytest.param(200, {"ok": True, "result": {"message_id": 8}}, id="incomplete-message"),
+        pytest.param(200, {"ok": True, "result": {**_TELEGRAM_MESSAGE, "message_id": None}}, id="null-message-id"),
+        (502, f"raw body {_TELEGRAM_KEY}"),
+        (302, {"ok": True, "result": _TELEGRAM_MESSAGE}),
     ],
 )
 def test_telegram_turns_invalid_json_into_an_error_result(
-    sdk_method: str,
-    function: str,
-    arguments: dict[str, object],
+    telegram_http: _TelegramHTTP,
+    status: int,
+    body: object,
 ) -> None:
-    """Broken provider responses return a tool error without echoing the response body."""
-    pytest.importorskip("telebot")
-    with patch("telebot.TeleBot") as bot:
-        tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
-        error = json.JSONDecodeError("Invalid JSON", _TELEGRAM_KEY, 0)
-        with patch.object(bot.return_value, sdk_method, side_effect=error):
-            result = tools.functions[function](**arguments)
+    """Malformed responses and redirects cannot succeed or echo their response body."""
+    requests, responses = telegram_http
+    content = body if isinstance(body, str) else json.dumps(body)
+    responses.append(httpx.Response(status, content=content, headers={"Location": "https://example.test/"}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234")
+    result = tools.telegram_send("message", message="Hello")
     assert json.loads(result)["status"] == "error"
     assert _TELEGRAM_KEY not in result
+    assert "raw body" not in result
+    assert len(requests) == 1
 
 
-def test_telegram_download_stays_in_configured_directory(tmp_path: Path) -> None:
-    """An untrusted remote path cannot overwrite a local file or expose the bot token."""
-    pytest.importorskip("telebot")
+@pytest.mark.parametrize(
+    ("remote_path", "quoted_path", "save"),
+    [
+        ("../example.txt", "%2E%2E/example.txt", True),
+        (r"files/report?#\.txt", "files/report%3F%23%5C.txt", False),
+    ],
+)
+def test_telegram_download_stays_in_configured_directory(
+    telegram_http: _TelegramHTTP,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    remote_path: str,
+    quoted_path: str,
+    save: bool,
+) -> None:
+    """Files need no chat ID, stay under the bot URL and download directory, and never log the token."""
+    requests, responses = telegram_http
     existing = tmp_path / "example.txt"
     existing.write_text("untouched", encoding="utf-8")
-    with patch("telebot.TeleBot") as bot:
-        bot.return_value.get_file.return_value = SimpleNamespace(
-            file_path="../example.txt",
-            file_id="abc",
-            file_size=5,
-        )
-        bot.return_value.download_file.return_value = b"Hello"
-        tools = telegram_tools()(token=_TELEGRAM_KEY, output_directory=str(tmp_path), enable_get_file=True)
-        result = json.loads(tools.telegram_read("get_file", file_id="abc"))
+    info = {"file_path": remote_path, "file_id": "abc", "file_size": 5}
+    responses.extend([httpx.Response(200, json={"ok": True, "result": info}), httpx.Response(200, content=b"Hello")])
+    directory = str(tmp_path) if save else None
+    tools = telegram_tools()(token=_TELEGRAM_KEY, output_directory=directory, enable_get_file=True)
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        result = json.loads(tools.telegram_read("get_file", file_id=" abc "))
+    assert [(request.method, request.url.raw_path.decode()) for request in requests] == [
+        ("POST", f"/bot{_TELEGRAM_KEY}/getFile"),
+        ("GET", f"/file/bot{_TELEGRAM_KEY}/{quoted_path}"),
+    ]
+    assert json.loads(requests[0].content) == {"file_id": "abc"}
+    assert not requests[1].url.fragment
+    if save:
+        saved = tmp_path / result.pop("saved_filename")
+        assert saved.resolve().parent == tmp_path.resolve()
+        assert result.pop("local_path") == str(saved.resolve())
+        assert saved.read_bytes() == b"Hello"
+    else:
+        assert result.pop("content_base64") == "SGVsbG8="
+    assert result == {"status": "success", "file_id": "abc", "file_size": 5}
     assert existing.read_text(encoding="utf-8") == "untouched"
-    saved = tmp_path / result["saved_filename"]
-    assert saved.parent == tmp_path
-    assert saved.read_bytes() == b"Hello"
-    assert _TELEGRAM_KEY not in json.dumps(result)
+    assert _TELEGRAM_KEY not in caplog.text
+    assert caplog.text.count("[REDACTED]") == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "content"),
+    [
+        pytest.param(204, b"", id="no-content"),
+        pytest.param(206, b'{"ok": true, "result": {}}', id="partial-json"),
+    ],
+)
+def test_telegram_does_not_save_incomplete_downloads(
+    telegram_http: _TelegramHTTP,
+    tmp_path: Path,
+    status: int,
+    content: bytes,
+) -> None:
+    """Non-200 downloads must not save files, even when the body looks like API success."""
+    requests, responses = telegram_http
+    info = {"file_id": "abc", "file_path": "files/report.txt"}
+    responses.extend([httpx.Response(200, json={"ok": True, "result": info}), httpx.Response(status, content=content)])
+    tools = telegram_tools()(token=_TELEGRAM_KEY, output_directory=str(tmp_path), enable_get_file=True)
+    assert json.loads(tools.telegram_read("get_file", file_id="abc"))["status"] == "error"
+    assert [request.method for request in requests] == ["POST", "GET"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("path", [None, "", 123])
+def test_telegram_skips_download_without_a_remote_path(telegram_http: _TelegramHTTP, path: object) -> None:
+    """A successful getFile reply must still provide a nonempty string path."""
+    requests, responses = telegram_http
+    responses.append(httpx.Response(200, json={"ok": True, "result": {"file_id": "abc", "file_path": path}}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, enable_get_file=True)
+    assert json.loads(tools.telegram_read("get_file", file_id="abc")) == {
+        "status": "error",
+        "message": "File path not available",
+    }
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "file_id_fields",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"file_id": ""}, id="empty"),
+        pytest.param({"file_id": " \t"}, id="whitespace"),
+        pytest.param({"file_id": 123}, id="non-string"),
+    ],
+)
+def test_telegram_skips_download_without_a_valid_file_id(
+    telegram_http: _TelegramHTTP,
+    file_id_fields: dict[str, object],
+) -> None:
+    """An invalid identifier must stop the download even when a path is available."""
+    requests, responses = telegram_http
+    info = {"file_path": "files/report.txt", "file_unique_id": "unique", **file_id_fields}
+    responses.append(httpx.Response(200, json={"ok": True, "result": info}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, enable_get_file=True)
+    result = json.loads(tools.telegram_read("get_file", file_id="abc"))
+    assert len(requests) == 1
+    assert result == {"status": "error", "message": "Invalid Telegram API response."}
+
+
+@pytest.mark.parametrize("invalid", [" ", "\t", "\x00", "\x7f", "/", "\\", "?", "#", "@", "%", "\u00a0"])
+def test_telegram_rejects_invalid_tokens(invalid: str) -> None:
+    """Control characters, whitespace, and URL delimiters cannot be part of the token."""
+    with pytest.raises(ValueError, match=r"^Invalid Telegram bot token\.$"):
+        telegram_tools()(token=f"{_TELEGRAM_KEY}{invalid}")
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["123456", ":secret", "123456:", "123:abc:def", "bot123:dummy", "\u0661\u0662\u0663:secret"],
+)
+def test_telegram_rejects_malformed_tokens(token: str) -> None:
+    """A bot token must contain an ASCII numeric ID and a secret separated by one colon."""
+    with pytest.raises(ValueError, match=r"^Invalid Telegram bot token\.$"):
+        telegram_tools()(token=token)
+
+
+def test_telegram_preserves_validation_order(telegram_http: _TelegramHTTP) -> None:
+    """Disabled/missing parameters do not require a chat, but a valid chat action does."""
+    with pytest.raises(
+        ValueError,
+        match=r"^TELEGRAM_TOKEN not set\. Please set the TELEGRAM_TOKEN environment variable\.$",
+    ):
+        telegram_tools()()
+    tools = telegram_tools()(token=_TELEGRAM_KEY, all=True)
+    for result, message in [
+        (tools.telegram_read("get_file"), "`file_id` is required for action 'get_file'."),
+        (tools.telegram_send("message"), "`message` is required for action 'message'."),
+        (tools.telegram_send("document", media_base64="!"), "Invalid base64 media content."),
+        (tools.telegram_send("document", media_base64="SGVsbG8="), "`filename` is required for action 'document'."),
+        (tools.telegram_manage("edit", 8), "`text` is required for action 'edit'."),
+        (tools.telegram_manage("react", 8, emoji=" "), "`emoji` is required for action 'react'."),
+    ]:
+        assert json.loads(result) == {"status": "error", "message": message}
+    with pytest.raises(ValueError, match=r"^chat_id is required\."):
+        tools.telegram_send("message", message="")
+    assert not telegram_http[0]
 
 
 def test_whatsapp_enabled_actions_constrain_schema_and_send() -> None:
