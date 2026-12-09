@@ -635,33 +635,18 @@ class _ToolSettings:
     credentials_manager: CredentialsManager | None
 
 
-# These consolidated functions can vanish when all of their constructor actions are disabled.
-_FUNCTION_ACTION_TOGGLES = {
-    "serper": {"serper": ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage")},
-    "hackernews": {"hackernews": ("enable_get_top_stories", "enable_get_user_details")},
-    "google_bigquery": {
-        "google_bigquery_inspect": ("list_tables", "describe_table"),
-        "google_bigquery_run_sql_query": ("run_sql_query",),
-    },
-}
-
-
 def _constructor_disabled_functions(metadata: ToolMetadata, values: Mapping[str, object]) -> set[str]:
-    if metadata.name == "slack" and not values.get("write", True):
-        return {"slack_send", "slack_manage"}
-    if metadata.name == "atlassian" or metadata.name.endswith("_atlassian"):
-        prefix = metadata.name.removesuffix("atlassian")
-        return {
-            f"{prefix}{product}_{operation}"
-            for product in ("jira", "confluence")
-            for operation in ("read", "write")
-            if values.get(f"{product}_spaces") == [] or (operation == "write" and not values.get("write", True))
-        }
-    return {
+    disabled = {
         name
-        for name, toggles in _FUNCTION_ACTION_TOGGLES.get(metadata.name, {}).items()
+        for name, toggles in metadata.function_action_toggles.items()
         if not (values.get("all") or any(values.get(toggle, True) for toggle in toggles))
     }
+    for rule in metadata.disabled_function_rules:
+        if (rule.when == "falsy" and not values.get(rule.setting, True)) or (
+            rule.when == "empty_list" and values.get(rule.setting) == []
+        ):
+            disabled.update(rule.functions)
+    return disabled
 
 
 def offered_functions(
@@ -674,20 +659,36 @@ def offered_functions(
 ) -> tuple[frozenset[str] | None, bool]:
     """Return the toolkit's functions its settings leave on, and whether one it names as writing is among them.
 
-    A function stays on by ``all`` or ``enable_<function>``, then the filters. The functions are None when the
-    toolkit declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that
-    names no writing functions writes when it runs code. Request filter validation only when the declared functions
-    and enable flags predict what the constructor registers, as they do for shell.
+    Constructor exclusions apply first, then ``all`` or a standalone ``enable_<function>`` switch, then the filters.
+    A switch listed as an action toggle for that function is not standalone. The functions are None when the toolkit
+    declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that names no
+    writing functions writes when it runs code. Request filter validation only when the declared functions and enable
+    flags predict what the constructor registers, as they do for shell.
     ``available_functions`` can supply the exact instance surface while keeping declared exclusions valid.
     """
-    values = {config_field.name: config_field.default for config_field in metadata.config_fields or ()} | dict(settings)
+    # As in authored settings, shared config fields take precedence over agent-only declarations.
+    values = (
+        {field.name: field.default for field in metadata.agent_override_fields or ()}
+        | {field.name: field.default for field in metadata.config_fields or ()}
+        | dict(settings)
+    )
     include, exclude = (
         _normalize_string_array_override(values.get(name), preserve_empty_list=True)
         for name in ("include_tools", "exclude_tools")
     )
+    constructor_disabled = _constructor_disabled_functions(metadata, values)
 
     def offered(names: Iterable[str], *, validate: bool = False) -> frozenset[str]:
-        enabled = frozenset(name for name in names if values.get("all") or values.get(f"enable_{name}", True))
+        enabled = frozenset(
+            name
+            for name in names
+            if name not in constructor_disabled
+            and (
+                values.get("all")
+                or f"enable_{name}" in metadata.function_action_toggles.get(name, ())
+                or values.get(f"enable_{name}", True)
+            )
+        )
         if validate:
             filtered = offered_function_names(
                 enabled,
@@ -709,8 +710,6 @@ def offered_functions(
         )
     ):
         available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
-    if available is not None and (disabled := _constructor_disabled_functions(metadata, values)):
-        available = tuple(name for name in available if name not in disabled)
     functions = None if available is None else offered(available, validate=validate_filters)
     if metadata.name == "shell" and not runs_in_worker and values.get("local_sandbox") == "read_only":
         return functions, False
@@ -948,6 +947,8 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
         tool_dict.pop("approval_aliases", None)
         tool_dict.pop("action_scoped_grants", None)
         tool_dict.pop("retired_functions", None)
+        tool_dict.pop("function_action_toggles")
+        tool_dict.pop("disabled_function_rules")
         tool_dict.pop("authored_override_validator", None)
         tool_dict.pop("managed_init_args", None)
         tool_dict.pop("workspace_writers", None)

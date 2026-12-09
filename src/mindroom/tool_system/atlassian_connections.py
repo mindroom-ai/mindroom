@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.custom_tools.atlassian_spaces import atlassian_disabled_function_rules
 from mindroom.oauth.atlassian import (
     ATLASSIAN_PRODUCTS,
     AtlassianProduct,
@@ -197,4 +198,5 @@ def register_atlassian_connection_tools(connection: AtlassianConnectionConfig) -
         function_names=names,
         action_scoped_grants=names,
         retired_functions=retired_functions,
+        disabled_function_rules=atlassian_disabled_function_rules(prefix=prefix),
     )(_connection_tool_factory(connection))

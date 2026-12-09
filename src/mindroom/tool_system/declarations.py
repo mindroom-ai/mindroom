@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ApprovalAlias",
     "ConfigField",
+    "FunctionDisableRule",
     "SetupType",
     "SupportsPrimaryCallPlacement",
     "ToolAuthoredOverrideValidator",
@@ -206,6 +207,15 @@ class ToolValidationInfo:
 
 
 @dataclass(frozen=True)
+class FunctionDisableRule:
+    """Declarative rule predicting functions omitted by a toolkit constructor."""
+
+    setting: str
+    functions: tuple[str, ...]
+    when: Literal["falsy", "empty_list"] = "falsy"
+
+
+@dataclass(frozen=True)
 class ToolMetadata:
     """Complete metadata for a tool.
 
@@ -258,6 +268,10 @@ class ToolMetadata:
     action_scoped_grants: tuple[str, ...] = ()
     # Retired function names mapped to their replacement function name, for fail-closed approval rule validation.
     retired_functions: Mapping[str, str] = field(default_factory=dict)
+    # A dispatcher is offered when `all` or at least one of its constructor action toggles is enabled.
+    function_action_toggles: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Predict additional functions the constructor will omit for the effective settings, independently of `all`.
+    disabled_function_rules: tuple[FunctionDisableRule, ...] = ()
     managed_init_args: tuple[ToolManagedInitArg, ...] = ()
     supports_toolkit_filters: bool = False
     factory: Callable[[], type] | None = None
