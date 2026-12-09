@@ -656,13 +656,19 @@ def offered_functions(
 ) -> tuple[frozenset[str] | None, bool]:
     """Return the toolkit's functions its settings leave on, and whether one it names as writing is among them.
 
-    Constructor exclusions apply first, then ``all`` or ``enable_<function>``, then the filters. The functions are
-    None when the toolkit declares no function names, as a plugin or MCP server may, and no allowlist names them.
-    A toolkit that names no writing functions writes when it runs code. Request filter validation only when the
-    declared functions and enable flags predict what the constructor registers, as they do for shell.
+    Constructor exclusions apply first, then ``all`` or a standalone ``enable_<function>`` switch, then the filters.
+    A switch listed as an action toggle for that function is not standalone. The functions are None when the toolkit
+    declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that names no
+    writing functions writes when it runs code. Request filter validation only when the declared functions and enable
+    flags predict what the constructor registers, as they do for shell.
     ``available_functions`` can supply the exact instance surface while keeping declared exclusions valid.
     """
-    values = {config_field.name: config_field.default for config_field in metadata.config_fields or ()} | dict(settings)
+    # As in authored settings, shared config fields take precedence over agent-only declarations.
+    values = (
+        {field.name: field.default for field in metadata.agent_override_fields or ()}
+        | {field.name: field.default for field in metadata.config_fields or ()}
+        | dict(settings)
+    )
     include, exclude = (
         _normalize_string_array_override(values.get(name), preserve_empty_list=True)
         for name in ("include_tools", "exclude_tools")
@@ -673,7 +679,12 @@ def offered_functions(
         enabled = frozenset(
             name
             for name in names
-            if name not in constructor_disabled and (values.get("all") or values.get(f"enable_{name}", True))
+            if name not in constructor_disabled
+            and (
+                values.get("all")
+                or f"enable_{name}" in metadata.function_action_toggles.get(name, ())
+                or values.get(f"enable_{name}", True)
+            )
         )
         if validate:
             filtered = offered_function_names(

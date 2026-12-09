@@ -1601,6 +1601,33 @@ def test_offered_functions_omit_dispatchers_with_no_enabled_actions(
         assert offered_functions(metadata, settings)[0] == set(toolkit_function_names(built)) == expected
 
 
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({"enable_news": True}, {"search"}),
+        ({"enable_news": False}, set()),
+        ({"enable_news": False, "all": True}, {"search", "browse", "lookup"}),
+    ],
+)
+def test_offered_functions_do_not_reapply_an_action_toggle_as_a_whole_function_switch(
+    settings: dict[str, bool],
+    expected: set[str],
+) -> None:
+    """A shared switch is only an action toggle for its own group; standalone switches still apply."""
+    metadata = ToolMetadata(
+        name="example_search",
+        display_name="Example Search",
+        description="An example search toolkit.",
+        category=ToolCategory.DEVELOPMENT,
+        file_access=ToolFileAccess.NONE,
+        function_names=("search", "browse", "lookup"),
+        function_action_toggles={"search": ("enable_search", "enable_news"), "browse": ("enable_news",)},
+    )
+
+    switches = {"enable_search": False, "enable_browse": False, "enable_lookup": False, **settings}
+    assert offered_functions(metadata, switches) == (frozenset(expected), False)
+
+
 def test_constructor_exclusions_follow_registration_not_tool_name() -> None:
     """An unrelated toolkit with an Atlassian-like name gets only its own exclusions."""
 
@@ -1629,6 +1656,7 @@ def test_constructor_exclusions_remove_workspace_writers(surface: str, exclusion
     """Named writers count only while enabled, even when the full function surface is unknown or the tool runs code."""
     names = ("read_note", "save_note")
     available = names if surface == "instance" else None
+    allow_edits = ConfigField(name="allow_edits", label="Allow edits", type="boolean", required=False, default=False)
     metadata = ToolMetadata(
         name="notes",
         display_name="Notes",
@@ -1638,20 +1666,24 @@ def test_constructor_exclusions_remove_workspace_writers(surface: str, exclusion
         executes_code=True,
         function_names=names if surface == "declared" else (),
         workspace_writers=("save_note",),
-        disabled_functions=(lambda values: () if values.get("write", True) else ("save_note",))
+        agent_override_fields=[allow_edits],
+        disabled_functions=(lambda values: () if values.get("allow_edits", True) else ("save_note",))
         if exclusion == "callback"
         else None,
-        function_action_toggles={"save_note": ("write",)} if exclusion == "action_toggles" else {},
+        function_action_toggles={"save_note": ("allow_edits",)} if exclusion == "action_toggles" else {},
     )
 
-    assert offered_functions(metadata, {}, available_functions=available) == (
+    read_only = (None if surface == "unknown" else frozenset({"read_note"}), False)
+    writable = (
         None if surface == "unknown" else frozenset(names),
         True,
     )
-    assert offered_functions(metadata, {"write": False}, available_functions=available) == (
-        None if surface == "unknown" else frozenset({"read_note"}),
-        False,
-    )
+    assert offered_functions(metadata, {}, available_functions=available) == read_only
+    assert offered_functions(metadata, {"allow_edits": True}, available_functions=available) == writable
+
+    shared_field = replace(metadata, config_fields=[replace(allow_edits, default=True)])
+    assert offered_functions(shared_field, {}, available_functions=available) == writable
+    assert offered_functions(shared_field, {"allow_edits": False}, available_functions=available) == read_only
 
 
 def test_searxng_include_tools_override_filters_registered_functions(tmp_path: Path) -> None:

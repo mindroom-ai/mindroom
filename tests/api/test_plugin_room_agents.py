@@ -453,9 +453,9 @@ from mindroom.plugin_api import ConfigField, ToolCategory, ToolFileAccess, Toolk
 class NotesTools(Toolkit):
     name = "notes"
 
-    def __init__(self, *, write: bool = True) -> None:
+    def __init__(self, *, allow_edits: bool = {default}) -> None:
         super().__init__()
-        if not write:
+        if not allow_edits:
             self.functions.pop("save_note")
 
     @tool
@@ -482,8 +482,9 @@ class NotesTools(Toolkit):
     file_access=ToolFileAccess.{file_access},
     executes_code={executes_code},
     workspace_writers={writers!r},
-    config_fields=[ConfigField(name="write", label="Allow writes", type="boolean", required=False, default=True)],
-    disabled_functions=lambda values: () if values.get("write", True) else ("save_note",),
+    {field_group}=[ConfigField(name="allow_edits", label="Allow edits", type="boolean", required=False,
+                               default={default})],
+    {exclusion},
     display_name="Notes",
     description="Notes in the workspace",
     category=ToolCategory.PRODUCTIVITY,
@@ -491,6 +492,21 @@ class NotesTools(Toolkit):
 def notes_tools() -> type[NotesTools]:
     return NotesTools
 """
+
+_NOTES_WRITE_CALLBACK = 'disabled_functions=lambda values: () if values.get("allow_edits", True) else ("save_note",)'
+
+
+def _room_with_notes_plugin(tmp_path: Path, tools_source: str, tool: object) -> _Room:
+    """Publish the Notes plugin and make it available to a room agent."""
+    plugin = tmp_path / "plugins" / "notes"
+    plugin.mkdir(parents=True)
+    (plugin / "mindroom.plugin.json").write_text('{"name": "notes", "tools_module": "tools.py"}')
+    (plugin / "tools.py").write_text(tools_source)
+    paths = test_runtime_paths(tmp_path)
+    helper = AgentConfig(display_name="Helper", tools=[tool], access={"users": [ALICE]})
+    config = bind_runtime_paths(Config(plugins=["./plugins/notes"], agents={"helper": helper}), paths)
+    publish_test_plugins(config, paths)
+    return _Room(config, paths, ("helper",))
 
 
 @pytest.mark.parametrize(
@@ -505,7 +521,7 @@ def notes_tools() -> type[NotesTools]:
             "AGENT",
             False,
             ("save_note",),
-            {"notes": {"write": False}},
+            {"notes": {"allow_edits": False}},
             "read",
             id="constructor-disables-writer",
         ),
@@ -529,17 +545,44 @@ async def test_a_plugin_toolkit_that_names_no_functions_counts_by_its_declaratio
 
     One that names its writing functions writes through those alone, else through any function when it runs code.
     """
-    plugin = tmp_path / "plugins" / "notes"
-    plugin.mkdir(parents=True)
-    (plugin / "mindroom.plugin.json").write_text('{"name": "notes", "tools_module": "tools.py"}')
-    (plugin / "tools.py").write_text(
-        PLUGIN_TOOLS.format(file_access=file_access, executes_code=executes_code, writers=writers),
+    tools_source = PLUGIN_TOOLS.format(
+        file_access=file_access,
+        executes_code=executes_code,
+        writers=writers,
+        field_group="config_fields",
+        default=True,
+        exclusion=_NOTES_WRITE_CALLBACK,
     )
-    paths = test_runtime_paths(tmp_path)
-    helper = AgentConfig(display_name="Helper", tools=[tool], access={"users": [ALICE]})
-    config = bind_runtime_paths(Config(plugins=["./plugins/notes"], agents={"helper": helper}), paths)
-    publish_test_plugins(config, paths)
-    room = _Room(config, paths, ("helper",))
+    room = _room_with_notes_plugin(tmp_path, tools_source, tool)
+
+    assert _access(await room.agents(ALICE)) == [("helper", files, "none")]
+
+
+@pytest.mark.parametrize(
+    "exclusion",
+    [
+        pytest.param(_NOTES_WRITE_CALLBACK, id="callback"),
+        pytest.param('function_action_toggles={"save_note": ("allow_edits",)}', id="action-toggles"),
+    ],
+)
+@pytest.mark.parametrize(("tool", "files"), [("notes", "read"), ({"notes": {"allow_edits": True}}, "write")])
+@pytest.mark.asyncio
+async def test_a_plugin_writer_off_by_default_in_agent_overrides_does_not_grant_workspace_write(
+    tmp_path: Path,
+    exclusion: str,
+    tool: object,
+    files: str,
+) -> None:
+    """Room access follows the constructor's agent-only default unless the agent explicitly enables edits."""
+    tools_source = PLUGIN_TOOLS.format(
+        file_access="AGENT",
+        executes_code=False,
+        writers=("save_note",),
+        field_group="agent_override_fields",
+        default=False,
+        exclusion=exclusion,
+    )
+    room = _room_with_notes_plugin(tmp_path, tools_source, tool)
 
     assert _access(await room.agents(ALICE)) == [("helper", files, "none")]
 
