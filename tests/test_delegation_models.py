@@ -12,6 +12,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import set_thread_model_override
@@ -39,6 +40,34 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path) -> None:
+    """Only tools that can start self-copies describe the configured default."""
+    config = Config(
+        agents={
+            "leader": AgentConfig(display_name="Leader", delegate_to=["leader"]),
+            "worker": AgentConfig(display_name="Worker"),
+        },
+        models={"default": ModelConfig(provider="openai", id="worker")},
+    )
+    paths = _runtime_paths(tmp_path)
+
+    def descriptions() -> tuple[str, str]:
+        delegate = toolkit_offers(DelegateTools("leader", paths, config, tmp_path), "run_subagent")
+        workflow = toolkit_offers(WorkflowTools(config, "leader"), "workflow_write")
+        return (
+            delegate.parameters["properties"]["model"]["description"],
+            workflow.parameters["properties"]["source"]["description"],
+        )
+
+    delegate, workflow = descriptions()
+    assert "Omit model on self-copies" not in delegate + workflow
+    config.agents["leader"].default_subagent_model = "default"
+    note = "Omit model on self-copies to use default unless the profile sets it."
+    assert descriptions() == (f"{delegate} {note}", f"{workflow}\n{note}")
+    config.agents["leader"].delegate_to = ["worker"]
+    assert descriptions() == (delegate, f"{workflow}\n{note}")
 
 
 @pytest.mark.asyncio

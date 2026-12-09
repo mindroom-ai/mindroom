@@ -116,6 +116,7 @@ _NON_CATALOG_AGENT_FIELDS = frozenset(
         "automations",
         "cheap_model",
         "cold_cache",
+        "default_subagent_model",
         "display_name",
         "instructions",
         "markdown",

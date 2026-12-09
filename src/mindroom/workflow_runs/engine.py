@@ -226,34 +226,51 @@ class WorkflowEngine:
         self._inline_runs: dict[str, str] = {}
         self._budget_bindings: dict[str, object] = {}
 
-    def bind_run_budget(self, run: WorkflowRun, budget: RunCostBudget | None, *, prior_spend_usd: float) -> None:
+    def bind_run_budget(
+        self,
+        run: WorkflowRun,
+        budget: RunCostBudget | None,
+        *,
+        prior_spend_usd: float,
+        standalone: bool = False,
+    ) -> None:
         """Make the owning call's ledger and the workflow's live cap available across RPC."""
         if run.state in TERMINAL_RUN_STATES or run.run_id in self._budget_bindings:
             return
         parent_child_id = scope_parent = running_child_id()
+        has_outer_cap = budget is not None
         if (
             parent_child_id is None
             and run.parent_run_id is not None
             and (outer := lookup_workflow_budget_binding(run.parent_run_id)) is not None
         ):
             budget = outer.budget
+            has_outer_cap = outer.has_outer_cap
             parent_child_id = outer.parent_child_id
             scope_parent = outer.scope_key or parent_child_id
         cap = None if run.max_cost_usd is None else remaining_cost_usd(prior_spend_usd, run.max_cost_usd)
         # A reopen can take the run without ever launching a script. Its epoch still gives it a fresh scope.
         scope_key = run.budget_scope_key
+        standalone = standalone and parent_child_id is None and run.parent_run_id is None
+        if standalone or budget is None:
+            # There is no enclosing caller to divide the reserve among: the workflow owns one branch.
+            parent_child_id = scope_key
         if budget is None:
             if cap is None or cap <= 0:
                 return
             budget = RunCostBudget(cap, child_budget_fraction=1)
-            # There is no enclosing caller to divide the reserve among: the workflow owns one branch.
-            parent_child_id = scope_key
-        budget.register_workflow_scope(scope_key, parent=scope_parent, explicit_cap_usd=cap)
+        budget.register_workflow_scope(
+            scope_key,
+            parent=scope_parent,
+            explicit_cap_usd=cap,
+            standalone=standalone and has_outer_cap,
+        )
         self._budget_bindings[run.run_id] = register_workflow_budget(
             run.run_id,
             budget,
             parent_child_id=parent_child_id,
             scope_key=scope_key,
+            has_outer_cap=has_outer_cap,
         )
 
     async def ensure_run_budget(self, run: WorkflowRun) -> None:
@@ -565,7 +582,7 @@ class WorkflowEngine:
 
     async def check_budget(self, run: WorkflowRun, *, settled_key: str | None = None) -> bool:
         """Refuse new work at the run's or an ancestor's cap; let in-flight work and clean reports finish."""
-        if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
+        if not self._has_live_budget(run):
             return False
         run_id, epoch = run.run_id, run.epoch
         state = self._runs.get(run_id)
@@ -605,12 +622,17 @@ class WorkflowEngine:
 
     async def budget_stop_for_report(self, run: WorkflowRun) -> str | None:
         """Return the cost-limit stop reason if *run* is over budget without a clean current-attempt drain."""
-        if run.state not in SERVED_RUN_STATES or (run.max_cost_usd is None and run.parent_run_id is None):
+        if not self._has_live_budget(run):
             return None
         if (reason := await asyncio.to_thread(budget_exceeded, self.store, run)) is None:
             return None
         snapshot = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
         return None if self._attempt_completed_cleanly(snapshot, run.attempt) else reason
+
+    def _has_live_budget(self, run: WorkflowRun) -> bool:
+        return run.state in SERVED_RUN_STATES and (
+            run.max_cost_usd is not None or run.parent_run_id is not None or run.run_id in self._budget_bindings
+        )
 
     @staticmethod
     def _attempt_completed_cleanly(snapshot: Sequence[WorkflowNode], attempt: int) -> bool:
@@ -900,10 +922,14 @@ class WorkflowEngine:
             # An attempt that follows one an interruption ended counts toward the idle limit; a first attempt, or
             # one a person's resume asked for, follows none.
             state, refusal, replay = WorkflowRunState.INTERRUPTED, admitted, run.script_run_id is not None
+            needs_binding = run_id not in self._budget_bindings
+            budget_reason = None
             if isinstance(admitted, tuple):
-                context, limits = admitted
-                needs_binding = run_id not in self._budget_bindings
                 await self.ensure_run_budget(run)
+                # Recovery can replay cached nodes and return a clean report even at the cap.
+                budget_reason = None if replay else await asyncio.to_thread(budget_exceeded, self.store, run)
+            if isinstance(admitted, tuple) and budget_reason is None:
+                context, limits = admitted
                 try:
                     with entity_ai_policy_scope(context.current_config, run.agent_name):
                         attempt = await self.scripts.run(
@@ -937,6 +963,8 @@ class WorkflowEngine:
                 else:
                     return await self._begin(run, attempt, limits.max_runtime_hours)
         # The gate is free again, which ending a run takes.
+        if budget_reason is not None:
+            return await self.end_run(run, WorkflowRunState.INTERRUPTED, budget_reason, budget_stop=True)
         return await self.end_run(run, state, cast("str", refusal))
 
     async def _begin(self, run: WorkflowRun, attempt: ScriptRunRecord, hours: float) -> WorkflowRun:

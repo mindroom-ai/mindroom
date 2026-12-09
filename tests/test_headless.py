@@ -23,8 +23,17 @@ import structlog
 from httpx2 import _utils as model_proxy
 
 from mindroom import headless, logging_config
+from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import resolve_runtime_paths
-from mindroom.headless import HeadlessConfigError, HeadlessRun, HeadlessSession, run_turn, validate_config
+from mindroom.headless import (
+    HeadlessConfigError,
+    HeadlessRun,
+    HeadlessSession,
+    RunCostBudget,
+    WallTimeBudget,
+    run_turn,
+    validate_config,
+)
 from mindroom.history.run_checkpoint import FAILED_TURN_NOTE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import File
@@ -1658,6 +1667,62 @@ async def test_unpriced_model_warns_and_reports_unknown_spend(
     assert result.text == "Unpriced answer"
     assert result.run_metadata["run_cost_budget"]["cost_unknown"] is True
     assert "headless_cost_budget_unpriced_model" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_headless_session_uses_the_supplied_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Passing a ledger shares its cap and fraction; an already expired wall window remains advisory."""
+    budget = RunCostBudget(1, 0.35)
+    wall = WallTimeBudget(time.monotonic() - 2, 1)
+    with pytest.raises(ValueError, match="either max_cost_usd or cost_budget"):
+        HeadlessSession.from_agent(model=priced_model(), max_cost_usd=1, cost_budget=budget)
+
+    async def check_scope() -> None:
+        assert current_run_cost_budget() is budget
+        assert current_wall_time_budget() is wall
+
+    model = ScriptedModel(
+        [[Await(check_scope), *answer("Done")]],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession.from_agent(model=priced_model(), cost_budget=budget, wall_budget=wall) as session:
+        assert (await session.send("First")).text == "Done"
+        budget.record_observed_total_usd(1.1)
+        stopped = await session.send("Second")
+    assert (stopped.model_calls, stopped.stop_reason) == (0, "max_cost_usd")
+    assert current_run_cost_budget() is current_wall_time_budget() is None
+
+
+@pytest.mark.asyncio
+async def test_capped_send_stops_its_child_when_the_host_ledger_is_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child in a capped send honors the host cap beyond the supplied session ledger."""
+    config = _config(delegate_to=["coder"])
+    config["models"] = {"default": priced_model(), "worker": priced_model("worker")}
+    host = RunCostBudget(1)
+    session_budget = host.for_send(0.8, 0.75)
+
+    async def observe_host_spend() -> None:
+        send_budget = current_run_cost_budget()
+        assert send_budget is not None
+        assert send_budget is not session_budget
+        send_budget.record_observed_total_usd(1.1)
+
+    lead = ScriptedModel([calls(tool_call("run_subagent", "child", task="Look", model="worker"))])
+    worker = ScriptedModel(
+        [
+            [Await(observe_host_spend), *calls(tool_call("run_shell_command", "work", args="echo work"))],
+            answer("Unnecessary request", usage(50_000, 0)),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(config, agent="coder", cost_budget=session_budget) as session:
+        result = await session.send("Go", max_cost_usd=0.5)
+
+    assert len(worker.requests) == 1
+    assert (result.model_calls, result.stop_reason) == (1, "max_cost_usd")
+    assert host.total_spend_usd == pytest.approx(1.1)
 
 
 @pytest.mark.asyncio

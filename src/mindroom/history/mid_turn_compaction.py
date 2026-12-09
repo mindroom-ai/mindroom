@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -204,6 +205,9 @@ class _MidTurnCompaction:
             started_monotonic=state.started_monotonic,
             include_subagents=owns_turn,
         )
+        wall = current_wall_time_budget()
+        budget = current_run_cost_budget()
+        meter = budget.meter_snapshot() if budget is not None else None
         return ContextMeterTelemetry(
             step=(record.model_calls or 0) + 1,
             max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
@@ -214,6 +218,11 @@ class _MidTurnCompaction:
             cost_partial=usage.cost_unknown,
             subagents_usd=usage.subagents_usd,
             subagents_partial=usage.subagents_cost_unknown,
+            wall_elapsed_seconds=wall.elapsed_seconds() if wall is not None else None,
+            wall_limit_seconds=wall.seconds if wall is not None else None,
+            budget_spent_usd=meter.spent_usd if meter is not None else None,
+            budget_limit_usd=meter.limit_usd if meter is not None else None,
+            budget_partial=meter.partial if meter is not None else False,
         )
 
     def maybe_emit_gauge(

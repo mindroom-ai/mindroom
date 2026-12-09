@@ -142,9 +142,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
-        if catalog := self._model_catalog():
+        default = self._config.get_agent(self._agent_name).default_subagent_model
+        catalog = self._model_catalog()
+        note = (
+            f"Omit model on self-copies to use {default} unless the profile sets it."
+            if self._authoring and default is not None
+            else ""
+        )
+        if additions := " ".join(filter(None, (catalog, note))):
             model = properties["model"]
-            properties["model"] = {**model, "description": f"{model['description']} {catalog}"}
+            properties["model"] = {**model, "description": f"{model['description']} {additions}"}
         if "minimal" in properties:
             if self._minimal_targets:
                 targets = (
@@ -472,7 +479,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if budget is not None and remaining <= 0:
             return budget.child_refusal()
         try:
-            max_cost_usd = delegation_cost_limit(arguments.get("max_cost_usd"))
+            max_cost_usd = delegation_cost_limit(arguments.get("max_cost_usd"), remaining_usd=remaining)
         except ValueError as exc:
             return str(exc)
         target = await self._target(function_name, arguments)

@@ -33,7 +33,7 @@ _AGENT_FIELDS = (
     "knowledge_bases",
     "worker_scope",
     "file_access",
-    "delegate_to",
+    "delegate_to",  # Tool availability needs targets, but model aliases (including default_subagent_model) stay primary.
 )
 _PRIVATE_FIELDS = ("per", "root", "template_dir")
 _PRIVATE_KNOWLEDGE_FIELDS = ("enabled", "path")
