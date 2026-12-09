@@ -383,16 +383,6 @@ class GraphitiStore:
             self._released = asyncio.Event()
         return await self._graph_loop.run(coroutine)
 
-    async def _run_edit[T](self, edit: Callable[[], Coroutine[Any, Any, T]]) -> T:
-        """Run ``edit`` on the graph loop once the edits before it have finished."""
-
-        async def locked() -> T:
-            assert self._edit_lock is not None, "the lock is created with the graph loop"
-            async with self._edit_lock:
-                return await edit()
-
-        return await self._run(locked())
-
     @asynccontextmanager
     async def _graphiti_client(self, scope: GraphScope) -> AsyncIterator[Graphiti]:
         lock, released = self._lock, self._released
@@ -540,7 +530,12 @@ class GraphitiStore:
             async with self._graphiti_client(scope) as graphiti:
                 return await operation(graphiti)
 
-        return await self._run_edit(leased) if edit else await self._run(leased())
+        async def locked() -> T:
+            assert self._edit_lock is not None, "the lock is created with the graph loop"
+            async with self._edit_lock:
+                return await leased()
+
+        return await self._run(locked() if edit else leased())
 
     async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
