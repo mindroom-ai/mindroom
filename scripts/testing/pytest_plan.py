@@ -62,6 +62,28 @@ _PATH_RULES = {
         tests/test_mindroom_dockerfiles.py tests/test_release_workflow.py tests/test_update_api_keys_script.py
         tests/test_ci_workflow_permissions.py
     """,
+    "cluster/k8s/kind/*": """
+        tests/test_helm_instance_worker_isolation.py tests/test_kind_*.py tests/test_smoke_tailnet_ssh_worker.py
+        tests/test_reexport_ratchet.py
+    """,
+    "cluster/k8s/runtime/*": """
+        tests/test_helm_instance_worker_isolation.py tests/test_kubernetes_worker_trigger_sidecars.py
+        tests/test_mindroom_dockerfiles.py tests/test_runtime_chart_*.py tests/test_smoke_tailnet_ssh_worker.py
+    """,
+    "cluster/k8s/instance/*": """
+        tests/test_helm_instance_worker_isolation.py tests/test_foreign_homeserver_authorities.py
+        tests/test_mindroom_dockerfiles.py tests/test_model_defaults.py
+    """,
+    "cluster/k8s/client/*": "tests/test_helm_client_chart*.py",
+    "cluster/k8s/platform/*": "tests/test_helm_instance_worker_isolation.py",
+    "cluster/k8s/matrixrtc/*": "tests/test_helm_matrixrtc_chart.py",
+    "cluster/k8s/tuwunel/*": "tests/test_helm_tuwunel_chart_settings.py tests/test_helm_instance_worker_isolation.py",
+    "cluster/terraform/*": "tests/test_helm_instance_worker_isolation.py tests/test_microos_snapshot_template.py",
+    "cluster/scripts/*": """
+        tests/test_apply_migration_script.py tests/test_deploy_release_script.py tests/test_mindroom_cli_script.py
+        tests/test_update_api_keys_script.py tests/test_reexport_ratchet.py
+    """,
+    "scripts/smoke_*.py": "tests/test_smoke_*.py tests/test_reexport_ratchet.py",
     ".github/workflows/*": "tests/test_ci_*.py tests/test_release_*.py tests/test_desktop_native_packaging.py",
     "skills/mindroom-docs/*": """
         tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
@@ -786,7 +808,7 @@ def pack_shards(selected: set[str], tests: set[str], files: dict) -> tuple[dict,
 
 
 def main() -> None:
-    """Write job outputs and a human-readable GitHub Actions step summary."""
+    """Write job outputs and human-readable GitHub Actions summaries."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", choices=("pull_request", "push", "workflow_dispatch"), required=True)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -821,13 +843,17 @@ def main() -> None:
         f"mode={mode}\nreason={reason}\nrun_313={run}\nrun_314={run_314}\npublish_map={publish}\n"
         f"shard_total={len(shards)}\nmatrix={encoded}\n"
     )
+    tier = shards[0]["tier"] if shards else "—"
     if args.output_github:
         with args.output_github.open("a", encoding="utf-8") as stream:
             stream.write(output)
+        print(
+            f"Pytest plan: mode={mode} files={len(selected)}/{len(tests)} shards={len(shards)} ({tier}) "
+            f"wall={wall:.1f}s cost={cost}vcpu-min reason={reason}",
+        )
     else:
         print(output, end="")
     if args.summary_file:
-        tier = shards[0]["tier"] if shards else "—"
         with args.summary_file.open("a", encoding="utf-8") as stream:
             stream.write(
                 f"### Pytest plan: {mode}\n\n{reason}\n\n"
