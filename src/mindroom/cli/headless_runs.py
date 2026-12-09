@@ -9,7 +9,7 @@ import shutil
 import signal
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,8 +24,9 @@ __all__ = [
     "Run",
     "RunError",
     "cancel_run",
-    "discard_rejected_session",
+    "discard_session",
     "new_run",
+    "publish_start",
     "read_json",
     "reconcile_abandoned_run",
     "run_exit_code",
@@ -113,8 +114,15 @@ def write_json(path: Path, document: Run) -> None:
         os.close(fd)
 
 
-def discard_rejected_session(directory: Path, run: Run) -> None:
-    """Remove a rejected new session while its caller holds the lock."""
+def publish_start(directory: Path, run: Run, new_launch: Launch | None) -> None:
+    """Publish the starting snapshot only after new session settings exist."""
+    if new_launch is not None:
+        write_json(directory / "session.json", asdict(new_launch))
+    write_json(directory / "run.json", run)
+
+
+def discard_session(directory: Path, run: Run) -> None:
+    """Remove an unaccepted new session while its caller holds the lock."""
     shutil.rmtree(directory)
     run.update(session_id=None, events_path=None)
 

@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -175,15 +175,15 @@ def _config_path(explicit: Path | None, launch: runs.Launch) -> Path | None:
     if explicit is None and configured:
         explicit = Path(configured)
     if explicit is not None:
-        resolved = explicit.expanduser().resolve()
-        if not resolved.is_file():
-            msg = f"Config file not found: {resolved}"
+        absolute = Path(os.path.abspath(explicit.expanduser()))  # noqa: PTH100 - keep symlinks for resume.
+        if not absolute.is_file():
+            msg = f"Config file not found: {absolute}"
             raise runs.RunError(msg, "config_error")
-        return resolved
+        return absolute
     if launch.kind == "ad_hoc" and launch.model is not None and provider_model(launch.model) is not None:
         return None
     candidates = (Path.cwd() / "config.yaml", Path.home() / ".mindroom" / "config.yaml")
-    return next((path.resolve() for path in candidates if path.is_file()), None)
+    return next((path.absolute() for path in candidates if path.is_file()), None)
 
 
 def _prepare_launch(launch: runs.Launch, explicit: Path | None) -> runs.Launch:
@@ -214,20 +214,19 @@ def _start(
     with lock if lock is not None else nullcontext():
         turn = runs.read_json(directory / "run.json")["turn"] + 1 if resume else 1
         run = runs.new_run(None if ephemeral else directory, launch, turn)
-        if not ephemeral:
-            if resume:
-                (directory / "turn_request.json").unlink(missing_ok=True)
-            runs.write_json(directory / "run.json", run)
-            if not resume:
-                runs.write_json(directory / "session.json", asdict(launch))
+        if not ephemeral and resume:
+            (directory / "turn_request.json").unlink(missing_ok=True)
+        new_launch = None if resume else launch
         if detach:
             from mindroom.cli.headless_worker import detach_run  # noqa: PLC0415
 
             assert lock is not None
-            return detach_run(directory, lock, request, turn=turn, new=not resume)
+            return detach_run(directory, lock, request, run, new_launch=new_launch)
+        if not ephemeral:
+            runs.publish_start(directory, run, new_launch)
         run = asyncio.run(execute_turn(directory, run, launch, request, emit=emit))
         if not ephemeral and not resume and run["status"] == "rejected":
-            runs.discard_rejected_session(directory, run)
+            runs.discard_session(directory, run)
         return run, runs.run_exit_code(run)
 
 

@@ -63,12 +63,13 @@ def load_config(path: Path) -> tuple[Run, str]:
     )
 
     try:
-        raw, digests, _ = load_yaml_config_source_with_digests(path)
+        source = path.resolve()
+        raw, digests, _ = load_yaml_config_source_with_digests(source)
     except (OSError, UnicodeError, YAMLError) as exc:
         detail = exc.problem if isinstance(exc, MarkedYAMLError) else str(exc)
         msg = f"Cannot read config {path}: {detail}."
         raise RunError(msg, "config_error") from exc
-    return raw, source_files_fingerprint(path, digests)
+    return raw, source_files_fingerprint(source, digests)
 
 
 def _section(raw: Run, key: str) -> Run:
@@ -329,13 +330,15 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             except (asyncio.CancelledError, KeyboardInterrupt):
                 fields = (
                     _result_fields(result)
-                    if result is not None and result.stop_reason == "completed"
+                    if result is not None and result.stop_reason != "interrupted"
                     else {"text": "".join(partial), "stop_reason": "interrupted"}
                 )
                 run.update(fields, status="finished")
             except Exception as exc:  # Turn failures must settle the journal before releasing ownership.
                 run.update(_error_fields(exc, starting=run["status"] == "starting"))
-            if run["stop_reason"] != "completed" and ((why := stop_reason()) or run["stop_reason"] == "interrupted"):
+            if (result is None or result.stop_reason == "interrupted") and (
+                (why := stop_reason()) or run["stop_reason"] == "interrupted"
+            ):
                 why = why or "interrupted"
                 run.update(ok=False, stop_reason=why, error={"type": why, "message": f"Turn {why}."})
             run["duration_seconds"] = round(time.monotonic() - start, 3)

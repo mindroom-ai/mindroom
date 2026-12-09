@@ -24,13 +24,14 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.providers import registry
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from tests.budget_helpers import priced_model
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.headless_cli_helpers import (
     cli_fixture,  # noqa: F401 - pytest fixture.
     configured_agent,
     run_state,
 )
 from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -147,7 +148,7 @@ def test_lost_startup_discards_unread_request(tmp_path: Path) -> None:
     assert not request.exists()
 
 
-@pytest.mark.parametrize("boundary", ["sdk-import", "worker-spawn"])
+@pytest.mark.parametrize("boundary", ["sdk-import", "first-write", "run-written", "worker-spawn"])
 def test_sigterm_during_startup_settles_before_running(cli: Cli, boundary: str) -> None:
     """SIGTERM before SDK setup or worker creation prints and persists an interrupted snapshot."""
     script = """\
@@ -157,12 +158,13 @@ import signal
 import subprocess
 import sys
 
-from mindroom.cli import headless_turn
+from mindroom.cli import headless_runs, headless_turn
 from mindroom.cli.main import main
 
 boundary = sys.argv.pop(1)
 original_import = builtins.__import__
 original_popen = subprocess.Popen
+original_write_json = headless_runs.write_json
 
 def import_with_interrupt(name, globals=None, locals=None, fromlist=(), level=0):
     if name == "mindroom" and "headless" in (fromlist or ()):
@@ -179,30 +181,50 @@ def spawn_with_interrupt(args, *positional, **kwargs):
 def unexpected_turn(*args, **kwargs):
     raise AssertionError("turn setup ran before the startup interrupt was handled")
 
+def write_with_interrupt(path, document):
+    if boundary == "first-write" and path.name in {"run.json", "session.json"} and document.get("status") != "finished":
+        os.kill(os.getpid(), signal.SIGTERM)
+    original_write_json(path, document)
+    if boundary == "run-written" and path.name == "run.json" and document["status"] == "starting":
+        os.kill(os.getpid(), signal.SIGTERM)
+
 headless_turn._turn_config = unexpected_turn
 if boundary == "sdk-import":
     builtins.__import__ = import_with_interrupt
-else:
+elif boundary == "worker-spawn":
     subprocess.Popen = spawn_with_interrupt
+else:
+    headless_runs.write_json = write_with_interrupt
 main()
 """
-    detach = ("--detach",) if boundary == "worker-spawn" else ()
+    detach = () if boundary == "sdk-import" else ("--detach",)
     command = [sys.executable, "-P", "-c", script, boundary, "headless", "run", "hello", "-m", "ollama:unused", *detach]
     process = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False)
     assert process.returncode == 130, (process.stdout, process.stderr)
     run = json.loads(process.stdout)
     assert (run["status"], run["stop_reason"], run["model_calls"]) == ("finished", "interrupted", 0)
     assert (run["pid"] is None) == bool(detach)
+    if boundary == "first-write":
+        assert run["session_id"] is None
+        assert run["events_path"] is None
+        assert not list((cli.root / "sessions").iterdir())
+        return
     events = Path(run["events_path"]).read_text().splitlines()
     assert [json.loads(line) for line in events] == [{"type": "result", **run}]
     assert not (cli.directory(run) / "turn_request.json").exists()
     assert run_state(cli.invoke("wait", run["session_id"], "--timeout", "0.1"), 130) == run
 
 
-def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An interrupt during awaited teardown cannot erase an already completed answer."""
-    cli.config(configured_agent())
-    ScriptedProvider(["completed answer"]).install(monkeypatch)
+@pytest.mark.parametrize("reason", ["completed", "max_model_calls"])
+def test_signal_during_close_preserves_settled_result(cli: Cli, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    """An interrupt during awaited teardown cannot erase an already settled answer or limit."""
+    cli.config(configured_agent(tools=["file"]))
+    if reason == "completed":
+        model = ScriptedModel([answer("answer")])
+    else:
+        call = tool_call("write_file", "call1", path="note.txt", content="note")
+        model = ScriptedModel([calls(call, content="answer")])
+    install_model_providers(monkeypatch, {"default": model})
     close = sdk.HeadlessSession.close
 
     async def signal_then_close(session: sdk.HeadlessSession) -> None:
@@ -213,8 +235,13 @@ def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytes
             await close(session)
 
     monkeypatch.setattr(sdk.HeadlessSession, "close", signal_then_close)
-    run = run_state(cli.invoke("run", "hello", "-a", "coder"))
-    assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed answer", 1)
+    run = run_state(cli.invoke("run", "hello", "-a", "coder", "--max-model-calls", "1"), int(reason != "completed"))
+    assert (run["stop_reason"], run["text"], run["model_calls"], run["tool_calls"]) == (
+        reason,
+        "answer",
+        1,
+        int(reason == "max_model_calls"),
+    )
 
 
 @pytest.mark.parametrize("close", ["team-session", "team-listener", "agent-listener"])

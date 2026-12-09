@@ -271,6 +271,32 @@ def test_foreground_resume_discards_stale_turn_request(cli: Cli, monkeypatch: py
     assert not stale.exists()
 
 
+def test_resume_follows_retargeted_config_symlink(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persist the logical config path so a resumed turn sees the newly deployed release."""
+    release_a, release_b = cli.home / "a", cli.home / "b"
+    release_a.mkdir()
+    release_b.mkdir()
+    data = _config()
+    (release_a / "config.yaml").write_text(yaml.safe_dump(data))
+    data["models"]["release_b"] = priced_model()
+    data["agents"]["coder"]["model"] = "release_b"
+    (release_b / "config.yaml").write_text(yaml.safe_dump(data))
+    current = cli.home / "current"
+    current.symlink_to(release_a, target_is_directory=True)
+    models = {"default": ScriptedModel([answer("old")]), "release_b": ScriptedModel([answer("new")])}
+    install_model_providers(monkeypatch, models)
+
+    first = _run(cli.invoke("run", "hello", "-a", "coder", "--config", "current/config.yaml"))
+    assert first["text"] == "old"
+    current.unlink()
+    current.symlink_to(release_b, target_is_directory=True)
+    second = _run(cli.invoke("run", "continue", "--resume", first["session_id"]))
+    assert second["text"] == "new"
+    assert "Config has changed" in second["warnings"][0]
+    launch = json.loads((cli.directory(first) / "session.json").read_bytes())
+    assert launch["config_path"] == str(current / "config.yaml")
+
+
 def test_storage_env_override_and_id_validation(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
     """All inspectors accept the dedicated storage option and refuse traversal or missing sessions."""
     cli.config(_config())
