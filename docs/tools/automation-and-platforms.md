@@ -14,7 +14,7 @@ Use these tools to invoke AWS Lambda functions, send email through Amazon SES, e
 | [`aws_ses`] | AWS credentials and a verified SES sender | Sending plain-text email. |
 | [`airflow`] | Nothing | Reading and writing Airflow DAG source files. |
 | [`e2b`] | E2B API key | A hosted code interpreter with file transfer, commands, and temporary public URLs. |
-| [`daytona`] | Daytona API key | A remote sandbox that keeps state and a working directory across calls. |
+| [`daytona`] | Daytona API key | A remote sandbox that can keep files and installed packages between replies. |
 | [`boxd`] | boxd API key | A persistent cloud machine per worker scope that keeps files and installed packages between replies. |
 | [`composio`] | Composio API key and connected accounts | Calling selected actions from many apps through one Composio account. |
 | [`custom_api`] | Nothing, or the target API's credentials | HTTP requests to public APIs. |
@@ -141,11 +141,24 @@ agents:
 ## [`daytona`]
 
 `daytona` runs code and shell commands in a remote Daytona sandbox.
-It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
-With `persistent: true`, the same sandbox is reused across calls within one reply, and each new reply creates a new sandbox unless `sandbox_id` is set.
-The working directory persists only within one reply, so later relative paths in that reply resolve from it and the next reply starts in `/home/daytona`.
-Change it with `daytona_files(action="change_directory", ...)` or a standalone `daytona_run(action="shell", command="cd <directory>")` call.
-When no reusable sandbox is found, the tool creates one, even with `auto_create_sandbox: false`.
+It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`).
+Relative file paths resolve from `/home/daytona`, which is also the default directory for `list_files` and shell commands.
+Set `cwd` on `daytona_run(action="shell")` to use a different directory (absolute or relative to `/home/daytona`); the `code` action does not accept `cwd`.
+A shell `cd` affects only that command, not later tool calls.
+
+Without an explicit `sandbox_id`, `persistent: true` (the default) reuses one sandbox per MindRoom worker scope across replies, approval resumes, and voice turns; `persistent: false` creates a fresh sandbox per tool call.
+Like `boxd`, it follows the agent's `worker_scope`: an unscoped or `shared` agent has its own sandbox, `user` shares one across the requester's agents, and `user_agent` uses one per requester and agent.
+Lookup matches the worker, language, configured target (if any), and all configured `sandbox_labels`.
+If multiple MindRoom installations share one Daytona organization, give each a different value for the same `sandbox_labels` key (for example `{"installation": "prod"}` vs `{"installation": "staging"}`) to keep their sandboxes separate.
+For automatically managed persistent sandboxes, MindRoom reserves `created_by`, `mindroom_worker`, `language`, `persistent`, and the SDK-managed `code-toolbox-language` label.
+Ephemeral sandboxes default to `created_by: mindroom_daytona_toolkit` and a `language` label matching `sandbox_language`; both can be overridden in `sandbox_labels`.
+If multiple sandboxes match, remove the duplicates or configure an explicit `sandbox_id` before retrying.
+MindRoom refuses to reuse an automatically managed sandbox if its environment variables, preview visibility, or explicitly configured OS user differ from `sandbox_env_vars`, `sandbox_public` (private by default), or `sandbox_os_user`.
+To replace it, back up any needed files and remove the old sandbox, or configure a distinct `sandbox_labels` value and retire the old sandbox separately.
+Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
+If an auto-managed sandbox becomes unavailable during a reply, the call fails instead of switching sandboxes.
+Retry to select a sandbox. If an unusable sandbox still holds the managed name, recover it in Daytona or back up any needed files and remove it before retrying.
+Use an explicit `sandbox_id` to keep using an existing sandbox or to manage the sandbox's settings in Daytona yourself.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 
 `verify_ssl: false` disables TLS certificate checks for that Daytona toolkit instance, exposing its API key and sandbox traffic to anyone who can intercept the connection.
@@ -162,13 +175,13 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `auto_stop_interval` | `number` | `60` | Minutes of inactivity before a created sandbox stops; `0` disables auto-stop. |
 | `sandbox_os_user` | `text` | `null` | OS user in the sandbox. |
 | `sandbox_env_vars` | `password` | `null` | JSON object of string environment-variable names and values. |
-| `sandbox_labels` | `text` | `{}` | JSON object of string label names and values. |
+| `sandbox_labels` | `text` | `{}` | JSON object of string labels for new sandboxes, also matched by persistent lookup. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Create a replacement sandbox when finding, creating, or starting one fails. |
+| `auto_create_sandbox` | `boolean` | `true` | Allow creation when no sandbox matches or when `persistent: false`. Never replaces an explicit `sandbox_id` or a matched sandbox that fails to start. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
-| `persistent` | `boolean` | `true` | Reuse one sandbox across calls within one reply. |
-| `sandbox_public` | `boolean` | `null` | Make created sandboxes public. |
+| `persistent` | `boolean` | `true` | Reuse a sandbox for the same worker instead of creating one per call. |
+| `sandbox_public` | `boolean` | `null` | Make created sandboxes public only when `true`. |
 | `instructions` | `text` | `null` | Custom toolkit instructions replacing the bundled write, run, and show-results guidance. |
 
 ```yaml
@@ -183,7 +196,7 @@ agents:
 ## [`boxd`]
 
 `boxd` runs code and shell commands on a [boxd](https://boxd.sh) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
-It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
+It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`).
 Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
 Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
 Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
@@ -197,10 +210,9 @@ The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set
 The API key stays in MindRoom and is never sent to the machine.
 A machine in standby wakes on the next call; a stopped machine is started.
 The tool never deletes machines, so delete the ones you no longer need in the boxd console.
-The working directory starts at `/home/boxd` and lasts for the current toolkit build: one text reply, or across turns of a voice call until the agent build is rebuilt.
-If an auto-managed machine is deleted, the next call resets the working directory to `/home/boxd` and returns an error, so a retry starts there on a fresh machine.
-Change it with `boxd_files(action="change_directory", ...)` or a standalone `boxd_run(action="shell", command="cd <directory>")` call with a literal directory path.
-Expansions such as `cd ~` and compound commands run in Bash without changing the saved working directory.
+Relative file paths resolve from `/home/boxd`, which is also the default for `list_files` and `boxd_run`.
+Set `cwd` on either `boxd_run` action to use a different directory (absolute or relative to `/home/boxd`). A shell `cd` affects only that command, not later tool calls.
+If an auto-managed machine is deleted, the next call returns an error instead of switching machines. Retry to select a machine again.
 Use `action="shell"` to run TypeScript or other runtimes installed on the machine.
 After `timeout` seconds, MindRoom cancels the exec stream so boxd terminates the command's remote process group; detached background processes outside that group may keep running.
 A command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.

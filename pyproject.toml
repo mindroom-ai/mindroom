@@ -172,8 +172,9 @@ custom_api = [
   "httpx>=0.27",
 ]
 daytona = [
+  # Sandbox selection needs ListSandboxesQuery and request_timeout support.
   # SDK 2.x drops custom API URLs and uses a different sandbox platform.
-  "daytona<1",
+  "daytona>=0.234.1,<1",
 ]
 delegate = []
 discord = [

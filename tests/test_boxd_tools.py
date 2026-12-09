@@ -327,8 +327,7 @@ async def test_boxd_detects_a_destroyed_cached_machine(
     tool = _tool(client, machine_id="gone" if explicit else None)
     machine = _Machine("gone", "gone", "running", tool._labels())
     client.machines.machines = [machine]
-    client.machines.streams = [_ExecStream([OutputChunk(b"/home/boxd/project\n", False)])]
-    assert await tool.boxd_files("change_directory", path="project") == "Changed directory to: /home/boxd/project"
+    assert await tool.boxd_run("shell", command="pwd", cwd="project") == "ok\n"
     if between_turns:
         await tool.close()
         monkeypatch.setattr("boxd.AsyncBoxd", lambda **_: _FakeBoxd(client.machines))
@@ -346,43 +345,12 @@ async def test_boxd_detects_a_destroyed_cached_machine(
     assert result["status"] == "error"
     if explicit:
         assert expected in result["message"]
-        assert tool._working_directory == "/home/boxd/project"
         return
-    assert result["message"].endswith(
-        "boxd machine gone is no longer available; working directory reset to /home/boxd. Retry to use a fresh machine.",
-    )
-    assert tool._working_directory == "/home/boxd"
+    assert result["message"].endswith("boxd machine gone is no longer available. Retry to use a fresh machine.")
     retry = await tool.boxd_files("create_file", path="note.txt", content="fresh")
     assert retry == "File created/updated: /home/boxd/note.txt"
     assert len(client.machines.created) == 1
     write.assert_awaited_once_with("m-1", "/home/boxd/note.txt", b"fresh")
-    assert tool._working_directory == "/home/boxd"
-
-
-@pytest.mark.asyncio
-async def test_boxd_discards_stale_directory_change() -> None:
-    """A directory lookup on a lost machine cannot overwrite the reset cwd."""
-    client = _FakeBoxd()
-    tool = _tool(client)
-    machine = _Machine("old", "old", "running", tool._labels())
-    client.machines.machines = [machine]
-    started, finish = asyncio.Event(), asyncio.Event()
-
-    async def chunks() -> AsyncIterator[OutputChunk]:
-        started.set()
-        await finish.wait()
-        yield OutputChunk(b"/home/boxd/project\n", False)
-
-    client.machines.streams = [_ExecStream(chunks())]
-    async with asyncio.TaskGroup() as group:
-        pending_cd = group.create_task(tool.boxd_files("change_directory", path="project"))
-        await started.wait()
-        machine.status = "destroyed"
-        assert json.loads(await tool.boxd_run("shell", command="pwd"))["status"] == "error"
-        finish.set()
-
-    assert tool._working_directory == "/home/boxd"
-    assert json.loads(pending_cd.result())["status"] == "error"
 
 
 @pytest.mark.asyncio
@@ -655,48 +623,25 @@ async def test_boxd_cancellation_during_stream_setup_never_opens_exec(
 
 @pytest.mark.asyncio
 async def test_boxd_commands_carry_env_and_cwd_and_keep_streams_and_exit_code_apart() -> None:
-    """A quoted `cd` updates the cwd; output and the actual nonzero exit code remain visible."""
+    """Cwd only affects one call; output and the actual nonzero exit code remain visible."""
     client = _FakeBoxd()
     variables = {"GREETING": "hello", "BASH_ENV": "/home/boxd/startup.sh"}
     tool = _tool(client, machine_env_vars=variables)
-    client.machines.streams = [_ExecStream([OutputChunk(b"/home/boxd/actual-project\n", False)])]
-    assert await tool.boxd_run("shell", command='cd "my project"') == "Changed directory to: /home/boxd/actual-project"
+    assert await tool.boxd_run("shell", command='cd "my project"', cwd="work") == "ok\n"
     client.machines.streams = [
         _ExecStream([OutputChunk(b"boom\n", True), OutputChunk(b"caf\xc3\xa9 \xff\n", False)], 3),
     ]
     assert await tool.boxd_run("shell", command="make") == "caf\u00e9 \ufffd\n\nSTDERR:\nboom\n\nExit code: 3"
     change, shell = client.machines.execs
-    assert change["command"] == ["/bin/sh", "-c", 'cd -P -- "$1" && pwd -P', "mindroom", "/home/boxd/my project"]
-    assert change["cwd"] == "/"
-    assert change["env"] is None
+    assert change["command"] == ["bash", "-c", 'cd "my project"']
+    assert change["cwd"] == "/home/boxd/work"
+    assert change["env"] == variables
     assert shell["command"] == ["bash", "-c", "make"]
-    assert shell["cwd"] == "/home/boxd/actual-project"
+    assert shell["cwd"] == "/home/boxd"
     assert shell["env"] == variables
     assert shell["close_stdin"] is True
 
-    client.machines.streams = [_ExecStream(chunks=(), exit_code=1)]
-    assert await tool.boxd_run("shell", command="cd /missing") == "Error: Directory /missing not found"
-    assert tool._working_directory == "/home/boxd/actual-project"
-
-
-@pytest.mark.parametrize("pwd", [b"banner\n/home/boxd/project\n", b"relative\n", b"/banner\n/home/boxd/project\n"])
-@pytest.mark.asyncio
-async def test_boxd_does_not_save_invalid_pwd_output(pwd: bytes) -> None:
-    """Even an exit-zero cd response must contain exactly one absolute path."""
-    client = _FakeBoxd(_FakeMachines(streams=[_ExecStream([OutputChunk(pwd, False)])]))
-    tool = _tool(client, machine_env_vars={"BASH_ENV": "/home/boxd/startup.sh"})
-    result = json.loads(await tool.boxd_files("change_directory", path="project"))
-    assert result["status"] == "error"
-    assert tool._working_directory == "/home/boxd"
-
-
-@pytest.mark.parametrize("command", ["cd x y", "cd 'x", "cd x;pwd", "cd x>file", "cd $HOME", "cd ~", "cd x\npwd"])
-@pytest.mark.asyncio
-async def test_boxd_passes_non_literal_cd_commands_to_bash(command: str) -> None:
-    """Multi-command, malformed, and expansion-dependent shell input does not change the toolkit's cwd."""
-    client = _FakeBoxd()
-    assert await _tool(client).boxd_run("shell", command=command) == "ok\n"
-    assert client.machines.execs[0]["command"] == ["bash", "-c", command]
+    assert await tool.boxd_inspect("list_files") == "Contents of /home/boxd:\nok\n"
 
 
 @pytest.mark.parametrize(
@@ -773,8 +718,7 @@ async def test_boxd_code_imports_local_modules_without_a_temp_script(
     monkeypatch.setattr(client.machines, "stream_exec", local_stream)
     link = tmp_path / "link"
     link.symlink_to(project, target_is_directory=True)
-    assert await tool.boxd_files("change_directory", path=str(link)) == f"Changed directory to: {project.resolve()}"
-    assert await tool.boxd_run("code", code=source) == output
+    assert await tool.boxd_run("code", code=source, cwd=str(link)) == output
     assert client.machines.fs.files == {}
     assert list(project.iterdir()) == [project / module]
 
@@ -857,11 +801,13 @@ async def test_boxd_timeout_closes_a_silent_stream() -> None:
         ("boxd_run", {"action": "shell", "code": "1", "command": "ls"}, "cannot be used"),
         ("boxd_run", {"action": "code", "code": " "}, "'code' required"),
         ("boxd_run", {"action": "shell"}, "'command' required"),
+        ("boxd_run", {"action": "code", "code": "print(1)", "cwd": ""}, "cwd is required"),
+        ("boxd_run", {"action": "shell", "command": "pwd", "cwd": " \t"}, "cwd is required"),
         ("boxd_inspect", {"action": "read_file", "path": " "}, "'path' required"),
         ("boxd_inspect", {"action": "unknown", "path": "/"}, "Unsupported"),
         ("boxd_files", {"action": "delete_file", "path": "x", "content": "y"}, "cannot be used"),
         ("boxd_files", {"action": "create_file", "path": "x"}, "content is required"),
-        ("boxd_files", {"action": "change_directory", "path": " "}, "'path' required"),
+        ("boxd_files", {"action": "change_directory", "path": "project"}, "Unsupported"),
     ],
 )
 @pytest.mark.asyncio
