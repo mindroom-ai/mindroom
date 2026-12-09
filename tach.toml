@@ -2320,7 +2320,7 @@ path = "mindroom.oauth.atlassian"
 depends_on = ["mindroom.oauth.providers"]
 visibility = [
     "mindroom.custom_tools.atlassian",
-    "mindroom.custom_tools.atlassian_client",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.tool_system.atlassian_connections",
     "mindroom.oauth.registry",
 ]
@@ -2336,6 +2336,38 @@ expose = [
     "atlassian_product_scopes",
     "normalize_cloud_id",
     "normalize_site_url",
+]
+
+[[modules]]
+path = "mindroom.oauth.atlassian_sites"
+depends_on = ["mindroom.bounded_bytes", "mindroom.oauth.atlassian", "mindroom.oauth.providers"]
+visibility = [
+    "mindroom.custom_tools.atlassian",
+    "mindroom.custom_tools.atlassian_client",
+    "mindroom.oauth.registry",
+    "mindroom.tool_system.atlassian_connections",
+]
+
+[[interfaces]]
+from = ["mindroom.oauth.atlassian_sites"]
+expose = [
+    "AtlassianAccessRejectedError",
+    "AtlassianError",
+    "AtlassianSite",
+    "AtlassianSitePin",
+    "MAX_JSON_RESPONSE_BYTES",
+    "MAX_UNAUTHORIZED_BODY_BYTES",
+    "accessible_sites",
+    "bearer_headers",
+    "bounded_body",
+    "decode_json_response",
+    "make_atlassian_access_verifier",
+    "new_http_client",
+    "select_site",
+    "send_json",
+    "status_error",
+    "transport_error",
+    "unauthorized_error",
 ]
 
 [[modules]]
@@ -2483,6 +2515,7 @@ depends_on = [
     "mindroom.credentials.service_names",
 ]
 visibility = [
+    "mindroom.api.connections",
     "mindroom.api.connections_native",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.api.github_requests",
@@ -2500,6 +2533,7 @@ visibility = [
     "mindroom.mcp.toolkit",
     "mindroom.mcp_gateway.tools",
     "mindroom.oauth.atlassian",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.oauth.client",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.oauth.credential_store",
@@ -2528,16 +2562,20 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.oauth.providers"]
 expose = [
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthCallbackRefusedError",
     "OAuthClaimValidationError",
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
+    "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthLegacyCredentials",
     "OAuthProvider",
     "OAuthProviderError",
     "OAuthRefreshRejectedError",
+    "OAuthRuntimeBootstrapper",
     "OAuthRuntimeEndpoints",
     "OAuthTokenEndpointChangedError",
     "OAuthTokenResponseBodyError",
@@ -2657,6 +2695,7 @@ depends_on = [
     "mindroom.durable_write",
 ]
 visibility = [
+    "mindroom.api.oauth",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.custom_tools.atlassian",
@@ -3212,6 +3251,7 @@ depends_on = [
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.plugins",
     "mindroom.credentials.manager",
+    "mindroom.oauth.providers",
     "mindroom.oauth.service",
     "mindroom.matrix.media",
     "mindroom.logging_config",
@@ -3325,12 +3365,17 @@ depends_on = [
     "mindroom.api.dashboard_credential_scope",
     "mindroom.oauth.credential_binding",
     "mindroom.oauth.credential_lifecycle",
+    "mindroom.oauth.credential_store",
     "mindroom.oauth.reset",
     "mindroom.oauth.reset_execution",
     "mindroom.origins",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.worker_routing",
+    "mindroom.config.resolution",
     "mindroom.credentials.manager",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.registry",
+    "mindroom.tool_system.settings",
     "mindroom.oauth.discovery",
     "mindroom.oauth.google",
     "mindroom.oauth.providers",
@@ -10580,6 +10625,7 @@ depends_on = [
 path = "mindroom.tool_system.atlassian_connections"
 depends_on = [
     "mindroom.oauth.atlassian",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.custom_tools.atlassian",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.registry",
@@ -12590,6 +12636,7 @@ expose = [
     "reset_oauth_credentials",
     "reset_oauth_credentials_blocking",
     "resolve_oauth_credential_context",
+    "verify_oauth_access",
 ]
 from = ["mindroom.oauth.credential_lifecycle"]
 
@@ -19069,6 +19116,7 @@ depends_on = [
     "mindroom.tools.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.atlassian",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.oauth.client",
     "mindroom.oauth.providers",
     "mindroom.oauth.service",
@@ -19083,7 +19131,7 @@ depends_on = [
 path = "mindroom.custom_tools.atlassian_client"
 depends_on = [
     "mindroom.bounded_bytes",
-    "mindroom.oauth.atlassian",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.logging_config",
 ]
 visibility = ["mindroom.custom_tools.atlassian"]
@@ -20777,6 +20825,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.mcp.oauth",
     "mindroom.oauth.atlassian",
+    "mindroom.oauth.atlassian_sites",
     "mindroom.oauth.github",
     "mindroom.oauth.google",
     "mindroom.oauth.microsoft",

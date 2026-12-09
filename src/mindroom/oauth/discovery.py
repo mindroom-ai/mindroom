@@ -27,6 +27,7 @@ from mindroom.oauth.providers import (
     OAuthClientConfigResolution,
     OAuthProvider,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
     is_valid_hosted_oauth_callback_for_request,
     token_endpoint_origin,
@@ -39,7 +40,7 @@ from mindroom.server_fetch_url import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator
 
     from mindroom.constants import RuntimePaths
 
@@ -579,10 +580,14 @@ async def _register_client(
             )
 
 
-def oauth_runtime_bootstrapper(
-    config: OAuthDiscoveryConfig,
-) -> Callable[[OAuthProvider, RuntimePaths], Awaitable[OAuthRuntimeEndpoints]]:
-    """Build a provider bootstrapper using OAuth discovery and optional DCR."""
+def oauth_runtime_bootstrapper(config: OAuthDiscoveryConfig) -> OAuthRuntimeBootstrapper:
+    """Build a provider bootstrapper using OAuth discovery and optional client registration."""
+
+    def can_attempt_client_setup(_runtime_paths: RuntimePaths, _on_loopback: bool) -> bool:
+        # Automatic discovery may find a registration endpoint or client ID metadata support.
+        return config.dynamic_client_registration and (
+            config.discovery == "auto" or bool(_configured_endpoint(config.registration_url))
+        )
 
     async def bootstrap(provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
         if config.token_endpoint_auth_method != provider.token_endpoint_auth_method:
@@ -608,4 +613,4 @@ def oauth_runtime_bootstrapper(
             ),
         )
 
-    return bootstrap
+    return OAuthRuntimeBootstrapper(bootstrap, can_attempt_client_setup)

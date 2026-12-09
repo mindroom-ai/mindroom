@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Annotated
 
 import nio
@@ -32,6 +32,9 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.media import MatrixMediaUpstreamError, fetch_matrix_thumbnail, matrix_profile_avatar_uri
 from mindroom.matrix.users import create_agent_http_client
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
+from mindroom.oauth.providers import (
+    OAuthConnectionIssue,  # noqa: TC001 - Pydantic resolves the response schema at runtime.
+)
 from mindroom.oauth.service import oauth_provider_service_account_configured
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.plugins import config_plugins
@@ -153,6 +156,9 @@ class ConnectionStatus(BaseModel):
     connected: bool
     can_connect: bool
     reset_required: bool
+    issue: OAuthConnectionIssue | None = None
+    issue_detail: str | None = None
+    has_saved_grant: bool = False
     account_label: str | None
     service_account: bool
 
@@ -339,7 +345,7 @@ async def _connection_status(
             execution_identity=agent.execution_identity,
             config=agent.config,
         )
-    return await oauth.connection_status(request, credential_context, refresh=not listing, bootstrap_client=not listing)
+    return await oauth.connection_status(request, credential_context, refresh=not listing, agent_name=agent_name)
 
 
 async def _service_connected(
@@ -455,8 +461,8 @@ async def agent_state(agent_name: str, request: Request, context: _ConnectionsCo
     Egress rows exist only while the egress broker is on. They follow the personal egress API's eligibility rule,
     only agents the user may use, and carry the stored OAuth state of their services. That state is read only here,
     so status, connect and disconnect of other providers never depend on it, and one service whose state cannot be
-    read is shown as not connectable. Reading it skips the token refresh; resolving the OAuth client of an egress
-    service's provider can still bootstrap it over the network once when none is stored.
+    read is shown as not connectable. Like other listed connections, egress rows never refresh tokens or provision
+    clients; they can offer a separate Connect action to provision a client when eligible.
     """
     agent = _agent(context, agent_name)
     egress_services, connected = await asyncio.gather(
@@ -521,11 +527,8 @@ async def status(agent_name: str, provider_id: str, request: Request, context: _
     view = oauth.personal_connection_view(result, can_manage=service.can_manage)
     return ConnectionStatus(
         provider=provider_id,
-        connected=view.connected,
-        can_connect=view.can_connect,
-        reset_required=view.reset_required,
-        account_label=view.account_label,
         service_account=result.has_service_account_config,
+        **asdict(view),
     )
 
 
@@ -580,6 +583,7 @@ async def _consent_group_members(
             request,
             oauth.dashboard_oauth_context(request, provider.id, agent_name=agent.agent_name),
             refresh=False,
+            bootstrap_client=True,
         )
         view = oauth.personal_connection_view(status, can_manage=True)
         if not view.can_connect or view.connected or view.reset_required:

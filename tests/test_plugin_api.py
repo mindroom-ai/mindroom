@@ -131,6 +131,8 @@ _EXPORTS = [
     "ModelProvider",
     "ModelScope",
     "ModelSelectionSource",
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthDiscoveryConfig",
@@ -341,6 +343,8 @@ _SIGNATURES = {
     "MessageReceivedContext": f"({_HOOK}, envelope, skip_plugin_names, suppress, *, {_HOOK_HELPERS})",
     "MessageTarget": "(room_id, source_thread_id, resolved_thread_id, reply_to_event_id, session_id)",
     "ModelScope": "(entity, room_id, thread_id, explicit, explicit_context_window, planned)",
+    "OAuthAccessVerificationContext": "(access_token, tool_settings, is_callback, *, egress_flow)",
+    "OAuthAccessVerificationResult": "(status, detail)",
     "OAuthConsentGroup": "(key, display_name)",
     "OAuthDiscoveryConfig": (
         "(resource, discovery, authorization_server, authorization_url, token_url, registration_url, "
@@ -354,7 +358,7 @@ _SIGNATURES = {
         "requester_scoped_credentials, tool_config_oauth_fallback_fields, allowed_email_domains, "
         "allowed_hosted_domains, allowed_email_domains_env, allowed_hosted_domains_env, status_capabilities, "
         "token_parser, token_exchanger, claim_validator, runtime_bootstrapper, account_claims_reader, "
-        "legacy_credentials, consent_group, optional_scopes)"
+        "legacy_credentials, consent_group, optional_scopes, access_verifier)"
     ),
     "PluginContext": "(plugin_name, runtime_paths)",
     "PluginLifecycle": "(plugin_name, process_state)",
@@ -850,7 +854,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 60), "ff2d1d9ceac2407404a6b154445d26a79f18ed6de5184de9ee512b1edd042a13")
+_PINNED_VERSION = ((1, 61), "3cfeee77fdf81440c37644683dc59442d33f075a71d53d50c11354e874740dac")
 
 
 def _is_enum(obj: object) -> bool:

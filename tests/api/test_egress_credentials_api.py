@@ -51,7 +51,9 @@ from mindroom.egress_broker.user_services import (
     effective_config,
 )
 from mindroom.oauth import credential_store as oauth_credential_store
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import github as github_oauth
+from mindroom.oauth import google as google_oauth
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.github import _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthProvider
@@ -1218,6 +1220,98 @@ def test_listing_finds_logins_without_provisioning_an_oauth_client(
     logins = _listed_agents(portal, "alice")["personal"]["oauth_logins"]
     assert [(login["provider"], login["connected"]) for login in logins] == [("github", False), ("google_drive", False)]
     provision.assert_not_called()
+
+
+def test_agent_keys_offers_connect_before_provisioning_an_oauth_client(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired localhost users can connect Drive; only their connect POST fetches the client."""
+    portal = egress_portal
+    portal["payload"]["egress_broker"]["services"]["drive"] = _oauth_services()["drive"]
+    _restart_with_env(portal, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
+    pairing = Mock(return_value=None)
+    monkeypatch.setattr(google_oauth, "local_provisioning_client_credentials_from_env", pairing)
+    provision = AsyncMock(return_value=("test-client", "test-secret"))
+    monkeypatch.setattr(google_oauth, "_fetch_provisioned_google_client", provision)
+    remote = portal["client"]
+    local = TestClient(main.app, base_url="http://localhost")
+    portal["client"] = local
+
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+    pairing.return_value = ("test-pairing-id", "test-pairing-proof")
+    portal["client"] = remote
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+
+    portal["client"] = local
+    agent = _listed_agents(portal, "alice")["personal"]
+    drive = next(row for row in agent["services"] if row["name"] == "drive")["oauth"]
+    assert not drive["connected"]
+    assert not agent["oauth_logins"]  # The preset picker still requires an already configured client.
+    provision.assert_not_awaited()
+    assert drive["can_connect"]
+
+    response = _account_action(portal, "alice", "personal", "drive", "connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
+    provision.assert_awaited_once()
+
+
+@pytest.mark.parametrize("registration_enabled", [True, False])
+def test_agent_keys_offers_mcp_connect_before_dynamic_client_registration(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    registration_enabled: bool,
+) -> None:
+    """An operator-configured MCP service can register its client when Connect is clicked, not while listing."""
+    portal = egress_portal
+    origin = "https://mindroom.example.dev"
+    portal["payload"]["mcp_servers"] = {
+        "wiki": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "auth": {
+                "type": "oauth",
+                "discovery": "manual",
+                "authorization_url": "https://auth.example.test/authorize",
+                "token_url": "https://auth.example.test/token",
+                "registration_url": "https://auth.example.test/register",
+                "dynamic_client_registration": registration_enabled,
+            },
+        },
+    }
+    portal["payload"]["egress_broker"]["services"]["wiki"] = {
+        "oauth_provider": "mcp_wiki",
+        "rules": [{"host": "mcp.example.test", "auth": {"type": "bearer"}}],
+    }
+    _restart_with_env(portal, MINDROOM_PUBLIC_URL=origin)
+    discover = AsyncMock(wraps=oauth_discovery._discover_metadata)
+    monkeypatch.setattr(oauth_discovery, "_discover_metadata", discover)
+    register = AsyncMock(
+        return_value={
+            "client_id": "registered-client",
+            "redirect_uris": [f"{origin}/api/oauth/mcp_wiki/callback"],
+        },
+    )
+    monkeypatch.setattr(oauth_discovery, "_post_registration", register)
+
+    assert _egress_row(portal, "alice", "personal", "wiki")["oauth"]["can_connect"] is False  # Wrong callback host.
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    wiki = _egress_row(portal, "alice", "personal", "wiki")["oauth"]
+    discover.assert_not_awaited()
+    register.assert_not_awaited()
+    assert not wiki["connected"]
+    assert wiki["can_connect"] is registration_enabled
+
+    if registration_enabled:
+        response = _account_action(portal, "alice", "personal", "wiki", "connect")
+        assert response.status_code == 200, response.text
+        query = parse_qs(urlparse(response.json()["auth_url"]).query)
+        assert query["client_id"] == ["registered-client"]
+        assert query["redirect_uri"] == [f"{origin}/api/oauth/mcp_wiki/callback"]
+        register.assert_awaited_once()
 
 
 def test_listing_offers_a_localhost_only_client_only_on_a_loopback_host(

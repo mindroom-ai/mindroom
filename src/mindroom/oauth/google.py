@@ -26,6 +26,7 @@ from mindroom.oauth.providers import (
     OAuthConsentGroup,
     OAuthProvider,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
     OAuthTokenResult,
     is_oauth_loopback_hostname,
@@ -171,6 +172,16 @@ def _provisioning_client_credentials(runtime_paths: RuntimePaths) -> tuple[str, 
         msg = "MINDROOM_PROVISIONING_URL must use HTTPS, except for localhost development."
         raise OAuthProviderError(msg)
     return provisioning_url, *credentials
+
+
+def _can_attempt_client_setup(runtime_paths: RuntimePaths, on_loopback: bool) -> bool:
+    """Check local pairing for an OAuth client that the connect action can fetch on demand."""
+    if not on_loopback:
+        return False
+    try:
+        return _provisioning_client_credentials(runtime_paths) is not None
+    except (OAuthProviderError, httpx.InvalidURL):
+        return False
 
 
 def _valid_provisioned_google_client(payload: object) -> tuple[str, str] | None:
@@ -389,7 +400,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         allowed_hosted_domains_env=_google_domain_env_names(provider_id, "ALLOWED_HOSTED_DOMAINS"),
         extra_auth_params=extra_auth_params,
         pkce_code_challenge_method="S256",
-        runtime_bootstrapper=_google_runtime_bootstrapper,
+        runtime_bootstrapper=OAuthRuntimeBootstrapper(_google_runtime_bootstrapper, _can_attempt_client_setup),
         status_capabilities=spec.status_capabilities,
         optional_scopes=dict(spec.optional_service_scopes),
         token_parser=_google_token_parser,
