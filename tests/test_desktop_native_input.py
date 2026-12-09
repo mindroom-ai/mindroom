@@ -151,6 +151,24 @@ def test_x11_resolves_legacy_and_unicode_keysyms(x11: SimpleNamespace) -> None:
     ]
 
 
+def test_x11_chord_fallback_does_not_send_an_unrelated_ascii_letter(x11: SimpleNamespace) -> None:
+    """An inactive group's Ctrl+A is not safe if the key sends Ctrl+Q in the active group."""
+    lookup = x11.xlib.XkbLookupKeySym.side_effect
+
+    def lookup_remapped(d: int, code: int, state: int, mods: object, result: object) -> int:
+        if code == 38:
+            c.cast(result, c.POINTER(c.c_ulong)).contents.value = ord("q" if state >> 13 == 1 else "a")
+            return 1
+        return lookup(d, code, (1 << 13) | (state & 0xFF), mods, result)
+
+    x11.xlib.XkbLookupKeySym.side_effect = lookup_remapped
+    guard = Mock()
+    with pytest.raises(DesktopGUIError, match="cannot deliver the requested chord"):
+        _x11_worker.keypress(("ctrl", "a"), before_deliver=guard)
+    guard.assert_not_called()
+    x11.xtst.XTestFakeKeyEvent.assert_not_called()
+
+
 @pytest.fixture
 def xvfb(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[str], str]]:
     """Supply a disposable display that is never connected to the user's desktop."""
@@ -204,11 +222,13 @@ def test_x11_disconnect_during_input_leaves_caller_alive(xvfb: tuple[subprocess.
     assert chunks == 2
 
 
-def test_x11_chord_and_text_use_effective_dvorak_group(
+@pytest.mark.parametrize("second_layout", ["us(dvorak)", "ru"])
+def test_x11_chords_prefer_active_layout_and_typing_never_falls_back(
     xvfb: tuple[subprocess.Popen[str], str],
     monkeypatch: pytest.MonkeyPatch,
+    second_layout: str,
 ) -> None:
-    """Active Dvorak must deliver Ctrl+X (not Ctrl+Q) and shared keys must remain typable."""
+    """Dvorak shortcuts use their active mapping; Russian shortcuts use Latin accelerator keycodes."""
     if shutil.which("xkbcomp") is None:
         pytest.skip("requires xkbcomp")
     _, display = xvfb
@@ -216,9 +236,9 @@ def test_x11_chord_and_text_use_effective_dvorak_group(
         xkb_keycodes { include "evdev+aliases(qwerty)" };
         xkb_types { include "complete" };
         xkb_compatibility { include "complete" };
-        xkb_symbols { include "pc+us+us(dvorak):2+inet(evdev)" };
+        xkb_symbols { include "pc+us+SECOND_LAYOUT:2+inet(evdev)" };
         xkb_geometry { include "pc(pc105)" };
-    };"""
+    };""".replace("SECOND_LAYOUT", second_layout)
     root = os.getenv("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
     subprocess.run(["xkbcomp", "-w", "0", f"-I{root}", "-", display], input=keymap, text=True, check=True, timeout=10)
     with _x11_worker._display() as d:
@@ -228,21 +248,38 @@ def test_x11_chord_and_text_use_effective_dvorak_group(
         assert lock(d.handle, _x11_worker._XKB_USE_CORE_KBD, 1)
         assert d._keyboard()[1] >> 13 == 1  # Synchronous read after locking the group.
 
-    downs: list[tuple[int, int]] = []
+    downs: list[tuple[int, int, int]] = []
     post = _x11_worker._Display._post
 
     def capture_down(d: _x11_worker._Display, operation: Callable[..., int], code: int, down: int) -> None:
         if down:
             _, state = d._keyboard()  # Read what earlier modifier downs actually did on the server.
-            downs.append((d._lookup(code, state), state & 0xFF))
+            assert state >> 13 == 1, "the active group must not change while sending input"
+            downs.append((d._lookup(code, state), state & 0xFF, d._lookup(code, state & 0xFF)))
         post(d, operation, code, down)
 
     monkeypatch.setattr(_x11_worker._Display, "_post", capture_down)
-    _x11_worker.keypress(("ctrl", "x"))
-    assert downs[-1] == (ord("x"), 4)
-    downs.clear()
-    _x11_worker.type_text("a 1A")
-    assert downs == [(ord("a"), 0), (ord(" "), 0), (ord("1"), 0), (0xFFE1, 0), (ord("A"), 1)]
+    if second_layout == "ru":
+        _x11_worker.keypress(("ctrl", "a"))
+        assert downs[-1] == (0x06C6, 4, ord("a"))  # Cyrillic_ef on the US A key.
+        downs.clear()
+        with pytest.raises(DesktopGUIError, match="active X11 keyboard layout"):
+            _x11_worker.type_text("фa")
+        assert downs == []
+        _x11_worker.type_text("ф")
+        assert downs == [(0x06C6, 0, ord("a"))]
+    else:
+        _x11_worker.keypress(("ctrl", "x"))
+        assert downs[-1] == (ord("x"), 4, ord("b"))  # US QWERTY B is X in Dvorak.
+        downs.clear()
+        _x11_worker.type_text("a 1A")
+        assert [entry[:2] for entry in downs] == [
+            (ord("a"), 0),
+            (ord(" "), 0),
+            (ord("1"), 0),
+            (0xFFE1, 0),
+            (ord("A"), 1),
+        ]
 
 
 @pytest.mark.usefixtures("xvfb")

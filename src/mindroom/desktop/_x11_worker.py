@@ -46,6 +46,7 @@ _PTR, _INT, _UINT, _ULONG = c.c_void_p, c.c_int, c.c_uint, c.c_ulong
 _PINT, _PULONG = c.POINTER(_INT), c.POINTER(_ULONG)
 _ERROR_HANDLER = c.CFUNCTYPE(_INT, _PTR, _PTR)
 _XKB_USE_CORE_KBD = 0x0100
+_XKB_GROUP_SHIFT, _XKB_MAX_GROUPS = 13, 4
 _SHIFT, _LOCK, _CTRL = 1, 2, 4
 _MODIFIER_MASKS = {"shift": _SHIFT, "ctrl": _CTRL}
 _NUM_LOCK, _ISO_LEFT_TAB = 0xFF7F, 0xFE20
@@ -166,7 +167,8 @@ class _Display:
         low, high = _INT(), _INT()
         self.x11.XDisplayKeycodes(self.handle, c.byref(low), c.byref(high))
         # XkbBuildCoreState: the effective group occupies bits 13-14 above the modifier flags.
-        return range(low.value, high.value + 1), ((state.group & 3) << 13) | state.mods
+        group = state.group & (_XKB_MAX_GROUPS - 1)
+        return range(low.value, high.value + 1), (group << _XKB_GROUP_SHIFT) | state.mods
 
     def _require_modifiers(self, state: int, allowed: int) -> None:
         num_lock = self.x11.XkbKeysymToModifiers(self.handle, _NUM_LOCK)
@@ -221,15 +223,32 @@ class _Display:
         symbol = self._named_symbol(key)
         if symbol:
             symbols = {symbol}
-            if len(key) == 1 and key.isascii() and key.islower():
+            latin_letter = len(key) == 1 and key.isascii() and key.islower()
+            if latin_letter:
                 symbols.add(ord(key.upper()))  # Shift or Caps Lock may change case, but not the chord's letter.
             if key == "tab" and "shift" in modifiers:
                 symbols.add(_ISO_LEFT_TAB)
             for code in keycodes:
                 if self._lookup(code, state) in symbols:
                     return [*prefix, code]
+            if latin_letter and "ctrl" in modifiers and (code := self._latin_accelerator(symbols, keycodes, state)):
+                return [*prefix, code]
         msg = f"The active X11 keyboard layout cannot deliver the requested chord for {key!r}."
         raise DesktopGUIError(msg)
+
+    def _latin_accelerator(self, symbols: set[int], keycodes: range, state: int) -> int | None:
+        # Toolkits such as GTK can match Latin accelerators in another configured group.
+        # Do not turn an active ASCII or navigation key into a different shortcut.
+        for group in range(_XKB_MAX_GROUPS):
+            if group == state >> _XKB_GROUP_SHIFT:
+                continue
+            alternate = (group << _XKB_GROUP_SHIFT) | (state & 0xFF)
+            for code in keycodes:
+                if self._lookup(code, alternate) in symbols:
+                    active = self.x11.KeySymToUcs4(self._lookup(code, state))
+                    if 0x7F < active <= 0x10FFFF and chr(active).isalpha():
+                        return code
+        return None
 
     def text_keys(self, text: str) -> list[tuple[int, ...]]:
         keycodes, state = self._keyboard()
