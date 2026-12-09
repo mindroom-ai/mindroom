@@ -14,16 +14,20 @@ from mindroom.config.agent import TeamConfig
 from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.delegation import legacy_parent_runs
 from mindroom.delegation.legacy_parent_runs import backfill_legacy_subagent_parent_runs
+from mindroom.delegation.lifecycle import start_child_turn
+from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import subagent_owner
+from mindroom.delegation.sessions import reserve_subagent_turn, subagent_owner
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.types import HistoryScope
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.store import ConversationStore
+from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import (
     advance_continuation,
+    answered_calls,
     approval_continuation,
     claim_continuation,
     decided_calls,
@@ -253,6 +257,151 @@ async def test_startup_backfills_only_legacy_waits_named_by_the_journal(  # noqa
             assert isinstance(result, CompletedApprovalRun)
             assert report.written == ["written"]
         assert {path: json.loads(payload) for path, payload in after.items()} == handles
+
+
+@pytest.mark.asyncio
+async def test_startup_binds_a_sibling_paused_before_the_journal_advanced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root audit can prove the later sibling belongs to the run even though its card was never saved."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    identity = replace(_leader_identity(), transport_agent_name="leader")
+    ScriptedAgents(
+        {
+            "leader": ScriptedModel(
+                [calls(tool_call("run_subagent", key, agent_name="code", task=key)) for key in ("first", "second")],
+            ),
+            "code": ScriptedModel(_child_script(nested=False, retry=False, siblings=2)),
+        },
+    ).install(monkeypatch)
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+    toolkit_names = {"write_report": "report"}
+    journal_path = tmp_path / "journal.db"
+    async with _open_journal(journal_path) as store:
+        with registered_report_tool() as report:
+            first = await respond("leader", "Delegate twice", run_id="parent-run", **options)
+            assert isinstance(first, PausedAttempt)
+            [card] = approval_calls_for(first, default_agent="code", toolkit_names=toolkit_names)
+            decisions = {card.tool_call_id: True}
+            continuation = await _save_leader_pause(store, first, identity, decided_calls((card,), decisions))
+            principal = store.principal(continuation.approval_id)
+            claimed = await claim_continuation(principal, continuation.approval_id, runtime_generation="resume-test")
+            assert claimed is not None
+            second = await resume(
+                approval_executor(config, paths),
+                first,
+                claimed.calls,
+                agent_name="leader",
+                decisions=decisions,
+                **options,
+            )
+            assert isinstance(second, PausedAttempt)
+            assert second.run_id == claimed.run_id
+            assert report.written == ["written"]
+        # The conversation checkpoint advanced, but the journal was left on the first card.
+        assert await principal.approvals.approval_continuation(claimed.approval_id) == claimed
+
+    root = subagent_sessions_dir(paths)
+    [next_card] = approval_calls_for(second, default_agent="code", toolkit_names=toolkit_names)
+    first_id, next_id = (call.tool_call_id.split(":", 1)[0] for call in (card, next_card))
+    assert first_id != next_id
+    first_path, next_path = (root / f"{subagent_id}.json" for subagent_id in (first_id, next_id))
+    assert strip_parent_run_binding(first_path)["child"]["status"] == "completed"
+    waiting = strip_parent_run_binding(next_path)["child"]
+    assert waiting["status"] == "paused"
+    locator = DelegationRecordLocator.from_dict(waiting["record_locator"])
+    audit = DelegationRecordOwner(config, paths).read_primary_run(locator)
+    assert (audit["parent_delegation_id"], audit["parent_run_id"]) == (None, claimed.run_id)
+
+    async with _open_journal(journal_path) as store:
+        assert await store.hold_exclusively("install")
+        await backfill_legacy_subagent_parent_runs(store, config, paths)
+    assert "parent_run_id" not in json.loads(first_path.read_text())
+    assert json.loads(next_path.read_text()).get("parent_run_id") == claimed.run_id
+    assert (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+
+    await cancel_approval_delegations(claimed, config=config, runtime_paths=paths, reason="Stopped after restart")
+    assert json.loads(next_path.read_text())["child"]["status"] == "cancelled"
+    assert json.loads(first_path.read_text())["child"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_root_audit_backfill_requires_the_exact_run_and_root_owner(tmp_path: Path) -> None:
+    """Root continuations cannot vouch for team members, unrelated runs, or different owners."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.teams = {"squad": TeamConfig(display_name="Squad", role="Delegate", agents=["leader"], mode="coordinate")}
+    entity_ids(config, paths)
+    root = replace(_leader_identity(), agent_name="squad", transport_agent_name="squad")
+    member = replace(root, agent_name="leader")
+    agent = _leader_identity()
+    continuation = approval_continuation(
+        entity_kind="team",
+        entity_name="squad",
+        team_member_names=("leader",),
+        run_id="team-run",
+        session_id=root.session_id,
+        room_id=root.room_id,
+        thread_id=root.thread_id,
+        requester_id=root.requester_id,
+        execution_identity=root,
+        calls=answered_calls(["other-card"], approved=True),
+    )
+    wait_paths = {}
+    for index, (parent_run, owner) in enumerate(
+        (
+            ("agent-run", agent),
+            ("member-run", member),
+            ("team-run", member),
+            ("unrelated-run", agent),
+            ("agent-run", replace(agent, requester_id="@other:example.org")),
+        ),
+    ):
+        child_identity = replace(owner, agent_name="code", session_id=f"child-{index}")
+        child = replace(
+            _child(),
+            delegation_id=f"delegation-{index}",
+            subagent_id=f"{index:032x}",
+            caller_agent_name=owner.agent_name,
+            child_agent_name="code",
+            session_id=child_identity.session_id,
+            execution_identity=serialize_tool_execution_identity(child_identity),
+            parent_requirement_id="wait",
+            status="paused",
+        )
+        await start_child_turn(
+            child,
+            parent_run_id=parent_run,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=owner,
+        )
+        await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=parent_run)
+        path = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+        strip_parent_run_binding(path)
+        wait_paths[path] = "agent-run" if index == 0 else None
+
+    async with _open_journal(tmp_path / "journal.db") as store:
+        await _save_pause(store, continuation)
+        await _save_pause(
+            store,
+            replace(
+                continuation,
+                approval_id="agent-approval",
+                response_event_id="$agent",
+                entity_kind="agent",
+                entity_name="leader",
+                team_member_names=(),
+                run_id="agent-run",
+                execution_identity=agent,
+            ),
+        )
+        await backfill_legacy_subagent_parent_runs(store, config, paths)
+    for path, expected in wait_paths.items():
+        payload = json.loads(path.read_text())
+        assert ("parent_run_id" in payload, payload.get("parent_run_id")) == (expected is not None, expected)
 
 
 @pytest.mark.asyncio

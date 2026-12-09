@@ -77,12 +77,14 @@ async def load_settled_subagent(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    settle: bool = True,
 ) -> DelegationChild:
-    """Load a scoped handle for a follow-up, settled as `settled_subagent` settles it.
+    """Load a scoped handle for a follow-up, optionally settling an abandoned attempt.
 
     A handle whose current turn's job has not ended yet is refused as busy.
     """
-    child = await settled_subagent(subagent_id, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
+    load = settled_subagent if settle else load_subagent
+    child = await load(subagent_id, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
     if _job_still_runs(child, runtime_paths):
         # A settled child's job still delivers its answer, or continues the turn a restart stopped; until that job
         # ends, the subagent is its.
@@ -323,7 +325,7 @@ async def _cancel_delegations(
             continue
         retained, _ = match
         state.children[index] = retained
-        if child.status not in TERMINAL_CHILD_STATUSES:
+        if retained.status not in TERMINAL_CHILD_STATUSES or child.status not in TERMINAL_CHILD_STATUSES:
             await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
         verified[retained.parent_requirement_id] = match
     for pause_id, hook_state in state.hooks.items():

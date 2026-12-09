@@ -111,8 +111,8 @@ def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
 def _claims(
     continuation: ApprovalContinuation,
     sessions: Mapping[str, _Session],
+    root_owners: tuple[dict[str, object], ...],
 ) -> Iterator[tuple[_Session, str]]:
-    root_owners = tuple(subagent_owner(owner) for owner in continuation_owners(continuation))
     # Only the current generation's calls: earlier_calls can describe descendants of an attempt
     # the current handle has already left behind.
     for call in continuation.calls:
@@ -134,11 +134,15 @@ def _claims(
 async def _journal_claims(
     store: EventJournalStore,
     sessions: Mapping[str, _Session],
+    root_owners: dict[str, list[dict[str, object]]],
 ) -> AsyncIterator[tuple[_Session, str]]:
     cursor: str | None = None
     while page := await store.approval_continuations(limit=_PAGE_SIZE, after=cursor):
         for _, continuation in page:
-            for claim in _claims(continuation, sessions):
+            owners = tuple(subagent_owner(owner) for owner in continuation_owners(continuation))
+            # A team member's audit names its member run, not the continuation's root run.
+            root_owners.setdefault(continuation.run_id, []).append(owners[0])
+            for claim in _claims(continuation, sessions, owners):
                 yield claim
         if len(page) < _PAGE_SIZE:
             break
@@ -147,6 +151,7 @@ async def _journal_claims(
 
 def _audit_claims(
     sessions: Mapping[str, _Session],
+    root_owners: Mapping[str, list[dict[str, object]]],
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[list[tuple[_Session, str]], bool]:
@@ -168,18 +173,26 @@ def _audit_claims(
             clean = False
             continue
         parent_id, parent_run_id = run.get("parent_delegation_id"), run.get("parent_run_id")
-        if (
+        if not (
             run.get("delegation_id") == child.delegation_id
             and run.get("subagent_id") == child.subagent_id
-            and isinstance(parent_id, str)
             and isinstance(parent_run_id, str)
             and parent_run_id
+        ):
+            continue
+        session_owner = entry.payload.get("owner")
+        if parent_id is None:
+            if session_owner not in root_owners.get(parent_run_id, ()):
+                continue
+        elif not (
+            isinstance(parent_id, str)
             and (parent := sessions.get(parent_id)) is not None
             and parent.child.run_id == parent_run_id
             and parent.child.status not in TERMINAL_CHILD_STATUSES
-            and entry.payload.get("owner") == parent.child_owner
+            and session_owner == parent.child_owner
         ):
-            claims.append((entry, parent_run_id))
+            continue
+        claims.append((entry, parent_run_id))
     return claims, clean
 
 
@@ -213,10 +226,12 @@ def _write_backfills(backfills: Iterable[tuple[_Session, str]], receipt: Path, c
 # Legacy format: `subagent_sessions/<id>.json` stores the owner and child, but no top-level `parent_run_id`.
 # Last legacy release: v2026.12.307; the replacement writes `parent_run_id` at reservation (null for unbound turns).
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
-# primary audit snapshots corroborated by the live parent handle. Never read workspace exports or conversation DBs.
+# primary audit snapshots corroborated by a journaled root owner or live parent handle. Never read workspace exports
+# or conversation DBs.
 # Malformed or conflicting records withhold the receipt; operational read errors or failed binding writes abort startup
 # for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
+# tests/test_delegation_legacy_parent_runs.py::test_startup_binds_a_sibling_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_without_a_record_does_not_block_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_with_unhashable_status_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
@@ -246,9 +261,16 @@ async def backfill_legacy_subagent_parent_runs(
             clean = False
 
     if any("parent_run_id" not in entry.payload for entry in sessions.values()):
-        async for entry, parent_run_id in _journal_claims(store, sessions):
+        root_owners: dict[str, list[dict[str, object]]] = {}
+        async for entry, parent_run_id in _journal_claims(store, sessions, root_owners):
             claim(entry, parent_run_id)
-        audit_claims, audit_clean = await run_blocking_until_complete(_audit_claims, sessions, config, runtime_paths)
+        audit_claims, audit_clean = await run_blocking_until_complete(
+            _audit_claims,
+            sessions,
+            root_owners,
+            config,
+            runtime_paths,
+        )
         for entry, parent_run_id in audit_claims:
             claim(entry, parent_run_id)
         clean = clean and audit_clean

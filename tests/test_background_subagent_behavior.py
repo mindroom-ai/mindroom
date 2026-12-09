@@ -204,15 +204,20 @@ class _Conversation:
             await asyncio.gather(*tasks, return_exceptions=True)
             await crashed.close_journal()
 
-    async def reply(self, *steps: list, **source_turn: str | int | None) -> RunRecord:
+    async def reply(
+        self,
+        *steps: list,
+        identity: ToolExecutionIdentity = _IDENTITY,
+        **source_turn: str | int | None,
+    ) -> RunRecord:
         """Run one leader reply whose model takes ``steps``; its subagents run as the leader's real children."""
         self.turns += 1
         context = replace(
-            _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY),
+            _delegate_runtime_context(self.config, self.paths, execution_identity=identity),
             membership_turn_id=f"$turn{self.turns}",
             **source_turn,
         )
-        leader = DelegatingLeader(self.config, self.paths, _IDENTITY, self.agents)
+        leader = DelegatingLeader(self.config, self.paths, identity, self.agents)
         with tool_runtime_context(context):
             return await asyncio.wait_for(
                 leader.reply(*steps, run_id=f"reply{self.turns}"),
@@ -1379,13 +1384,20 @@ async def test_a_manual_follow_up_stopped_before_it_reserved_its_turn_is_not_con
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
 async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    gated: bool,
 ) -> None:
-    """A job that continues holds its subagent before the continuation's turn is on the handle: a follow-up waits."""
+    """A continuing job holds its subagent even before reservation, and a gated follow-up must not ask for approval."""
     started, held = _held_child()
     conversation = _Conversation(tmp_path, monkeypatch)
+    if gated:
+        conversation.config.tool_approval.rules.append(
+            ApprovalRuleConfig(match="continue_subagent", action="require_approval"),
+        )
     await conversation.open(held, answer("Continued"), answer("Manual turn ran"))
     reserve, reserving, release = reserve_child_turn, asyncio.Event(), asyncio.Event()
 
@@ -1407,9 +1419,25 @@ async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuat
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_late)
         await conversation.restart()
         await asyncio.wait_for(reserving.wait(), JOB_TEST_TIMEOUT)
+        if gated:
+            # Drive the new call inline while the existing job still owns the handle.
+            conversation.config.background_tool_jobs.exclude_toolkits.append("delegate")
+            pin_background_tool_jobs(conversation.config, conversation.paths)
+            register_background_runtime(conversation.paths, conversation.runtime)
+        path = subagent_sessions_dir(conversation.paths) / f"{handle['subagent_id']}.json"
+        before = path.read_bytes()
         follow_up = tool_call("continue_subagent", "manual", subagent_id=handle["subagent_id"], message="Manual")
-        manual = await conversation.reply(calls(follow_up), answer("Parent done"))
-        assert SUBAGENT_BUSY in str(answer_of(manual, "manual").content)
+        manual = await conversation.reply(
+            calls(follow_up),
+            answer("Parent done"),
+            identity=replace(_IDENTITY, transport_agent_name="leader"),
+        )
+        assert manual.status is RunStatus.completed
+        assert not pending_approval_requirements(manual)
+        failed = answer_of(manual, "manual")
+        assert failed.tool_call_error
+        assert SUBAGENT_BUSY in str(failed.content)
+        assert path.read_bytes() == before
         release.set()
         await wait_for_status(conversation.runtime, handle["job_id"], "completed")
         assert str((await conversation.job(handle["job_id"])).result).startswith("Continued")

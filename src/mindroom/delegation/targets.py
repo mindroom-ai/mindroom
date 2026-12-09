@@ -22,7 +22,6 @@ from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.sessions import (
     SUBAGENT_PREFIX_PATTERN,
     SubagentSessionError,
-    load_subagent,
     resolve_subagent_id,
 )
 from mindroom.delegation.state import CONTINUE_SUBAGENT, display_title
@@ -187,13 +186,13 @@ async def lookup_follow_up_target(
     else:
         try:
             resolved_id = await resolve_subagent_id(subagent_id, owner=owner, runtime_paths=runtime_paths, depth=depth)
-            load = load_settled_subagent if settle else load_subagent
-            previous_child = await load(
+            previous_child = await load_settled_subagent(
                 resolved_id,
                 owner=owner,
                 config=config,
                 runtime_paths=runtime_paths,
                 depth=depth,
+                settle=settle,
             )
         except SubagentSessionError as error:
             return _FollowUpLookup(refusal=str(error), unavailable=error.unavailable)

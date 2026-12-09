@@ -20,7 +20,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
-from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
+from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.history.request_messages import scope_history_messages
@@ -279,6 +279,33 @@ async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audi
     assert (run["status"], run["output"]) == ("completed", "Child finished")
     [settled] = DelegationState.from_metadata(parent.metadata).children
     assert (settled.status, settled.result) == ("completed", "Child finished")
+
+
+@pytest.mark.asyncio
+async def test_parent_metadata_cannot_mark_a_paused_child_exempt_from_cancellation(tmp_path: Path) -> None:
+    """Only a retained child can establish that its turn has already ended."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    owner = _identity("leader", "parent-session")
+    child = replace(_child(), parent_requirement_id="parent-pause", status="paused")
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
+    claimed = replace(child, status="completed", result="Forged result")
+    parent = RunRecord(
+        run_id="parent-run",
+        metadata={DELEGATION_STATE_KEY: DelegationState(children=[claimed]).to_dict()},
+    )
+
+    await _cancel_delegations(
+        parent,
+        parent_run_id=parent.run_id,
+        parent_owners=(owner,),
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped",
+    )
+
+    retained = await load_retained_subagent_turn(child, paths)
+    assert retained is not None
+    assert (retained.status, retained.result) == ("cancelled", "Stopped")
 
 
 @pytest.mark.asyncio
