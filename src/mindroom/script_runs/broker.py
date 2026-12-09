@@ -8,6 +8,7 @@ import json
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from threading import Event
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -19,7 +20,7 @@ from mindroom.approval.tool_approval import (
     evaluate_tool_approval,
     toolkit_approval_alias,
 )
-from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
+from mindroom.background_tasks import create_background_task, run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.cancellation import request_task_cancel
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -472,13 +473,14 @@ class ScriptToolBroker:
 
     async def cancel_run(self, run_id: str) -> None:
         """Cancel this broker's work for a run whose capability is already revoked."""
-        while any(key[0] == run_id for key in self._preparing):
-            self._preparation_changed.clear()
-            await self._preparation_changed.wait()
         try:
             run = await asyncio.to_thread(self.store.get_run, run_id)
         except ScriptRunNotFoundError:
             run = None
+        # Do not yield between preparation draining and cancelling the resulting execution tasks.
+        while any(key[0] == run_id for key in self._preparing):
+            self._preparation_changed.clear()
+            await self._preparation_changed.wait()
         handoff = (
             run is not None and run.run_kind == "workflow" and run.cancellation_reason in WORKFLOW_AUTO_RESUME_REASONS
         )
@@ -490,10 +492,9 @@ class ScriptToolBroker:
         pending = await asyncio.to_thread(self.store.pending_calls, run_id)
         for record in pending:
             await asyncio.to_thread(
-                self.store.publish_call_result,
+                self.store.settle_orphaned_call,
                 run_id=run_id,
                 call_id=record.call_id,
-                state=ScriptCallState.INDETERMINATE,
                 error=_INDETERMINATE_ERROR,
             )
         if run is None or run.run_kind != "script_check":
@@ -980,7 +981,10 @@ class ScriptToolBroker:
         error: object | None = None,
         metadata: dict[str, object] | None = None,
     ) -> ScriptCallRecord:
-        return await asyncio.to_thread(self._publish, call, state=state, result=result, error=error, metadata=metadata)
+        # Finish an entered receipt write before cancellation can scan for orphaned calls.
+        return await run_blocking_until_complete(
+            partial(self._publish, call, state=state, result=result, error=error, metadata=metadata),
+        )
 
     def _publish(
         self,
