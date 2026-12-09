@@ -84,8 +84,9 @@ def _load_soname(name: str) -> c.CDLL:
 
 
 @cache
-def _libraries() -> tuple[c.CDLL, c.CDLL]:
-    x11, xtst = _load_soname("libX11"), _load_soname("libXtst")
+def _libraries(*, require_xtest: bool) -> tuple[c.CDLL, c.CDLL | None]:
+    x11 = _load_soname("libX11")
+    xtst = _load_soname("libXtst") if require_xtest else None
     for library, signatures in (
         (
             x11,
@@ -118,6 +119,8 @@ def _libraries() -> tuple[c.CDLL, c.CDLL]:
             },
         ),
     ):
+        if library is None:
+            continue
         for name, (result, *arguments) in signatures.items():
             function = getattr(library, name)
             function.argtypes = arguments
@@ -129,7 +132,7 @@ def _libraries() -> tuple[c.CDLL, c.CDLL]:
 @dataclass
 class _Display:
     x11: c.CDLL
-    xtst: c.CDLL
+    xtst: c.CDLL | None
     handle: int
     screen: int
     sent: bool = False
@@ -149,10 +152,12 @@ class _Display:
         self.x11.XFlush(self.handle)
 
     def move(self, x: int, y: int) -> None:
+        assert self.xtst is not None
         self.send(self.xtst.XTestFakeMotionEvent, self.screen, x, y)
 
     @contextmanager
     def button(self, number: int) -> Iterator[None]:
+        assert self.xtst is not None
         self.send(self.xtst.XTestFakeButtonEvent, number, 1)
         try:
             yield
@@ -161,6 +166,7 @@ class _Display:
 
     @contextmanager
     def keys(self, codes: Sequence[int]) -> Iterator[None]:
+        assert self.xtst is not None
         with ExitStack() as held:
             for code in codes:
                 self.send(self.xtst.XTestFakeKeyEvent, code, 1)
@@ -203,7 +209,10 @@ class _Display:
         mask = self.x11.XkbKeysymToModifiers(self.handle, symbol) if symbol else 0
         if mask and mask == _MODIFIER_MASKS.get(key, mask):
             for code in keycodes:
-                if self._lookup(code, state & ~0xFF) == symbol:
+                if self._lookup(code, state & ~0xFF) != symbol:
+                    continue
+                effective = self._lookup(code, state)
+                if effective == symbol or (effective and self.x11.XkbKeysymToModifiers(self.handle, effective) == mask):
                     return code, mask
         msg = f"The active X11 keyboard layout does not map modifier {key!r}."
         raise DesktopGUIError(msg)
@@ -291,15 +300,15 @@ class _Display:
 
 
 @contextmanager
-def _display() -> Iterator[_Display]:
+def _display(*, require_xtest: bool = True) -> Iterator[_Display]:
     global _x_error
     _x_error = False
-    x11, xtst = _libraries()
+    x11, xtst = _libraries(require_xtest=require_xtest)
     if not (handle := x11.XOpenDisplay(None)):  # Xlib reads the inherited DISPLAY.
         msg = "Could not open the X11 DISPLAY."
         raise DesktopGUIError(msg)
     try:
-        if not xtst.XTestQueryExtension(handle, *(c.byref(_INT()) for _ in range(4))):
+        if xtst is not None and not xtst.XTestQueryExtension(handle, *(c.byref(_INT()) for _ in range(4))):
             msg = "The X11 display does not support the XTEST extension."
             raise DesktopGUIError(msg)
         display = _Display(x11, xtst, handle, x11.XDefaultScreen(handle))
@@ -315,13 +324,13 @@ def _display() -> Iterator[_Display]:
 
 def screen_size() -> tuple[int, int]:
     """Return the X11 screen size in pixels."""
-    with _display() as d:
+    with _display(require_xtest=False) as d:
         return d.x11.XDisplayWidth(d.handle, d.screen), d.x11.XDisplayHeight(d.handle, d.screen)
 
 
 def cursor_position() -> tuple[int, int]:
     """Return the cursor's root-window position."""
-    with _display() as d:
+    with _display(require_xtest=False) as d:
         root = d.x11.XRootWindow(d.handle, d.screen)
         x, y = _INT(), _INT()
         if not d.x11.XQueryPointer(

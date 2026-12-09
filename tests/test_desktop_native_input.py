@@ -169,6 +169,26 @@ def test_x11_chord_fallback_does_not_send_an_unrelated_ascii_letter(x11: SimpleN
     x11.xtst.XTestFakeKeyEvent.assert_not_called()
 
 
+def test_x11_chord_rejects_a_modifier_that_switches_groups(x11: SimpleNamespace) -> None:
+    """Left Shift under planned Ctrl resolves to ISO_Next_Group, not Shift_L."""
+    lookup = x11.xlib.XkbLookupKeySym.side_effect
+    masks = x11.xlib.XkbKeysymToModifiers.side_effect
+    next_group = 0xFE08
+
+    def lookup_shift(d: int, code: int, state: int, mods: object, result: object) -> int:
+        if code == 50 and state & 4:
+            c.cast(result, c.POINTER(c.c_ulong)).contents.value = next_group
+            return 1
+        return lookup(d, code, state, mods, result)
+
+    x11.xlib.XkbLookupKeySym.side_effect = lookup_shift
+    x11.xlib.XkbKeysymToModifiers.side_effect = lambda d, symbol: 5 if symbol == next_group else masks(d, symbol)
+
+    with pytest.raises(DesktopGUIError, match="does not map modifier 'shift'"):
+        _x11_worker.keypress(("ctrl", "shift", "z"))
+    x11.xtst.XTestFakeKeyEvent.assert_not_called()
+
+
 @pytest.mark.parametrize("key", ["x", "c"])
 def test_x11_chord_fallback_checks_every_group(
     x11: SimpleNamespace,
@@ -210,12 +230,16 @@ def test_x11_chord_fallback_prefers_earliest_matching_group(
 
 
 @pytest.fixture
-def xvfb(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[str], str]]:
+def xvfb(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> Iterator[tuple[subprocess.Popen[str], str]]:
     """Supply a disposable display that is never connected to the user's desktop."""
     if sys.platform != "linux" or shutil.which("Xvfb") is None:
         pytest.skip("requires Xvfb on Linux")
+    extra_args = getattr(request, "param", ())
     with subprocess.Popen(
-        ["Xvfb", "-displayfd", "1", "-screen", "0", "320x240x24", "-nolisten", "tcp", "-noreset"],
+        ["Xvfb", "-displayfd", "1", "-screen", "0", "320x240x24", "-nolisten", "tcp", "-noreset", *extra_args],
         stdout=subprocess.PIPE,
         text=True,
     ) as server:
@@ -246,16 +270,47 @@ def _load_x11_keymap(display: str, symbols: str) -> None:
     subprocess.run(["xkbcomp", "-w", "0", f"-I{root}", "-", display], input=keymap, text=True, check=True, timeout=10)
 
 
-def test_x11_shift_alt_click(xvfb: tuple[subprocess.Popen[str], str]) -> None:
-    """Shift selects Meta_L on the Alt key, but must not change how Alt is resolved."""
+@pytest.mark.parametrize("shifted_meta", [False, True], ids=["standard-us", "shifted-meta"])
+def test_x11_shift_alt_click(xvfb: tuple[subprocess.Popen[str], str], shifted_meta: bool) -> None:
+    """Shift may select Meta_L on the Alt key without changing its modifier mask."""
     _, display = xvfb
-    _load_x11_keymap(
-        display,
-        'key <LALT> { type="TWO_LEVEL", [Alt_L, Meta_L] };'
-        "key <LFSH> { [Shift_L] }; modifier_map Mod1 { <LALT> }; modifier_map Shift { <LFSH> };",
-    )
+    if shifted_meta:
+        _load_x11_keymap(
+            display,
+            'key <LALT> { type="TWO_LEVEL", [Alt_L, Meta_L] };'
+            "key <LFSH> { [Shift_L] }; modifier_map Mod1 { <LALT> }; modifier_map Shift { <LFSH> };",
+        )
+    else:
+        _load_x11_keymap(display, 'include "pc+us+inet(evdev)"')
     x11_input.click(3, 5, button="left", count=1, modifiers=("shift", "alt"))
     assert x11_input.cursor_position() == (3, 5)
+
+
+@pytest.mark.usefixtures("xvfb")
+@pytest.mark.parametrize("xvfb", [("-extension", "XTEST")], indirect=True, ids=["no-xtest"])
+def test_x11_observes_display_with_xtest_disabled() -> None:
+    """Observation still works on a server that rejects input before moving the cursor."""
+    assert x11_input.screen_size() == (320, 240)
+    x, y = x11_input.cursor_position()
+    assert 0 <= x < 320
+    assert 0 <= y < 240
+    with pytest.raises(DesktopGUIError, match="XTEST extension") as error:
+        x11_input.move(3, 5)
+    assert type(error.value) is DesktopGUIError
+    assert x11_input.cursor_position() == (x, y)
+
+
+@pytest.mark.usefixtures("xvfb")
+def test_x11_ctrl_shift_shortcut_does_not_switch_groups() -> None:
+    """Reject Ctrl+Shift+Z on layouts that bind Ctrl+Shift to a group toggle."""
+    if shutil.which("setxkbmap") is None:
+        pytest.skip("requires setxkbmap")
+    subprocess.run(["setxkbmap", "-layout", "us,ru", "-option", "grp:ctrl_shift_toggle"], check=True, timeout=10)
+    with _x11_worker._display() as d:
+        assert d._keyboard()[1] >> 13 == 0
+        with pytest.raises(DesktopGUIError, match="does not map modifier 'shift'"):
+            x11_input.keypress(("ctrl", "shift", "z"))
+        assert d._keyboard()[1] >> 13 == 0
 
 
 @pytest.mark.usefixtures("xvfb")
@@ -452,7 +507,7 @@ def button(_display, _number, down, _delay):
             time.sleep(0.01)
     return 1
 
-_x11_worker._libraries = lambda: (Mock(), Mock(XTestFakeMotionEvent=motion, XTestFakeButtonEvent=button))
+_x11_worker._libraries = lambda *, require_xtest: (Mock(), Mock(XTestFakeMotionEvent=motion, XTestFakeButtonEvent=button))
 _x11_worker._main()
 """
     bridge = """
@@ -483,6 +538,23 @@ x11_input.drag((0, 0), (100, 100), duration=0.2, before_press=lambda: None)
             assert events == b"up\n"
         finally:
             process.kill()
+
+
+@pytest.mark.parametrize("has_xtst", [False, True], ids=["missing-library", "missing-extension"])
+def test_x11_observation_does_not_load_xtest(x11: SimpleNamespace, has_xtst: bool) -> None:
+    """A working Xlib connection is sufficient to read screen and cursor geometry."""
+    if not has_xtst:
+        x11.load.side_effect = [OSError, x11.xlib, OSError, OSError]
+    x11.xtst.XTestQueryExtension.return_value = 0
+    x11.xlib.XDisplayWidth.return_value = 320
+    x11.xlib.XDisplayHeight.return_value = 240
+    x11.xlib.XRootWindow.return_value = 1
+    x11.xlib.XQueryPointer.return_value = 1
+
+    assert _x11_worker.screen_size() == (320, 240)
+    assert _x11_worker.cursor_position() == (0, 0)
+    assert x11.load.call_args_list == [call("libX11.so.6"), call("libX11.so")]
+    x11.xtst.XTestQueryExtension.assert_not_called()
 
 
 def test_x11_rejects_missing_xtest_and_closes_display(x11: SimpleNamespace) -> None:
