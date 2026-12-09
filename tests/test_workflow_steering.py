@@ -511,7 +511,7 @@ async def test_approval_resume_survives_audit_error(gated: WorkflowStack, monkey
     assert cards.posted.is_set(), job.result
     with pytest.raises(WorkflowRunStoreError, match="not live; nothing was queued"):
         await _steer(gated)
-    find_direct = partial(steering.find_owned_steering_channel, owner=job.owner, caller_depth=job.depth - 1)
+    find_direct = partial(steering.find_owned_steering_channel, owner=job.owner, caller_depth=job.depth)
     assert find_direct(gated.context.runtime_paths.storage_root, delegation_child(job).subagent_id) is None
     cards.decision.set_result(BackgroundApprovalDecision("approved", None))
     assert await gated.result("@0", "agent", _PROMPT) == "done"
