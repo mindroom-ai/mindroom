@@ -99,6 +99,7 @@ from mindroom.desktop.provider import (
 )
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS, fits_inline, success_response
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
+from mindroom.desktop.windows_input import WindowsInput
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from tests.desktop_helpers import (
@@ -5865,7 +5866,7 @@ async def test_native_typing_failure_is_retained_in_request_status(
     class _NativeTypingProvider(FakeProvider):
         def type_text(self, *, destination: InputDestination, text: str, **kwargs: object) -> None:
             del destination, kwargs
-            windows_input.type_text(text)
+            WindowsInput().type_text(text)
 
     bridge = DesktopBridge(object(), _NativeTypingProvider(), _policy(allow_control=True), clock=lambda: NOW_SECONDS)
     try:

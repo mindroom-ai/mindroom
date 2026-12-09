@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
     from PIL.Image import Image
 
+__all__ = ["X11Input"]
+
 _WORKER_LOST = "The X11 input helper exited before reporting the outcome. Re-observe before retrying."
 
 
@@ -89,74 +91,77 @@ def _run(
     raise lost(_WORKER_LOST)
 
 
-def screen_size() -> tuple[int, int]:
-    """Return the X11 screen size in pixels."""
-    width, height = cast("list[int]", _run("screen_size"))
-    return width, height
+class X11Input:
+    """Primary-screen capture and input for X11."""
 
+    def screen_size(self) -> tuple[int, int]:
+        """Return the X11 screen size in pixels."""
+        width, height = cast("list[int]", _run("screen_size"))
+        return width, height
 
-def cursor_position() -> tuple[int, int]:
-    """Return the cursor's root-window position."""
-    x, y = cast("list[int]", _run("cursor_position"))
-    return x, y
+    def cursor_position(self) -> tuple[int, int]:
+        """Return the cursor's root-window position."""
+        x, y = cast("list[int]", _run("cursor_position"))
+        return x, y
 
+    def move(self, x: int, y: int) -> None:
+        """Move the cursor on the X11 screen."""
+        _run("move", x, y)
 
-def move(x: int, y: int) -> None:
-    """Move the cursor on the X11 screen."""
-    _run("move", x, y)
+    def click(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str,
+        count: int,
+        modifiers: Sequence[str] = (),
+        check: Callable[[tuple[int, int]], None] | None = None,
+    ) -> None:
+        """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
+        _run(
+            "click",
+            x,
+            y,
+            button=button,
+            count=count,
+            modifiers=modifiers,
+            guard=("check", check) if check is not None else None,
+        )
 
+    def drag(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        *,
+        duration: float,
+        before_press: Callable[[], object],
+    ) -> None:
+        """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
+        _run("drag", start, end, duration=duration, guard=("before_press", before_press))
 
-def click(
-    x: int,
-    y: int,
-    *,
-    button: str,
-    count: int,
-    modifiers: Sequence[str] = (),
-    check: Callable[[tuple[int, int]], None] | None = None,
-) -> None:
-    """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
-    _run(
-        "click",
-        x,
-        y,
-        button=button,
-        count=count,
-        modifiers=modifiers,
-        guard=("check", check) if check is not None else None,
-    )
+    def scroll(self, x: int, y: int, *, clicks: int, horizontal: bool) -> None:
+        """Scroll via X11 wheel buttons."""
+        _run("scroll", x, y, clicks=clicks, horizontal=horizontal)
 
+    def keypress(self, keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
+        """Resolve a normalized chord before sending any key-downs."""
+        _run("keypress", keys, guard=("before_deliver", before_deliver) if before_deliver is not None else None)
 
-def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
-    """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
-    _run("drag", start, end, duration=duration, guard=("before_press", before_press))
+    def type_text(self, text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
+        """Validate all text against the active layout before emitting bounded chunks."""
+        _run("type_text", text, guard=("before_chunk", before_chunk) if before_chunk is not None else None)
 
+    def capture(self) -> Image:
+        """Capture with Pillow's XCB backend, never a screenshot subprocess."""
+        from PIL import Image, ImageGrab  # noqa: PLC0415
 
-def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
-    """Scroll via X11 wheel buttons."""
-    _run("scroll", x, y, clicks=clicks, horizontal=horizontal)
-
-
-def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
-    """Resolve a normalized chord before sending any key-downs."""
-    _run("keypress", keys, guard=("before_deliver", before_deliver) if before_deliver is not None else None)
-
-
-def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
-    """Validate all text against the active layout before emitting bounded chunks."""
-    _run("type_text", text, guard=("before_chunk", before_chunk) if before_chunk is not None else None)
-
-
-def capture() -> Image:
-    """Capture with Pillow's XCB backend, never a screenshot subprocess."""
-    from PIL import Image, ImageGrab  # noqa: PLC0415
-
-    display = _display_name()
-    if not getattr(Image.core, "HAVE_XCB", False):
-        msg = "X11 desktop capture requires Pillow built with XCB support."
-        raise DesktopGUIError(msg)
-    try:
-        return ImageGrab.grab(xdisplay=display)
-    except OSError as exc:
-        msg = "Could not capture the X11 DISPLAY with Pillow/XCB."
-        raise DesktopGUIError(msg) from exc
+        display = _display_name()
+        if not getattr(Image.core, "HAVE_XCB", False):
+            msg = "X11 desktop capture requires Pillow built with XCB support."
+            raise DesktopGUIError(msg)
+        try:
+            return ImageGrab.grab(xdisplay=display)
+        except OSError as exc:
+            msg = "Could not capture the X11 DISPLAY with Pillow/XCB."
+            raise DesktopGUIError(msg) from exc

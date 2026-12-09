@@ -373,13 +373,13 @@ class _LocalInput(Protocol):
 
 def _platform_local_input() -> _LocalInput | None:
     if sys.platform == "linux":
-        from mindroom.desktop import x11_input  # noqa: PLC0415
+        from mindroom.desktop.x11_input import X11Input  # noqa: PLC0415
 
-        return x11_input
+        return X11Input()
     if sys.platform == "win32":
-        from mindroom.desktop import windows_input  # noqa: PLC0415
+        from mindroom.desktop.windows_input import WindowsInput  # noqa: PLC0415
 
-        return windows_input
+        return WindowsInput()
     return None
 
 
@@ -431,8 +431,11 @@ class LocalDesktopProvider:
         try:
             displays = [display.to_result() for display in self._display_geometry()]
             width, height = self._screen_size()
-            input_api = macos_input if sys.platform == "darwin" else self._require_local_input()
-            x, y = input_api.cursor_position()
+            x, y = (
+                macos_input.cursor_position()
+                if sys.platform == "darwin"
+                else self._require_local_input().cursor_position()
+            )
         except DesktopProviderError:
             raise
         except Exception as exc:

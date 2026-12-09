@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
     from PIL.Image import Image
 
+__all__ = ["WindowsInput"]
+
 # Use fixed-width Win32 types even when imported on another OS. ULONG_PTR follows pointer width.
 _LONG, _DWORD, _WORD, _ULONG_PTR = c.c_int32, c.c_uint32, c.c_uint16, c.c_size_t
 
@@ -162,109 +164,114 @@ def _keys(session: _InputSession, keys: Sequence[tuple[int, int, int]]) -> Itera
         yield
 
 
-def screen_size() -> tuple[int, int]:
-    """Return primary-screen dimensions in pixels."""
-    api = _user32()
-    return api.GetSystemMetrics(0), api.GetSystemMetrics(1)
+class WindowsInput:
+    """Primary-screen capture and input for Windows."""
 
+    def screen_size(self) -> tuple[int, int]:
+        """Return primary-screen dimensions in pixels."""
+        api = _user32()
+        return api.GetSystemMetrics(0), api.GetSystemMetrics(1)
 
-def cursor_position() -> tuple[int, int]:
-    """Return the cursor's desktop position in pixels."""
-    point = _Point()
-    if not _user32().GetCursorPos(c.byref(point)):
-        msg = "Could not read the Windows cursor position."
-        raise DesktopGUIError(msg)
-    return point.x, point.y
+    def cursor_position(self) -> tuple[int, int]:
+        """Return the cursor's desktop position in pixels."""
+        point = _Point()
+        if not _user32().GetCursorPos(c.byref(point)):
+            msg = "Could not read the Windows cursor position."
+            raise DesktopGUIError(msg)
+        return point.x, point.y
 
+    def move(self, x: int, y: int) -> None:
+        """Move the Windows cursor in screen coordinates."""
+        _InputSession(_user32()).move(x, y)
 
-def move(x: int, y: int) -> None:
-    """Move the Windows cursor in screen coordinates."""
-    _InputSession(_user32()).move(x, y)
-
-
-def click(
-    x: int,
-    y: int,
-    *,
-    button: str,
-    count: int,
-    modifiers: Sequence[str] = (),
-    check: Callable[[tuple[int, int]], None] | None = None,
-) -> None:
-    """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
-    chord = _chord(modifiers)
-    session = _InputSession(_user32())
-    if check is not None:
-        check((x, y))
-    session.move(x, y)
-    with _keys(session, chord):
-        for index in range(count):
-            if index:
-                time.sleep(0.1)
-                if check is not None:
-                    check((x, y))
-                session.move(x, y)
-            with _button(session, button):
-                pass
-
-
-def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
-    """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
-    session = _InputSession(_user32())
-    session.move(*start)
-    before_press()
-    with _button(session, "left"):
-        for step in range(1, 21):
-            time.sleep(duration / 20)
-            session.move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
-
-
-def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
-    """Scroll via the vertical or horizontal Win32 wheel event."""
-    session = _InputSession(_user32())
-    session.move(x, y)
-    _mouse(session, 0x1000 if horizontal else 0x0800, _DWORD(clicks * 120).value)
-
-
-def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
-    """Resolve a normalized chord before sending any key-downs."""
-    chord = _chord(keys)
-    session = _InputSession(_user32())
-    if before_deliver is not None:
-        before_deliver()
-    with _keys(session, chord):
-        pass
-
-
-def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
-    """Type UTF-16-LE using Unicode packet keys, preserving native Enter and Tab behavior."""
-    try:
-        codepoints = [(ch, ch.encode("utf-16-le")) for ch in text]
-    except UnicodeEncodeError as exc:
-        msg = "Windows desktop typing requires valid Unicode text."
-        raise DesktopGUIError(msg) from exc
-    session = _InputSession(_user32())
-    for chunk in batched(codepoints, 32, strict=False):
-        if before_chunk is not None:
-            before_chunk()
-        for ch, raw in chunk:
-            if ch in "\n\t":
-                keys = [(_VK_RETURN if ch == "\n" else _VK_TAB, 0, 0)]
-            else:
-                keys = [(0, int.from_bytes(u16, "little"), _KEYEVENTF_UNICODE) for u16 in batched(raw, 2, strict=True)]
-            for key in keys:
-                with _keys(session, [key]):
+    def click(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str,
+        count: int,
+        modifiers: Sequence[str] = (),
+        check: Callable[[tuple[int, int]], None] | None = None,
+    ) -> None:
+        """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
+        chord = _chord(modifiers)
+        session = _InputSession(_user32())
+        if check is not None:
+            check((x, y))
+        session.move(x, y)
+        with _keys(session, chord):
+            for index in range(count):
+                if index:
+                    time.sleep(0.1)
+                    if check is not None:
+                        check((x, y))
+                    session.move(x, y)
+                with _button(session, button):
                     pass
-            time.sleep(0.01)
 
+    def drag(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        *,
+        duration: float,
+        before_press: Callable[[], object],
+    ) -> None:
+        """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
+        session = _InputSession(_user32())
+        session.move(*start)
+        before_press()
+        with _button(session, "left"):
+            for step in range(1, 21):
+                time.sleep(duration / 20)
+                session.move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
 
-def capture() -> Image:
-    """Capture only the primary display, using DPI-aware screen coordinates."""
-    from PIL import ImageGrab  # noqa: PLC0415
+    def scroll(self, x: int, y: int, *, clicks: int, horizontal: bool) -> None:
+        """Scroll via the vertical or horizontal Win32 wheel event."""
+        session = _InputSession(_user32())
+        session.move(x, y)
+        _mouse(session, 0x1000 if horizontal else 0x0800, _DWORD(clicks * 120).value)
 
-    _user32()
-    try:
-        return ImageGrab.grab(all_screens=False)
-    except OSError as exc:
-        msg = "Could not capture the Windows primary screen."
-        raise DesktopGUIError(msg) from exc
+    def keypress(self, keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
+        """Resolve a normalized chord before sending any key-downs."""
+        chord = _chord(keys)
+        session = _InputSession(_user32())
+        if before_deliver is not None:
+            before_deliver()
+        with _keys(session, chord):
+            pass
+
+    def type_text(self, text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
+        """Type UTF-16-LE using Unicode packet keys, preserving native Enter and Tab behavior."""
+        try:
+            codepoints = [(ch, ch.encode("utf-16-le")) for ch in text]
+        except UnicodeEncodeError as exc:
+            msg = "Windows desktop typing requires valid Unicode text."
+            raise DesktopGUIError(msg) from exc
+        session = _InputSession(_user32())
+        for chunk in batched(codepoints, 32, strict=False):
+            if before_chunk is not None:
+                before_chunk()
+            for ch, raw in chunk:
+                if ch in "\n\t":
+                    keys = [(_VK_RETURN if ch == "\n" else _VK_TAB, 0, 0)]
+                else:
+                    keys = [
+                        (0, int.from_bytes(u16, "little"), _KEYEVENTF_UNICODE) for u16 in batched(raw, 2, strict=True)
+                    ]
+                for key in keys:
+                    with _keys(session, [key]):
+                        pass
+                time.sleep(0.01)
+
+    def capture(self) -> Image:
+        """Capture only the primary display, using DPI-aware screen coordinates."""
+        from PIL import ImageGrab  # noqa: PLC0415
+
+        _user32()
+        try:
+            return ImageGrab.grab(all_screens=False)
+        except OSError as exc:
+            msg = "Could not capture the Windows primary screen."
+            raise DesktopGUIError(msg) from exc

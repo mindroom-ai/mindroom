@@ -66,9 +66,9 @@ def _intersects(first: DesktopRect, second: DesktopRect) -> bool:
 
 def macos_display_bounds(display_id: int) -> DesktopRect:
     """Read integral Quartz display bounds in global logical points."""
-    import Quartz  # noqa: PLC0415
+    from Quartz import CGDisplayBounds  # noqa: PLC0415  # ty: ignore[missing-module-member]
 
-    bounds = Quartz.CGDisplayBounds(display_id)  # ty: ignore[missing-attribute]
+    bounds = CGDisplayBounds(display_id)
     values = (bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height)
     if any(not math.isfinite(value) or value != round(value) for value in values) or min(values[2:]) <= 0:
         msg = "macOS display mapping has uncertain logical bounds."

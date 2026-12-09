@@ -18,9 +18,11 @@ from unittest.mock import Mock, call
 import pytest
 from PIL import Image, ImageGrab
 
-from mindroom.desktop import _x11_worker, macos_input, windows_input, x11_input
+from mindroom.desktop import _x11_worker, macos_input, windows_input
 from mindroom.desktop import input as desktop_input
 from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError, UserInterruptedError
+from mindroom.desktop.windows_input import WindowsInput
+from mindroom.desktop.x11_input import X11Input
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -106,14 +108,14 @@ def test_x11_layout_validates_whole_text_then_resolves_shift_and_chunks(x11: Sim
     guard = Mock()
     for unmapped in ("😀", "\0"):
         with pytest.raises(DesktopGUIError, match="active X11 keyboard layout"):
-            _x11_worker.type_text("a" * 32 + unmapped, before_chunk=guard)
+            _x11_worker._type_text("a" * 32 + unmapped, before_chunk=guard)
     guard.assert_not_called()
     x11.xtst.XTestFakeKeyEvent.assert_not_called()
     assert x11.xlib.XCloseDisplay.call_args_list == [call(x11.handle)] * 2
     assert x11.xlib.XOpenDisplay.restype is c.c_void_p
     assert [call.args[0] for call in x11.load.call_args_list] == ["libX11.so.6", "libX11.so", "libXtst.so.6"]
 
-    _x11_worker.type_text("a" * 32 + "A", before_chunk=guard)
+    _x11_worker._type_text("a" * 32 + "A", before_chunk=guard)
     assert guard.call_count == 2
     inputs = [call.args for call in x11.xtst.XTestFakeKeyEvent.call_args_list]
     h = x11.handle
@@ -137,7 +139,7 @@ def test_x11_resolves_legacy_and_unicode_keysyms(x11: SimpleNamespace) -> None:
     x11.xlib.XkbLookupKeySym.side_effect = lookup_non_ascii
     x11.xlib.KeySymToUcs4.side_effect = lambda symbol: codepoints.get(symbol, 0)
 
-    _x11_worker.type_text("яЯა")
+    _x11_worker._type_text("яЯა")
 
     assert [call.args[1:3] for call in x11.xtst.XTestFakeKeyEvent.call_args_list] == [
         (24, 1),
@@ -164,7 +166,7 @@ def test_x11_chord_fallback_does_not_send_an_unrelated_ascii_letter(x11: SimpleN
     x11.xlib.XkbLookupKeySym.side_effect = lookup_remapped
     guard = Mock()
     with pytest.raises(DesktopGUIError, match="cannot deliver the requested chord"):
-        _x11_worker.keypress(("ctrl", "a"), before_deliver=guard)
+        _x11_worker._keypress(("ctrl", "a"), before_deliver=guard)
     guard.assert_not_called()
     x11.xtst.XTestFakeKeyEvent.assert_not_called()
 
@@ -185,7 +187,7 @@ def test_x11_chord_rejects_a_modifier_that_switches_groups(x11: SimpleNamespace)
     x11.xlib.XkbKeysymToModifiers.side_effect = lambda d, symbol: 5 if symbol == next_group else masks(d, symbol)
 
     with pytest.raises(DesktopGUIError, match="does not map modifier 'shift'"):
-        _x11_worker.keypress(("ctrl", "shift", "z"))
+        _x11_worker._keypress(("ctrl", "shift", "z"))
     x11.xtst.XTestFakeKeyEvent.assert_not_called()
 
 
@@ -282,22 +284,24 @@ def test_x11_shift_alt_click(xvfb: tuple[subprocess.Popen[str], str], shifted_me
         )
     else:
         _load_x11_keymap(display, 'include "pc+us+inet(evdev)"')
-    x11_input.click(3, 5, button="left", count=1, modifiers=("shift", "alt"))
-    assert x11_input.cursor_position() == (3, 5)
+    backend = X11Input()
+    backend.click(3, 5, button="left", count=1, modifiers=("shift", "alt"))
+    assert backend.cursor_position() == (3, 5)
 
 
 @pytest.mark.usefixtures("xvfb")
 @pytest.mark.parametrize("xvfb", [("-extension", "XTEST")], indirect=True, ids=["no-xtest"])
 def test_x11_observes_display_with_xtest_disabled() -> None:
     """Observation still works on a server that rejects input before moving the cursor."""
-    assert x11_input.screen_size() == (320, 240)
-    x, y = x11_input.cursor_position()
+    backend = X11Input()
+    assert backend.screen_size() == (320, 240)
+    x, y = backend.cursor_position()
     assert 0 <= x < 320
     assert 0 <= y < 240
     with pytest.raises(DesktopGUIError, match="XTEST extension") as error:
-        x11_input.move(3, 5)
+        backend.move(3, 5)
     assert type(error.value) is DesktopGUIError
-    assert x11_input.cursor_position() == (x, y)
+    assert backend.cursor_position() == (x, y)
 
 
 @pytest.mark.usefixtures("xvfb")
@@ -309,7 +313,7 @@ def test_x11_ctrl_shift_shortcut_does_not_switch_groups() -> None:
     with _x11_worker._display() as d:
         assert d._keyboard()[1] >> 13 == 0
         with pytest.raises(DesktopGUIError, match="does not map modifier 'shift'"):
-            x11_input.keypress(("ctrl", "shift", "z"))
+            X11Input().keypress(("ctrl", "shift", "z"))
         assert d._keyboard()[1] >> 13 == 0
 
 
@@ -331,23 +335,24 @@ def test_x11_async_protocol_error_reports_delivery_status(sent: bool) -> None:
     with pytest.raises(expected, match="X11 server rejected") as error:
         queue_error()
     assert type(error.value) is expected
-    assert _x11_worker.screen_size() == (320, 240)  # The next connection starts with a clean error flag.
+    assert _x11_worker._screen_size() == (320, 240)  # The next connection starts with a clean error flag.
 
 
 def test_x11_disconnect_during_input_leaves_caller_alive(xvfb: tuple[subprocess.Popen[str], str]) -> None:
     """A real Xlib I/O disconnect during typing reports unknown without killing the caller."""
     server, _ = xvfb
-    assert x11_input.screen_size() == (320, 240)
+    backend = X11Input()
+    assert backend.screen_size() == (320, 240)
 
     interrupted = UserInterruptedError(input_sent=True)
     check = Mock(side_effect=[None, interrupted])
     with pytest.raises(UserInterruptedError) as exc:
-        x11_input.click(3, 5, button="left", count=2, modifiers=("shift",), check=check)
+        backend.click(3, 5, button="left", count=2, modifiers=("shift",), check=check)
     assert exc.value is interrupted
     assert check.call_args_list == [call((3, 5))] * 2
 
     with pytest.raises(DesktopGUIError, match="active X11 keyboard layout") as preflight:
-        x11_input.type_text("a😀")
+        backend.type_text("a😀")
     assert type(preflight.value) is DesktopGUIError
 
     chunks = 0
@@ -360,7 +365,7 @@ def test_x11_disconnect_during_input_leaves_caller_alive(xvfb: tuple[subprocess.
             server.wait(timeout=10)
 
     with pytest.raises(DesktopInputOutcomeUnknownError, match="X11 input helper exited"):
-        x11_input.type_text("a" * 33, before_chunk=before_chunk)
+        backend.type_text("a" * 33, before_chunk=before_chunk)
     assert chunks == 2
 
 
@@ -396,19 +401,19 @@ def test_x11_chords_prefer_active_layout_and_typing_never_falls_back(
 
     monkeypatch.setattr(_x11_worker._Display, "_post", capture_down)
     if second_layout == "ru":
-        _x11_worker.keypress(("ctrl", "a"))
+        _x11_worker._keypress(("ctrl", "a"))
         assert downs[-1] == (0x06C6, 4, ord("a"))  # Cyrillic_ef on the US A key.
         downs.clear()
         with pytest.raises(DesktopGUIError, match="active X11 keyboard layout"):
-            _x11_worker.type_text("фa")
+            _x11_worker._type_text("фa")
         assert downs == []
-        _x11_worker.type_text("ф")
+        _x11_worker._type_text("ф")
         assert downs == [(0x06C6, 0, ord("a"))]
     else:
-        _x11_worker.keypress(("ctrl", "x"))
+        _x11_worker._keypress(("ctrl", "x"))
         assert downs[-1] == (ord("x"), 4, ord("b"))  # US QWERTY B is X in Dvorak.
         downs.clear()
-        _x11_worker.type_text("a 1A")
+        _x11_worker._type_text("a 1A")
         assert [entry[:2] for entry in downs] == [
             (ord("a"), 0),
             (ord(" "), 0),
@@ -430,17 +435,18 @@ def test_x11_chords_reject_conflicting_latin_layouts(xvfb: tuple[subprocess.Pope
     )
     _lock_x11_group(2)
 
+    backend = X11Input()
     with pytest.raises(DesktopGUIError, match="cannot deliver the requested chord"):
-        x11_input.keypress(("ctrl", "x"))
-    x11_input.keypress(("ctrl", "a"))
+        backend.keypress(("ctrl", "x"))
+    backend.keypress(("ctrl", "a"))
 
 
 @pytest.mark.usefixtures("xvfb")
 def test_x11_drag_releases_button_on_process_group_hangup() -> None:
     """A terminal-style group hangup kills the bridge but not the worker's release cleanup."""
     bridge = """
-from mindroom.desktop import x11_input
-x11_input.drag((5, 5), (200, 200), duration=5, before_press=lambda: None)
+from mindroom.desktop.x11_input import X11Input
+X11Input().drag((5, 5), (200, 200), duration=5, before_press=lambda: None)
 """
     button1_mask = 1 << 8
     with _x11_worker._display() as d:
@@ -514,12 +520,12 @@ _x11_worker._main()
 import os
 import subprocess
 import sys
-from mindroom.desktop import x11_input
+from mindroom.desktop.x11_input import X11Input
 
 spawn = subprocess.Popen
-x11_input.subprocess.Popen = lambda _args, **kwargs: spawn([sys.executable, '-P', '-c', sys.argv[1]], **kwargs)
+subprocess.Popen = lambda _args, **kwargs: spawn([sys.executable, '-P', '-c', sys.argv[1]], **kwargs)
 os.environ['DISPLAY'] = ':7'
-x11_input.drag((0, 0), (100, 100), duration=0.2, before_press=lambda: None)
+X11Input().drag((0, 0), (100, 100), duration=0.2, before_press=lambda: None)
 """
     with subprocess.Popen(
         [sys.executable, "-P", "-c", bridge, worker],
@@ -551,8 +557,8 @@ def test_x11_observation_does_not_load_xtest(x11: SimpleNamespace, has_xtst: boo
     x11.xlib.XRootWindow.return_value = 1
     x11.xlib.XQueryPointer.return_value = 1
 
-    assert _x11_worker.screen_size() == (320, 240)
-    assert _x11_worker.cursor_position() == (0, 0)
+    assert _x11_worker._screen_size() == (320, 240)
+    assert _x11_worker._cursor_position() == (0, 0)
     assert x11.load.call_args_list == [call("libX11.so.6"), call("libX11.so")]
     x11.xtst.XTestQueryExtension.assert_not_called()
 
@@ -561,7 +567,7 @@ def test_x11_rejects_missing_xtest_and_closes_display(x11: SimpleNamespace) -> N
     """A display without XTEST cannot deliver input."""
     x11.xtst.XTestQueryExtension.return_value = 0
     with pytest.raises(DesktopGUIError, match="XTEST extension"):
-        _x11_worker.move(3, 5)
+        _x11_worker._move(3, 5)
     x11.xtst.XTestFakeMotionEvent.assert_not_called()
     x11.xlib.XCloseDisplay.assert_called_once_with(x11.handle)
 
@@ -573,35 +579,37 @@ def test_x11_click_interrupt_releases_modifiers_and_capture_never_falls_back(
     """An interrupted double click releases Shift, and capture passes an explicit XCB display."""
     guard = Mock(side_effect=[None, UserInterruptedError(input_sent=True)])
     with pytest.raises(UserInterruptedError):
-        _x11_worker.click(3, 5, button="middle", count=2, modifiers=("shift",), check=guard)
+        _x11_worker._click(3, 5, button="middle", count=2, modifiers=("shift",), check=guard)
     assert [call.args[1:3] for call in x11.xtst.XTestFakeButtonEvent.call_args_list] == [(2, 1), (2, 0)]
     assert [call.args[1:3] for call in x11.xtst.XTestFakeKeyEvent.call_args_list] == [(50, 1), (50, 0)]
     assert x11.xlib.mock_calls[-2:] == [call.XFlush(x11.handle), call.XCloseDisplay(x11.handle)]
 
+    backend = X11Input()
     grab = Mock()
     monkeypatch.setattr(ImageGrab, "grab", grab)
     monkeypatch.setattr(Image.core, "HAVE_XCB", False, raising=False)
     with pytest.raises(DesktopGUIError, match="XCB"):
-        x11_input.capture()
+        backend.capture()
     grab.assert_not_called()
     monkeypatch.setattr(Image.core, "HAVE_XCB", True, raising=False)
-    assert x11_input.capture() is grab.return_value
+    assert backend.capture() is grab.return_value
     grab.assert_called_once_with(xdisplay=":7")
 
 
 def test_windows_dpi_capture_unicode_and_wheel(win32: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercises DPI ordering, the primary capture flag, surrogate pairs, native Enter/Tab, and signed wheel data."""
+    backend = WindowsInput()
     grab = Mock()
     monkeypatch.setattr(ImageGrab, "grab", grab)
-    assert windows_input.screen_size() == (1920, 1080)
-    assert windows_input.capture() is grab.return_value
+    assert backend.screen_size() == (1920, 1080)
+    assert backend.capture() is grab.return_value
     grab.assert_called_once_with(all_screens=False)
     win32.load.assert_called_once_with("user32", use_last_error=True)
     win32.api.SetProcessDPIAware.assert_called_once_with()
     assert win32.api.mock_calls[0][0] == "SetProcessDPIAware"
 
     guard = Mock()
-    windows_input.type_text("a" * 31 + "😀\n\t", before_chunk=guard)
+    backend.type_text("a" * 31 + "😀\n\t", before_chunk=guard)
     assert guard.call_count == 2
     assert win32.sent == [(0, 97, 4), (0, 97, 6)] * 31 + [
         (0, 0xD83D, 4),
@@ -613,7 +621,7 @@ def test_windows_dpi_capture_unicode_and_wheel(win32: SimpleNamespace, monkeypat
         (9, 0, 0),
         (9, 0, 2),
     ]
-    windows_input.scroll(5, 8, clicks=-2, horizontal=True)
+    backend.scroll(5, 8, clicks=-2, horizontal=True)
     assert win32.sent[-1] == (2**32 - 240, 0x1000)
     win32.api.SetCursorPos.assert_called_once_with(5, 8)
 
@@ -628,7 +636,7 @@ def test_windows_short_write_unwinds_successful_downs(win32: SimpleNamespace) ->
 
     win32.api.SendInput.side_effect = short_write
     with pytest.raises(DesktopInputOutcomeUnknownError, match="SendInput"):
-        windows_input.keypress(("shift", "left"))
+        WindowsInput().keypress(("shift", "left"))
     assert win32.sent == [(0xA0, 0, 0), (0x25, 0, 1), (0xA0, 0, 2)]
 
 
@@ -640,12 +648,12 @@ def test_drag_releases_after_motion_fails(backend: str, request: pytest.FixtureR
     if backend == "x11":
         native.xtst.XTestFakeMotionEvent.side_effect = [1, 0]
         with pytest.raises(DesktopGUIError, match="XTEST"):
-            _x11_worker.drag((0, 0), (50, 10), duration=0.2, before_press=guard)
+            _x11_worker._drag((0, 0), (50, 10), duration=0.2, before_press=guard)
         assert [call.args[1:3] for call in native.xtst.XTestFakeButtonEvent.call_args_list] == [(1, 1), (1, 0)]
     else:
         native.api.SetCursorPos.side_effect = [1, 0]
         with pytest.raises(DesktopGUIError, match="move"):
-            windows_input.drag((0, 0), (50, 10), duration=0.2, before_press=guard)
+            WindowsInput().drag((0, 0), (50, 10), duration=0.2, before_press=guard)
         assert native.sent == [(0, 2), (0, 4)]
     guard.assert_called_once_with()
 
@@ -669,6 +677,7 @@ def test_every_allowed_chord_has_a_native_mapping(
     monkeypatch.setattr(macos_input, "_quartz", lambda: quartz)
     mods = ("shift", "ctrl", "command", "cmd")
     keys = desktop_input.DESKTOP_SAFE_KEYS | desktop_input._EDIT_KEYS | desktop_input._SELECTION_KEYS
+    deliveries = [(_x11_worker._keypress, x11.xtst.XTestFakeKeyEvent), (WindowsInput().keypress, win32.api.SendInput)]
     tested = set()
     for length in range(3):
         for raw in product(*([mods] * length), keys):
@@ -680,13 +689,13 @@ def test_every_allowed_chord_has_a_native_mapping(
             quartz.CGEventPost.reset_mock()
             macos_input.keypress(chord)
             assert quartz.CGEventPost.call_count == 2 * len(chord)
-            for backend, events in [(_x11_worker, x11.xtst.XTestFakeKeyEvent), (windows_input, win32.api.SendInput)]:
+            for keypress, events in deliveries:
                 events.reset_mock()
                 if chord[0] == "command":
                     with pytest.raises(DesktopGUIError, match="Command"):
-                        backend.keypress(chord)
+                        keypress(chord)
                     events.assert_not_called()
                 else:
-                    backend.keypress(chord)
+                    keypress(chord)
                     assert events.call_count == 2 * len(chord)
     assert len(tested) == 53

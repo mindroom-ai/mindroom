@@ -18,6 +18,8 @@ from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnkno
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+__all__ = []
+
 _KEY_NAMES = {
     "backspace": "BackSpace",
     "delete": "Delete",
@@ -322,13 +324,13 @@ def _display(*, require_xtest: bool = True) -> Iterator[_Display]:
         raise (DesktopInputOutcomeUnknownError if display.sent else DesktopGUIError)(msg)
 
 
-def screen_size() -> tuple[int, int]:
+def _screen_size() -> tuple[int, int]:
     """Return the X11 screen size in pixels."""
     with _display(require_xtest=False) as d:
         return d.x11.XDisplayWidth(d.handle, d.screen), d.x11.XDisplayHeight(d.handle, d.screen)
 
 
-def cursor_position() -> tuple[int, int]:
+def _cursor_position() -> tuple[int, int]:
     """Return the cursor's root-window position."""
     with _display(require_xtest=False) as d:
         root = d.x11.XRootWindow(d.handle, d.screen)
@@ -349,13 +351,13 @@ def cursor_position() -> tuple[int, int]:
         return x.value, y.value
 
 
-def move(x: int, y: int) -> None:
+def _move(x: int, y: int) -> None:
     """Move the cursor on the X11 screen."""
     with _display() as d:
         d.move(x, y)
 
 
-def click(
+def _click(
     x: int,
     y: int,
     *,
@@ -381,7 +383,7 @@ def click(
                     pass
 
 
-def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
+def _drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
     """Move to the start, revalidate, then drag with a guaranteed button release attempt."""
     with _display() as d:
         d.move(*start)
@@ -392,7 +394,7 @@ def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, befor
                 d.move(*(round(a + (b - a) * step / 20) for a, b in zip(start, end, strict=True)))
 
 
-def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
+def _scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
     """Scroll via X11 wheel buttons (up/down/left/right: 4/5/6/7)."""
     with _display() as d:
         d.move(x, y)
@@ -402,7 +404,7 @@ def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
                 pass
 
 
-def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
+def _keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Resolve a normalized chord before sending any key-downs."""
     with _display() as d:
         codes = d.chord(keys)
@@ -412,7 +414,7 @@ def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None =
             pass
 
 
-def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
+def _type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
     """Validate all text against the active layout before emitting bounded chunks."""
     with _display() as d:
         plan = d.text_keys(text)
@@ -425,7 +427,10 @@ def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> N
                 time.sleep(0.01)
 
 
-_OPERATIONS = {op.__name__: op for op in (screen_size, cursor_position, move, click, drag, scroll, keypress, type_text)}
+_OPERATIONS = {
+    op.__name__.removeprefix("_"): op
+    for op in (_screen_size, _cursor_position, _move, _click, _drag, _scroll, _keypress, _type_text)
+}
 
 
 class _InputCancelledError(Exception):
