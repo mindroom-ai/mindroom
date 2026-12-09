@@ -423,7 +423,6 @@ class ScriptRunManager:
             _require_supported_private_script_worker_scope(context)
             if not self.gateway_url:
                 raise ScriptRunManagerError(_MISSING_SCRIPT_GATEWAY_URL_ERROR)
-            _require_script_launch_backend(self.worker_backend, context.runtime_paths)
             if worker_target.worker_key is None:
                 msg = "Background script worker scope could not be resolved for this requester."
                 raise ScriptRunManagerError(msg)
@@ -506,9 +505,9 @@ class ScriptRunManager:
         Read once admitted, the launch names the authority the worker launches with: a reload that changes it waits
         for admitted launches and fences new ones until it is published, and any other reload leaves it unchanged.
         """
+        backend = _require_script_launch_backend(self.worker_backend, context.runtime_paths)
         # Deriving the launch can build the tool validation snapshot, so it stays off the event loop.
         launch = await asyncio.to_thread(current_worker_launch_config, context.runtime_paths)
-        backend = _require_script_launch_backend(self.worker_backend, context.runtime_paths)
         profile, requests, limits = _resolve_script_resource_profile(backend, requested_profile)
         return (
             replace(

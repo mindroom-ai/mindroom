@@ -36,6 +36,7 @@ from mindroom.script_runs.manager import (
     ScriptRunManager,
     ScriptRunManagerError,
     ScriptRunStatus,
+    ScriptRuntimeNotReadyError,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
@@ -871,6 +872,31 @@ async def test_worker_launch_without_a_backend_is_rejected_before_creating_durab
         await manager.run(_context(tmp_path), source="print('unavailable')\n")
 
     assert manager.store.list_runs() == []
+
+
+@pytest.mark.asyncio
+async def test_worker_workflow_launch_checks_startup_fence_before_backend(tmp_path: Path) -> None:
+    """A worker-backed workflow can retry while startup has yet to publish the backend."""
+    manager, backend, client = _manager(tmp_path, mode=None, backend="docker")
+    context = _context(tmp_path, mode=None, backend="docker")
+    launch = functools.partial(manager.run, context, source="print('ok')\n", workflow_run_id="workflow-first")
+    manager.worker_backend = None
+    await manager.begin_startup_reconciliation()
+    try:
+        with pytest.raises(ScriptRuntimeNotReadyError, match="reconciliation is in progress"):
+            await launch()
+    finally:
+        await manager.end_startup_reconciliation()
+
+    with pytest.raises(ScriptRunManagerError, match="worker backend is unavailable"):
+        await launch()
+    assert manager.store.list_runs() == []
+    assert client.launched_run_ids == []
+
+    manager.worker_backend = backend
+    run = await launch()
+    assert run.state is ScriptRunState.RUNNING
+    assert client.launched_run_ids == [run.run_id]
 
 
 @pytest.mark.asyncio
