@@ -1389,16 +1389,17 @@ def test_imported_initializer_calls_reach_warm_consumers(tmp_path: Path, initial
 
 
 @pytest.mark.parametrize("reexport", [False, True], ids=["direct", "reexport"])
-def test_root_conftest_initializer_calls_reach_warm_consumers(tmp_path: Path, reexport: bool) -> None:
+@pytest.mark.parametrize("via_facade", [False, True], ids=["local-import", "facade"])
+def test_root_conftest_initializer_calls_reach_warm_consumers(tmp_path: Path, reexport: bool, via_facade: bool) -> None:
     """An import-time call to a conftest helper must reach readers of its cached result."""
-    target, conftest, helper = "src/pkg/flags.py", "tests/conftest.py", "tests/helper.py"
+    target, conftest, helper = "src/pkg/settings.py", "tests/conftest.py", "tests/helper.py"
     first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
     source = "tests.reexports" if reexport else "tests.conftest"
     sources = {
         "pytest.ini": "[pytest]\npythonpath = src\n",
         "tests/__init__.py": "",
         target: "DEFAULT_LIMIT = 5\n",
-        conftest: "def get_default_limit():\n    from pkg.flags import DEFAULT_LIMIT\n    return DEFAULT_LIMIT\n",
+        conftest: "def get_default_limit():\n    from pkg.settings import DEFAULT_LIMIT\n    return DEFAULT_LIMIT\n",
         helper: f"from {source} import get_default_limit\nLIMIT = get_default_limit()\n",
         first: "from tests.helper import LIMIT\ndef test_positive(): assert LIMIT > 0\n",
         second: "from tests.helper import LIMIT\ndef test_exact(): assert LIMIT == 5\n",
@@ -1406,9 +1407,18 @@ def test_root_conftest_initializer_calls_reach_warm_consumers(tmp_path: Path, re
     }
     if reexport:
         sources["tests/reexports.py"] = "from tests.conftest import get_default_limit\n"
+    cold_only = {target, f"{conftest}::get_default_limit", helper}
+    if via_facade:
+        resolver, facade = "src/pkg/resolver.py", "src/pkg/facade.py"
+        sources[resolver] = (
+            "def resolve_limit():\n    from pkg.settings import DEFAULT_LIMIT\n    return DEFAULT_LIMIT\n"
+        )
+        sources[facade] = 'from pkg.resolver import resolve_limit\n__all__ = ["resolve_limit"]\n'
+        # An opaque read makes the conftest owner reachable only after expanding the resolver's re-exports.
+        sources[conftest] = 'from pkg import facade\ndef get_default_limit(): return vars(facade)["resolve_limit"]()\n'
+        cold_only.add(resolver)
     _write_sources(tmp_path, sources)
     report = _probe_serial(tmp_path, first, second, other)
-    cold_only = {target, f"{conftest}::get_default_limit", helper}
     assert cold_only <= set(report[first]["executed"])
     assert cold_only.isdisjoint(report[second]["executed"])
 

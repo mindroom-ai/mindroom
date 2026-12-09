@@ -187,9 +187,13 @@ def _changes(root: Path, event: str, before: str, head: str, map_sha: str) -> se
     return changed if map_sha == base else changed | _changed(root, map_sha, base)
 
 
+def _owner_path(owner: str) -> str:
+    """Return the physical file for a scoped conftest owner or ordinary path."""
+    return _CONFTEST if owner.startswith(f"{_CONFTEST}::") else owner
+
+
 def _module(path: str) -> str:
-    if path.startswith(f"{_CONFTEST}::"):
-        path = _CONFTEST
+    path = _owner_path(path)
     return path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
 
 
@@ -676,7 +680,7 @@ def _importers(
     bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
     for owner, facts in _analysis_entries(root, existing, static_analysis or {}):
-        path = owner.partition("::")[0] if owner.startswith(f"{_CONFTEST}::") else owner
+        path = _owner_path(owner)
         package = path.endswith("/__init__.py")
         used = set(facts["used_locals"])
         for dependency in _resolve_module_reads(facts, modules, requested):
@@ -733,16 +737,18 @@ def _python_tests(
             pending.extend((p, via_call) for p in module_level.get(module, ()))
             # Cross a runtime edge only to seed initializer calls, including through re-exports.
             callees = {module} if via_call else importers - tests
-            # Imports and calls are indexed by conftest's file, not its probe owners.
-            if any(callee.startswith(f"{_CONFTEST}::") for callee in callees):
-                callees = callees | {_CONFTEST}
             if not via_call:
                 reexports = list(callees)
                 while reexports:
-                    new = module_level.get(reexports.pop(), set()).difference(callees, tests)
+                    target = reexports.pop()
+                    neighbors = module_level.get(target, set())
+                    # Conftest can be reached as a scoped owner but imported by its file.
+                    if (physical := _owner_path(target)) != target:
+                        neighbors = neighbors.union(module_level.get(physical, ()))
+                    new = neighbors.difference(callees, tests)
                     callees.update(new)
                     reexports.extend(new)
-            for callee in callees:
+            for callee in {_owner_path(owner) for owner in callees}:
                 pending.extend((caller, True) for caller in top_callers.get(callee, ()))
         matched[path] = consumers
     return matched
