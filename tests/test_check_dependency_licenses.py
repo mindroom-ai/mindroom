@@ -187,7 +187,9 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         ("CC-BY-NC-ND-4.0", False),
         ("PolyForm-Strict-1.0.0", False),
         ("FSL-1.1-MIT", False),
+        ("LicenseRef-scancode-prosperity-1.0.1", False),
         ("LicenseRef-scancode-prosperity-3.0", False),
+        ("LicenseRef-Prosperity-3.0.0", False),
         ("LicenseRef-scancode-bsl-1.1", False),
         ("LicenseRef-GPL", False),
         ("LicenseRef-Commons-Clause", False),
@@ -237,7 +239,6 @@ def test_license_choices(expression: str, allowed: bool) -> None:
         ("MIT WITH Unknown-Exception", False),
         ("MIT OR (MIT WITH Custom-Exception)", True),
         ("MIT OR (GPL-3.0-only WITH Unknown-Exception)", True),
-        ("LLVM-exception", False),
     ],
 )
 def test_license_exceptions(expression: str, allowed: bool) -> None:
@@ -266,6 +267,9 @@ def test_license_exceptions(expression: str, allowed: bool) -> None:
         "Apache-2.0 WITH MPL-2.0-no-copyleft-exception",
         "MIT OR (Apache-2.0 WITH MPL-2.0-no-copyleft-exception)",
         "MIT OR (MIT WITH eCos-2.0)",
+        "LLVM-exception",
+        "MIT OR LLVM-exception",
+        "MIT OR (Apache-2.0 AND LLVM-exception+)",
         "LLVM-exception WITH GCC-exception-3.1",
         "MIT OR (LLVM-exception+ WITH GCC-exception-3.1)",
         "MIT OR (Apache-2.0 WITH LLVM-exception+)",
@@ -400,6 +404,23 @@ def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
     assert checker.license_allowed(checker._pypi_license(info)) is allowed
 
 
+@pytest.mark.parametrize(
+    ("component", "allowed"),
+    [
+        ("License: BSD-3-Clause", True),
+        ("License: GPL-3.0-with-GCC-exception", False),
+        ("SPDX-License-Identifier: Apache-2.0 AND AGPL-3.0-only", False),
+        ("License: BSD-3-Clause Copyright of vendor. License: GPL-3.0-only", False),
+    ],
+)
+def test_pypi_flattened_bundle(component: str, allowed: bool) -> None:
+    """Recognize inline component declarations or keep ambiguous text for review."""
+    text = f"Copyright (c) Example. Redistribution and use in source and binary forms are permitted. {component}"
+    expression = checker._pypi_license({"license": text})
+    assert expression != "BSD"
+    assert checker.license_allowed(expression) is allowed
+
+
 def test_pypi_spdx_preserves_authoritative_expression() -> None:
     """A well-formed SPDX declaration does not go through the prose normalizer."""
     expression = "(Apache-2.0 WITH LLVM-exception)\n OR MIT"
@@ -450,6 +471,22 @@ def test_pypi_trove_classifier(title: str, allowed: bool) -> None:
         ("EPL-2.0", "Eclipse Public License 2.0 (EPL-2.0)", "EPL-2.0"),
         ("MPL 1.1", "Mozilla Public License 1.1 (MPL 1.1)", "MPL-1.1"),
         ("LGPL v3", "GNU Lesser General Public License v3 or later (LGPLv3+)", "LGPL-3.0"),
+        ("AAL", "Attribution Assurance License", "AAL"),
+        ("CPL-1.0", "Common Public License", "CPL-1.0"),
+        ("EUPL-1.0", "European Union Public Licence 1.0 (EUPL 1.0)", "EUPL-1.0"),
+        ("EUPL-1.1", "European Union Public Licence 1.1 (EUPL 1.1)", "EUPL-1.1"),
+        ("EUPL-1.2", "European Union Public Licence 1.2 (EUPL 1.2)", "EUPL-1.2"),
+        ("IPL-1.0", "IBM Public License", "IPL-1.0"),
+        ("Motosoto", "Motosoto License", "Motosoto"),
+        ("NGPL", "Nethack General Public License", "NGPL"),
+        ("Nokia", "Nokia Open Source License", "Nokia"),
+        ("OGTSL", "Open Group Test Suite License", "OGTSL"),
+        ("CNRI-Python", "Python License (CNRI Python License)", "CNRI-Python"),
+        ("RSCPL", "Ricoh Source Code Public License", "RSCPL"),
+        ("Sleepycat", "Sleepycat License", "Sleepycat"),
+        ("SPL-1.0", "Sun Public License", "SPL-1.0"),
+        ("NCSA", "University of Illinois/NCSA Open Source License", "NCSA"),
+        ("VSL-1.0", "Vovida Software License 1.0", "VSL-1.0"),
     ],
 )
 def test_pypi_classifier_repeating_declared_family(license_value: str, title: str, expected: str) -> None:
@@ -593,31 +630,40 @@ def test_allowlist_matches_exact_non_spdx_declaration(
         assert "Allowlist: pypi:build-tool@1.2.3" in captured.out
 
 
-def test_cli_empty_registry_metadata_is_reported(
+@pytest.mark.parametrize(
+    ("metadata", "undeclared", "neutral"),
+    [
+        ({"license": "", "classifiers": ["License :: OSI Approved"]}, 2, 0),
+        ({"license": "MIT"}, 1, 0),
+        ({"license": "NVIDIA Proprietary Software"}, 1, 1),
+        ({"license_expression": "LicenseRef-vendor"}, 1, 1),
+    ],
+)
+def test_cli_registry_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    metadata: dict[str, object],
+    undeclared: int,
+    neutral: int,
 ) -> None:
-    """Only a successful lookup with no declaration is counted as undeclared."""
+    """Distinguish neutral grants and missing declarations from permitted licenses."""
     lock = _lock(tmp_path, "uv.lock", _uv("example-lib") + _uv("other-lib"))
 
     def urlopen(request: Request, *, timeout: int) -> io.BytesIO:
         assert timeout > 0
         if "example-lib" in request.full_url:
-            return io.BytesIO(
-                b'{"info":{"name":"Example.Lib","version":" 1.2.3 ","license":"",'
-                b'"classifiers":["License :: OSI Approved"],"summary":"dropped"}}',
-            )
+            info = {"name": "Example.Lib", "version": " 1.2.3 ", "summary": "dropped", **metadata}
+            return io.BytesIO(json.dumps({"info": info}).encode())
         return io.BytesIO(b'{"info":{"name":"other-lib","version":"1.2.3"}}')
 
     monkeypatch.setattr(checker, "urlopen", urlopen)
     cache = tmp_path / "cache.json"
     assert checker.main([str(lock), "--cache-file", str(cache)]) == 0
-    assert "0 allowlisted, 2 undeclared" in capsys.readouterr().out
-    assert checker._read_cache(cache) == {
-        "pypi:example-lib@1.2.3": {"license": "", "classifiers": ["License :: OSI Approved"]},
-        "pypi:other-lib@1.2.3": {},
-    }
+    summary, *details = capsys.readouterr().out.splitlines()
+    assert summary.endswith(f"0 allowlisted, {undeclared} undeclared, {neutral} neutral/proprietary.")
+    assert details == (["Neutral/proprietary: pypi:example-lib@1.2.3"] if neutral else [])
+    assert checker._read_cache(cache) == {"pypi:example-lib@1.2.3": metadata, "pypi:other-lib@1.2.3": {}}
 
 
 def test_cache_write_failure_is_nonfatal(

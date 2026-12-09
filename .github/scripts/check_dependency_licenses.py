@@ -89,31 +89,58 @@ LEGACY_NAMES = {
     "BUSL": rf"business source license{VERSION}(?: \((?:bu|b)sl[\d. -]*\))?",
     "BSL-1.0": r"boost software license(?: ?-? ?version 1\.0| 1\.0)?",
 }
+# Unambiguous PyPI OSI titles not already recognized by the legacy parser.
+OSI_CLASSIFIER_IDS = {
+    "Attribution Assurance License": "AAL",
+    "Common Public License": "CPL-1.0",
+    "European Union Public Licence 1.0 (EUPL 1.0)": "EUPL-1.0",
+    "European Union Public Licence 1.1 (EUPL 1.1)": "EUPL-1.1",
+    "European Union Public Licence 1.2 (EUPL 1.2)": "EUPL-1.2",
+    "IBM Public License": "IPL-1.0",
+    "Motosoto License": "Motosoto",
+    "Nethack General Public License": "NGPL",
+    "Nokia Open Source License": "Nokia",
+    "Open Group Test Suite License": "OGTSL",
+    "Python License (CNRI Python License)": "CNRI-Python",
+    "Ricoh Source Code Public License": "RSCPL",
+    "Sleepycat License": "Sleepycat",
+    "Sun Public License": "SPL-1.0",
+    "University of Illinois/NCSA Open Source License": "NCSA",
+    "Vovida Software License 1.0": "VSL-1.0",
+}
 DISALLOWED, NEUTRAL, ALLOWED = -1, 0, 1
 PLACEHOLDERS = {"unknown", "none", "n/a", "null", "other", "unspecified", "see-license", "custom", "unlicensed"}
 INVALID_TERMS = PLACEHOLDERS | {"and", "or", "with"}
 BENIGN_EXCEPTIONS = {"Permissive", "Copyleft Limited"}
 CATEGORY_RESULT = dict.fromkeys(BENIGN_EXCEPTIONS | {"Public Domain", "Patent License"}, ALLOWED)
 CATEGORY_RESULT.update({"Proprietary Free": NEUTRAL, "Commercial": NEUTRAL})
+# ScanCode flags these deprecated composites and MPL-2.0-no-copyleft-exception as exceptions.
+COPYLEFT_COMPOSITES = {"ecos", "gpl-3.0-autoconf", "gpl-3.0-gcc"} | {
+    f"gpl-2.0-{suffix}" for suffix in ("autoconf", "classpath", "font", "gcc")
+}
+LICENSE_ROLE_OVERRIDES = COPYLEFT_COMPOSITES | {"mpl-2.0-no-copyleft-exception"}
+CATEGORY_OVERRIDES: dict[str, str] = {
+    **dict.fromkeys(
+        COPYLEFT_COMPOSITES | {"cecill-1.1", "cecill-2.0", "cecill-2.0-fr", "cecill-2.1", "cecill-2.1-fr"},
+        "Copyleft",
+    ),
+    "cecill-c": "Copyleft Limited",
+    "polyform-strict-1.0.0": "Source-available",
+    "prosperity-1.0.1": "Source-available",
+}
 LICENSE_INDEX = le.get_license_index()
-for row in LICENSE_INDEX:
-    # ScanCode flags MPL and seven deprecated SPDX composites as exceptions.
-    if (key := row["spdx_license_key"] or "") == "MPL-2.0-no-copyleft-exception":
-        row["is_exception"] = False
-    elif row["is_exception"] and re.fullmatch(r"eCos-2\.0|GPL-[23]\.0-with-[A-Za-z]+-exception", key):
-        row.update(is_exception=False, category="Copyleft")  # Preserve the composite GPL licenses' denial.
-    # Policy distinguishes strong CeCILL from library copyleft CeCILL-C, and restricts PolyForm Strict.
-    elif re.fullmatch(r"cecill-(?:1\.1|2\.0(?:-fr)?|2\.1(?:-fr)?)|polyform-strict-1\.0\.0", row["license_key"]):
-        row["category"] = "Copyleft" if row["license_key"].startswith("cecill-") else "Source-available"
-    elif row["license_key"] == "cecill-c":
-        row["category"] = "Copyleft Limited"
 SPDX = le.build_spdx_licensing(LICENSE_INDEX)
 # SPDX keys take precedence over ScanCode keys (BSL-1.0 is Boost, not Business Source).
 LICENSES = {row["license_key"]: row for row in LICENSE_INDEX}
 for row in LICENSE_INDEX:
     LICENSES.update({key.lower(): row for key in (row["spdx_license_key"], *row["other_spdx_license_keys"]) if key})
-EXCEPTIONS = {key: row["category"] in BENIGN_EXCEPTIONS for key, row in LICENSES.items() if row["is_exception"]}
-LICENSE_RESULTS = {key: CATEGORY_RESULT.get(row["category"], DISALLOWED) for key, row in LICENSES.items()}
+LICENSE_CATEGORIES = {key: CATEGORY_OVERRIDES.get(row["license_key"], row["category"]) for key, row in LICENSES.items()}
+EXCEPTIONS = {
+    key: LICENSE_CATEGORIES[key] in BENIGN_EXCEPTIONS
+    for key, row in LICENSES.items()
+    if row["is_exception"] and row["license_key"] not in LICENSE_ROLE_OVERRIDES
+}
+LICENSE_RESULTS = {key: CATEGORY_RESULT.get(category, DISALLOWED) for key, category in LICENSE_CATEGORIES.items()}
 LICENSE_RESULTS.update(dict.fromkeys(EXCEPTIONS, DISALLOWED))
 LICENSE_RESULTS.update(dict.fromkeys(("bsd", "mpl", "artistic", "zpl", "lgpl", "upl", "afl"), ALLOWED))
 LICENSE_RESULTS.update(dict.fromkeys(("commercial", "proprietary", "closed", "private"), NEUTRAL))
@@ -124,7 +151,8 @@ LICENSE_ID = re.compile(rf"{REF.pattern}|(?!licenseref-|documentref-)[a-z0-9][a-
 INVALID_OPERATORS = re.compile(r"(?ai)\)\s*(?!(?:AND|OR)(?=\s|\(|$))[^)\s]|(?:^|[\s)])(?:AND|OR)\s*$")
 OPERATOR = r"(?:AND|OR|WITH)\b"
 HEADER_PREFIX = r"(?:license|spdx-license-identifier):[ \t]*"
-HEADER = re.compile(rf"(?im)^[ \t]*{HEADER_PREFIX}([^\n]*(?:\n[^\S\n]*{OPERATOR}[^\n]*)*)")
+# PyPI can flatten component headers into a line of prose. Keep any ambiguous suffix for review.
+HEADER = re.compile(rf"(?i)(?<![\w-]){HEADER_PREFIX}([^\n]*(?:\n[^\S\n]*{OPERATOR}[^\n]*)*)")
 BSD_TEXT = re.compile(
     r"(?im)^\s*(?:copyright [^\n]+(?:\s+all rights reserved\.)?\s+redistribution and use in source and binary forms|"
     r"BSD license \(see license\.[a-z]+ for details\), copyright)",
@@ -256,14 +284,14 @@ def _expression(text: str) -> Expression | None:
         return None
     # boolean.py may raise IndexError or AssertionError for invalid parenthesized operands.
     with suppress(le.ExpressionError, IndexError, AssertionError, RecursionError):
-        ast = SPDX.parse(text)
+        ast = SPDX.parse(text, strict=False)  # Validate roles against the corrected index below.
         for symbol in SPDX.license_symbols(ast, decompose=False):
             keys = [part.key.lower() for part in symbol.decompose()]
-            if isinstance(symbol, le.LicenseWithExceptionSymbol):
-                base, exception = keys
-                # Unknown exceptions deny their branch; known IDs in the wrong role invalidate the expression.
-                if base.removesuffix("+") in EXCEPTIONS or exception.endswith("+") or exception in NON_EXCEPTIONS:
-                    return None
+            # Unknown exceptions deny their branch; known IDs in the wrong role invalidate the expression.
+            if keys[0].removesuffix("+") in EXCEPTIONS:
+                return None
+            if len(keys) == 2 and (keys[1].endswith("+") or keys[1] in NON_EXCEPTIONS):
+                return None
             if any(key.removesuffix("+") in INVALID_TERMS or not LICENSE_ID.fullmatch(key) for key in keys):
                 return None
         return ast
@@ -280,11 +308,15 @@ def _evaluate(ast: Expression) -> int:
     return _classify(ast.key)
 
 
+def _license_result(expression: str) -> int | None:
+    with suppress(RecursionError):
+        return _evaluate(ast) if (ast := _expression(expression)) is not None else None
+    return None
+
+
 def license_allowed(expression: str) -> bool:
     """Parse the whole expression before accepting any permitted branch."""
-    with suppress(RecursionError):
-        return (ast := _expression(expression)) is not None and _evaluate(ast) >= NEUTRAL
-    return False
+    return _license_result(expression) in (NEUTRAL, ALLOWED)
 
 
 def _combined(terms: list[str]) -> str:
@@ -338,8 +370,10 @@ def _families(text: str) -> set[tuple[str, int]]:
     return {(_family(match[1]), _classify(match[1]))} if (match := re.match(r"(?i)^(\S+) WITH ", text)) else set()
 
 
-def _classifier_title(title: str) -> str:
-    title = _normalize(title)
+def _classifier_license(label: str) -> str:
+    if license_id := OSI_CLASSIFIER_IDS.get(label.removeprefix("License :: OSI Approved :: ")):
+        return license_id
+    title = _normalize(label.rsplit(" :: ", 1)[-1])
     if (match := re.fullmatch(r"(.+) \(([^()]*)\)", title)) and _expression(match[2]) is not None:
         # A parenthetical can clarify a prose title, but cannot replace a declared license term.
         prefix = match[1]
@@ -356,7 +390,7 @@ def _pypi_license(info: RegistryMetadata) -> str:
     classifiers = info.get("classifiers")
     for label in classifiers if isinstance(classifiers, list) else ():
         if isinstance(label, str) and label.startswith("License :: "):
-            term = _classifier_title(label.rsplit(" :: ", 1)[-1])
+            term = _classifier_license(label)
             if term and term not in {"OSI Approved", "DFSG approved"} and not (set() < _families(term) <= families):
                 terms.append(term)
     # A legacy missing-field marker can defer to actual classifiers, but can't grant permission itself.
@@ -435,8 +469,8 @@ def _collect(paths: list[Path]) -> tuple[References, list[str]]:
     return references, errors
 
 
-def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list[str], int, int]:
-    entries, errors, exceptions, undeclared = {}, [], [], 0
+def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list[str], list[str], int, int]:
+    entries, errors, exceptions, neutral, undeclared = {}, [], [], [], 0
     missing = (pkg for pkg in references if not pkg.source_issue and pkg.key not in cache)
     with ThreadPoolExecutor(max_workers=20) as executor:
         pending = {pkg: executor.submit(fetch_metadata, pkg) for pkg in missing}
@@ -453,15 +487,17 @@ def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list
                     if not expression:
                         undeclared += 1
                         continue
-                    if license_allowed(expression):
+                    if (result := _license_result(expression)) in (NEUTRAL, ALLOWED):
+                        if result == NEUTRAL:
+                            neutral.append(key)
                         continue
                     reviewed = ALLOWLIST.get((package.ecosystem, package.name), "")
                     if expression.isascii() and reviewed.lower() == expression.lower():
                         exceptions.append(key)
                         continue
-                    issue = "license not permitted by policy"
+                    issue = "malformed license declaration" if result is None else "license not permitted by policy"
             errors.append(f"{key} [{', '.join(map(str, sorted(paths)))}]: {issue}; license: {expression[:300]!r}")
-    return entries, errors, exceptions, undeclared, len(pending)
+    return entries, errors, exceptions, neutral, undeclared, len(pending)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -473,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = args.lockfiles or [REPO_ROOT / path for path in LOCKFILES]
     references, errors = _collect(paths)
     cache = _read_cache(path) if (path := args.cache_file) else {}
-    entries, violations, exceptions, undeclared, misses = _check(references, cache)
+    entries, violations, exceptions, neutral, undeclared, misses = _check(references, cache)
     if path:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -487,10 +523,12 @@ def main(argv: list[str] | None = None) -> int:
     pypi_count = sum(package.ecosystem == "pypi" for package in references)
     print(
         f"OK: {len(paths)} lockfiles, {pypi_count} unique PyPI and {len(references) - pypi_count} unique npm releases; "
-        f"cache {len(entries) - misses} hits / {misses} misses; {len(exceptions)} allowlisted, {undeclared} undeclared.",
+        f"cache {len(entries) - misses} hits / {misses} misses; "
+        f"{len(exceptions)} allowlisted, {undeclared} undeclared, {len(neutral)} neutral/proprietary.",
     )
-    if exceptions:
-        print(f"Allowlist: {', '.join(exceptions)}")
+    for label, releases in (("Allowlist", exceptions), ("Neutral/proprietary", neutral)):
+        if releases:
+            print(f"{label}: {', '.join(releases)}")
     return 0
 
 
