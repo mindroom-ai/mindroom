@@ -494,8 +494,30 @@ def _conftest_owner(node: ast.stmt) -> str:
     return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else _MODULE
 
 
+def _class_may_run_methods(node: ast.ClassDef) -> bool:
+    eager = [child for child, top in _runtime_nodes(node) if top]
+    local_names = {"eval", "exec", "locals", "vars"} | {
+        child.name for child in eager if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for child in eager:
+        match child:
+            # Decorators and custom class construction can call methods before returning.
+            case ast.ClassDef() if child.decorator_list or child.bases or child.keywords:
+                return True
+            case ast.FunctionDef(decorator_list=[_, *_]) | ast.AsyncFunctionDef(decorator_list=[_, *_]):
+                return True
+            # Local callables can be invoked by name, passed onward, or found through the namespace.
+            case ast.Name(id=name, ctx=ast.Load()) if name in local_names:
+                return True
+            case ast.Call(func=func) if not isinstance(_attribute_chain(func)[0], ast.Name):
+                return True
+    return False
+
+
 def _definition_time(node: ast.stmt) -> ast.stmt:
-    """Keep class bodies and definition headers, but omit deferred function and method bodies."""
+    """Keep eager definitions without trying to resolve calls through the class namespace."""
+    if isinstance(node, ast.ClassDef) and _class_may_run_methods(node):
+        return node  # Keep the whole class when local callable bodies may run at import time.
     node = deepcopy(node)
     pending: list[ast.AST] = [node]
     while pending:

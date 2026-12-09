@@ -9,7 +9,7 @@ import subprocess
 import sys
 from fnmatch import filter as matching_files
 from pathlib import Path
-from textwrap import dedent
+from textwrap import dedent, indent
 
 import pytest
 import yaml
@@ -1009,6 +1009,7 @@ def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path:
             class Example(importlib.import_module("pkg.base").Base):
                 from pkg.body import VALUE
 
+            class Deferred:
                 def method(self, default=importlib.import_module("pkg.method_" + "default")):
                     return importlib.import_module("pkg.method_body")
 
@@ -1022,9 +1023,49 @@ def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path:
             """,
         },
     )
-    reverse = {f"{conftest}::Example": {used}, f"{conftest}::helper": {used}}
+    reverse = {f"{conftest}::{name}": {used} for name in ("Example", "Deferred", "helper")}
     matched = pytest_plan._python_tests(tmp_path, eager | deferred, {used, other}, reverse)
     assert matched == ({path: {used, other} for path in eager} | {path: {used} for path in deferred})
+
+
+@pytest.mark.parametrize(
+    "initializer",
+    [
+        pytest.param("_configure()", id="direct-call"),
+        pytest.param("@_configure\ndef wrap(): pass", id="decorator"),
+        pytest.param('configure = locals()["_configure"]\nconfigure()', id="class-namespace"),
+    ],
+)
+def test_root_conftest_class_initializer_reselects_tests_without_a_direct_import(
+    tmp_path: Path,
+    initializer: str,
+) -> None:
+    """A class-local helper can configure the whole suite before per-file attribution starts."""
+    target = "src/pkg/flags.py"
+    importer, dependent = "tests/test_importer.py", "tests/test_dependent.py"
+    conftest = dedent("""\
+        enabled = None
+
+        class Startup:
+            def _configure(decorated=None):
+                from pkg.flags import ENABLED
+                global enabled
+                enabled = ENABLED
+                return decorated
+        """)
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            "tests/conftest.py": conftest + indent(initializer, "    ") + "\n",
+            target: "ENABLED = True\n",
+            importer: "from pkg.flags import ENABLED\ndef test_type(): assert isinstance(ENABLED, bool)\n",
+            dependent: "from conftest import enabled\ndef test_enabled(): assert enabled\n",
+        },
+    )
+    report = _probe_serial(tmp_path, importer, dependent)
+    _write(tmp_path, target, "ENABLED = False\n")
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {importer, dependent}
 
 
 def test_root_conftest_worker_hook_dependencies_select_non_fixture_users(tmp_path: Path) -> None:
