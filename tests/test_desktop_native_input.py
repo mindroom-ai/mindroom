@@ -65,8 +65,8 @@ def x11(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     library.XkbLookupKeySym.side_effect = lookup
     xtst = Mock()
     load = Mock(side_effect=[OSError, library, xtst])
-    monkeypatch.setattr(_x11_worker.c, "CDLL", load)
-    monkeypatch.setattr(_x11_worker.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(c, "CDLL", load)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
     monkeypatch.setenv("DISPLAY", ":7")
     _x11_worker._libraries.cache_clear()
     try:
@@ -92,8 +92,8 @@ def win32(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
 
     api.SendInput.side_effect = send
     load = Mock(return_value=api)
-    monkeypatch.setattr(windows_input.c, "WinDLL", load, raising=False)
-    monkeypatch.setattr(windows_input.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(c, "WinDLL", load, raising=False)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
     windows_input._user32.cache_clear()
     try:
         yield SimpleNamespace(api=api, sent=sent, load=load)
@@ -195,6 +195,20 @@ def test_x11_chord_fallback_checks_every_group(
             d.chord(("ctrl", key))
 
 
+def test_x11_chord_fallback_prefers_earliest_matching_group(
+    x11: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If two keys qualify, the earliest matching group wins over the lowest keycode."""
+    ctrl = x11.xlib.XStringToKeysym(b"Control_L")
+    keysyms = {37: (ctrl,) * 4, 38: (ord("ф"), ord("a"), ord("ф"), 0), 39: (ord("a"), ord("э"), ord("э"), 0)}
+    x11.xlib.KeySymToUcs4.side_effect = lambda symbol: symbol
+    with _x11_worker._display() as d:
+        monkeypatch.setattr(d, "_keyboard", lambda: (range(37, 40), 2 << 13))
+        monkeypatch.setattr(d, "_lookup", lambda code, state: keysyms[code][state >> 13])
+        assert d.chord(("ctrl", "a")) == [37, 39]
+
+
 @pytest.fixture
 def xvfb(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[str], str]]:
     """Supply a disposable display that is never connected to the user's desktop."""
@@ -216,6 +230,53 @@ def xvfb(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[str
         finally:
             server.kill()
             server.wait(timeout=10)
+
+
+def _load_x11_keymap(display: str, symbols: str) -> None:
+    if shutil.which("xkbcomp") is None:
+        pytest.skip("requires xkbcomp")
+    keymap = """xkb_keymap {
+        xkb_keycodes { include "evdev+aliases(qwerty)" };
+        xkb_types { include "complete" };
+        xkb_compatibility { include "complete" };
+        xkb_symbols { CUSTOM_SYMBOLS };
+        xkb_geometry { include "pc(pc105)" };
+    };""".replace("CUSTOM_SYMBOLS", symbols)
+    root = os.getenv("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
+    subprocess.run(["xkbcomp", "-w", "0", f"-I{root}", "-", display], input=keymap, text=True, check=True, timeout=10)
+
+
+def test_x11_shift_alt_click(xvfb: tuple[subprocess.Popen[str], str]) -> None:
+    """Shift selects Meta_L on the Alt key, but must not change how Alt is resolved."""
+    _, display = xvfb
+    _load_x11_keymap(
+        display,
+        'key <LALT> { type="TWO_LEVEL", [Alt_L, Meta_L] };'
+        "key <LFSH> { [Shift_L] }; modifier_map Mod1 { <LALT> }; modifier_map Shift { <LFSH> };",
+    )
+    x11_input.click(3, 5, button="left", count=1, modifiers=("shift", "alt"))
+    assert x11_input.cursor_position() == (3, 5)
+
+
+@pytest.mark.usefixtures("xvfb")
+@pytest.mark.parametrize("sent", [False, True], ids=["preflight", "after-input"])
+def test_x11_async_protocol_error_reports_delivery_status(sent: bool) -> None:
+    """A queued BadWindow is surfaced even when no synchronous Xlib call detects it."""
+    expected = DesktopInputOutcomeUnknownError if sent else DesktopGUIError
+
+    def queue_error() -> None:
+        with _x11_worker._display() as d:
+            if sent:
+                d.move(3, 5)
+            destroy = d.x11.XDestroyWindow
+            destroy.argtypes = [c.c_void_p, c.c_ulong]
+            destroy.restype = c.c_int
+            destroy(d.handle, 0)  # Queue a request against the invalid window ID None.
+
+    with pytest.raises(expected, match="X11 server rejected") as error:
+        queue_error()
+    assert type(error.value) is expected
+    assert _x11_worker.screen_size() == (320, 240)  # The next connection starts with a clean error flag.
 
 
 def test_x11_disconnect_during_input_leaves_caller_alive(xvfb: tuple[subprocess.Popen[str], str]) -> None:
@@ -264,18 +325,8 @@ def test_x11_chords_prefer_active_layout_and_typing_never_falls_back(
     second_layout: str,
 ) -> None:
     """Dvorak shortcuts use their active mapping; Russian shortcuts use Latin accelerator keycodes."""
-    if shutil.which("xkbcomp") is None:
-        pytest.skip("requires xkbcomp")
     _, display = xvfb
-    keymap = """xkb_keymap {
-        xkb_keycodes { include "evdev+aliases(qwerty)" };
-        xkb_types { include "complete" };
-        xkb_compatibility { include "complete" };
-        xkb_symbols { include "pc+us+SECOND_LAYOUT:2+inet(evdev)" };
-        xkb_geometry { include "pc(pc105)" };
-    };""".replace("SECOND_LAYOUT", second_layout)
-    root = os.getenv("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
-    subprocess.run(["xkbcomp", "-w", "0", f"-I{root}", "-", display], input=keymap, text=True, check=True, timeout=10)
+    _load_x11_keymap(display, f'include "pc+us+{second_layout}:2+inet(evdev)"')
     _lock_x11_group(1)
 
     downs: list[tuple[int, int, int]] = []

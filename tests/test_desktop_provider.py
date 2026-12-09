@@ -1290,6 +1290,29 @@ def test_capture_rejects_display_replacement_during_capture() -> None:
         provider.screenshot(app_id="com.example.Editor", state_id="state-1")
 
 
+def test_macos_primary_screen_mapping_error_is_a_provider_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unverified screen geometry stops state and capture before proceeding to pixels."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWorkspace=SimpleNamespace(sharedWorkspace=object)))
+    monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace())
+    bounds = SimpleNamespace(origin=SimpleNamespace(x=0, y=0), size=SimpleNamespace(width=320, height=240))
+    quartz = SimpleNamespace(CGDisplayBounds=lambda _: bounds, CGMainDisplayID=lambda: 1)
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}))
+    state = provider.get_app_state(PRIMARY_SCREEN_APP_ID)
+    bounds.size.width = 319.5
+
+    for operation in (
+        provider._screen_size,
+        lambda: provider.screenshot(app_id=state.app_id, state_id=state.state_id),
+        lambda: provider.get_app_state(state.app_id),
+    ):
+        with pytest.raises(DesktopProviderError, match="uncertain logical bounds") as error:
+            operation()
+        assert isinstance(error.value.__cause__, DisplayMappingError)
+
+
 def test_primary_capture_uses_screencapturekit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Current macOS capture works when deprecated Core Graphics symbols are absent."""
     quartz = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: True, CGMainDisplayID=lambda: 7)

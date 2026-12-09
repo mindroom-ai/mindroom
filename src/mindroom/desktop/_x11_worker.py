@@ -51,6 +51,7 @@ _SHIFT, _LOCK, _CTRL = 1, 2, 4
 _MODIFIER_MASKS = {"shift": _SHIFT, "ctrl": _CTRL}
 _NUM_LOCK, _ISO_LEFT_TAB = 0xFF7F, 0xFE20
 _bridge_pipe: select.poll | None = None
+_x_error = False
 
 
 class _XkbState(c.Structure):
@@ -66,8 +67,9 @@ class _XkbState(c.Structure):
 
 
 @_ERROR_HANDLER
-def _ignore_x_error(_display: int, _event: int) -> int:
-    # Avoid Xlib's default fatal handler for asynchronous protocol errors.
+def _record_x_error(_display: int, _event: int) -> int:
+    global _x_error
+    _x_error = True
     return 0
 
 
@@ -96,6 +98,7 @@ def _libraries() -> tuple[c.CDLL, c.CDLL]:
                 "XDisplayHeight": (_INT, _PTR, _INT),
                 "XQueryPointer": (_INT, _PTR, _ULONG, _PULONG, _PULONG, _PINT, _PINT, _PINT, _PINT, c.POINTER(_UINT)),
                 "XFlush": (_INT, _PTR),
+                "XSync": (_INT, _PTR, _INT),
                 "XSetErrorHandler": (_ERROR_HANDLER, _ERROR_HANDLER),
                 "XStringToKeysym": (_ULONG, c.c_char_p),
                 "KeySymToUcs4": (_UINT, _ULONG),
@@ -119,7 +122,7 @@ def _libraries() -> tuple[c.CDLL, c.CDLL]:
             function = getattr(library, name)
             function.argtypes = arguments
             function.restype = result
-    x11.XSetErrorHandler(_ignore_x_error)
+    x11.XSetErrorHandler(_record_x_error)
     return x11, xtst
 
 
@@ -136,10 +139,7 @@ class _Display:
             raise _InputCancelledError
         self._post(operation, *args)
 
-    def release(self, operation: Callable[..., int], code: int) -> None:
-        # Always release held input, even after the bridge has gone away.
-        self._post(operation, code, 0)
-
+    # Releases call this directly so they still run on bridge disconnect.
     def _post(self, operation: Callable[..., int], *args: int) -> None:
         if not operation(self.handle, *args, 0):
             msg = "XTEST could not send an input event."
@@ -157,7 +157,15 @@ class _Display:
         try:
             yield
         finally:
-            self.release(self.xtst.XTestFakeButtonEvent, number)
+            self._post(self.xtst.XTestFakeButtonEvent, number, 0)
+
+    @contextmanager
+    def keys(self, codes: Sequence[int]) -> Iterator[None]:
+        with ExitStack() as held:
+            for code in codes:
+                self.send(self.xtst.XTestFakeKeyEvent, code, 1)
+                held.callback(self._post, self.xtst.XTestFakeKeyEvent, code, 0)
+            yield
 
     def _keyboard(self) -> tuple[range, int]:
         state = _XkbState()
@@ -195,7 +203,7 @@ class _Display:
         mask = self.x11.XkbKeysymToModifiers(self.handle, symbol) if symbol else 0
         if mask and mask == _MODIFIER_MASKS.get(key, mask):
             for code in keycodes:
-                if self._lookup(code, state) == symbol:
+                if self._lookup(code, state & ~0xFF) == symbol:
                     return code, mask
         msg = f"The active X11 keyboard layout does not map modifier {key!r}."
         raise DesktopGUIError(msg)
@@ -284,19 +292,25 @@ class _Display:
 
 @contextmanager
 def _display() -> Iterator[_Display]:
+    global _x_error
+    _x_error = False
     x11, xtst = _libraries()
-    handle = x11.XOpenDisplay(None)  # Xlib reads the inherited DISPLAY.
-    if not handle:
+    if not (handle := x11.XOpenDisplay(None)):  # Xlib reads the inherited DISPLAY.
         msg = "Could not open the X11 DISPLAY."
         raise DesktopGUIError(msg)
     try:
         if not xtst.XTestQueryExtension(handle, *(c.byref(_INT()) for _ in range(4))):
             msg = "The X11 display does not support the XTEST extension."
             raise DesktopGUIError(msg)
-        yield _Display(x11, xtst, handle, x11.XDefaultScreen(handle))
+        display = _Display(x11, xtst, handle, x11.XDefaultScreen(handle))
+        yield display
+        x11.XSync(handle, 0)
     finally:
         x11.XFlush(handle)
         x11.XCloseDisplay(handle)
+    if _x_error:
+        msg = "The X11 server rejected a desktop request."
+        raise (DesktopInputOutcomeUnknownError if display.sent else DesktopGUIError)(msg)
 
 
 def screen_size() -> tuple[int, int]:
@@ -342,22 +356,20 @@ def click(
     check: Callable[[tuple[int, int]], None] | None = None,
 ) -> None:
     """Click with optional modifiers, releasing only successfully pressed keys and buttons."""
-    with _display() as d, ExitStack() as held:
+    with _display() as d:
         codes = d.click_modifiers(modifiers)
         if check is not None:
             check((x, y))
         d.move(x, y)
-        for code in codes:
-            d.send(d.xtst.XTestFakeKeyEvent, code, 1)
-            held.callback(d.release, d.xtst.XTestFakeKeyEvent, code)
-        for index in range(count):
-            if index:
-                time.sleep(0.1)
-                if check is not None:
-                    check((x, y))
-                d.move(x, y)
-            with d.button(_BUTTONS[button]):
-                pass
+        with d.keys(codes):
+            for index in range(count):
+                if index:
+                    time.sleep(0.1)
+                    if check is not None:
+                        check((x, y))
+                    d.move(x, y)
+                with d.button(_BUTTONS[button]):
+                    pass
 
 
 def drag(start: tuple[int, int], end: tuple[int, int], *, duration: float, before_press: Callable[[], object]) -> None:
@@ -381,20 +393,14 @@ def scroll(x: int, y: int, *, clicks: int, horizontal: bool) -> None:
                 pass
 
 
-def _press(d: _Display, codes: Sequence[int]) -> None:
-    with ExitStack() as held:
-        for code in codes:
-            d.send(d.xtst.XTestFakeKeyEvent, code, 1)
-            held.callback(d.release, d.xtst.XTestFakeKeyEvent, code)
-
-
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Resolve a normalized chord before sending any key-downs."""
     with _display() as d:
         codes = d.chord(keys)
         if before_deliver is not None:
             before_deliver()
-        _press(d, codes)
+        with d.keys(codes):
+            pass
 
 
 def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
@@ -405,7 +411,8 @@ def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> N
             if before_chunk is not None:
                 before_chunk()
             for codes in chunk:
-                _press(d, codes)
+                with d.keys(codes):
+                    pass
                 time.sleep(0.01)
 
 

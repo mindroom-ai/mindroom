@@ -153,11 +153,13 @@ def _chord(keys: Sequence[str]) -> list[tuple[int, int, int]]:
     return plan
 
 
-def _press(session: _InputSession, keys: Sequence[tuple[int, int, int]]) -> None:
+@contextmanager
+def _keys(session: _InputSession, keys: Sequence[tuple[int, int, int]]) -> Iterator[None]:
     with ExitStack() as held:
         for vk, scan, flags in keys:
             _key(session, vk, scan, flags)
             held.callback(_key, session, vk, scan, flags | _KEYEVENTF_KEYUP)
+        yield
 
 
 def screen_size() -> tuple[int, int]:
@@ -195,10 +197,7 @@ def click(
     if check is not None:
         check((x, y))
     session.move(x, y)
-    with ExitStack() as held:
-        for vk, scan, flags in chord:
-            _key(session, vk, scan, flags)
-            held.callback(_key, session, vk, scan, flags | _KEYEVENTF_KEYUP)
+    with _keys(session, chord):
         for index in range(count):
             if index:
                 time.sleep(0.1)
@@ -233,7 +232,8 @@ def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None =
     session = _InputSession(_user32())
     if before_deliver is not None:
         before_deliver()
-    _press(session, chord)
+    with _keys(session, chord):
+        pass
 
 
 def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> None:
@@ -247,12 +247,14 @@ def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> N
     for chunk in batched(codepoints, 32, strict=False):
         if before_chunk is not None:
             before_chunk()
-        for ch, encoded in chunk:
+        for ch, raw in chunk:
             if ch in "\n\t":
-                _press(session, [(_VK_RETURN if ch == "\n" else _VK_TAB, 0, 0)])
+                keys = [(_VK_RETURN if ch == "\n" else _VK_TAB, 0, 0)]
             else:
-                for index in range(0, len(encoded), 2):
-                    _press(session, [(0, int.from_bytes(encoded[index : index + 2], "little"), _KEYEVENTF_UNICODE)])
+                keys = [(0, int.from_bytes(u16, "little"), _KEYEVENTF_UNICODE) for u16 in batched(raw, 2, strict=True)]
+            for key in keys:
+                with _keys(session, [key]):
+                    pass
             time.sleep(0.01)
 
 

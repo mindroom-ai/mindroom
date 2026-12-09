@@ -1752,59 +1752,53 @@ class DesktopBridge:
                 filename=f"desktop-{command.request_id}.jpg",
                 timeout_seconds=MEDIA_UPLOAD_TIMEOUT_SECONDS,
             )
-        except (AccessibilityError, DesktopProviderError, DesktopMediaError) as exc:
-            if isinstance(exc, AccessibilityError):
+        except (DesktopGUIError, DesktopMediaError) as exc:
+            invalidate_diff = isinstance(exc, AccessibilityError)
+            if invalidate_diff:
                 self._observations.invalidate_diff_bases(app_id)
-            response = self._capture_error_response(
-                command,
-                result=result,
-                error=self._with_shell_hint(str(exc)),
-                observed_state=observed_state,
-                mode=mode,
-                controller_key=controller_key,
-                pinned_window_id=pinned_window_id,
-                include_bounds=include_bounds,
-                allow_diff=allow_diff,
-            )
-            if isinstance(exc, AccessibilityError):
-                # Also mark the just-remembered capture-error state ineligible (conservative; next read sends full).
-                self._observations.invalidate_diff_bases(app_id)
-            return response
+            error = self._with_shell_hint(str(exc))
         except Exception:
             logger.exception("desktop_follow_up_screenshot_failed", action=command.action)
-            return self._capture_error_response(
+            error = "Local screenshot operation failed."
+            invalidate_diff = False
+        else:
+            return self._finalize_app_response(
                 command,
-                result=result,
-                error="Local screenshot operation failed.",
+                {
+                    **result,
+                    "screen": {"width": capture.screen_width, "height": capture.screen_height},
+                    "capture": {
+                        "x": capture.capture_x,
+                        "y": capture.capture_y,
+                        "width": capture.capture_width,
+                        "height": capture.capture_height,
+                    },
+                    "image": {"width": capture.image_width, "height": capture.image_height},
+                    **({"coordinates": capture.coordinates} if capture.coordinates is not None else {}),
+                },
                 observed_state=observed_state,
                 mode=mode,
                 controller_key=controller_key,
+                screenshot=screenshot,
                 pinned_window_id=pinned_window_id,
                 include_bounds=include_bounds,
                 allow_diff=allow_diff,
             )
-        return self._finalize_app_response(
+        response = self._capture_error_response(
             command,
-            {
-                **result,
-                "screen": {"width": capture.screen_width, "height": capture.screen_height},
-                "capture": {
-                    "x": capture.capture_x,
-                    "y": capture.capture_y,
-                    "width": capture.capture_width,
-                    "height": capture.capture_height,
-                },
-                "image": {"width": capture.image_width, "height": capture.image_height},
-                **({"coordinates": capture.coordinates} if capture.coordinates is not None else {}),
-            },
+            result=result,
+            error=error,
             observed_state=observed_state,
             mode=mode,
             controller_key=controller_key,
-            screenshot=screenshot,
             pinned_window_id=pinned_window_id,
             include_bounds=include_bounds,
             allow_diff=allow_diff,
         )
+        if invalidate_diff:
+            # Also mark the just-remembered capture-error state ineligible (conservative; next read sends full).
+            self._observations.invalidate_diff_bases(app_id)
+        return response
 
     def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
         now_ms = round(self.clock() * 1000)

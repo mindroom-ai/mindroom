@@ -36,6 +36,7 @@ from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop import local_browser as local_browser_module
 from mindroom.desktop import windows_input
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
     AccessibilityError,
@@ -93,6 +94,7 @@ from mindroom.desktop.provider import (
     BackgroundClickEffectUnverifiedError,
     DesktopProvider,
     DesktopProviderError,
+    LocalDesktopProvider,
     ScreenCapture,
 )
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS, fits_inline, success_response
@@ -3055,6 +3057,26 @@ async def test_screenshot_action_still_requires_pixels(transport: AsyncMock) -> 
     response = _response(transport)
     assert not response.ok
     assert response.error == "Screenshot failed."
+
+
+@pytest.mark.asyncio
+async def test_screenshot_preserves_native_capture_error(transport: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bridge reports a native capture refusal instead of its unexpected-error fallback."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(windows_input, "_user32", Mock(return_value=Mock(GetSystemMetrics=lambda _: 320)))
+    grab = Mock(side_effect=OSError("capture unavailable"))
+    monkeypatch.setattr("PIL.ImageGrab.grab", grab)
+    apps = frozenset({PRIMARY_SCREEN_APP_ID})
+    provider = LocalDesktopProvider(allowed_app_ids=apps)
+    bridge = DesktopBridge(object(), provider, replace(_policy(), allowed_app_ids=apps), clock=lambda: NOW_SECONDS)
+    try:
+        await _handle(bridge, _event(_command("screenshot", parameters={"app": PRIMARY_SCREEN_APP_ID})))
+        response = _response(transport)
+        assert not response.ok
+        assert response.error == "Could not capture the Windows primary screen."
+        grab.assert_called_once_with(all_screens=False)
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

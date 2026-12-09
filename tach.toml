@@ -14825,7 +14825,7 @@ visibility = ["mindroom.desktop.provider"]
 [[modules]]
 path = "mindroom.desktop._x11_worker"
 depends_on = ["mindroom.desktop.os_safety"]
-visibility = ["mindroom.desktop.x11_input"]
+visibility = []
 
 [[modules]]
 path = "mindroom.desktop.x11_input"

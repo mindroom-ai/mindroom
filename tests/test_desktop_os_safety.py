@@ -2693,8 +2693,6 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Primary-screen ImageIO fast-path screenshots fail closed if a protected security app is visible before or after."""
-    from mindroom.desktop.provider import _capture_macos_primary_screen  # noqa: PLC0415
-
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.macos_input.screen_size", lambda: (1440, 900))
@@ -2714,7 +2712,6 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
         allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
         accessibility_backend=fake_ax,  # type: ignore[arg-type]
     )
-    provider._capture_screen = _capture_macos_primary_screen
     provider._display_geometry = lambda: (
         DisplayGeometry(display_id=1, bounds=DesktopRect(0, 0, 1440, 900), pixel_width=2880, pixel_height=1800),
     )

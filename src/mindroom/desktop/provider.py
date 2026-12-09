@@ -534,10 +534,8 @@ class LocalDesktopProvider:
         _validate_region(region, screen_width=screen_width, screen_height=screen_height)
         if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
             raise DesktopProviderError(refusal)
-        encoded: macos_imageio.EncodedCapture | None = None
-        image: PillowImage | None = None
         if self._capture_screen is _capture_macos_primary_screen:
-            encoded, image = _capture_macos_primary_screen_fast(
+            capture = _capture_macos_primary_screen_fast(
                 region,
                 screen_width=screen_width,
                 screen_height=screen_height,
@@ -553,10 +551,10 @@ class LocalDesktopProvider:
             top = round(region.y * source_height / screen_height)
             right = round((region.x + region.width) * source_width / screen_width)
             bottom = round((region.y + region.height) * source_height / screen_height)
-            image = image.crop((left, top, right, bottom))
+            capture = (None, image.crop((left, top, right, bottom)))
         if refusal := app_access_refusal(PRIMARY_SCREEN_APP_ID):
             raise DesktopProviderError(refusal)
-        return encoded, image
+        return capture
 
     def _capture_target_window_region(
         self,
@@ -581,16 +579,14 @@ class LocalDesktopProvider:
                 before_capture=before_capture,
             )
         before_capture()
-        return (
-            None,
-            self._capture_app_window(
-                target.process_id,
-                region,
-                target.window_id,
-                attached_sheets=target.attached_sheets,
-                allow_xpc_panel=target.allow_xpc_panel,
-            ),
+        image = self._capture_app_window(
+            target.process_id,
+            region,
+            target.window_id,
+            attached_sheets=target.attached_sheets,
+            allow_xpc_panel=target.allow_xpc_panel,
         )
+        return None, image
 
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate, capture, and downscale one allowed app as JPEG."""
@@ -1527,9 +1523,10 @@ class LocalDesktopProvider:
             raise error(str(exc)) from exc
 
     def _screen_size(self) -> tuple[int, int]:
-        if sys.platform == "darwin":
-            return macos_input.screen_size()
-        return self._require_local_input().screen_size()
+        try:
+            return macos_input.screen_size() if sys.platform == "darwin" else self._require_local_input().screen_size()
+        except DisplayMappingError as exc:
+            raise DesktopProviderError(str(exc)) from exc
 
 
 def _validate_region(region: DesktopRect, *, screen_width: int, screen_height: int) -> None:

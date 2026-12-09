@@ -23,7 +23,7 @@ Pair from [MindRoom Chat for macOS on Apple silicon](../installation/macos-app.m
 - **Linux applications**: Only screenshot observation of the `primary-screen` app ID, plus coordinate input during a control lease, is available on an active X11 desktop; Wayland is not supported.
   X11 requires `libX11`, `libXtst` (`libxtst6` on Debian/Ubuntu), and Pillow with XCB support.
   Typing uses the active keyboard layout and rejects text that cannot be entered with the layout’s unshifted or Shift keys.
-- **Windows applications**: The terminal commands offer the same `primary-screen` observation and coordinate input via native Win32 APIs, which have not been verified on a real Windows computer.
+- **Windows applications**: The terminal commands offer the same `primary-screen` observation and coordinate input, which have not been verified on a real Windows computer.
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
   On Windows, `mindroom desktop access` refuses to save them and `mindroom desktop run` refuses to start while either is saved; run `mindroom desktop access --clear-folders --no-shell` to turn them off.
