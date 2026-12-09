@@ -69,8 +69,11 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-The Computer browser can open a web server that the agent's shell started in the same worker.
-Bind the server to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Run the server in the foreground of the managed call, without `nohup` or `&`.
+Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+The job handle means MindRoom accepted the job, not that the server is ready.
+Before reporting the preview ready, verify the page loads and confirm the job is still running with `job(action="wait", job_id=..., wait_timeout=0)`.
 The user sees the app in the Computer panel without any public port or preview URL.
 
 This works with both `browser` and `browser_mcp` in a Computer, without `allow_private_networks`.

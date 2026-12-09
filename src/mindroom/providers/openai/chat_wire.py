@@ -778,6 +778,7 @@ class ChatStream:
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
     _calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    _call_args: dict[int, list[str]] = field(default_factory=dict)
     _think: ThinkTagSplitter = field(default_factory=ThinkTagSplitter)
     # When the call was sent or last sent text. OpenRouter sends a call's reasoning in one burst once the model has
     # finished it, so its reasoning carries this as the thought's start; other routes stream reasoning as it is written.
@@ -806,10 +807,13 @@ class ChatStream:
                 self.parts.native_finish_reason = native
             if delta is not None:
                 events.extend(self._add_content(chunk, delta.content))
-                for position, call in enumerate(delta.tool_calls or ()):
-                    self._add_call_delta(call, position)
                 if delta.tool_calls:
-                    events.append(StreamProgress(produced_work=True))
+                    work = [
+                        progress
+                        for position, call in enumerate(delta.tool_calls)
+                        if (progress := self._add_call_delta(call, position)) is not None
+                    ]
+                    events.extend(work or [StreamProgress(produced_work=True)])
                 events.extend(self._add_reasoning(fields))
         return events
 
@@ -855,7 +859,7 @@ class ChatStream:
         started_at = self._output_at if self.wire.route == "openrouter" else None
         return [ReasoningDelta(reasoning, started_at=started_at)] if reasoning else []
 
-    def _add_call_delta(self, call: Any, position: int) -> None:  # noqa: ANN401 - SDK tool-call delta model
+    def _add_call_delta(self, call: Any, position: int) -> StreamProgress | None:  # noqa: ANN401 - SDK tool-call delta model
         """Fold one call delta into the call at its index; a server that sends no index places it by its position."""
         function = call.function
         name = function.name if function is not None else None
@@ -864,12 +868,14 @@ class ChatStream:
         entry = self._calls.setdefault(index, {"id": None, "type": None, "function": {"name": "", "arguments": ""}})
         if name:
             entry["function"]["name"] = name
-        if arguments:
-            entry["function"]["arguments"] += arguments
         if call.id:
             entry["id"] = call.id
         if call.type:
             entry["type"] = call.type
+        if arguments:
+            self._call_args.setdefault(index, []).append(arguments)
+            return StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=index)
+        return None
 
     def _add_usage(self, usage: Mapping[str, Any]) -> UsageReported:
         metrics = _usage_metrics(usage)
@@ -897,6 +903,8 @@ class ChatStream:
         self.parts.reasoning = "".join(self._reasoning) if self._reasoning else None
         if details := self.parts.provider_data.get("reasoning_details"):
             self.parts.provider_data["reasoning_details"] = _joined_reasoning_details(details)
+        for index, parts in self._call_args.items():
+            self._calls[index]["function"]["arguments"] = "".join(parts)
         calls = [self._calls[index] for index in sorted(self._calls)]
         self.parts.tool_calls = _completed_tool_calls(calls)
         return events

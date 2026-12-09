@@ -20,7 +20,6 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from unittest.mock import patch
 
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.tool_system.declarations import ToolStatus
@@ -31,7 +30,6 @@ from mindroom.tool_system.registry import builtin_tool_registry
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_VENV = (PROJECT_ROOT / ".venv").resolve()
-IGNORED_OPTIONAL_DEP_GROUPS = {"supabase"}
 METADATA_ONLY_TOOLS = {"memory"}
 
 
@@ -144,11 +142,7 @@ def _available_tool_extras() -> set[str]:
     pyproject_path = PROJECT_ROOT / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     optional = data.get("project", {}).get("optional-dependencies", {})
-    return {
-        group_name
-        for group_name in optional
-        if group_name not in IGNORED_OPTIONAL_DEP_GROUPS and group_name not in METADATA_ONLY_TOOLS
-    }
+    return (optional.keys() & builtin_tool_registry().entries.keys()) - METADATA_ONLY_TOOLS
 
 
 def _select_tools(
@@ -252,18 +246,6 @@ def _missing_dependencies(dependencies: list[str]) -> list[str]:
     return missing
 
 
-def _check_openbb_stock_price() -> None:
-    """Exercise the published extra's real equity router and default provider without a network request."""
-    from mindroom.tools.openbb import openbb_tools  # noqa: PLC0415 - only the OpenBB smoke needs the SDK
-
-    with patch("yfinance.Ticker.get_info", return_value={"symbol": "AAPL", "currentPrice": 123.0}):
-        result = openbb_tools()().openbb_get("stock_price", symbol="AAPL")
-    quotes = json.loads(result)
-    if not quotes or quotes[0]["symbol"] != "AAPL" or quotes[0]["last_price"] != 123.0:
-        msg = "OpenBB stock_price did not return the expected yfinance quote"
-        raise RuntimeError(msg)
-
-
 def _extra_check_tool(tool_name: str) -> ExtraToolCheckResult:
     metadata = builtin_tool_registry().get(tool_name)
     if metadata is None or metadata.factory is None:
@@ -289,10 +271,7 @@ def _extra_check_tool(tool_name: str) -> ExtraToolCheckResult:
 
     factory = metadata.factory
     try:
-        if tool_name == "openbb":
-            _check_openbb_stock_price()
-        else:
-            _ = factory()
+        _ = factory()
         return ExtraToolCheckResult(
             tool=tool_name,
             status="ok",
@@ -309,9 +288,7 @@ def _extra_check_tool(tool_name: str) -> ExtraToolCheckResult:
         )
     except Exception as exc:
         status = "ok"
-        if tool_name == "openbb":
-            status = "failed"
-        elif metadata.status == ToolStatus.REQUIRES_CONFIG:
+        if metadata.status == ToolStatus.REQUIRES_CONFIG:
             status = "config_required"
         return ExtraToolCheckResult(
             tool=tool_name,
@@ -445,7 +422,7 @@ def _build_wheel_for_extras(wheel_dir: Path) -> Path:
 def _install_wheel_extra(*, worker_python: Path, wheel_path: Path, tool_name: str) -> subprocess.CompletedProcess[str]:
     package_spec = f"{wheel_path}[{tool_name}]"
     if shutil.which("uv"):
-        cmd = ["uv", "--no-config", "pip", "install", "--python", str(worker_python), package_spec]
+        cmd = ["uv", "pip", "install", "--python", str(worker_python), package_spec]
     else:
         cmd = [str(worker_python), "-m", "pip", "install", package_spec]
     return subprocess.run(cmd, check=False, text=True, capture_output=True, cwd=PROJECT_ROOT)

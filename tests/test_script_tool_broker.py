@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
 
+_CALCULATE = ScriptToolGrant("calculator", "calculate")
 _WORKER_RUN_ID = f"script-{'a' * 32}"
 
 
@@ -149,6 +150,7 @@ def _context(
     tmp_path: Path,
     *,
     hook_registry: HookRegistry,
+    grant: ScriptToolGrant = _CALCULATE,
     require_approval: bool = False,
     log_tool_calls: bool = False,
     preapprove_script_tool: bool = False,
@@ -163,7 +165,7 @@ def _context(
             agents={
                 "watcher": AgentConfig(
                     display_name="Watcher",
-                    tools=["calculator"],
+                    tools=[grant.toolkit_name],
                     worker_scope=worker_scope,
                     private=({"per": "user_agent", "root": "private/watcher"} if private else None),
                     worker_tools=worker_tools,
@@ -177,7 +179,7 @@ def _context(
                     if preapprove_script_tool
                     else [
                         {
-                            "match": "calculate",
+                            "match": grant.function_name,
                             "action": "require_approval" if require_approval else "auto_approve",
                         },
                     ]
@@ -291,6 +293,7 @@ def _broker(
     tmp_path: Path,
     *,
     events: list[str],
+    grant: ScriptToolGrant = _CALCULATE,
     require_approval: bool = False,
     turn_restrictions: TurnRestrictions | None = None,
     log_tool_calls: bool = False,
@@ -318,6 +321,7 @@ def _broker(
     context = _context(
         tmp_path,
         hook_registry=_hook_registry(events, decline=decline),
+        grant=grant,
         require_approval=require_approval,
         log_tool_calls=log_tool_calls,
         preapprove_script_tool=preapprove_script_tool,
@@ -345,7 +349,7 @@ def _broker(
                 else serialize_tool_execution_identity(context.execution_identity)
             ),
             source_digest="source-digest",
-            grants=(ScriptToolGrant("calculator", "calculate"),),
+            grants=(grant,),
             token_hash=token_hash,
             preapprove_launch_grants=preapprove_script_tool,
             worker_key=durable_worker_key,
@@ -939,6 +943,37 @@ async def test_script_broker_requests_approval_before_body_and_denial_prevents_e
         "approval:run-1:approval-call",
         "tool:after_call",
     ]
+
+
+@pytest.mark.asyncio
+async def test_script_broker_refuses_service_before_shell_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmanaged service request never posts an approval card or runs the tool hooks."""
+    grant = ScriptToolGrant("shell", "run_shell_command")
+    events: list[str] = []
+    broker, token = _broker(tmp_path, events=events, grant=grant, require_approval=True)
+    request_approval = AsyncMock(return_value=ToolApprovalDecision(approved=False))
+    monkeypatch.setattr(broker.runtime_resolver, "request_approval", request_approval)
+    request = ScriptToolCallRequest("run-1", "service", grant, {"args": "true", "service": True})
+
+    receipt = await _call_through_gateway(broker, request, token)
+
+    assert receipt.state is ScriptCallState.FAILED
+    request_approval.assert_not_awaited()
+    assert events == []
+    assert "requires a managed top-level" in str(receipt.error)
+
+    ordinary = await _call_through_gateway(
+        broker,
+        replace(request, call_id="ordinary", arguments={"args": "true"}),
+        token,
+    )
+    assert ordinary.state is ScriptCallState.FAILED
+    assert isinstance(ordinary.error, dict)
+    assert ordinary.error["kind"] == "approval_denied"
+    request_approval.assert_awaited_once()
 
 
 @pytest.mark.asyncio

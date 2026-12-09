@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import ceil
 from time import monotonic
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -44,8 +45,14 @@ def completed(events: list[StreamEvent]) -> TurnCompleted:
     return turn
 
 
+def turn_clock_origin() -> float:
+    """Leave room for TurnTimer.started, which still uses the real monotonic clock."""
+    # Whole seconds keep dyadic offsets exact even when float spacing doubles at a power of two.
+    return float(ceil(monotonic()) + 1)
+
+
 def patch_turn_clock(monkeypatch: pytest.MonkeyPatch, *offsets: float) -> None:
     """Give chunk arrivals, standalone output and turn completion fixed times without affecting the event loop."""
-    first = monotonic() + 1.0
+    first = turn_clock_origin()
     clock = iter(first + offset for offset in offsets)
     monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))

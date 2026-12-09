@@ -32,6 +32,7 @@ _FRAME_PREVIEW_CHARACTERS = 200
 # Job summaries are small; do not decode or cache arbitrary multi-megabyte tool results on the streaming path.
 _MAX_JOB_RESULT_CHARACTERS = 64 * 1024
 _PREVIEW_KEYS = ("args_preview", "result_preview")
+_JOB_HANDLE_TEXT_KEYS = ("job_id", "tool", "status")
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +155,7 @@ def _fitted_entry(entry: dict[str, object], *, bare: bool) -> dict[str, object]:
     return {**others, **kept, "clipped": True}
 
 
-def _extract_job_handle(text: str) -> dict[str, str] | None:
+def _extract_job_handle(text: str) -> dict[str, str | bool] | None:
     if not text.lstrip().startswith("{"):
         return None
     # A JSON key can also be spelled with Unicode escapes.
@@ -164,9 +165,12 @@ def _extract_job_handle(text: str) -> dict[str, str] | None:
         value = json.loads(text)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in ("job_id", "tool", "status")):
+    if not isinstance(value, dict) or not all(isinstance(value.get(key), str) for key in _JOB_HANDLE_TEXT_KEYS):
         return None
-    return {key: value[key] for key in ("job_id", "tool", "status")}
+    handle: dict[str, str | bool] = {key: value[key] for key in _JOB_HANDLE_TEXT_KEYS}
+    if value.get("service") is True:
+        handle["service"] = True
+    return handle
 
 
 @lru_cache(maxsize=2048)
@@ -189,7 +193,8 @@ def recover_job_handle(saved: str | None, result: str | None) -> str | None:
     if (
         not isinstance(safe, dict)
         or safe.keys() != handle.keys()
-        or any(not isinstance(value, str) or value == REDACTION_FAILED for value in safe.values())
+        or safe.get("service") is not handle.get("service")
+        or any(not isinstance(safe[key], str) or safe[key] == REDACTION_FAILED for key in _JOB_HANDLE_TEXT_KEYS)
     ):
         return None
     minimal = json.dumps(safe, ensure_ascii=False)
@@ -197,9 +202,9 @@ def recover_job_handle(saved: str | None, result: str | None) -> str | None:
 
 
 def _job_handle(text: str | None, *, whole: bool) -> str | None:
-    """Return the ``{job_id, tool, status}`` handle a result is, None for any other result.
+    """Return a job handle, or None for any other result.
 
-    With ``whole``, a result within the preview cap stays as it is; otherwise only those three fields are kept.
+    With ``whole``, a result within the preview cap stays as it is. Otherwise keep the identity, status, and service flag.
     """
     if text is None or len(text) > _MAX_JOB_RESULT_CHARACTERS or (minimal := _parse_job_handle(text)) is None:
         return None

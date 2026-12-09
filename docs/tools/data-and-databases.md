@@ -22,7 +22,6 @@ Use it to pick a tool, configure its connection, and understand why a tool is un
 | [`google_drive`](#google_drive) | Listing, searching, reading, downloading, uploading, and organizing Drive files | Google Drive OAuth |
 | [`google_docs`](#google_docs) | Creating, reading, and editing Google Docs | Google Docs OAuth |
 | [`google_sheets`](#google_sheets) | Reading, creating, updating, and formatting spreadsheets | Google Sheets OAuth |
-| [`openbb`](#openbb) | Stock quotes, symbol search, news, profiles, and price targets from switchable providers | Optional OpenBB PAT |
 | [`yfinance`](#yfinance) | Yahoo Finance quotes, fundamentals, statements, news, and history | None |
 | [`financial_datasets_api`](#financial_datasets_api) | Financial statements, filings, ownership, earnings, and crypto prices | API key |
 
@@ -350,34 +349,6 @@ agents:
       - google_sheets:
           spreadsheet_id: 1AbCdEfGhIjKlMnOpQrStUvWxYz
           spreadsheet_range: Sheet1!A1:G200
-```
-
-## [`openbb`]
-
-`openbb` provides `openbb_get(action, symbol=None, company_name=None, num_stories=10)` with actions `stock_price`, `search_symbol`, `company_news`, `company_profile`, and `price_targets`.
-Symbols can be comma-separated, such as `AAPL,MSFT`.
-The `openbb` extra installs the default `yfinance` provider for market data and the SEC provider for symbol search. Neither requires credentials.
-Other providers require separately installed, compatible OpenBB extensions.
-The installed OpenBB SDK cannot sign in with a personal access token, and MindRoom does not use host credentials for tool calls. Installing an extension alone does not enable providers that require credentials.
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `provider` | `text` | `yfinance` | One of `yfinance`, `benzinga`, `fmp`, `intrinio`, `polygon`, `tiingo`, or `tmx`. |
-| `openbb_pat` | `password` | `null` | Ignored by the installed OpenBB Core 2 runner (no `account.login`), so neither this option nor `OPENBB_PAT` can enable credentialed providers. The default `yfinance` provider works without a token. |
-| `enable_get_stock_price` | `boolean` | `true` | Enable the `stock_price` action. |
-| `enable_search_company_symbol` | `boolean` | `false` | Enable the `search_symbol` action. |
-| `enable_get_company_news` | `boolean` | `false` | Enable the `company_news` action. |
-| `enable_get_company_profile` | `boolean` | `false` | Enable the `company_profile` action. |
-| `enable_get_price_targets` | `boolean` | `false` | Enable the `price_targets` action. |
-| `all` | `boolean` | `false` | Enable every action. |
-
-```yaml
-agents:
-  market:
-    tools:
-      - openbb:
-          enable_search_company_symbol: true
-          enable_get_company_news: true
 ```
 
 ## [`yfinance`]

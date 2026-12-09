@@ -20,7 +20,7 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   A regeneration keeps its reply's record, so a later Stop of the regenerated answer also reaches the earlier answer's jobs, as the cards of both name the same reply.
   The Stop cancels such jobs instead of only denying their calls, because a subagent job told its child's call was denied would resume the child and keep working.
   Jobs are found by the reply record whose call started them, not by the reply event their cards name, because a reply may not show an event yet when its call starts a job; the link is saved with the job, because a subagent job outlives a restart and its reply's Stop must still reach it.
-- An ended job reaches the agent as a notice it acknowledges with `collect`, and gets a follow-up only when no reply collected it, so results arrive without a message per job.
+- An ended work job reaches the agent as a notice it acknowledges with `collect`, and gets a follow-up only when no reply collected it, so results arrive without a message per job.
   A running reply, or one that will replay its pending messages, keeps its ended jobs to itself: neither another turn nor a follow-up reports them.
   A reply awaiting replay holds those jobs until it settles.
   If the reply ends without collecting those jobs, they can get a follow-up; a reply paused for approval does not hold them.
@@ -39,6 +39,9 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   A model cannot always tell how long a command runs, and a command that prints nothing until it ends gives a waiting reply nothing to show, so without that limit one misjudged command held its conversation until a person wrote again.
   Time its job spends awaiting approval does not count, so `approval_wait_timeout` still decides how long a reply waits for a decision.
   Other tools keep waiting until completion, because their callers usually need the result to answer.
+- A top-level managed shell call with `service=True` instead defaults to a zero initial wait. The handle signals acceptance, not readiness.
+  Its adapter persists service intent without changing the snapshot schema. The job remains listed and cancellable, but neither live nor ended services count as Working, suppress final push, or enter the follow-up/collection queue. Approval waits still take precedence.
+  The room state keeps the total of all live jobs and adds `passive_total` for non-approval services, both counted before truncating the listing.
 - A worker `/execute` call streams its progress and a keep-alive every 5 seconds before its result line, so an unscoped job's call can run past every request timeout, a silent connection means the runner is gone, and a primary that stops reading stops the call.
   A non-job call—and any turn-scoped shell call carrying `shell_scope_id`, even inside a subagent job—keeps bounded request limits because the command auto-backgrounds at 120 seconds; persistent browser actions keep one response, because cancelling one closes the shared browser.
 - A request says whether it runs as a job, and the runner binds that job in its own process and in per-request children, so a tool sees the same ownership wherever it runs; a `mindroom-agent` call inherits it from its command's window.

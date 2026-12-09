@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,6 +14,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import with_prior_usage
+from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.history import mid_turn_compaction
@@ -653,14 +655,21 @@ async def test_meter_spend_follows_the_run_scope(
     )
     monkeypatch.setattr(RequestSizer, "size", lambda *_args: RequestSize(12_000, reported=False))
     hook = _run_local_hook(config, paths, model, scope=team_scope if leader else TEST_AGENT_SCOPE)
-    with receiving_subagent_cost(SubagentCost()):
+    outer = RunCostBudget(3.5)
+    outer.record_observed_total_usd(3.4)
+    send = outer.for_send(0.4 if leader else 0.05, 1)
+    send.record_spend("recent", 0.02, is_child=False)
+    with (
+        receiving_subagent_cost(SubagentCost()),
+        run_cost_budget_scope(send),
+        wall_time_budget_scope(WallTimeBudget(monotonic() + 3600, 7200)),
+    ):
         receive_subagent_cost("known", 0.05)
         receive_subagent_cost("unpriced", None)
         await hook(state)
         text = state.messages[-1].get_content_string()
         if not leader:
-            assert " | $0.09\n" in text
-            assert "$0.05" not in text
+            assert " | 0s/2.0h | $0.09 | budget $0.02/$0.05\n" in text
             return
         terminal = project_run_telemetry(
             team,
@@ -669,7 +678,7 @@ async def test_meter_spend_follows_the_run_scope(
             budget_fallback_from=None,
             include_subagents=True,
         )
-    assert " | $0.10 (+$0.05+ sub)" in text
+    assert " | 0s/2.0h | $0.10 (+$0.05+ sub) | budget $3.40/$3.50\n" in text
     assert terminal.cost_usd is not None
     assert f"{terminal.cost_usd:.2f}" == "0.10"
     assert terminal.cost_unknown

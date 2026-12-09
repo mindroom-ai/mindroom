@@ -4,7 +4,8 @@ The chain wraps the full request pipeline of each model, so every model keeps it
 idle limit, and request log. A failure after the caller received output or a hosted tool committed is final, as is
 any failure another model would repeat (invalid request, context-window overflow, safeguard refusal, cancellation).
 A failure that names when its limit resets moves that route to the end of the chain until then; an uncommitted
-``ProviderUnavailable`` failure without a reset hint cools that route down for a short default window.
+``ProviderUnavailable`` failure without a reset hint cools that route down for a short default window unless the
+model's output was caught repeating; that failure need not affect the next request.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
+    STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
     ProviderError,
@@ -123,7 +125,7 @@ def _with_structured_output_prompt(
 def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) -> None:
     if (hint := error.retry_after_seconds) is not None and hint > 0:
         cooldown_seconds = hint
-    elif not committed and isinstance(error, ProviderUnavailable):
+    elif not committed and isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE:
         cooldown_seconds = _UNAVAILABLE_COOLDOWN_SECONDS
     else:
         return

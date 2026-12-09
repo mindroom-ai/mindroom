@@ -911,9 +911,7 @@
       ],
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
-      "dependencies": [
-        "pytelegrambotapi"
-      ],
+      "dependencies": [],
       "description": "Send messages and media, manage messages, and read chat details via a Telegram bot",
       "display_name": "Telegram",
       "docs_url": "https://docs.mindroom.chat/tools/messaging-and-social/#telegram",
@@ -1931,6 +1929,229 @@
         {
           "authored_override": false,
           "default": null,
+          "description": "boxd API key",
+          "env": [
+            "BOXD_API_KEY"
+          ],
+          "label": "API Key",
+          "name": "api_key",
+          "options": null,
+          "placeholder": "bxd_...",
+          "required": false,
+          "type": "password",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "boxd organization for the machine. If None, uses the API key's organization",
+          "env": [
+            "BOXD_ORG"
+          ],
+          "label": "Organization",
+          "name": "org",
+          "options": null,
+          "placeholder": "my-org",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "boxd region for the machine (fra, nyc). Defaults to BOXD_REGION, then the home region (fra)",
+          "env": [
+            "BOXD_REGION"
+          ],
+          "label": "Region",
+          "name": "region",
+          "options": null,
+          "placeholder": "fra",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Specific machine ID to use. If None, finds or creates one machine per MindRoom worker scope",
+          "env": [],
+          "label": "Machine ID",
+          "name": "machine_id",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Snapshot to create new machines from",
+          "env": [],
+          "label": "From Snapshot",
+          "name": "from_snapshot",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "vCPUs x GiB of memory for new machines. If None, uses the organization's default",
+          "env": [],
+          "label": "Size",
+          "name": "size",
+          "options": [
+            {
+              "label": "1 vCPU / 4 GiB",
+              "value": "1x4"
+            },
+            {
+              "label": "2 vCPU / 8 GiB",
+              "value": "2x8"
+            },
+            {
+              "label": "4 vCPU / 16 GiB",
+              "value": "4x16"
+            },
+            {
+              "label": "8 vCPU / 32 GiB",
+              "value": "8x32"
+            }
+          ],
+          "placeholder": null,
+          "required": false,
+          "type": "select",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Seconds without network traffic before a new machine goes to standby (0 to disable)",
+          "env": [],
+          "label": "Auto Suspend Timeout",
+          "name": "auto_suspend_timeout",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "number",
+          "validation": null
+        },
+        {
+          "authored_override": false,
+          "default": null,
+          "description": "Environment variables for code and commands run in Bash (JSON format)",
+          "env": [],
+          "label": "Machine Environment Variables",
+          "name": "machine_env_vars",
+          "options": null,
+          "placeholder": "{\"ENV_VAR\": \"value\"}",
+          "required": false,
+          "type": "password",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "{}",
+          "description": "Labels for new machines, also used to find them again (JSON format)",
+          "env": [],
+          "label": "Machine Labels",
+          "name": "machine_labels",
+          "options": null,
+          "placeholder": "{\"label\": \"value\"}",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "mindroom",
+          "description": "Prefix of new machine names, also used to keep machine lookups separate",
+          "env": [],
+          "label": "Machine Name Prefix",
+          "name": "machine_name_prefix",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": "python",
+          "description": "Language for the code action (python, javascript)",
+          "env": [],
+          "label": "Language",
+          "name": "language",
+          "options": null,
+          "placeholder": "python",
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": 300,
+          "description": "Timeout in seconds",
+          "env": [],
+          "label": "Timeout",
+          "name": "timeout",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "number",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": null,
+          "description": "Custom instructions for the toolkit",
+          "env": [],
+          "label": "Instructions",
+          "name": "instructions",
+          "options": null,
+          "placeholder": "Custom guidelines for the toolkit",
+          "required": false,
+          "type": "text",
+          "validation": null
+        }
+      ],
+      "consumes_workspace_paths": false,
+      "default_execution_target": "primary",
+      "dependencies": [
+        "boxd"
+      ],
+      "description": "Execute code on persistent, isolated boxd cloud machines",
+      "display_name": "boxd",
+      "docs_url": "https://docs.mindroom.chat/tools/automation-and-platforms/#boxd",
+      "executes_code": false,
+      "file_access": "none",
+      "function_names": [
+        "boxd_files",
+        "boxd_inspect",
+        "boxd_run"
+      ],
+      "helper_text": null,
+      "icon": "FaTerminal",
+      "icon_color": "text-blue-600",
+      "name": "boxd",
+      "requires_conversation": false,
+      "requires_primary_runtime": true,
+      "requires_room_context": false,
+      "setup_type": "api_key",
+      "status": "requires_config"
+    },
+    {
+      "agent_override_fields": null,
+      "auth_provider": null,
+      "category": "development",
+      "config_fields": [
+        {
+          "authored_override": false,
+          "default": null,
           "description": null,
           "env": [
             "CALCOM_API_KEY"
@@ -2670,7 +2891,7 @@
         {
           "authored_override": false,
           "default": null,
-          "description": "Daytona API key",
+          "description": null,
           "env": [
             "DAYTONA_API_KEY"
           ],
@@ -2685,7 +2906,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Daytona API URL",
+          "description": null,
           "env": [
             "DAYTONA_API_URL"
           ],
@@ -2700,7 +2921,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Specific sandbox ID to use. If None, creates or uses persistent sandbox",
+          "description": "Use this sandbox instead of finding or creating one",
           "env": [],
           "label": "Sandbox ID",
           "name": "sandbox_id",
@@ -2713,7 +2934,7 @@
         {
           "authored_override": true,
           "default": "python",
-          "description": "Primary language for the sandbox (python, javascript, typescript)",
+          "description": "Language for the code action (python, javascript, typescript)",
           "env": [],
           "label": "Sandbox Language",
           "name": "sandbox_language",
@@ -2726,7 +2947,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Target configuration for the sandbox",
+          "description": null,
           "env": [],
           "label": "Sandbox Target",
           "name": "sandbox_target",
@@ -2739,12 +2960,12 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Operating system for the sandbox",
+          "description": "Accepted but not applied to new sandboxes",
           "env": [],
           "label": "Sandbox OS",
           "name": "sandbox_os",
           "options": null,
-          "placeholder": "ubuntu-20.04",
+          "placeholder": null,
           "required": false,
           "type": "text",
           "validation": null
@@ -2765,7 +2986,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "OS user for the sandbox",
+          "description": null,
           "env": [],
           "label": "Sandbox OS User",
           "name": "sandbox_os_user",
@@ -2791,7 +3012,7 @@
         {
           "authored_override": true,
           "default": "{}",
-          "description": "Labels for the sandbox (JSON format)",
+          "description": "Labels for new sandboxes, also used for persistent lookup (JSON format)",
           "env": [],
           "label": "Sandbox Labels",
           "name": "sandbox_labels",
@@ -2804,7 +3025,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Organization ID for the sandbox",
+          "description": null,
           "env": [],
           "label": "Organization ID",
           "name": "organization_id",
@@ -2817,7 +3038,7 @@
         {
           "authored_override": true,
           "default": 300,
-          "description": "Timeout for sandbox operations in seconds",
+          "description": "Timeout in seconds",
           "env": [],
           "label": "Timeout",
           "name": "timeout",
@@ -2830,7 +3051,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Create a fallback sandbox after a sandbox-management error",
+          "description": "Create a sandbox on a persistent lookup miss or for each non-persistent call",
           "env": [],
           "label": "Auto Create Sandbox",
           "name": "auto_create_sandbox",
@@ -2856,7 +3077,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Whether to reuse the same sandbox across calls within one reply",
+          "description": "Reuse a sandbox for the same MindRoom worker instead of creating one per call",
           "env": [],
           "label": "Persistent",
           "name": "persistent",
@@ -2869,7 +3090,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Whether the sandbox should be public",
+          "description": "Allow public previews",
           "env": [],
           "label": "Sandbox Public",
           "name": "sandbox_public",
@@ -2882,7 +3103,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Custom instructions for the toolkit",
+          "description": null,
           "env": [],
           "label": "Instructions",
           "name": "instructions",
@@ -8662,7 +8883,8 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": [
-        "graphiti-core"
+        "graphiti-core",
+        "relate-db"
       ],
       "description": "Look up facts, entities, and their sources in the agent's knowledge graph, and with knowledge_graph_edits delete wrong facts and entities, merge duplicates, and rewrite summaries",
       "display_name": "Knowledge Graph",
@@ -9173,146 +9395,6 @@
       "requires_room_context": false,
       "setup_type": "api_key",
       "status": "requires_config"
-    },
-    {
-      "agent_override_fields": null,
-      "auth_provider": null,
-      "category": "productivity",
-      "config_fields": [
-        {
-          "authored_override": false,
-          "default": null,
-          "description": "Ignored by the installed OpenBB Core 2 runner (no account.login), so it cannot enable credentialed providers. The default yfinance provider works without a token.",
-          "env": [
-            "OPENBB_PAT"
-          ],
-          "label": "Personal Access Token",
-          "name": "openbb_pat",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "password",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": "yfinance",
-          "description": "Data provider: yfinance, benzinga, fmp, intrinio, polygon, tiingo, or tmx",
-          "env": [],
-          "label": "Data Provider",
-          "name": "provider",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "text",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": true,
-          "description": null,
-          "env": [],
-          "label": "Enable Get Stock Price",
-          "name": "enable_get_stock_price",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "boolean",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": false,
-          "description": null,
-          "env": [],
-          "label": "Enable Search Company Symbol",
-          "name": "enable_search_company_symbol",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "boolean",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": false,
-          "description": null,
-          "env": [],
-          "label": "Enable Get Company News",
-          "name": "enable_get_company_news",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "boolean",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": false,
-          "description": null,
-          "env": [],
-          "label": "Enable Get Company Profile",
-          "name": "enable_get_company_profile",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "boolean",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": false,
-          "description": null,
-          "env": [],
-          "label": "Enable Get Price Targets",
-          "name": "enable_get_price_targets",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "boolean",
-          "validation": null
-        },
-        {
-          "authored_override": true,
-          "default": false,
-          "description": null,
-          "env": [],
-          "label": "All",
-          "name": "all",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "boolean",
-          "validation": null
-        }
-      ],
-      "consumes_workspace_paths": false,
-      "default_execution_target": "primary",
-      "dependencies": [
-        "openbb-core",
-        "openbb-equity",
-        "openbb-news",
-        "openbb-sec",
-        "openbb-yfinance",
-        "polars",
-        "pyarrow"
-      ],
-      "description": "Get stock prices, company news, price targets, and company profiles from OpenBB financial platform",
-      "display_name": "OpenBB",
-      "docs_url": "https://docs.mindroom.chat/tools/data-and-databases/#openbb",
-      "executes_code": false,
-      "file_access": "none",
-      "function_names": [
-        "openbb_get"
-      ],
-      "helper_text": null,
-      "icon": "FaChartArea",
-      "icon_color": "text-blue-500",
-      "name": "openbb",
-      "requires_conversation": false,
-      "requires_room_context": false,
-      "setup_type": "none",
-      "status": "available"
     },
     {
       "agent_override_fields": null,

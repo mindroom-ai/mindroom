@@ -408,6 +408,45 @@ def _primary_by_site(report: AIPolicyAuditReport) -> dict[str, dict[str, Any]]:
     return {row["site"]: row for row in report["entries"] if row["fallback_of"] is None}
 
 
+@pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
+@pytest.mark.parametrize("grant", [None, "workflow", "delegate"], ids=["no-grant", "workflow", "delegate"])
+def test_strict_checks_default_subagent_model_only_with_a_self_copy_grant(
+    tmp_path: Path,
+    personal: bool,
+    grant: str | None,
+) -> None:
+    """Strict audit blocks a denied self-copy model only when the owner can use it."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    agent: dict[str, object] = {
+        "display_name": "Mind",
+        "allow_ai_tags": ["local"],
+        "default_subagent_model": "cloud",
+    }
+    if grant == "workflow":
+        agent["tools"] = ["workflow"]
+    elif grant == "delegate":
+        agent["delegate_to"] = ["pet" if personal else "mind"]
+    if personal:
+        source.pop("agents")
+        source["personal_agents"] = {"pet": {"agent": agent}}
+    else:
+        source["agents"] = {"mind": agent}
+    site = "personal_agents.pet.agent" if personal else "agents.mind"
+
+    blocked = int(grant is not None)
+    report = _strict_report(_write_config(tmp_path, source), exit_code=blocked)
+    assert report["blocked_primary_count"] == blocked
+    primary = _primary_by_site(report)
+    assert primary[site]["verdict"] == "ALLOW"
+    row = primary.get(f"{site}.default_subagent_model")
+    if grant is None:
+        assert row is None
+    else:
+        assert row is not None
+        assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+
+
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     """An unused reranker contributes tag inventory but cannot fail strict mode."""
     source = _audit_source()

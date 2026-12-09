@@ -22,7 +22,7 @@ from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
+from mindroom.llm.errors import InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
@@ -30,7 +30,12 @@ from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
-from mindroom.providers.errors import classify_provider_error, missing_api_key_error, provider_failure
+from mindroom.providers.errors import (
+    classify_provider_error,
+    missing_api_key_error,
+    provider_failure,
+    quota_display_error,
+)
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_params
 from mindroom.providers.gemini.files import uploaded_file_uri
 from mindroom.providers.gemini.settings import GeminiSettings, merge_gemini_headers
@@ -428,15 +433,13 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     """Return the normalized error for one failed request; any other exception propagates as it is.
 
     Vertex AI mints its Google access token inside the request, so its failures arrive here too. A request the
-    account's billing stops is a final error that keeps Google's message alone, which says what to change.
+    account's billing stops is final and keeps the provider's message or raw body without the SDK wrapper.
     """
     if (failure := provider_failure(error, provider=provider)) is not None:
         return failure
     if isinstance(error, APIError):
         failure = classify_provider_error(str(error), provider=provider, status_code=error.code)
-        if failure.code == QUOTA_EXHAUSTED and error.message:
-            return ProviderError(error.message, provider=provider, status_code=error.code, code=QUOTA_EXHAUSTED)
-        return failure
+        return quota_display_error(failure, message=error.message, body=error.details)
     if isinstance(error, ValidationError):
         # The SDK rejected an authored generation setting; the same request cannot succeed.
         return InvalidRequest(str(error), provider=provider)

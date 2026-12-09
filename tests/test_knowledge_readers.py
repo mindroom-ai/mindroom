@@ -384,8 +384,7 @@ def test_csv_reader_normalizes_multiline_cells(tmp_path: Path) -> None:
 
 def test_excel_reader_reads_xlsx_sheets(tmp_path: Path) -> None:
     """XLSX reading normalizes cell types, trims trailing empties, and skips empty sheets."""
-    import openpyxl  # noqa: PLC0415
-
+    openpyxl = pytest.importorskip("openpyxl")
     source = tmp_path / "metrics.xlsx"
     workbook = openpyxl.Workbook()
     first = workbook.active
@@ -617,13 +616,13 @@ def test_corrupt_office_files_raise_explicit_errors(tmp_path: Path) -> None:
     with pytest.raises(docx_exc.PackageNotFoundError):
         read_knowledge_file(corrupt_docx)
 
+    pytest.importorskip("openpyxl")
     corrupt_xlsx = tmp_path / "corrupt.xlsx"
     corrupt_xlsx.write_bytes(b"not an xlsx")
     with pytest.raises(zipfile.BadZipFile):
         read_knowledge_file(corrupt_xlsx)
 
-    import xlrd  # noqa: PLC0415
-
+    xlrd = pytest.importorskip("xlrd")
     corrupt_xls = tmp_path / "corrupt.xls"
     corrupt_xls.write_bytes(b"not an xls")
     with pytest.raises(xlrd.XLRDError):

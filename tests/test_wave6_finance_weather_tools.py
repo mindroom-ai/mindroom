@@ -1,11 +1,9 @@
-"""Tests for native Wave 6 Batch 3 finance & weather toolkits (yfinance, openbb, financial_datasets_api, openweather)."""
+"""Tests for the yfinance, financial_datasets_api, and openweather toolkits."""
 
 from __future__ import annotations
 
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -30,22 +28,6 @@ class _FakeFrame:
     def to_json(self, orient: str = "index") -> str:
         assert orient == "index"
         return json.dumps(self._payload)
-
-
-class _FakePolars:
-    def __init__(self, rows: list[dict[str, object]]) -> None:
-        self._rows = rows
-
-    def to_dicts(self) -> list[dict[str, object]]:
-        return [dict(row) for row in self._rows]
-
-
-class _FakeOBBResult:
-    def __init__(self, rows: list[dict[str, object]]) -> None:
-        self._rows = rows
-
-    def to_polars(self) -> _FakePolars:
-        return _FakePolars(self._rows)
 
 
 def test_yfinance_actions_toggles_and_schema_narrowing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,98 +77,6 @@ def test_yfinance_actions_toggles_and_schema_narrowing(monkeypatch: pytest.Monke
         "period": "5d",
         "interval": "1h",
     }
-
-
-def test_openbb_real_runner_isolation_and_provider_auth_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The real runner strips ambient credentials and fails closed on paid providers."""
-    monkeypatch.setenv("OPENBB_PAT", "ambient-pat")
-    monkeypatch.setenv("FMP_API_KEY", "ambient-fmp-key")
-    monkeypatch.setenv("BENZINGA_API_KEY", "ambient-benzinga-key")
-    openbb_cls = cast("Any", builtin_tool_registry().factory("openbb")())
-
-    # The quote provider still works with an unsupported account configuration.
-    yf_with_pat = openbb_cls(openbb_pat="scoped-pat", provider="yfinance")
-    monkeypatch.setattr(yf.Ticker, "get_info", lambda _ticker: {"symbol": "AAPL", "currentPrice": 123.0})
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        quote = json.loads(pool.submit(yf_with_pat.openbb_get, "stock_price", symbol="AAPL").result())
-    assert quote[0]["last_price"] == 123.0
-    client = yf_with_pat._client()
-    assert "/equity/search" in client.command_map.map
-    assert {k: v for k, v in client.user_settings.credentials.model_dump().items() if v is not None} == {}
-
-    # Credentialed providers fail closed (both with and without openbb_pat) even when ambient keys exist in process env.
-    for kwargs in ({"provider": "fmp"}, {"provider": "fmp", "openbb_pat": "scoped-pat"}):
-        fmp_tool = openbb_cls(**kwargs)
-        fmp_err = fmp_tool.openbb_get("stock_price", symbol="AAPL")
-        assert "Error fetching OpenBB stock_price" in fmp_err
-        assert "scoped credentials" in fmp_err
-
-
-def test_openbb_actions_and_pat_fallback_on_yfinance(monkeypatch: pytest.MonkeyPatch) -> None:
-    """OpenBBTools executes all 5 actions and keeps yfinance working when PAT login is absent or fails."""
-    monkeypatch.setenv("OPENBB_PAT", "ambient-pat")
-    openbb_cls = cast("Any", builtin_tool_registry().factory("openbb")())
-
-    # An injected SDK-shaped client may also lack an account interface.
-    real_shape_obb = SimpleNamespace(
-        equity=SimpleNamespace(
-            price=SimpleNamespace(
-                quote=lambda *, symbol, provider: _FakeOBBResult(
-                    [{"symbol": symbol, "last_price": 150.0, "provider": provider}],
-                ),
-            ),
-            search=lambda query: _FakeOBBResult([{"symbol": "AAPL", "name": f"{query} Inc."}]),
-            profile=lambda *, symbol, provider: _FakeOBBResult([{"symbol": symbol, "provider": provider}]),
-            estimates=SimpleNamespace(
-                consensus=lambda *, symbol, provider: _FakeOBBResult(
-                    [{"symbol": symbol, "provider": provider, "target": 200}],
-                ),
-            ),
-        ),
-        news=SimpleNamespace(
-            company=lambda *, symbol, provider, limit: _FakeOBBResult(
-                [{"title": f"{symbol} {provider} news", "images": ["drop-me"]}, {"title": f"{symbol} plain"}][:limit],
-            ),
-        ),
-    )
-
-    no_pat = openbb_cls(obb=real_shape_obb, all=True)
-    quote = json.loads(no_pat.openbb_get("stock_price", symbol="AAPL"))
-    assert quote[0]["last_price"] == 150.0
-
-    news = json.loads(no_pat.openbb_get("company_news", symbol="AAPL", num_stories=2))
-    assert news == [{"title": "AAPL yfinance news"}, {"title": "AAPL plain"}]
-    assert json.loads(no_pat.openbb_get("search_symbol", company_name="Apple"))[0]["symbol"] == "AAPL"
-    assert json.loads(no_pat.openbb_get("company_profile", symbol="AAPL"))[0]["provider"] == "yfinance"
-    assert json.loads(no_pat.openbb_get("price_targets", symbol="AAPL"))[0]["target"] == 200
-
-    # The quote action still works without a client login method.
-    with_pat = openbb_cls(obb=real_shape_obb, openbb_pat="scoped-pat", provider="yfinance")
-    assert json.loads(with_pat.openbb_get("stock_price", symbol="MSFT"))[0]["symbol"] == "MSFT"
-
-    # Failing account.login logs a warning and still allows provider="yfinance", while paid providers fail closed.
-    def fail_login(*, pat: str) -> None:
-        msg = f"rejected {pat}"
-        raise RuntimeError(msg)
-
-    failing_obb = SimpleNamespace(
-        account=SimpleNamespace(login=fail_login),
-        user=SimpleNamespace(
-            credentials=SimpleNamespace(origins={"fmp": ["fmp_api_key"], "yfinance": []}, fmp_api_key=None),
-        ),
-        equity=SimpleNamespace(
-            price=SimpleNamespace(
-                quote=lambda *, symbol, provider: _FakeOBBResult([{"symbol": symbol, "provider": provider}]),
-            ),
-        ),
-    )
-    yf_failing_pat = openbb_cls(obb=failing_obb, openbb_pat="bad-pat", provider="yfinance")
-    assert json.loads(yf_failing_pat.openbb_get("stock_price", symbol="NVDA"))[0]["symbol"] == "NVDA"
-    fmp_failing_pat = openbb_cls(obb=failing_obb, openbb_pat="bad-pat", provider="fmp")
-    assert "scoped credentials" in fmp_failing_pat.openbb_get("stock_price", symbol="NVDA")
-
-    # Explicit None disables stock_price.
-    assert openbb_cls(obb=real_shape_obb, enable_get_stock_price=None).functions == {}
 
 
 def test_financial_datasets_api_scoped_key_and_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,7 +187,7 @@ def test_wave6_batch3_action_scoped_grants_and_fail_closed_migration(tmp_path: P
             "agents": {
                 "analyst": {
                     "display_name": "Analyst",
-                    "tools": ["yfinance", "openbb", "financial_datasets_api", "openweather"],
+                    "tools": ["yfinance", "financial_datasets_api", "openweather"],
                 },
             },
         },
@@ -305,7 +195,6 @@ def test_wave6_batch3_action_scoped_grants_and_fail_closed_migration(tmp_path: P
 
     for toolkit, fn, a1, a2 in (
         ("yfinance", "yfinance_get", "stock_price", "company_news"),
-        ("openbb", "openbb_get", "stock_price", "price_targets"),
         ("financial_datasets_api", "financial_datasets_financials", "income_statements", "sec_filings"),
         ("financial_datasets_api", "financial_datasets_market", "stock_prices", "news"),
         ("openweather", "openweather_get", "current_weather", "forecast"),
@@ -319,7 +208,6 @@ def test_wave6_batch3_action_scoped_grants_and_fail_closed_migration(tmp_path: P
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     for toolkit, retired in (
         ("yfinance", "get_current_stock_price"),
-        ("openbb", "get_price_targets"),
         ("financial_datasets_api", "get_income_statements"),
         ("financial_datasets_api", "get_crypto_prices"),
         ("openweather", "get_forecast"),

@@ -156,7 +156,7 @@ class ClaudeCodeProvider:
             raise
         return session
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
         """Answer ``request`` with the process that waits for it, or with a new one given the whole conversation."""
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
@@ -173,6 +173,7 @@ class ClaudeCodeProvider:
             if session is None or not await self._continue(request, continued, session):
                 session = await self._rebuild(request, session)
             rests = False
+            closed_early = False
             try:
                 async for event in read_step(session, self.identity, timer):
                     answer = session.answer
@@ -194,11 +195,17 @@ class ClaudeCodeProvider:
                     raise
                 # The process that starts over closes this one when it takes its slot, and no sooner.
                 rests = True
+            except GeneratorExit:
+                closed_early = True
+                raise
             else:
                 return
             finally:
                 if not rests:
-                    SESSIONS.retire(session)
+                    retirement = SESSIONS.retire(session)
+                    if closed_early:
+                        # A guard retry can start as soon as aclose() returns.
+                        await retirement
 
     async def preflight(self) -> None:
         """Start Claude Code as a request would, send it nothing, and close it, raising what a request would."""

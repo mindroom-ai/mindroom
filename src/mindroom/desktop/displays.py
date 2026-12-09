@@ -64,6 +64,18 @@ def _intersects(first: DesktopRect, second: DesktopRect) -> bool:
     )
 
 
+def macos_display_bounds(display_id: int) -> DesktopRect:
+    """Read integral Quartz display bounds in global logical points."""
+    from Quartz import CGDisplayBounds  # noqa: PLC0415  # ty: ignore[missing-module-member]
+
+    bounds = CGDisplayBounds(display_id)
+    values = (bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height)
+    if any(not math.isfinite(value) or value != round(value) for value in values) or min(values[2:]) <= 0:
+        msg = "macOS display mapping has uncertain logical bounds."
+        raise DisplayMappingError(msg)
+    return DesktopRect(*(round(value) for value in values))
+
+
 def macos_displays() -> tuple[DisplayGeometry, ...]:
     """Read the active Quartz display topology without guessing unavailable geometry."""
     import Quartz  # noqa: PLC0415
@@ -72,22 +84,15 @@ def macos_displays() -> tuple[DisplayGeometry, ...]:
     if error or not identifiers or count != len(identifiers) or count >= 32:
         msg = "macOS display mapping is unavailable; reconnect displays and request fresh app state."
         raise DisplayMappingError(msg)
-    displays = []
-    for display_id in identifiers:
-        bounds = Quartz.CGDisplayBounds(display_id)  # ty: ignore[missing-attribute]
-        values = (bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height)
-        if any(not math.isfinite(value) or value != round(value) for value in values):
-            msg = "macOS display mapping has uncertain logical bounds."
-            raise DisplayMappingError(msg)
-        displays.append(
-            DisplayGeometry(
-                str(display_id),
-                DesktopRect(*(round(value) for value in values)),
-                int(Quartz.CGDisplayPixelsWide(display_id)),  # ty: ignore[missing-attribute]
-                int(Quartz.CGDisplayPixelsHigh(display_id)),  # ty: ignore[missing-attribute]
-            ),
+    return tuple(
+        DisplayGeometry(
+            str(display_id),
+            macos_display_bounds(display_id),
+            int(Quartz.CGDisplayPixelsWide(display_id)),  # ty: ignore[missing-attribute]
+            int(Quartz.CGDisplayPixelsHigh(display_id)),  # ty: ignore[missing-attribute]
         )
-    return tuple(displays)
+        for display_id in identifiers
+    )
 
 
-__all__ = ["DisplayGeometry", "DisplayMappingError", "display_for_region", "macos_displays"]
+__all__ = ["DisplayGeometry", "DisplayMappingError", "display_for_region", "macos_display_bounds", "macos_displays"]

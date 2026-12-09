@@ -24,7 +24,12 @@ import pytest_asyncio
 from mindroom import _headless_config, _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
-from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
+from mindroom.budgets.run_budget import (
+    current_run_cost_budget,
+    current_wall_time_budget,
+    lookup_workflow_budget_binding,
+    run_cost_budget_scope,
+)
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools import workflow as workflow_tools
@@ -35,6 +40,8 @@ from mindroom.headless import (
     HeadlessRun,
     HeadlessSession,
     HeadlessWorkflowResult,
+    RunCostBudget,
+    WallTimeBudget,
     run_turn,
     run_workflow,
     validate_config,
@@ -1891,7 +1898,7 @@ async def test_postgres_headless_recovery_only_reclaims_local_owner_locks(
                     mcp=None,
                     headers=lambda *_: nullcontext(),
                     wall_deadline=monotonic() + 12,
-                    recover_storage=True,
+                    standalone=True,
                 ) as (completed, active_store):
                     assert (completed.state, completed.result) == (WorkflowRunState.COMPLETED, 42)
                     assert active_store.get_run(run.run_id) == run
@@ -2179,6 +2186,190 @@ def main(args):
     assert not worker.requests[-1].tools
     resumed = json.loads(_last_tool_result(lead.requests[-1]))
     assert resumed == {"run_id": report["run_id"], "status": "completed", "report": "clean"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", [False, True])
+async def test_standalone_workflow_uses_the_host_ledger_without_charging_its_spend_to_nodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    exhausted: bool,
+) -> None:
+    """A standalone workflow gets the whole run pool, but drains normally if the outer cap is observed."""
+    config = _config("workflow", default_subagent_model="worker")
+    config["models"]["worker"] = priced_model("worker")
+    outer = RunCostBudget(1)
+    outer.record_spend("earlier", 0.12, is_child=False)
+    budget = outer.for_send(0.9, 0.25)
+
+    async def observe() -> None:
+        assert current_run_cost_budget() is budget
+        if exhausted:
+            budget.record_observed_total_usd(1.1)
+
+    model = ScriptedModel(
+        [[Await(observe), *answer("Finding", usage(600_000, 0))], answer("Done")],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"worker": model})
+    result = await run_workflow(
+        config,
+        agent="coder",
+        storage=tmp_path,
+        cost_budget=budget,
+        source='from mindroom.workflow import agent\ndef main(args):\n    agent("First")\n    return agent("Second")',
+    )
+    assert result.usage.cost_usd == pytest.approx(0.6)
+    assert outer.child_spend_usd == pytest.approx(0.6)
+    if exhausted:
+        assert len(model.requests) == 1
+        assert (result.state, result.error) == (
+            WorkflowRunState.INTERRUPTED,
+            "Stopped at the cost limit ($1.10 of $1.00).",
+        )
+    else:
+        assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Done")
+        assert outer.total_spend_usd == pytest.approx(0.72)
+
+
+@pytest.mark.asyncio
+async def test_standalone_workflow_does_not_launch_at_the_cost_limit(tmp_path: Path) -> None:
+    """A pre-exhausted host ledger prevents even a workflow with no nodes from starting a script."""
+    budget = RunCostBudget(1)
+    budget.record_observed_total_usd(1)
+    result = await run_workflow(
+        _config("workflow"),
+        agent="coder",
+        storage=tmp_path,
+        cost_budget=budget,
+        source='def main(args): return "done"',
+    )
+
+    assert (result.state, result.error) == (WorkflowRunState.INTERRUPTED, "Stopped at the cost limit ($1.00 of $1.00).")
+    assert result.result is None
+    assert result.usage.cost_usd == 0.0
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    assert not ScriptRunStore(paths).list_runs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advisory", [False, True])
+async def test_time_only_workflow_shares_its_wall_window_over_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    advisory: bool,
+) -> None:
+    """The child's job sees the runtime window even with no cost ledger and no enforced deadline."""
+    wall = WallTimeBudget(monotonic() - 2, 1) if advisory else None
+
+    async def check_wall() -> None:
+        bound = current_wall_time_budget()
+        assert bound is not None
+        assert current_run_cost_budget() is None
+        if advisory:
+            assert bound is wall
+            assert bound.elapsed_seconds() > bound.seconds
+        else:
+            assert bound.seconds == 60
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(check_wall), *answer("Done")]])})
+    result = await run_workflow(
+        _config("workflow"),
+        agent="coder",
+        storage=tmp_path,
+        wall_budget=wall,
+        max_wall_seconds=None if advisory else 60,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Check")',
+    )
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Done"), result.error
+
+
+@pytest.mark.asyncio
+async def test_run_workflow_rejects_two_cost_limits(tmp_path: Path) -> None:
+    """A supplied ledger and a workflow-local ceiling are mutually exclusive."""
+    with pytest.raises(ValueError, match="either max_cost_usd or cost_budget"):
+        await run_workflow({}, agent="coder", storage=tmp_path, max_cost_usd=1, cost_budget=RunCostBudget(1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_host_ledger", [False, True], ids=["workflow-cap", "host-ledger"])
+async def test_standalone_workflow_explicit_node_cap_uses_the_full_run_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    use_host_ledger: bool,
+) -> None:
+    """An explicit node cap does not reintroduce the child reserve in a standalone workflow."""
+    config = _config("workflow", "shell")
+    config["models"]["default"] = priced_model()
+    worker = ScriptedModel(
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(800_000, 0)), answer("Ready")],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": worker})
+    result = await run_workflow(
+        config,
+        agent="coder",
+        storage=tmp_path,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Go", max_cost_usd=1)',
+        max_cost_usd=None if use_host_ledger else 1,
+        cost_budget=RunCostBudget(1) if use_host_ledger else None,
+    )
+
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Ready"), result.error
+    assert len(worker.requests) == 2
+    assert result.usage.cost_usd == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_host_ledger", [False, True], ids=["workflow-cap", "host-ledger"])
+@pytest.mark.parametrize("wraps", [False, True], ids=["full-run-pool", "explicit-wrap"])
+async def test_standalone_workflow_delegates_under_the_full_run_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    use_host_ledger: bool,
+    wraps: bool,
+) -> None:
+    """A node and its delegate use the workflow's headroom for enforcement and reporting."""
+    config = _config("workflow", "shell", delegate_to=["coder"])
+    config["models"] = {"default": priced_model(), "worker": priced_model("worker")}
+    cap, tokens = (0.5, 460_000) if wraps else (1, 800_000)
+    lead = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", task="Find a count", model="worker", max_cost_usd=cap)),
+            answer("Done"),
+        ],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    worker = ScriptedModel(
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(tokens, 0)), answer("Two")],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+
+    budget = RunCostBudget(1, child_budget_fraction=0.25) if use_host_ledger else None
+    result = await run_workflow(
+        config,
+        agent="coder",
+        storage=tmp_path,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Delegate")',
+        max_cost_usd=None if use_host_ledger else 1,
+        cost_budget=budget,
+    )
+
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Done"), result.error
+    assert len(worker.requests) == 2
+    tool_result = _last_tool_result(lead.requests[-1])
+    assert "Two" in tool_result
+    assert result.usage.cost_usd == pytest.approx(tokens / 1_000_000)
+    if wraps:
+        assert not worker.requests[-1].tools
+        assert json.loads(tool_result)["budget_stopped"]["child_remaining_usd"] == pytest.approx(0.54)
+        if budget is not None:
+            assert budget.format_budget_status()["child_remaining_usd"] == 0
 
 
 @pytest.mark.asyncio

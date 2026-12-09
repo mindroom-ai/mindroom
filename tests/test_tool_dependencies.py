@@ -43,6 +43,7 @@ from mindroom.tool_system.dependencies import (
 from mindroom.tool_system.google_workspaces import GoogleWorkspaceConfig, register_google_workspace_tools
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_registry, plugin_module_registrations
+from scripts.testing.tool_auto_install_smoke import _available_tool_extras
 from tests.support.plugins import register_test_tool
 
 _BUILTINS = builtin_tool_registry()
@@ -66,6 +67,14 @@ def _base_dependency_names() -> set[str]:
     """Return normalized base dependency names declared in pyproject.toml."""
     pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     return {canonicalize_name(Requirement(dependency).name) for dependency in pyproject["project"]["dependencies"]}
+
+
+def test_extra_install_smoke_only_selects_registered_tools() -> None:
+    """Packaging extras without toolkits must not enter the toolkit install matrix."""
+    selected = _available_tool_extras()
+    assert "yfinance" in selected
+    unexpected = selected - _BUILTINS.entries.keys()
+    assert not unexpected
 
 
 def test_tool_extras_in_sync_with_pyproject() -> None:

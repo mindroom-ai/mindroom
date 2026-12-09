@@ -561,9 +561,7 @@ def budget_for_child_admission(
             _record_child_spend(budget, observation.child, caller, config)
         return budget, budget.remaining_for_child(observation.child.delegation_id)
     if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
-        budget = binding.budget
-        if (cap_parent := binding.scope_key or binding.parent_child_id) is not None:
-            return budget, budget.remaining_for_child(cap_parent)
+        return binding.budget, binding.budget.remaining_for_child(binding.scope_key or binding.parent_child_id)
     return budget, inf if budget is None else budget.remaining_child_usd
 
 
@@ -613,14 +611,11 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
     return publish_usage
 
 
-def delegation_cost_limit(value: object) -> float | None:
-    """Validate a tool's explicit child cap and clamp it to the current shared reserve."""
+def delegation_cost_limit(value: object, *, remaining_usd: float) -> float | None:
+    """Validate an explicit child cap and clamp it to the headroom used for admission."""
     limit = validate_max_cost_usd(value)
-    if limit is not None and (budget := current_run_cost_budget()) is not None:
-        remaining = budget.remaining_child_usd
-        if remaining > 0:
-            return min(limit, remaining)
-    return limit
+    # Admission handles exhausted budgets separately, including calls already in flight.
+    return min(limit, remaining_usd) if limit is not None and remaining_usd > 0 else limit
 
 
 def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:
@@ -629,7 +624,7 @@ def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:
         return f"{text}\n\n{receipt}" if receipt else text
     budget = current_run_cost_budget()
     status = (
-        budget.format_budget_status(stopped=True)
+        budget.format_budget_status(stopped=True, scope_key=running_child_id())
         if budget is not None
         else {
             "child_spend_usd": child.cost_usd,
