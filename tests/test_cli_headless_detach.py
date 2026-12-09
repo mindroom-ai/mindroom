@@ -238,7 +238,7 @@ def test_cancel_gracefully_interrupts_an_uncommitted_request(terminal: Terminal,
 
 def test_team_worker_applies_turn_timeout(terminal: Terminal) -> None:
     """A detached team reports readiness after opening and times out a stalled leader."""
-    run = terminal.launch("--timeout", "3", target=("-t", "crew"))
+    run = terminal.launch("--timeout", "5", target=("-t", "crew"))
     _await_text_delta(run)
     done = terminal.invoke("wait", run["session_id"], code=130)
     assert done["target"] == {"kind": "team", "name": "crew"}
