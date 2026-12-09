@@ -13,7 +13,7 @@ import subprocess
 import warnings
 import zlib
 from collections import defaultdict
-from copy import deepcopy
+from copy import copy, deepcopy
 from fnmatch import fnmatchcase
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
@@ -491,41 +491,31 @@ def _parse_python(source: bytes, path: str) -> tuple[ast.Module, CodeType]:
 
 
 def _conftest_owner(node: ast.stmt) -> str:
-    return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else _MODULE
+    return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else _MODULE
 
 
-def _class_may_run_methods(node: ast.ClassDef) -> bool:
-    eager = [child for child, top in _runtime_nodes(node) if top]
-    local_names = {"eval", "exec", "locals", "vars"} | {
-        child.name for child in eager if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    for child in eager:
-        match child:
-            # Decorators and custom class construction can call methods before returning.
-            case ast.ClassDef() if child.decorator_list or child.bases or child.keywords:
-                return True
-            case ast.FunctionDef(decorator_list=[_, *_]) | ast.AsyncFunctionDef(decorator_list=[_, *_]):
-                return True
-            # Local callables can be invoked by name, passed onward, or found through the namespace.
-            case ast.Name(id=name, ctx=ast.Load()) if name in local_names:
-                return True
-            case ast.Call(func=func) if not isinstance(_attribute_chain(func)[0], ast.Name):
-                return True
-    return False
+_DEFERRED_CONFTEST_DECORATORS = frozenset(
+    {
+        "pytest.fixture",
+        "pytest_asyncio.fixture",
+        "pytest.hookimpl",
+        "contextmanager",
+        "contextlib.contextmanager",
+        "asynccontextmanager",
+        "contextlib.asynccontextmanager",
+    },
+)
 
 
-def _definition_time(node: ast.stmt) -> ast.stmt:
-    """Keep eager definitions without trying to resolve calls through the class namespace."""
-    if isinstance(node, ast.ClassDef) and _class_may_run_methods(node):
-        return node  # Keep the whole class when local callable bodies may run at import time.
-    node = deepcopy(node)
-    pending: list[ast.AST] = [node]
-    while pending:
-        child = pending.pop()
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            child.body = [ast.copy_location(ast.Pass(), child)]
-        else:
-            pending.extend(ast.iter_child_nodes(child))
+def _definition_time(node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    """Keep headers eager, and keep bodies eager if a decorator could call them."""
+    for decorator in node.decorator_list:
+        expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+        root, attrs = _attribute_chain(expr)
+        if not (isinstance(root, ast.Name) and ".".join((root.id, *reversed(attrs))) in _DEFERRED_CONFTEST_DECORATORS):
+            return node
+    node = copy(node)
+    node.body = [ast.copy_location(ast.Pass(), node)]
     return node
 
 
@@ -570,7 +560,9 @@ def _conftest_facts(source: bytes) -> Iterator[tuple[str, _StaticFacts]]:
     tree, _ = _parse_python(source, _CONFTEST)  # Validate the original, unmodified file first.
     nodes = [(node, _conftest_owner(node)) for node in tree.body]
     names = {owner for _, owner in nodes} - {_MODULE}
-    eager = {node: _definition_time(node) for node, owner in nodes if owner != _MODULE}
+    eager: dict[ast.stmt, ast.stmt] = {
+        node: _definition_time(node) for node, _ in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
     references: dict[str, set[str]] = defaultdict(set)
     references[_MODULE] = set()  # Analyze module-level imports first, as globals for the other scopes.
     for node, owner in [*nodes, *((node, _MODULE) for node in eager.values())]:
@@ -593,7 +585,7 @@ def _conftest_facts(source: bytes) -> Iterator[tuple[str, _StaticFacts]]:
             reachable.update(new)
             pending.extend(new)
         if owner == _MODULE:
-            # Definitions execute before the probe starts, but unreferenced callable bodies do not.
+            # Class creation can run methods; only function bodies can be proven deferred here.
             body = [node if key in reachable else eager[node] for node, key in nodes]
         else:
             body = [node for node, key in nodes if key in reachable]

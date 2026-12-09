@@ -39,8 +39,7 @@ jobs:
             base=$(git rev-parse --verify HEAD^1)
           fi
           candidates=$(git rev-list --first-parent -n 16 "$base" | sed 's/^/tia-map-v3-/')
-          keys=()
-          while IFS= read -r key; do keys+=("$key"); done <<< "$candidates"
+          mapfile -t keys <<< "$candidates"
           {
             # The cache action accepts at most 10 keys, including the primary key.
             printf 'key=%s\n' "${keys[0]}"

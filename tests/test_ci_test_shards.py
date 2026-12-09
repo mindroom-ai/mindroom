@@ -990,40 +990,60 @@ def test_root_conftest_static_dependencies_are_scoped(tmp_path: Path, expression
 
 
 def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path: Path) -> None:
-    """Class statements and definition headers run before the probe can attribute them to tests."""
+    """Only undecorated and known-deferred function bodies can be scoped to their consumers."""
     used, other = "tests/test_used.py", "tests/test_other.py"
     conftest = "tests/conftest.py"
     eager = {
         f"src/pkg/{name}.py"
-        for name in ("body", "base", "class_decorator", "method_default", "function_decorator", "function_default")
+        for name in (
+            "body",
+            "base",
+            "class_decorator",
+            "method_default",
+            "method_body",
+            "unknown_decorator",
+            "unknown_body",
+            "function_annotation",
+            "function_default",
+            "fixture_arg",
+            "fixture_default",
+        )
     }
-    deferred = {f"src/pkg/{name}.py" for name in ("method_body", "function_body")}
+    deferred = {f"src/pkg/{name}.py" for name in ("function_body", "fixture_body")}
     _write_sources(
         tmp_path,
         {
             **dict.fromkeys(eager | deferred, "VALUE = 1\n"),
             conftest: """
             import importlib
+            import pytest
 
             @importlib.import_module("pkg.class_decorator").decorator
             class Example(importlib.import_module("pkg.base").Base):
                 from pkg.body import VALUE
 
-            class Deferred:
+            class Plain:
                 def method(self, default=importlib.import_module("pkg.method_" + "default")):
                     return importlib.import_module("pkg.method_body")
+
+            @importlib.import_module("pkg.unknown_decorator").decorator
+            async def eager():
+                from pkg.unknown_body import VALUE
 
             def _default():
                 from pkg.function_default import VALUE
                 return VALUE
 
-            @importlib.import_module("pkg.function_decorator").decorator
-            async def helper(default=_default()):
+            def helper(default: importlib.import_module("pkg.function_annotation").VALUE = _default()):
                 from pkg.function_body import VALUE
+
+            @pytest.fixture(name=importlib.import_module("pkg.fixture_arg").VALUE)
+            def fixture(default=importlib.import_module("pkg.fixture_default").VALUE):
+                from pkg.fixture_body import VALUE
             """,
         },
     )
-    reverse = {f"{conftest}::{name}": {used} for name in ("Example", "Deferred", "helper")}
+    reverse = {f"{conftest}::{name}": {used} for name in ("eager", "helper", "fixture")}
     matched = pytest_plan._python_tests(tmp_path, eager | deferred, {used, other}, reverse)
     assert matched == ({path: {used, other} for path in eager} | {path: {used} for path in deferred})
 
@@ -1034,17 +1054,22 @@ def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path:
         pytest.param("_configure()", id="direct-call"),
         pytest.param("@_configure\ndef wrap(): pass", id="decorator"),
         pytest.param('configure = locals()["_configure"]\nconfigure()', id="class-namespace"),
+        pytest.param("initializer = Initialize()", id="descriptor-set-name"),
     ],
 )
 def test_root_conftest_class_initializer_reselects_tests_without_a_direct_import(
     tmp_path: Path,
     initializer: str,
 ) -> None:
-    """A class-local helper can configure the whole suite before per-file attribution starts."""
+    """A class-local helper can configure the whole suite during class creation."""
     target = "src/pkg/flags.py"
     importer, dependent = "tests/test_importer.py", "tests/test_dependent.py"
     conftest = dedent("""\
         enabled = None
+
+        class Initialize:
+            def __set_name__(self, owner, name):
+                owner._configure()
 
         class Startup:
             def _configure(decorated=None):
@@ -1064,6 +1089,42 @@ def test_root_conftest_class_initializer_reselects_tests_without_a_direct_import
         },
     )
     report = _probe_serial(tmp_path, importer, dependent)
+    assert report[dependent]["executed"] == []
+    _write(tmp_path, target, "ENABLED = False\n")
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {importer, dependent}
+
+
+def test_root_conftest_unknown_decorator_reselects_tests_without_a_direct_import(tmp_path: Path) -> None:
+    """One eager decorator can run the body even if another is known to defer it."""
+    target = "src/pkg/flags.py"
+    importer, dependent = "tests/test_importer.py", "tests/test_dependent.py"
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            "tests/conftest.py": """
+            import pytest
+
+            enabled = None
+
+            def initialize(function):
+                function()
+                return function
+
+            @pytest.fixture
+            @initialize
+            def _configure():
+                from pkg.flags import ENABLED
+                global enabled
+                enabled = ENABLED
+            """,
+            target: "ENABLED = True\n",
+            importer: "from pkg.flags import ENABLED\ndef test_type(): assert isinstance(ENABLED, bool)\n",
+            dependent: "from conftest import enabled\ndef test_enabled(): assert enabled\n",
+        },
+    )
+    report = _probe_serial(tmp_path, importer, dependent)
+    assert report[dependent]["executed"] == []
     _write(tmp_path, target, "ENABLED = False\n")
     assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {importer, dependent}
 
