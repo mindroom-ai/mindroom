@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from collections import ChainMap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from dotenv.variables import parse_variables
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.path_confinement import LinuxMount, linux_mounts
 from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 
@@ -585,7 +587,46 @@ def _filesystem_identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def _reject_worker_session_alias(path: Path, storage_root: Path, worker_mounts: tuple[Path, ...]) -> None:
+def _mount_backing(path: Path, mounts: list[LinuxMount]) -> tuple[str, Path] | None:
+    # max() keeps the first equal key; reverse mountinfo order so a later stacked mount wins.
+    mount = max(
+        (mount for mount in reversed(mounts) if path.is_relative_to(mount.mountpoint)),
+        key=lambda entry: len(entry.mountpoint.parts),
+        default=None,
+    )
+    return (mount.device, mount.root / path.relative_to(mount.mountpoint)) if mount else None
+
+
+def _overlaps_worker_mount_backing(
+    path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: list[LinuxMount],
+) -> bool:
+    session = _mount_backing(path.resolve(), mounts)
+    if session is None:
+        return False
+    if session == _mount_backing(storage_root, mounts):
+        return True
+    device, backing_path = session
+    for mount in worker_mounts:
+        other = _mount_backing(mount, mounts)
+        if other is None:
+            continue
+        other_device, other_path = other
+        if other_device == device and (
+            backing_path.is_relative_to(other_path) or other_path.is_relative_to(backing_path)
+        ):
+            return True
+    return False
+
+
+def _reject_worker_session_alias(
+    path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: list[LinuxMount],
+) -> None:
     identities = {ancestor: _filesystem_identity(ancestor) for ancestor in (path, *path.parents)}
     primary = _filesystem_identity(storage_root)
     if primary is not None:
@@ -595,12 +636,14 @@ def _reject_worker_session_alias(path: Path, storage_root: Path, worker_mounts: 
                 _reject_worker_session_path(storage_root / path.relative_to(ancestor), storage_root, worker_mounts)
     identity = identities[path]
     ancestors = set(identities.values()) - {None}
-    for mount in worker_mounts:
-        if _filesystem_identity(mount) in ancestors or (
-            identity is not None and any(_filesystem_identity(parent) == identity for parent in mount.parents)
-        ):
-            msg = "MINDROOM_SESSION_STORAGE_PATH must not overlap a worker mount by filesystem identity"
-            raise ValueError(msg)
+    inode_overlap = any(
+        _filesystem_identity(mount) in ancestors
+        or (identity is not None and any(_filesystem_identity(parent) == identity for parent in mount.parents))
+        for mount in worker_mounts
+    )
+    if inode_overlap or (mounts and _overlaps_worker_mount_backing(path, storage_root, worker_mounts, mounts)):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not overlap a worker mount by filesystem identity"
+        raise ValueError(msg)
 
 
 def kubernetes_worker_storage_subpath_prefix(value: str | None) -> str:
@@ -640,7 +683,8 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
     session_storage_root = _storage_volume_path(configured_path)
     canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
     _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
-    _reject_worker_session_alias(session_storage_root, storage_root, canonical_mounts)
+    mounts = linux_mounts() if sys.platform == "linux" else []
+    _reject_worker_session_alias(session_storage_root, storage_root, canonical_mounts, mounts)
     if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root
     try:
@@ -653,7 +697,7 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
     _reject_worker_session_path(resolved_session_state_root, storage_root, canonical_mounts)
-    _reject_worker_session_alias(resolved_session_state_root, storage_root, canonical_mounts)
+    _reject_worker_session_alias(resolved_session_state_root, storage_root, canonical_mounts, mounts)
     return resolved_session_state_root
 
 

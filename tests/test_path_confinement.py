@@ -6,12 +6,42 @@ from pathlib import Path
 import pytest
 
 from mindroom.path_confinement import (
+    LinuxMount,
+    linux_mountpoints,
+    linux_mounts,
     open_directory_within_root,
     open_regular_file_at,
     open_regular_file_within_root,
     read_regular_file_within_root,
     resolve_path_within_root,
 )
+
+
+def test_linux_mounts_decodes_backing_roots_and_mountpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mountpoints and backing subtrees preserve mountinfo order and decode octal escapes."""
+    snapshot = (
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda rw\n"
+        r"51 50 8:1 /agents/team\040notes/space\134name /mnt/session\040state rw shared:7 - ext4 /dev/vda rw"
+        "\n52 20 0:4 net:[42] /run/netns/default rw - nsfs nsfs rw\n"
+    )
+    monkeypatch.setattr(Path, "read_text", lambda _: snapshot)
+    assert linux_mounts() == [
+        LinuxMount("8:1", Path("/"), Path("/mnt/pvc")),
+        LinuxMount("8:1", Path(r"/agents/team notes/space\name"), Path("/mnt/session state")),
+        LinuxMount("0:4", Path("/net:[42]"), Path("/run/netns/default")),
+    ]
+    assert linux_mountpoints() == [Path("/mnt/pvc"), Path("/mnt/session state"), Path("/run/netns/default")]
+
+
+@pytest.mark.parametrize(
+    "root",
+    ["relative", "net:[42]", "/agents/../private", r"/agents/\056\056/private", r"/agents/\x"],
+)
+def test_linux_mounts_rejects_invalid_backing_roots(monkeypatch: pytest.MonkeyPatch, root: str) -> None:
+    """Invalid roots cannot disguise the filesystem path of a bind mount."""
+    monkeypatch.setattr(Path, "read_text", lambda _: f"50 20 8:1 {root} /mnt/pvc rw - ext4 /dev/vda rw\n")
+    with pytest.raises(ValueError, match="Linux mount table"):
+        linux_mounts()
 
 
 @pytest.mark.parametrize("source", ["inside", "link", "nested/../inside"])

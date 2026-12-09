@@ -18,7 +18,7 @@ import stat
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.atomic_file import atomic_write_bytes_at
 
@@ -29,8 +29,10 @@ if TYPE_CHECKING:
 __all__ = [
     "MAX_READ_BYTES",
     "OS_NOISE_ENTRY_NAMES",
+    "LinuxMount",
     "is_git_metadata_path",
     "linux_mountpoints",
+    "linux_mounts",
     "open_directory_within_root",
     "open_durable_directory_within_root",
     "open_regular_file_at",
@@ -60,7 +62,20 @@ OS_NOISE_ENTRY_NAMES: frozenset[str] = frozenset(
 _WALK_ONLY = getattr(os, "O_PATH", 0)
 
 
+class LinuxMount(NamedTuple):
+    """A mount and the subtree it exposes on its backing device."""
+
+    device: str
+    root: Path
+    mountpoint: Path
+
+
 def linux_mountpoints() -> list[Path]:
+    """Read the mountpoints from one Linux mount snapshot."""
+    return [mount.mountpoint for mount in linux_mounts()]
+
+
+def linux_mounts() -> list[LinuxMount]:
     """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
     try:
         lines = Path("/proc/self/mountinfo").read_text().splitlines()
@@ -70,7 +85,7 @@ def linux_mountpoints() -> list[Path]:
     if not lines:
         msg = "Linux mount table is empty"
         raise ValueError(msg)
-    mountpoints = []
+    mounts = []
     for line in lines:
         fields = line.split()
         if (
@@ -78,20 +93,30 @@ def linux_mountpoints() -> list[Path]:
             or not fields[0].isdigit()
             or not fields[1].isdigit()
             or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
-            or not fields[4].startswith("/")
             or fields.count("-") != 1
             or fields.index("-") < 6
             or len(fields) - fields.index("-") != 4
-            or re.search(r"\\(?![0-7]{3})", fields[4])
         ):
             msg = "Linux mount table is malformed"
             raise ValueError(msg)
-        mountpoint = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
-        if ".." in mountpoint.parts:
-            msg = "Linux mount table contains an unnormalized path"
-            raise ValueError(msg)
-        mountpoints.append(mountpoint)
-    return mountpoints
+        root = fields[3]
+        if fields[-3] == "nsfs" and re.fullmatch(r"[a-z_]+:\[[0-9]+\]", root):
+            # Namespace mounts expose one kernel object, not a directory tree. The kernel prints e.g. net:[42].
+            root = f"/{root}"
+        mounts.append(LinuxMount(fields[2], _mount_path(root), _mount_path(fields[4])))
+    return mounts
+
+
+def _mount_path(field: str) -> Path:
+    if not field.startswith("/") or re.search(r"\\(?![0-7]{3})", field):
+        msg = "Linux mount table is malformed"
+        raise ValueError(msg)
+    decoded = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+    path = Path(decoded)
+    if ".." in path.parts or "\x00" in decoded:
+        msg = "Linux mount table contains an unnormalized path"
+        raise ValueError(msg)
+    return path
 
 
 def sweep_generated_output(

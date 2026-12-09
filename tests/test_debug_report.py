@@ -896,6 +896,36 @@ def test_read_runs_keeps_healthy_databases_when_one_fails(tmp_path: Path) -> Non
     assert "general.db" not in result.error
 
 
+def test_debug_report_keeps_journal_and_logs_when_session_volume_is_unsafe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid SQLite path must not hide other sources or silently read a fallback DB."""
+    root = tmp_path / "storage"
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=root,
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(root)},
+    )
+    paths.config_path.write_text("{}", encoding="utf-8")
+    _seed_runs(root / "agent_state/agents/general", f"{ROOM}:$root", [("fallback", 1)])
+    _seed_journal(_event_journal_sqlite_path(root))
+    log = tool_calls._tool_call_log_path(paths)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({"correlation_id": "$user"}) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(debug_report_module, "_read_sqlite_session_source", lambda *_: pytest.fail("read fallback DB"))
+    ids = collect_ids(None, room_id=ROOM, thread_id="$root", event_ids=["$user"])
+    sources = build_debug_report(_resolve_sources(paths), ids, generated_at="now")["sources"]
+    assert sources["runs"]["status"] == "error"
+    assert "MINDROOM_SESSION_STORAGE_PATH must not be the storage root" in sources["runs"]["error"]
+    assert not sources["runs"]["items"]
+    assert sources["turns"]["status"] == "ok"
+    assert "$user" in [item["anchor_event_id"] for item in sources["turns"]["items"]]
+    assert sources["tool_calls"]["status"] == "ok"
+    assert [item["correlation_id"] for item in sources["tool_calls"]["items"]] == ["$user"]
+
+
 def test_build_debug_report_marks_every_journal_source_when_the_journal_cannot_be_read(tmp_path: Path) -> None:
     """A journal missing its tables (an older install) marks every journal source as an error."""
     journal = tmp_path / "tracking" / "event_journal.db"

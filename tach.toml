@@ -7416,6 +7416,7 @@ path = "mindroom.constants"
 depends_on = [
     "mindroom.atomic_file",
     "mindroom.matrix.event_types",
+    "mindroom.path_confinement",
     "mindroom.providers.names",
     "mindroom.runtime_env_policy",
 ]

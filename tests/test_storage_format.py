@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ import pytest
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
-from mindroom import __version__, storage_format
+from mindroom import __version__, constants, storage_format
 from mindroom.cli.main import app
 from mindroom.config.agent import AgentConfig
 from mindroom.config.database import StoreDatabaseConfig
@@ -31,6 +32,7 @@ from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.orchestration import storage_preparation
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
+from mindroom.path_confinement import LinuxMount
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage import agent_storage
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -168,6 +170,50 @@ def test_dual_mount_identity_rejects_an_overlapping_session_volume(
         check_storage_format(paths)
     with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
         resolve_session_state_root(root / "agent_state/agents/example", paths)
+
+
+@pytest.mark.parametrize(
+    ("backing", "device", "rejected"),
+    [
+        ("/", "8:1", True),
+        ("/agents/code/workspace", "8:1", True),
+        ("/scratch/jobs/new-worker", "8:1", True),
+        ("/sandbox/worker", "8:2", True),
+        ("/session-volume", "8:1", False),
+        ("/agents/code/workspace", "8:3", False),
+    ],
+)
+def test_session_volume_checks_bind_mount_backing_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backing: str,
+    device: str,
+    rejected: bool,
+) -> None:
+    """A descendant bind mount may expose writable state without sharing endpoint inodes."""
+    root = tmp_path / "storage"
+    sessions = tmp_path / "session_state"
+    paths = _paths(root, sessions, scratch_prefix="scratch/jobs")
+    # A later entry wins at the same mountpoint. The deepest mount still wins over its ancestors.
+    mounts = [
+        LinuxMount("8:1", Path("/"), root),
+        LinuxMount("8:2", Path("/sandbox"), root / "sandbox-runner"),
+        LinuxMount("8:3", Path("/"), sessions),
+        LinuxMount(device, Path(backing), sessions),
+        LinuxMount("8:4", Path("/"), tmp_path),
+    ]
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(constants, "linux_mounts", lambda: mounts)
+    state = root / "agent_state/agents/code"
+    if rejected:
+        message = "MINDROOM_SESSION_STORAGE_PATH must not overlap a worker mount by filesystem identity"
+        with pytest.raises(StorageFormatError, match=message):
+            check_storage_format(paths)
+        with pytest.raises(ValueError, match=message):
+            resolve_session_state_root(state, paths)
+    else:
+        assert check_storage_format(paths)[1].root == sessions
+        assert resolve_session_state_root(state, paths) == sessions / "agents/code"
 
 
 def _set_floor(monkeypatch: pytest.MonkeyPatch, minimum: int = 1, *, current: int = 1) -> None:
