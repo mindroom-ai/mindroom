@@ -1122,29 +1122,31 @@ async def test_pool_evicts_idle_lru_handles_but_not_borrowed_ones(store: Graphit
 
 
 @pytest.mark.asyncio
-async def test_embedder_reload_drains_handles_before_replacing_the_shared_client(store: GraphitiStore) -> None:
-    """A config change lets in-flight work finish with the old embedder, then closes all old stores."""
+async def test_embedder_reload_replaces_idle_handles_while_busy_handles_drain(store: GraphitiStore) -> None:
+    """Idle scopes reopen immediately; a borrowed scope keeps its old embedder until release."""
     alpha = await _opened_client(store, ALPHA)
     beta = await _opened_client(store, BETA)
     assert alpha.embedder is beta.embedder
     config = store._config_provider().model_copy(deep=True)
     config.memory.embedder.config.dimensions = 256
 
-    async def reload() -> Graphiti:
-        async with asyncio.TaskGroup() as tasks, store._graphiti_client(ALPHA) as held:
-            store._config_provider = lambda: config
-            waiting = tasks.create_task(_opened_client(store, BETA))
-            await asyncio.sleep(0)
-            assert not waiting.done()
-            assert _native(alpha).state is _native(beta).state is StoreState.OPEN
-            assert await held.embedder.create(["Alice"])
-            assert (await held.driver.execute_query("RETURN 1 AS ok"))[0] == [{"ok": 1}]
-        return waiting.result()
+    async def reload() -> None:
+        async with asyncio.TaskGroup() as tasks:
+            async with store._graphiti_client(ALPHA) as held:
+                store._config_provider = lambda: config
+                fresh_beta = await tasks.create_task(_opened_client(store, BETA))
+                assert fresh_beta.embedder is not held.embedder
+                assert _native(beta).state is StoreState.CLOSED
+                waiting = tasks.create_task(_opened_client(store, ALPHA))
+                await asyncio.sleep(0)
+                assert not waiting.done()
+                assert _native(alpha).state is StoreState.OPEN
+                assert await held.embedder.create(["Alice"])
+                assert (await held.driver.execute_query("RETURN 1 AS ok"))[0] == [{"ok": 1}]
+            assert _native(alpha).state is StoreState.CLOSED
+        assert waiting.result().embedder is fresh_beta.embedder
 
-    fresh = await asyncio.wait_for(store._run(reload()), timeout=15)
-    assert _native(alpha).state is _native(beta).state is StoreState.CLOSED
-    assert fresh.embedder is not alpha.embedder
-    assert (await _opened_client(store, ALPHA)).embedder is fresh.embedder
+    await asyncio.wait_for(store._run(reload()), timeout=15)
 
 
 @pytest.mark.asyncio

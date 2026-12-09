@@ -406,9 +406,9 @@ class GraphitiStore:
             entry.in_flight -= 1
             if entry.in_flight == 0:
                 released.set()
-                if entry.driver.failed:
+                if entry.driver.failed or entry.graphiti.embedder is not self._embedder:
                     async with lock:
-                        if self._graphs.get(name) is entry:
+                        if self._graphs.get(name) is entry and not entry.in_flight:
                             await self._evict(name)
 
     async def _acquire_graph(self, name: str) -> _OpenGraph | None:
@@ -416,15 +416,16 @@ class GraphitiStore:
         config = self._config_provider()
         signature = embedder_client_signature(config, self._runtime_paths)
         if self._signature != signature:
-            if any(entry.in_flight for entry in self._graphs.values()):
-                return None
-            await self._close_unlocked()
             self._signature = signature
+            self._embedder = None
+            self._reset_startup_backoff()
+            for key in [key for key, handle in self._graphs.items() if not handle.in_flight]:
+                await self._evict(key)
         if self._embedder is None:
             self._embedder = await self._prepare_embedder(config)
         entry = self._graphs.get(name)
         if entry is not None:
-            if not entry.driver.failed:
+            if not entry.driver.failed and entry.graphiti.embedder is self._embedder:
                 return entry
             if entry.in_flight:
                 return None
