@@ -9341,6 +9341,7 @@ visibility = ["mindroom.cli.main"]
 path = "mindroom.cli.headless"
 depends_on = [
     "mindroom.cli.headless_runs",
+    "mindroom.cli.headless_turn",
     "mindroom.cli.headless_worker",
     "mindroom.file_locks",
     "mindroom.logging_config",
@@ -9350,24 +9351,29 @@ visibility = ["mindroom.cli.main"]
 
 [[modules]]
 path = "mindroom.cli.headless_runs"
+depends_on = ["mindroom.atomic_file", "mindroom.file_locks", "mindroom.yaml_io"]
+visibility = ["mindroom.cli.headless", "mindroom.cli.headless_turn", "mindroom.cli.headless_worker"]
+
+[[modules]]
+path = "mindroom.cli.headless_turn"
 depends_on = [
     "mindroom._headless_config",
-    "mindroom.atomic_file",
+    "mindroom.cli.headless_runs",
     "mindroom.config.tool_aliases",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
-    "mindroom.file_locks",
     "mindroom.headless",
+    "mindroom.mcp.errors",
+    "mindroom.providers.live_sessions",
     "mindroom.providers.names",
     "mindroom.redaction",
     "mindroom.runtime_env_policy",
-    "mindroom.yaml_io",
 ]
 visibility = ["mindroom.cli.headless", "mindroom.cli.headless_worker"]
 
 [[modules]]
 path = "mindroom.cli.headless_worker"
-depends_on = ["mindroom.cli.headless_runs", "mindroom.file_locks", "mindroom.logging_config"]
+depends_on = ["mindroom.cli.headless_runs", "mindroom.cli.headless_turn", "mindroom.file_locks", "mindroom.logging_config"]
 visibility = ["mindroom.cli.headless"]
 
 [[modules]]
@@ -14263,7 +14269,7 @@ visibility = ["mindroom.providers.github_copilot.adapter"]
 [[modules]]
 path = "mindroom.providers.live_sessions"
 depends_on = ["mindroom.background_tasks", "mindroom.llm", "mindroom.runtime_shutdown"]
-visibility = ["mindroom.headless", "mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
+visibility = ["mindroom.cli.headless_turn", "mindroom.headless", "mindroom.providers.claude_code", "mindroom.providers.github_copilot.session"]
 
 [[modules]]
 path = "mindroom.providers.session_prompt"
@@ -20796,7 +20802,7 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.hooks.decorators",
 ]
-visibility = ["mindroom.cli.headless_runs", "mindroom.headless"]
+visibility = ["mindroom.cli.headless_turn", "mindroom.headless"]
 
 [[interfaces]]
 from = ["mindroom.headless"]
@@ -20823,7 +20829,6 @@ expose = [
     "RequestHeadersSpec",
     "RunCostBudget",
     "WallTimeBudget",
-    "build_ad_hoc_agent_config",
     "run_agent",
     "run_team",
     "run_turn",

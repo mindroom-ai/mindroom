@@ -18,8 +18,10 @@ from typer.testing import CliRunner
 
 from mindroom import logging_config
 from mindroom.cli.main import app
+from mindroom.file_locks import file_lock_is_held
 from mindroom.llm.provider import ModelIdentity
 from mindroom.providers import registry
+from mindroom.providers.live_sessions import LiveProcess, SessionRegistry
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -191,6 +193,7 @@ def test_tty_is_never_read(cli: Cli, monkeypatch: pytest.MonkeyPatch, arg: list[
         (["-m", "gemini:flash"], "gemini", "flash"),
         (["-a", "coder", "-m", "ollama:alias"], "openai", "shadowed"),
         (["-a", "coder", "-m", "ollama:llama3:8b"], "ollama", "llama3:8b"),
+        (["-m", "fast"], "openai", "speedy"),
     ],
 )
 def test_model_resolution(
@@ -203,6 +206,10 @@ def test_model_resolution(
     """Exact aliases beat provider parsing, retaining the entire fallback graph."""
     data = _config()
     data["models"]["ollama:alias"] = {"provider": "openai", "id": "shadowed", "fallbacks": ["default"]}
+    if options == ["-m", "fast"]:
+        data["models"] = {"fast": priced_model("speedy") | {"fallbacks": ["backup"]}, "backup": priced_model()}
+        data["agents"]["coder"]["model"] = "fast"
+        data["router"] = {"model": "fast"}
     cli.config(data)
 
     def model(config: Config, _paths: object, name: str, **_kwargs: object) -> ScriptedModel:
@@ -323,22 +330,24 @@ def test_opt_in_to_local_tools(cli: Cli, monkeypatch: pytest.MonkeyPatch, target
     data = _config(tools=["shell"], worker_tools=["shell"])
     data["defaults"] = {"worker_tools": ["shell"]}
     data["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
-    path = cli.config(data)
     work = cli.home / "work"
     work.mkdir()
+    path = cli.config(data).rename(work / "review.yaml")
+    config_flags = ("-c", str(path))
     monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "all")
     target_flag = {"agent": ("-a", "coder"), "team": ("-t", "crew"), "ad_hoc": ()}[target]
     if target_flag:
-        rejected = _run(cli.invoke("run", "hello", "--ephemeral", *target_flag), 2)
+        rejected = _run(cli.invoke("run", "hello", "--ephemeral", *config_flags, *target_flag), 2)
         assert "runs shell in a worker" in rejected["error"]["message"]
-    steps = ["done"] if target == "team" else [[("run_shell_command", {"args": "echo hello > marker"})], "done"]
+    shell_call = ("run_shell_command", {"args": 'printf "%s\\n" "$MINDROOM_CONFIG_PATH" > marker'})
+    steps = ["done"] if target == "team" else [[shell_call], "done"]
     ScriptedProvider(steps).install(monkeypatch)
     options = ["-T", "shell,file", "-T", "file"] if not target_flag else [*target_flag, "--local-tools"]
-    state = _run(cli.invoke("run", "hello", "--ephemeral", "-C", str(work), *options))
+    state = _run(cli.invoke("run", "hello", "--ephemeral", "-C", str(work), *config_flags, *options))
     assert state["target"]["kind"] == target
     if target != "team":
         assert state["tool_calls"] == 1
-        assert (work / "marker").read_text() == "hello\n"
+        assert (work / "marker").read_text() == f"{path}\n"
     assert yaml.safe_load(path.read_text()) == data
 
 
@@ -458,3 +467,30 @@ def test_blocking_timeout(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
     assert state["stop_reason"] == "timeout"
     assert state["text"] == "partial"
     assert _run(cli.invoke("wait", state["session_id"]), 130) == state
+
+
+def test_turn_drains_live_provider_before_publication_and_unlock(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A parked provider must close while its CLI turn still owns the session."""
+    cli.config(_config())
+    sessions = SessionRegistry[LiveProcess]("test", "Test Provider")
+    observed: list[tuple[bool, str]] = []
+
+    async def park() -> None:
+        (directory,) = (cli.root / "sessions").iterdir()
+
+        class Process(LiveProcess):
+            async def close(self) -> None:
+                run = json.loads((directory / "run.json").read_bytes())
+                observed.append((file_lock_is_held(directory / "lock"), run["status"]))
+
+        async def launch() -> Process:
+            return Process()
+
+        process = await sessions.open("test", launch, storage_root=directory / "store")
+        assert process is not None
+        sessions.rest(("conversation", "reply", ("held_call",)), process)
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(park), *answer("done")]])})
+    state = _run(cli.invoke("run", "hello"))
+    assert observed == [(True, "running")]
+    assert not file_lock_is_held(cli.directory(state) / "lock")

@@ -50,14 +50,16 @@ _OWNED_BY_ROOT: dict[Path, _OwnedSessions] = {}
 
 @asynccontextmanager
 async def temporary_storage_live_sessions(storage_root: Path) -> AsyncIterator[None]:
-    """Drain CLI sessions, including in-progress retirement, before an invocation removes its unique storage root."""
+    """Drain live sessions opened in this scope before releasing the invocation's storage root."""
     owned: _OwnedSessions = {}
     _OWNED_BY_ROOT[storage_root] = owned
     try:
         yield
     finally:
         try:
-            await asyncio.gather(*(retire() for retire in tuple(owned.values())), return_exceptions=True)
+            await wait_for_future_until_complete(
+                asyncio.gather(*(retire() for retire in tuple(owned.values())), return_exceptions=True),
+            )
         finally:
             del _OWNED_BY_ROOT[storage_root]
 

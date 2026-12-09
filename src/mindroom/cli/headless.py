@@ -19,23 +19,26 @@ from typing import TYPE_CHECKING, Annotated, Any
 import typer
 
 from mindroom.cli import headless_runs as runs
+from mindroom.cli.headless_turn import Emit, Request, execute_turn, load_config
 from mindroom.file_locks import try_exclusive_file_lock
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from typing import TextIO
 
+__all__ = ["app"]
+
 app = typer.Typer(help="Run and manage agents or teams without Matrix or interactive input.", no_args_is_help=True)
 
 
-class Format(StrEnum):
+class _Format(StrEnum):
     """Output modes for inspecting a run."""
 
     json = "json"
     text = "text"
 
 
-class RunFormat(StrEnum):
+class _RunFormat(StrEnum):
     """Output modes for launching a turn."""
 
     json = "json"
@@ -43,10 +46,10 @@ class RunFormat(StrEnum):
     ndjson = "ndjson"
 
 
-Storage = Annotated[Path | None, typer.Option("--storage-path", "-s", help="Headless-only storage root.")]
-InspectFormat = Annotated[Format, typer.Option("--format", "-f", help="Output format.")]
-Timeout = Annotated[float | None, typer.Option("--timeout", help="Timeout in seconds (positive).")]
-SessionID = Annotated[str, typer.Argument(help="Session ID returned by a persistent run.")]
+_Storage = Annotated[Path | None, typer.Option("--storage-path", "-s", help="Headless-only storage root.")]
+_InspectFormat = Annotated[_Format, typer.Option("--format", "-f", help="Output format.")]
+_Timeout = Annotated[float | None, typer.Option("--timeout", help="Timeout in seconds (positive).")]
+_SessionID = Annotated[str, typer.Argument(help="Session ID returned by a persistent run.")]
 
 
 @contextmanager
@@ -73,10 +76,10 @@ def _write(output: TextIO, value: runs.Run) -> None:
     print(json.dumps(value, ensure_ascii=False, allow_nan=False), file=output, flush=True)
 
 
-def _emit(output: TextIO, format_: str, run: runs.Run) -> None:
-    if format_ == "ndjson":
+def _emit(output: TextIO, format_: _Format | _RunFormat, run: runs.Run) -> None:
+    if format_ == _RunFormat.ndjson:
         _write(output, {"type": "result", **run})
-    elif format_ == "json":
+    elif format_ in (_Format.json, _RunFormat.json):
         _write(output, run)
     else:
         if run["text"]:
@@ -92,7 +95,7 @@ def _emit(output: TextIO, format_: str, run: runs.Run) -> None:
 
 
 @contextmanager
-def _command(format_: str, log_level: str = "WARNING") -> Iterator[TextIO]:
+def _command(format_: _Format | _RunFormat, log_level: str = "WARNING") -> Iterator[TextIO]:
     with _isolated_stdout() as output:
         from mindroom.logging_config import use_library_logging  # noqa: PLC0415
 
@@ -176,18 +179,18 @@ def _prepare_launch(launch: runs.Launch, explicit: Path | None) -> runs.Launch:
     if not Path(launch.workdir).is_dir():
         msg = f"Workdir is not an existing directory: {launch.workdir}"
         raise runs.RunError(msg)
-    return launch if path is None else replace(launch, config_path=str(path), config_digest=runs.load_config(path)[1])
+    return launch if path is None else replace(launch, config_path=str(path), config_digest=load_config(path)[1])
 
 
 def _start(
     directory: Path,
     launch: runs.Launch,
-    request: runs.Request,
+    request: Request,
     *,
     ephemeral: bool,
     resume: bool,
     detach: bool,
-    emit: runs.Emit,
+    emit: Emit,
 ) -> tuple[runs.Run, int]:
     lock = None if ephemeral else try_exclusive_file_lock(directory / "lock")
     if lock is None and not ephemeral:
@@ -205,12 +208,12 @@ def _start(
 
             assert lock is not None
             return detach_run(directory, lock, request, new=not resume)
-        run = asyncio.run(runs.execute_turn(directory, run, launch, request, emit=emit))
+        run = asyncio.run(execute_turn(directory, run, launch, request, emit=emit))
         return run, runs.run_exit_code(run)
 
 
-@app.command()
-def run(  # noqa: C901 - flat flag validation followed by one dispatch.
+@app.command("run")
+def _run(  # noqa: C901 - flat flag validation followed by one dispatch.
     prompt: Annotated[str | None, typer.Argument(help="Prompt text, or '-' to read piped stdin.")] = None,
     *,
     stdin: Annotated[bool, typer.Option("--stdin", help="Append piped stdin to the prompt.")] = False,
@@ -237,11 +240,11 @@ def run(  # noqa: C901 - flat flag validation followed by one dispatch.
         float | None,
         typer.Option("--max-cost-usd", help="Positive agent cost limit in USD."),
     ] = None,
-    timeout: Timeout = None,
+    timeout: _Timeout = None,
     schema: Annotated[str | None, typer.Option("--schema", help="Inline JSON Schema or a JSON file path.")] = None,
-    format_: Annotated[RunFormat, typer.Option("--format", "-f", help="Output format.")] = RunFormat.json,
+    format_: Annotated[_RunFormat, typer.Option("--format", "-f", help="Output format.")] = _RunFormat.json,
     config: Annotated[Path | None, typer.Option("--config", "-c", help="Use this config file.")] = None,
-    storage_path: Storage = None,
+    storage_path: _Storage = None,
     log_level: Annotated[str, typer.Option("--log-level", help="Stderr log level.")] = "WARNING",
 ) -> None:
     """Start a turn for a configured agent, team, or standalone agent."""
@@ -263,7 +266,7 @@ def run(  # noqa: C901 - flat flag validation followed by one dispatch.
                 "--minimal, --local-tools, or --ephemeral."
             )
             raise runs.RunError(msg)
-        if detach and (ephemeral or format_ == "ndjson" or os.name != "posix"):
+        if detach and (ephemeral or format_ == _RunFormat.ndjson or os.name != "posix"):
             msg = "--detach requires POSIX and persistent storage, and supports only json or text output."
             raise runs.RunError(msg)
         for value, flag in (
@@ -272,7 +275,7 @@ def run(  # noqa: C901 - flat flag validation followed by one dispatch.
             (max_cost_usd, "--max-cost-usd"),
         ):
             _positive(value, flag)
-        request = runs.Request(
+        request = Request(
             prompt=_prompt(prompt, stdin),
             goal=goal,
             max_model_calls=max_model_calls,
@@ -306,7 +309,7 @@ def run(  # noqa: C901 - flat flag validation followed by one dispatch.
             launch = _prepare_launch(launch, config)
 
         def emit(event: runs.Run) -> None:
-            if format_ == "ndjson" and event["type"] != "result":
+            if format_ == _RunFormat.ndjson and event["type"] != "result":
                 _write(output, event)
 
         with TemporaryDirectory(prefix="mindroom-headless-") if ephemeral else nullcontext(None) as temporary:
@@ -325,20 +328,20 @@ def run(  # noqa: C901 - flat flag validation followed by one dispatch.
         raise typer.Exit(code)
 
 
-@app.command()
-def status(session_id: SessionID, *, storage_path: Storage = None, format_: InspectFormat = Format.json) -> None:
+@app.command("status")
+def _status(session_id: _SessionID, *, storage_path: _Storage = None, format_: _InspectFormat = _Format.json) -> None:
     """Inspect the latest turn without waiting, regardless of its outcome."""
     with _command(format_) as output:
         _emit(output, format_, runs.status_run(runs.session_dir(runs.storage_root(storage_path), session_id)))
 
 
-@app.command()
-def wait(
-    session_id: SessionID,
+@app.command("wait")
+def _wait(
+    session_id: _SessionID,
     *,
-    timeout: Timeout = None,
-    storage_path: Storage = None,
-    format_: InspectFormat = Format.json,
+    timeout: _Timeout = None,
+    storage_path: _Storage = None,
+    format_: _InspectFormat = _Format.json,
 ) -> None:
     """Wait for the latest turn and return its exit code."""
     with _command(format_) as output:
@@ -348,8 +351,8 @@ def wait(
         raise typer.Exit(code)
 
 
-@app.command()
-def cancel(session_id: SessionID, *, storage_path: Storage = None, format_: InspectFormat = Format.json) -> None:
+@app.command("cancel")
+def _cancel(session_id: _SessionID, *, storage_path: _Storage = None, format_: _InspectFormat = _Format.json) -> None:
     """Interrupt the active turn, or return the result of an already finished turn."""
     with _command(format_) as output:
         state, code = runs.cancel_run(runs.session_dir(runs.storage_root(storage_path), session_id))

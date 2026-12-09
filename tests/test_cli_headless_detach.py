@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import yaml
 
-from mindroom.file_locks import file_lock_is_held
+from mindroom.cli import headless_runs
+from mindroom.file_locks import file_lock_is_held, try_exclusive_file_lock
 from tests.providers.golden_support import ndjson_response
 
 if TYPE_CHECKING:
@@ -229,7 +231,7 @@ def test_cancel_gracefully_interrupts_an_uncommitted_request(terminal: Terminal,
 
 
 def test_team_worker_applies_turn_timeout(terminal: Terminal) -> None:
-    """Team readiness preflight accepts a configured team; timeout stops a stalled team leader."""
+    """A detached team reports readiness after opening and times out a stalled leader."""
     run = terminal.launch("--timeout", "3", target=("-t", "crew"))
     _await_text_delta(run)
     done = terminal.invoke("wait", run["session_id"], code=130)
@@ -254,6 +256,54 @@ def test_detached_preflight_rejects_without_orphan(
     assert "no " in failed["error"]["problems"][0]
     assert list((terminal.root / "sessions").iterdir()) == []
     assert not model_server.requests
+
+
+def test_detached_team_rejects_unavailable_required_mcp(terminal: Terminal, model_server: ModelServer) -> None:
+    """A member's required MCP server must be discovered before the launcher reports success."""
+    data = yaml.safe_load(terminal.config.read_text())
+    data["agents"]["coder"]["tools"] = ["mcp_missing"]
+    data["mcp_servers"] = {
+        "missing": {"transport": "stdio", "command": str(terminal.config.parent / "absent"), "required": True},
+    }
+    terminal.config.write_text(yaml.safe_dump(data))
+    failed = terminal.invoke("run", "hello", "-d", "-c", str(terminal.config), "-t", "crew", code=2)
+    assert failed["status"] == "rejected"
+    assert "Required MCP servers failed discovery: missing" in failed["error"]["message"]
+    assert list((terminal.root / "sessions").iterdir()) == []
+    assert not model_server.requests
+
+
+@pytest.mark.parametrize(("settled", "code"), [(True, 0), (False, 3)])
+def test_cancel_reports_completed_or_still_owned_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    settled: bool,
+    code: int,
+) -> None:
+    """Cancel returns the actual outcome if settled, and pending if neither signal frees the lock."""
+    lock = try_exclusive_file_lock(tmp_path / "lock")
+    assert lock is not None
+    run = headless_runs.new_run(tmp_path)
+    run.update(status="running", pid=os.getpid())
+    snapshot = tmp_path / "run.json"
+    headless_runs.write_json(snapshot, run)
+    signals = []
+
+    def kill(pid: int, signum: signal.Signals) -> None:
+        assert pid == run["pid"]
+        signals.append(signum)
+        if settled:
+            run.update(status="finished", ok=True, stop_reason="completed")
+            headless_runs.write_json(snapshot, run)
+            lock.close()
+
+    monkeypatch.setattr(headless_runs, "_GRACE", 0)
+    monkeypatch.setattr(os, "kill", kill)
+    with lock:
+        assert headless_runs.cancel_run(tmp_path) == (run, code)
+        assert file_lock_is_held(tmp_path / "lock") is not settled
+    assert signals == ([signal.SIGINT] if settled else [signal.SIGINT, signal.SIGTERM])
 
 
 def test_killed_worker_is_persistently_lost_and_can_be_resumed(terminal: Terminal, model_server: ModelServer) -> None:

@@ -13,6 +13,7 @@ The agent runs with its configured instructions, model, tools, memory, and subag
 Use [`mindroom headless`](cli.md#headless) to run an agent or team from the terminal with JSON output and optional session continuation.
 For example, `mindroom headless run -a reviewer --timeout 60 'Review the release notes.'` runs a configured agent and reports a turn timeout as `stop_reason: "timeout"` with exit `130`.
 On POSIX, add `--detach` to run in the background, then use `status`, `wait`, or `cancel` with the returned session ID.
+`cancel` returns the settled turn's exit code (`0` for success, `130` for interruption or timeout, `1` for failure or loss), or `3` with the current snapshot if the turn is still active after a bounded wait.
 `--local-tools` opts a configured agent or team into executing tools on the host instead of in a worker, but does not remove [features that require a running daemon](#what-headless-runs-refuse).
 Teams accept structured schemas and model-call limits, but do not accept `--model`, `--minimal`, or `--max-cost-usd`.
 
@@ -170,6 +171,7 @@ The request limit and structured schema apply to the leader, and shared `request
 With `run_team(..., goal=True)`, only the leader gets goal instructions and `complete_goal`; members run normally.
 Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
+An optional zero-argument `on_ready` callback runs after startup, including discovery of required MCP servers, and before the team starts answering.
 
 ## Decide tool approvals inline
 
@@ -240,6 +242,8 @@ Reopening restores the saved history, including prompts and settled output from 
 The next `send()` starts a new turn with a fresh budget.
 Close the original session before reopening it: only one session for a given session database and ID can be open in a process.
 Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
+
+`HeadlessSession` and `run_team()` accept `config_path` to tell tools which file the mapping came from and default `config_dir` to its parent.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 

@@ -820,8 +820,10 @@ class _RunAgentOptions(_AgentOptions, total=False):
 
 
 class _RunTeamOptions(_RuntimeOptions, total=False):
+    config_path: str | Path | None
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]]
     on_event: EventHandler | None
+    on_ready: Callable[[], None] | None
     include_reasoning: bool
     session_id: str | None
 
@@ -849,6 +851,7 @@ class HeadlessSession:
         agent: str,
         storage: str | Path | None = None,
         config_dir: str | Path | None = None,
+        config_path: str | Path | None = None,
         toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
         hooks: Sequence[HookCallback] = (),
         workdir: str | Path | None = None,
@@ -877,6 +880,7 @@ class HeadlessSession:
             config,
             agent=agent,
             config_dir=config_dir,
+            config_path=config_path,
             toolkits=toolkits,
             hooks=hooks,
             workdir=workdir,
@@ -1471,6 +1475,7 @@ async def run_team(
     prompt: str,
     storage: str | Path | None = None,
     config_dir: str | Path | None = None,
+    config_path: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
     workdir: str | Path | None = None,
@@ -1479,13 +1484,17 @@ async def run_team(
     goal: bool = False,
     max_model_calls: int | None = None,
     on_event: EventHandler | None = None,
+    on_ready: Callable[[], None] | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
     on_approval: ApprovalHandler | None = None,
     approval_timeout: float | None = None,
     session_id: str | None = None,
 ) -> HeadlessResult:
-    """Run one configured team turn; the result's text is only the leader's answer, not the members' prose."""
+    """Run one configured team turn, optionally notifying ``on_ready`` after opening the session.
+
+    The result's text is only the leader's answer, not the members' prose.
+    """
     _validate_goal(goal)
     _validate_model_call_limit(max_model_calls)
     _validate_approval(on_approval, approval_timeout)
@@ -1498,6 +1507,7 @@ async def run_team(
             config,
             agent=team,
             config_dir=config_dir,
+            config_path=config_path,
             toolkits=toolkits,
             hooks=hooks,
             workdir=workdir,
@@ -1510,6 +1520,8 @@ async def run_team(
         session_id=session_id,
     )
     try:
+        if on_ready is not None:
+            on_ready()
         observer = None if on_event is None else _Events(on_event, include_reasoning).emit
         async with _turn_scope(opened, opened.authority, request_headers):
             turn = await run_detached_team(

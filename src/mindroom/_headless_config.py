@@ -342,6 +342,7 @@ def validated_config(
     session_id: str | None = None,
     team: bool = False,
     temporary_storage: bool = False,
+    config_path: str | Path | None = None,
 ) -> ValidatedConfig:
     """Return the validated config, paths, and turn identity, or raise ``HeadlessConfigError``.
 
@@ -355,7 +356,7 @@ def validated_config(
     config_dir = None if config_dir is None else Path(config_dir).expanduser().resolve()
     workdir = None if workdir is None else Path(workdir).expanduser().resolve()
     runtime_paths = resolve_runtime_paths(
-        config_path=(storage if config_dir is None else config_dir) / "config.yaml",
+        config_path=Path(config_path) if config_path is not None else (config_dir or storage) / "config.yaml",
         config_dir=config_dir,
         storage_path=storage,
     )

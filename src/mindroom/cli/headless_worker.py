@@ -15,21 +15,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.cli.headless_runs import (
-    Launch,
-    Request,
-    Run,
-    execute_turn,
-    read_json,
-    run_exit_code,
-    status_run,
-    write_json,
-)
+from mindroom.cli.headless_runs import Launch, Run, read_json, run_exit_code, status_run, write_json
+from mindroom.cli.headless_turn import Request, execute_turn
 from mindroom.file_locks import try_exclusive_file_lock
 from mindroom.logging_config import use_library_logging
 
 if TYPE_CHECKING:
     from typing import TextIO
+
+__all__ = ["detach_run"]
 
 
 def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) -> tuple[Run, int]:
@@ -85,7 +79,7 @@ def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) ->
     return run, run_exit_code(run)
 
 
-def main() -> int:
+def _main() -> int:
     """Run one turn while retaining the inherited lock until publication completes."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -119,4 +113,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_main())

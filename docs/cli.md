@@ -1525,6 +1525,16 @@ mindroom headless cancel "$session_id"  # Only if you want to stop the turn.
 Persistent runs keep a separate `events-turn-N.ndjson` for each turn, linked by `events_path`.
 `--ephemeral` discards state at exit, returns a null `session_id`, and cannot be detached or resumed.
 
+JSON snapshots use `schema: "mindroom.headless/v1"`; the NDJSON `result` adds `type: "result"` to the same fields.
+
+| Fields | Active (`starting` or `running`) | Terminal (`finished`, `rejected`, or `lost`) |
+| --- | --- | --- |
+| `session_id`, `events_path`, `turn`, `target`, `pid` | Session and event file, turn number, target `{kind, name}`, and owner PID once known. | Same fields; session and event file are `null` for ephemeral runs or errors without a session, and target and PID are `null` if not known. |
+| `ok`, `stop_reason`, `error`, `started_at`, `duration_seconds` | Start timestamp only; the other fields are `null`. | `ok` is a boolean and `stop_reason` explains the outcome; `error` is `null` or an object with `type` and `message`, and duration is `null` if not recorded. |
+| `text`, `parsed`, `model`, `model_calls`, `tool_calls` | Empty text, `null` parsed output and model, and zero counters; use events for live output. | Final or partial text, parsed JSON if validated, model name if recorded, and recorded counters. |
+| `usage`, `cost_usd`, `cost_unknown` | `null`, `null`, and `false`. | Usage is `null` if no metrics were recorded; cost is `null` if no price or billable usage was recorded, not zero. `cost_unknown: true` means a reported cost may be incomplete. |
+| `warnings` | Array of warnings, possibly empty. | Same field. |
+
 Use `-s DIR` or `MINDROOM_HEADLESS_STORAGE_PATH` on all four commands to override `~/.mindroom/headless/`.
 Headless sessions use private SQLite storage, never the live runtime's storage or configured PostgreSQL databases.
 `--local-tools` opts configured agents and teams into running their tools directly on this machine, without a sandbox worker; `-C DIR` selects their working directory.
@@ -1536,10 +1546,11 @@ See [Headless Runs](headless.md#terminal-and-ci) for feature limits.
 | `0` | Turn completed, detached launch accepted, or `status` found the session (even if failed or lost). |
 | `1` | Turn failed, reached a limit, or the worker was lost. |
 | `2` | Usage or preflight rejection, unsupported platform, or session not found. |
-| `3` | Session busy on resume, or `wait --timeout` expired. |
+| `3` | Session busy on resume, `wait --timeout` expired, or the turn is still active after `cancel`'s bounded wait. |
 | `130` | Turn interrupted by a signal, cancellation, or `run --timeout`. |
 
-`wait` returns the turn's exit code once it finishes, and `cancel` returns that same code if the turn was already finished.
+`wait` and `cancel` return the settled turn's exit code once it stops, including `0` if it completed before cancellation took effect.
+If cancellation is still pending, exit `3` includes the current snapshot; use `wait` to get the final result.
 A turn timeout reports `stop_reason: "timeout"`; a signal or cancellation reports `"interrupted"`.
 
 ## trigger
