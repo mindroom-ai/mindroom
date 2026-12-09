@@ -869,6 +869,43 @@ def test_root_conftest_cached_fixture_owners_include_dynamic_requests(tmp_path: 
     assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
 
 
+@pytest.mark.parametrize("preload", [False, True], ids=["cold", "already-active"])
+def test_root_conftest_cached_fixture_replays_its_own_dynamic_requests(tmp_path: Path, preload: bool) -> None:
+    """Later files depend on a dynamic fixture even if pytest only returns the outer cached value."""
+    conftest, target = "tests/conftest.py", "src/pkg/target.py"
+    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
+    first_args = "limit, cached" if preload else "cached"
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            conftest: """
+            import pytest
+
+            @pytest.fixture(scope="session")
+            def limit():
+                from pkg.target import LIMIT
+                return LIMIT
+
+            @pytest.fixture(scope="session")
+            def middle(request):
+                return request.getfixturevalue("limit")
+
+            @pytest.fixture(scope="session")
+            def cached(request):
+                return request.getfixturevalue("middle")
+            """,
+            target: "LIMIT = 5\n",
+            first: f"def test_limit({first_args}): assert cached == 5\n",
+            second: "def test_limit(cached): assert cached == 5\n",
+            other: "def test_ok(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, first, second, other)
+    assert report[second]["executed"] == [f"{conftest}::{name}" for name in ("cached", "limit", "middle")]
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
+
+
 @pytest.mark.parametrize(
     ("expression", "scope"),
     [
@@ -896,6 +933,44 @@ def test_root_conftest_static_dependencies_are_scoped(tmp_path: Path, expression
     files = {importer: _row(), fixture_user: _row(f"{conftest}::fixture"), other: _row()}
     expected = {"module": set(files), "fixture": {importer, fixture_user}, "passive": {importer}}
     assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == expected[scope]
+
+
+def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path: Path) -> None:
+    """Class statements and definition headers run before the probe can attribute them to tests."""
+    used, other = "tests/test_used.py", "tests/test_other.py"
+    conftest = "tests/conftest.py"
+    eager = {
+        f"src/pkg/{name}.py"
+        for name in ("body", "base", "class_decorator", "method_default", "function_decorator", "function_default")
+    }
+    deferred = {f"src/pkg/{name}.py" for name in ("method_body", "function_body")}
+    _write_sources(
+        tmp_path,
+        {
+            **dict.fromkeys(eager | deferred, "VALUE = 1\n"),
+            conftest: """
+            import importlib
+
+            @importlib.import_module("pkg.class_decorator").decorator
+            class Example(importlib.import_module("pkg.base").Base):
+                from pkg.body import VALUE
+
+                def method(self, default=importlib.import_module("pkg.method_" + "default")):
+                    return importlib.import_module("pkg.method_body")
+
+            def _default():
+                from pkg.function_default import VALUE
+                return VALUE
+
+            @importlib.import_module("pkg.function_decorator").decorator
+            async def helper(default=_default()):
+                from pkg.function_body import VALUE
+            """,
+        },
+    )
+    reverse = {f"{conftest}::Example": {used}, f"{conftest}::helper": {used}}
+    matched = pytest_plan._python_tests(tmp_path, eager | deferred, {used, other}, reverse)
+    assert matched == ({path: {used, other} for path in eager} | {path: {used} for path in deferred})
 
 
 def test_root_conftest_qualified_global_reads_follow_reexports(tmp_path: Path) -> None:
@@ -1008,6 +1083,20 @@ def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> lis
         "--python-version=3.13",
         f"--repo-root={root}",
     ]
+
+
+def test_merge_omits_invalid_python_from_optional_static_cache(tmp_path: Path) -> None:
+    """A passing suite can publish a map even when it tracks invalid Python as test data."""
+    repo = _init_repo(tmp_path)
+    test = "tests/test_fixture.py"
+    invalid = {"tests/fixtures/bad_syntax.py": "def invalid(:\n", "tests/fixtures/bad_compile.py": "return\n"}
+    _commit(repo, {test: "def test_ok(): pass\n", **invalid})
+    reports, output = tmp_path / "reports", tmp_path / "tia.json.gz"
+    _write(reports, "tia-shard-1/master.json", json.dumps({test: _row()}))
+    subprocess.run(_merge_command(repo, reports, output, 1), cwd=ROOT, check=True, timeout=15)
+    data = pytest_plan._read_map(output)
+    assert data["files"] == {test: _row()}
+    assert set(data["static_analysis"]) == {test}
 
 
 @pytest.mark.parametrize(

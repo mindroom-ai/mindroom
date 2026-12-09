@@ -493,6 +493,19 @@ def _conftest_owner(node: ast.stmt) -> str:
     return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else _MODULE
 
 
+def _definition_time(node: ast.stmt) -> ast.stmt:
+    """Keep class bodies and definition headers, but omit deferred function and method bodies."""
+    node = deepcopy(node)
+    pending: list[ast.AST] = [node]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child.body = [ast.copy_location(ast.Pass(), child)]
+        else:
+            pending.extend(ast.iter_child_nodes(child))
+    return node
+
+
 def _without_passive_refs(tree: ast.Module) -> ast.Module:
     """Neutralize only literal keys of audited, already-loaded module checks."""
     tree = deepcopy(tree)
@@ -534,9 +547,10 @@ def _conftest_facts(source: bytes) -> Iterator[tuple[str, _StaticFacts]]:
     tree, _ = _parse_python(source, _CONFTEST)  # Validate the original, unmodified file first.
     nodes = [(node, _conftest_owner(node)) for node in tree.body]
     names = {owner for _, owner in nodes} - {_MODULE}
+    eager = {node: _definition_time(node) for node, owner in nodes if owner != _MODULE}
     references: dict[str, set[str]] = defaultdict(set)
     references[_MODULE] = set()  # Analyze module-level imports first, as globals for the other scopes.
-    for node, owner in nodes:
+    for node, owner in [*nodes, *((node, _MODULE) for node in eager.values())]:
         references[owner].update(
             load.id
             for load, _ in _runtime_nodes(node, track_function_scopes=False)
@@ -551,7 +565,12 @@ def _conftest_facts(source: bytes) -> Iterator[tuple[str, _StaticFacts]]:
             new = references[pending.pop()] - reachable
             reachable.update(new)
             pending.extend(new)
-        scoped = ast.Module(body=[node for node, key in nodes if key in reachable], type_ignores=[])
+        if owner == _MODULE:
+            # Definitions execute before the probe starts, but unreferenced callable bodies do not.
+            body = [node if key in reachable else eager[node] for node, key in nodes]
+        else:
+            body = [node for node, key in nodes if key in reachable]
+        scoped = ast.Module(body=body, type_ignores=[])
         filtered = _without_passive_refs(scoped)
         if owner != _MODULE:
             filtered.body[:0] = futures
@@ -586,11 +605,16 @@ def _live_facts(root: Path, path: str) -> _StaticFacts:
 
 def build_static_analysis(root: Path) -> dict[str, _CachedFacts]:
     """Build reusable static facts for the clean tracked regular files at HEAD."""
-    return {
-        path: {"blob": blob, **_live_facts(root, path)}
-        for path, blob in _tracked_blobs(root).items()
-        if (root / path).is_file() and not (root / path).is_symlink()
-    }
+    analysis: dict[str, _CachedFacts] = {}
+    for path, blob in _tracked_blobs(root).items():
+        if not (root / path).is_file() or (root / path).is_symlink():
+            continue
+        try:
+            facts = _live_facts(root, path)
+        except ValueError:
+            continue  # Invalid test data is not cacheable; a live plan still fails closed.
+        analysis[path] = {"blob": blob, **facts}
+    return analysis
 
 
 def _analysis_entries(

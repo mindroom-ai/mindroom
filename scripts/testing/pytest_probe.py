@@ -119,6 +119,7 @@ class _Probe:
         self.current = ""
         self.active: _Entry | None = None
         self.conftest_lines = _conftest_lines(root)
+        self.fixture_dependencies: dict[pytest.FixtureDef[object], set[str]] = {}
         self.prefix = f"{root}/"
         prefix = self.prefix
         self.relative = cache(lambda filename: filename.removeprefix(prefix))
@@ -151,12 +152,46 @@ class _Probe:
             return f"{_CONFTEST}::{_MODULE}"
         return self.conftest_lines.get(code.co_firstlineno, f"{_CONFTEST}::{_MODULE}")
 
+    def _fixture_keys(self, fixturedef: pytest.FixtureDef[object]) -> Iterator[str]:
+        code = getattr(unwrap(fixturedef.func), "__code__", None)
+        if code is not None and self.relative(code.co_filename) == _CONFTEST:
+            yield self._conftest_key(code)
+        yield from self.fixture_dependencies.get(fixturedef, ())
+
+    @contextmanager
+    def _capture_fixture_dependencies(
+        self,
+        fixturedef: pytest.FixtureDef[object],
+        request: pytest.FixtureRequest,
+    ) -> Iterator[None]:
+        self.fixture_dependencies.pop(fixturedef, None)  # Setup creates a new cache entry.
+        if request.scope == "function":
+            yield
+            return
+
+        from pytest import MonkeyPatch  # noqa: PLC0415, PT013 - the merge CLI is stdlib-only.
+
+        # A cache hit does not repeat dynamic requests. Capture resolved fixtures even if
+        # already active, and carry forward any dependencies of their own cached values.
+        dependencies: set[str] = set()
+        getfixturevalue = request.getfixturevalue
+
+        def record(argname: str) -> object:
+            value = getfixturevalue(argname)
+            if (dependency := request._fixture_defs.get(argname)) is not None:
+                dependencies.update(self._fixture_keys(dependency))
+            return value
+
+        with MonkeyPatch.context() as patch:
+            patch.setitem(vars(request), "getfixturevalue", record)  # Shadow only this SubRequest.
+            yield
+        if dependencies:
+            self.fixture_dependencies[fixturedef] = dependencies
+
     def _record_fixtures(self, item: pytest.Item) -> None:
         if (row := self.active) is not None:
             for fd in getattr(getattr(item, "_request", None), "_fixture_defs", {}).values():
-                code = getattr(unwrap(fd.func), "__code__", None)
-                if code is not None and self.relative(code.co_filename) == _CONFTEST:
-                    row["executed"].add(self._conftest_key(code))
+                row["executed"].update(self._fixture_keys(fd))
 
     def _activate(self, path: str) -> None:
         if not self.current and self.tool is not None and not sys.monitoring.get_events(self.tool):
@@ -209,6 +244,15 @@ def pytest_configure(config: pytest.Config) -> None:
     from pytest import Collector, Module, hookimpl  # noqa: PLC0415, PT013 - the merge CLI is stdlib-only.
 
     class Probe(_Probe):
+        @hookimpl(hookwrapper=True, tryfirst=True)
+        def pytest_fixture_setup(
+            self,
+            fixturedef: pytest.FixtureDef[object],
+            request: pytest.FixtureRequest,
+        ) -> Iterator[None]:
+            with self._capture_fixture_dependencies(fixturedef, request):
+                yield
+
         @hookimpl(hookwrapper=True)
         def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
             self._record_fixtures(item)
