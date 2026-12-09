@@ -270,6 +270,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         cold_cache = judgments.cold_cache(config, name)
         cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model, owner=name)
+        yield _Site(f"{site}.default_subagent_model", "chat", agent.default_subagent_model, owner=name)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
         zoned = _has_zone(config, name)
         if zoned:

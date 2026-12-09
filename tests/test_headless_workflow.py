@@ -2274,6 +2274,36 @@ async def test_run_workflow_rejects_two_cost_limits(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_host_ledger", [False, True], ids=["workflow-cap", "host-ledger"])
+async def test_standalone_workflow_explicit_node_cap_uses_the_full_run_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    use_host_ledger: bool,
+) -> None:
+    """An explicit node cap does not reintroduce the child reserve in a standalone workflow."""
+    config = _config("workflow", "shell")
+    config["models"]["default"] = priced_model()
+    worker = ScriptedModel(
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(800_000, 0)), answer("Ready")],
+        identity=ModelIdentity(id="scripted", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": worker})
+    result = await run_workflow(
+        config,
+        agent="coder",
+        storage=tmp_path,
+        source='from mindroom.workflow import agent\ndef main(args): return agent("Go", max_cost_usd=1)',
+        max_cost_usd=None if use_host_ledger else 1,
+        cost_budget=RunCostBudget(1) if use_host_ledger else None,
+    )
+
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Ready"), result.error
+    assert len(worker.requests) == 2
+    assert result.usage.cost_usd == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
 async def test_standalone_workflow_enforces_its_own_budget_between_requests(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

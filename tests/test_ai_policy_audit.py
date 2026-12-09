@@ -408,6 +408,32 @@ def _primary_by_site(report: AIPolicyAuditReport) -> dict[str, dict[str, Any]]:
     return {row["site"]: row for row in report["entries"] if row["fallback_of"] is None}
 
 
+@pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
+def test_strict_checks_default_subagent_model_in_the_workflow_owners_zone(tmp_path: Path, personal: bool) -> None:
+    """A workflow-only owner with an allowed lead still blocks a denied default self-copy model."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    agent = {
+        "display_name": "Mind",
+        "tools": ["workflow"],
+        "allow_ai_tags": ["local"],
+        "default_subagent_model": "cloud",
+    }
+    if personal:
+        source.pop("agents")
+        source["personal_agents"] = {"pet": {"agent": agent}}
+    else:
+        source["agents"] = {"mind": agent}
+    site = "personal_agents.pet.agent" if personal else "agents.mind"
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    assert report["blocked_primary_count"] == 1
+    primary = _primary_by_site(report)
+    assert primary[site]["verdict"] == "ALLOW"
+    row = primary[f"{site}.default_subagent_model"]
+    assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+
+
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     """An unused reranker contributes tag inventory but cannot fail strict mode."""
     source = _audit_source()

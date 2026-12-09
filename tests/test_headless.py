@@ -1695,6 +1695,37 @@ async def test_headless_session_uses_the_supplied_budgets(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
+async def test_capped_send_stops_its_child_when_the_host_ledger_is_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child in a capped send honors the host cap beyond the supplied session ledger."""
+    config = _config(delegate_to=["coder"])
+    config["models"] = {"default": priced_model(), "worker": priced_model("worker")}
+    host = RunCostBudget(1)
+    session_budget = host.for_send(0.8, 0.75)
+
+    async def observe_host_spend() -> None:
+        send_budget = current_run_cost_budget()
+        assert send_budget is not None
+        assert send_budget is not session_budget
+        send_budget.record_observed_total_usd(1.1)
+
+    lead = ScriptedModel([calls(tool_call("run_subagent", "child", task="Look", model="worker"))])
+    worker = ScriptedModel(
+        [
+            [Await(observe_host_spend), *calls(tool_call("run_shell_command", "work", args="echo work"))],
+            answer("Unnecessary request", usage(50_000, 0)),
+        ],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(config, agent="coder", cost_budget=session_budget) as session:
+        result = await session.send("Go", max_cost_usd=0.5)
+
+    assert len(worker.requests) == 1
+    assert (result.model_calls, result.stop_reason) == (1, "max_cost_usd")
+    assert host.total_spend_usd == pytest.approx(1.1)
+
+
+@pytest.mark.asyncio
 async def test_budget_hard_stops_child_without_spending_a_wrap_up(monkeypatch: pytest.MonkeyPatch) -> None:
     """The lead's tool-request charge counts before delegation; at 90% there is no wrap-up."""
     config = _config(delegate_to=["coder"])

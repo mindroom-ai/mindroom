@@ -613,11 +613,11 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
     return publish_usage
 
 
-def delegation_cost_limit(value: object) -> float | None:
-    """Validate a tool's explicit child cap and clamp it to the current shared reserve."""
+def delegation_cost_limit(value: object, *, cap_parent: str | None = None) -> float | None:
+    """Validate an explicit child cap and clamp it to headroom under its enclosing scope."""
     limit = validate_max_cost_usd(value)
     if limit is not None and (budget := current_run_cost_budget()) is not None:
-        remaining = budget.remaining_child_usd
+        remaining = budget.remaining_for_child(cap_parent)
         if remaining > 0:
             return min(limit, remaining)
     return limit

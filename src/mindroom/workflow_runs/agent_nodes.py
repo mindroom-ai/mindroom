@@ -332,10 +332,13 @@ def _node_persona_cap(run: WorkflowRun, owner: ToolExecutionIdentity) -> Subagen
 def _node_delegation_arguments(
     source: dict[str, object],
     correction_cap_usd: float | None,
+    *,
+    cap_parent: str | None,
 ) -> tuple[dict[str, object], float | None]:
     arguments = {_RENAMED.get(name, name): value for name, value in source.items() if name in _OPTIONS}
     try:
-        cap = delegation_cost_limit(arguments.get("max_cost_usd") if correction_cap_usd is None else correction_cap_usd)
+        raw_cap = arguments.get("max_cost_usd") if correction_cap_usd is None else correction_cap_usd
+        cap = delegation_cost_limit(raw_cap, cap_parent=cap_parent)
     except ValueError as exc:
         raise AgentNodeError(str(exc)) from exc
     return arguments, cap
@@ -355,11 +358,12 @@ def _prepare_turn_spec(
     correction: str | None,
     correction_cap_usd: float | None,
     previous: DelegationChild | None,
+    cap_parent: str | None,
 ) -> tuple[DelegationTarget, DelegationChild, JobSpec]:
     """Resolve a fresh or continued child target, authorize it under `workflow`, and build its job spec."""
     config, paths, caller = context.current_config, context.runtime_paths, run.agent_name
     source = session.request if session is not None else node.request
-    arguments, max_cost_usd = _node_delegation_arguments(source, correction_cap_usd)
+    arguments, max_cost_usd = _node_delegation_arguments(source, correction_cap_usd, cap_parent=cap_parent)
     if session is not None:
         arguments["task"] = prompt
     if correction is None and follow_up is not None:
@@ -490,8 +494,8 @@ async def _admit_node_budget(
     node: WorkflowNode,
     *,
     is_correction: bool,
-) -> RunCostBudget | None:
-    """Return the workflow's live ledger, or refuse a turn with no budget left to spend."""
+) -> tuple[RunCostBudget | None, str | None]:
+    """Return the workflow's live ledger and enclosing cap scope, or refuse a turn with no budget left."""
     if run.max_cost_usd is not None or run.parent_run_id is not None:
         await engine.ensure_run_budget(run)
     if (binding := lookup_workflow_budget_binding(run.run_id)) is not None:
@@ -499,10 +503,9 @@ async def _admit_node_budget(
     else:
         budget, parent, scope_key = current_run_cost_budget(), running_child_id(), None
     if budget is None:
-        return None
+        return None, None
     cap_parent = scope_key or parent
-    exhausted = budget.children_exhausted if cap_parent is None else budget.remaining_for_child(cap_parent) <= 0
-    if exhausted or (
+    if budget.remaining_for_child(cap_parent) <= 0 or (
         is_correction
         and budget.workflow_correction_exhausted(
             (run.run_id, node.key, node.generation),
@@ -512,7 +515,7 @@ async def _admit_node_budget(
     ):
         mark_workflow_budget_stopped(run.run_id)
         raise AgentNodeError(budget.child_refusal())
-    return budget
+    return budget, cap_parent
 
 
 async def launch_child(
@@ -543,7 +546,7 @@ async def launch_child(
     *correction*: it is authorized as the first was, and is a job and a ledger entry of its own. *made* says
     whether an earlier turn started a tool call, which the node keeps.
     """
-    budget = await _admit_node_budget(engine, run, node, is_correction=correction is not None)
+    budget, cap_parent = await _admit_node_budget(engine, run, node, is_correction=correction is not None)
     context, runtime = engine.authorize(run), engine.agents()
     if context is None:
         raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
@@ -594,6 +597,7 @@ async def launch_child(
             correction=correction,
             correction_cap_usd=correction_cap_usd,
             previous=previous,
+            cap_parent=cap_parent,
         )
         handle = DispatchHandle(
             "job",

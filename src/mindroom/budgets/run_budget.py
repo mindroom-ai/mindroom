@@ -216,7 +216,7 @@ class RunCostBudget:
 
     @property
     def remaining_run_usd(self) -> float:
-        """Known headroom under both applicable run caps."""
+        """Known headroom under all applicable run caps."""
         with self._lock:
             remaining = self._remaining(*self._totals())[0]
         return remaining if self._session is None else min(remaining, self._session.remaining_run_usd)
@@ -224,9 +224,7 @@ class RunCostBudget:
     @property
     def remaining_child_usd(self) -> float:
         """Known headroom for all further child work, also bounded by the run caps."""
-        with self._lock:
-            remaining = self._remaining(*self._totals())[1]
-        return remaining if self._session is None else min(remaining, self._session.remaining_child_usd)
+        return self.remaining_for_child(None)
 
     @property
     def children_exhausted(self) -> bool:
@@ -261,11 +259,12 @@ class RunCostBudget:
     def _explicit_headroom(self, key: str) -> float:
         return min((remaining_cost_usd(spent, cap) for spent, cap in self._explicit_usage(key)), default=inf)
 
-    def remaining_for_child(self, key: str) -> float:
-        """Return headroom for descendants of this child under its subtree and the shared caps."""
+    def remaining_for_child(self, key: str | None) -> float:
+        """Return headroom for child work under the given scope, or the general reserve without one."""
         with self._lock:
-            standalone = any(self._workflow_scopes.get(ancestor) for ancestor in self._ancestors(key))
-            remaining = min(self._explicit_headroom(key), self._remaining(*self._totals(), standalone=standalone)[1])
+            _, remaining = self._remaining(*self._totals(), standalone=self._is_standalone_scope(key))
+            if key is not None:
+                remaining = min(remaining, self._explicit_headroom(key))
         return remaining if self._session is None else min(remaining, self._session.remaining_for_child(key))
 
     def _branch_owner(self, root: _BranchKey, parent: str | None) -> _BranchKey:
@@ -279,13 +278,14 @@ class RunCostBudget:
         scope_key: str | None = None,
     ) -> bool:
         """Check a node's cumulative share before starting another attempt of the same generation."""
+        cap_parent = scope_key or parent
         with self._lock:
             owner = self._branch_owner(branch, parent)
-            standalone = self._is_standalone_branch(owner)
+            standalone = self._is_standalone_scope(cap_parent)
             _, remaining = self._remaining(*self._totals(), standalone=standalone)
             exhausted = (
                 remaining <= 0
-                or (scope_key is not None and self._explicit_headroom(scope_key) <= 0)
+                or (cap_parent is not None and self._explicit_headroom(cap_parent) <= 0)
                 or (not standalone and self._share_exhausted(owner, remaining))
             )
         return exhausted or (
@@ -293,8 +293,8 @@ class RunCostBudget:
             and self._session.workflow_correction_exhausted(branch, parent=parent, scope_key=scope_key)
         )
 
-    def _is_standalone_branch(self, branch: _BranchKey) -> bool:
-        return isinstance(branch, str) and self._workflow_scopes.get(branch, False)
+    def _is_standalone_scope(self, key: str | None) -> bool:
+        return any(self._workflow_scopes.get(ancestor, False) for ancestor in self._ancestors(key))
 
     def _share_exhausted(self, branch: _BranchKey, remaining: float) -> bool:
         """Test the branch's share of the pool, including it in the cohort even before admission."""
@@ -314,7 +314,7 @@ class RunCostBudget:
             run, children = self._totals()
             wrap_threshold = 0.90 * self.max_cost_usd
             branch = self._branch.get(key, key)
-            standalone = self._is_standalone_branch(branch)
+            standalone = self._is_standalone_scope(key)
             run_remaining, remaining = self._remaining(run, children, standalone=standalone)
             hard_stop = run_remaining <= 0
             explicit_wrap = False
@@ -333,15 +333,15 @@ class RunCostBudget:
     ) -> Literal["allow", "wrap_up", "stop"]:
         """Allow a request, one tool-free wrap-up if safe, or no further requests for a registered child."""
         hard_stop, pool_over, explicit_wrap, pool_wrap, can_wrap = self._child_limits(child_key)
-        if self._session is not None:
-            session_stop, session_over, session_explicit, session_pool, session_can_wrap = self._session._child_limits(
-                child_key,
-            )
-            hard_stop |= session_stop
-            pool_over |= session_over
-            explicit_wrap |= session_explicit
-            pool_wrap |= session_pool
-            can_wrap &= session_can_wrap
+        outer = self._session
+        while outer is not None:
+            outer_stop, outer_over, outer_explicit, outer_pool, outer_can_wrap = outer._child_limits(child_key)
+            hard_stop |= outer_stop
+            pool_over |= outer_over
+            explicit_wrap |= outer_explicit
+            pool_wrap |= outer_pool
+            can_wrap &= outer_can_wrap
+            outer = outer._session
         with self._lock:
             if hard_stop or child_key in self._wrapped:
                 return "stop"
