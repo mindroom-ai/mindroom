@@ -136,6 +136,7 @@ def native_delegation_config(agents: Mapping[str, AgentConfig], **fields: object
 
     Background tool jobs are off: a delegating parent then pauses for the native delegation driver.
     """
+    fields.setdefault("models", {"default": {"provider": "openai", "id": "scripted"}})
     return Config(
         agents=dict(agents),
         background_tool_jobs={"enabled": False},

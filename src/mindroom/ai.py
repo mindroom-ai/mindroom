@@ -1384,6 +1384,7 @@ async def run_delegated_child_response(
         runtime_paths=runtime_paths,
         execution_identity=replace(identity, agent_name=child.caller_agent_name),
         depth=child.depth - 1,
+        model=child.requested_model_name,
         grant=delegation_grant(child),
     )
     if isinstance(authorized_config, str):

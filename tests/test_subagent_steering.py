@@ -46,8 +46,8 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
 
 
-async def _start(conversation: _Conversation) -> tuple[str, str]:
-    call = tool_call("run_subagent", "start", title="Report", task="Report", agent_name="code", background_after=0)
+async def _start(conversation: _Conversation, agent_name: str = "code") -> tuple[str, str]:
+    call = tool_call("run_subagent", "start", title="Report", task="Report", agent_name=agent_name, background_after=0)
     run = await conversation.reply(calls(call), answer("Parent free"))
     handle = json.loads(str(answer_of(run, "start").content))
     return handle["job_id"], handle["subagent_id"]
@@ -397,6 +397,43 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         await wait_for_status(conversation.runtime, job_id, "completed")
         with tool_runtime_context(context):
             assert await toolkit.steer_subagent(spliced, "Probe") == hint
+    finally:
+        release.set()
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_steering_rechecks_the_running_self_copy_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Steering checks the child's saved model, not the parent's model or its new self-copy default."""
+    config = delegating_config()
+    config.models["fast"] = ModelConfig(provider="openai", id="fast")
+    leader = config.agents["leader"]
+    leader.delegate_to = ["leader"]
+    leader.default_subagent_model, leader.allowed_subagent_models = "fast", ["fast"]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        started.set()
+        await release.wait()
+
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    await conversation.open([Await(hold), *answer("Draft")], answer("Done"))
+    install_model_providers(monkeypatch, {"fast": _child_model(conversation)})
+    try:
+        job_id, subagent_id = await _start(conversation, "leader")
+        await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
+        assert json.loads(await _steer(conversation, subagent_id, "Add a summary"))["status"] == "queued"
+        live = config.model_copy(deep=True)
+        live.agents["leader"].default_subagent_model = None
+        live.agents["leader"].allowed_subagent_models = ["default"]
+        context = replace(turn_tool_context(config, conversation.paths, _IDENTITY), config_provider=lambda: live)
+        toolkit = DelegateTools("leader", conversation.paths, config, tmp_path, _IDENTITY, calls_as_jobs=True)
+        with tool_runtime_context(context):
+            assert await toolkit.steer_subagent(subagent_id, "Another note") == (
+                "Cannot delegate: model 'fast' is not allowed. Allowed models: default."
+            )
+        release.set()
+        await wait_for_status(conversation.runtime, job_id, "completed")
     finally:
         release.set()
         await conversation.close()

@@ -410,18 +410,19 @@ def _primary_by_site(report: AIPolicyAuditReport) -> dict[str, dict[str, Any]]:
 
 @pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
 @pytest.mark.parametrize("grant", [None, "workflow", "delegate"], ids=["no-grant", "workflow", "delegate"])
-def test_strict_checks_default_subagent_model_only_with_a_self_copy_grant(
+def test_strict_checks_subagent_models_only_with_a_grant(
     tmp_path: Path,
     personal: bool,
     grant: str | None,
 ) -> None:
-    """Strict audit blocks a denied self-copy model only when the owner can use it."""
+    """Strict audit checks each offered model only when the owner can use delegation or workflows."""
     source = _audit_source()
     source.pop("ai_policy")
     agent: dict[str, object] = {
         "display_name": "Mind",
         "allow_ai_tags": ["local"],
         "default_subagent_model": "cloud",
+        "allowed_subagent_models": ["default", "cloud"],
     }
     if grant == "workflow":
         agent["tools"] = ["workflow"]
@@ -436,15 +437,20 @@ def test_strict_checks_default_subagent_model_only_with_a_self_copy_grant(
 
     blocked = int(grant is not None)
     report = _strict_report(_write_config(tmp_path, source), exit_code=blocked)
-    assert report["blocked_primary_count"] == blocked
+    assert report["blocked_primary_count"] == 2 * blocked
     primary = _primary_by_site(report)
     assert primary[site]["verdict"] == "ALLOW"
-    row = primary.get(f"{site}.default_subagent_model")
+    default = primary.get(f"{site}.default_subagent_model")
+    denied = primary.get(f"{site}.allowed_subagent_models.cloud")
+    local = primary.get(f"{site}.allowed_subagent_models.default")
     if grant is None:
-        assert row is None
+        assert default is denied is local is None
     else:
-        assert row is not None
-        assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+        for row in (default, denied):
+            assert row is not None
+            assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+        assert local is not None
+        assert local["verdict"] == "ALLOW"
 
 
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:

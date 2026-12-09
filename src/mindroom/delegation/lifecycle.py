@@ -28,7 +28,7 @@ from mindroom.budgets.run_budget import (
     mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
-from mindroom.config.models import unsupported_level_message
+from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.constants import LEGACY_COST_ID, MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
@@ -1054,6 +1054,37 @@ def live_delegation_config(config: Config) -> Config:
     return live if live is not None else config
 
 
+def _model_refusal(
+    model: str | None,
+    *,
+    allowed: list[str] | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scope: ModelScope,
+) -> str | None:
+    if model is None:
+        if allowed is not None:
+            effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
+            if split_model_reference(effective)[0] not in allowed:
+                return f"Cannot delegate: model '{effective}' is not allowed. Allowed models: {', '.join(sorted(allowed))}."
+        return None
+
+    if allowed is not None:
+        base = split_model_reference(model)[0] if isinstance(model, str) else None
+        if base not in allowed:
+            detail = f"Unknown model '{model}'"
+            if base in config.models.keys():  # noqa: SIM118 - ModelTable.__contains__ accepts name@level
+                detail = f"model '{model}' is not allowed"
+            return f"Cannot delegate: {detail}. Allowed models: {', '.join(sorted(allowed))}."
+
+    if isinstance(model, str) and model in config.models:
+        return None
+    available_models = ", ".join(sorted(config.models if allowed is None else allowed))
+    label = "Available models" if allowed is None else "Allowed models"
+    detail = unsupported_level_message(config.models, model) or f"Unknown model '{model}'. {label}: {available_models}"
+    return f"Cannot delegate: {detail}."
+
+
 def authorize_delegation(  # noqa: PLR0911
     caller_name: str,
     agent_name: str,
@@ -1125,12 +1156,20 @@ def authorize_delegation(  # noqa: PLR0911
 
     if depth >= MAX_DELEGATION_DEPTH:
         return "Cannot delegate: the maximum delegation depth was reached."
-    if model is not None and (not isinstance(model, str) or model not in active_config.models):
-        reason = unsupported_level_message(active_config.models, model)
-        available_models = ", ".join(sorted(active_config.models))
-        detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
-        return f"Cannot delegate: {detail}."
-    return active_config
+    caller = active_config.agents.get(caller_name)
+    location = execution_identity if execution_identity is not None else runtime_context
+    refusal = _model_refusal(
+        model,
+        allowed=caller.allowed_subagent_models if caller is not None else None,
+        config=active_config,
+        runtime_paths=runtime_paths,
+        scope=ModelScope(
+            entity=agent_name,
+            room_id=location.room_id if location is not None else None,
+            thread_id=location.resolved_thread_id if location is not None else None,
+        ),
+    )
+    return refusal if refusal is not None else active_config
 
 
 def prepare_child_turn(

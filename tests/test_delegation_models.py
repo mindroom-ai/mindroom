@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.workflow import WorkflowTools
+from mindroom.delegation.sessions import load_subagent
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import set_thread_model_override
@@ -22,17 +24,20 @@ from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import (
+    ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
+    native_delegation_config,
     respond,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - agent_cli_api is a pytest fixture
+from tests.room_settings_helpers import set_room_model_override
 from tests.test_delegation_direct_audit import _identity
-from tests.tool_job_helpers import tool_job_runtime
+from tests.tool_job_helpers import DelegatingLeader, answer_of, tool_job_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,6 +45,175 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+@pytest.fixture
+def restricted_config() -> Config:
+    """A leader that delegates its work to a different model than it uses itself."""
+    return native_delegation_config(
+        {
+            "leader": AgentConfig(
+                display_name="Leader",
+                delegate_to=["leader", "worker"],
+                default_subagent_model="fast",
+                allowed_subagent_models=["fast"],
+            ),
+            "worker": AgentConfig(display_name="Worker"),
+        },
+        models={
+            "default": ModelConfig(
+                provider="openai",
+                id="lead",
+                reasoning=ReasoningConfig(levels=["low"], default="low"),
+            ),
+            "fast": ModelConfig(
+                provider="openai",
+                id="fast",
+                reasoning=ReasoningConfig(levels=["high"], default="high"),
+            ),
+            "plain": ModelConfig(provider="openai", id="plain"),
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_allowed_model_catalogs(tmp_path: Path, restricted_config: Config) -> None:
+    """Only reasoning levels on offered aliases can add the catalog's reasoning hint."""
+    caller = restricted_config.agents["leader"]
+    caller.allowed_subagent_models, caller.default_subagent_model = ["plain"], "plain"
+    delegate = DelegateTools("leader", _runtime_paths(tmp_path), restricted_config, tmp_path)
+    workflow = WorkflowTools(restricted_config, "leader")
+    run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
+    write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
+    help_text = await workflow.workflow_read(action="help")
+    assert "Available models: plain." in run
+    assert "Available models: plain." in write
+    assert "\nModels: plain.\n" in help_text
+    for text in (run, write, help_text):
+        assert all(leak not in text for leak in ("default (lead)", "default[", "fast[", "append @<level>"))
+
+
+@pytest.mark.asyncio
+async def test_delegate_checks_explicit_profile_and_inherited_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+) -> None:
+    """Check the complete choice, but never expose reasoning levels for excluded aliases."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
+    entity_ids(config, paths)
+    child = ScriptedModel([answer("From fast")] * 4)
+    providers = ScriptedAgents({"worker": child})
+    providers.install(monkeypatch)
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    profiles = tmp_path / "subagents"
+    profiles.mkdir()
+    (profiles / "critic.md").write_text("---\ndescription: Review a draft\nmodel: default\n---\nReview it.")
+    denied = "Cannot delegate: model '{}' is not allowed. Allowed models: fast."
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
+        for model in ("default", "default@high"):
+            assert direct_failure_text(await tools.run_subagent("Review", model=model)) == denied.format(model)
+        assert direct_failure_text(await tools.run_subagent("Review", profile="critic")) == denied.format("default")
+        assert direct_failure_text(await tools.run_subagent("Review", model="missing")) == (
+            "Cannot delegate: Unknown model 'missing'. Allowed models: fast."
+        )
+        assert "unsupported level 'low' for fast; supported: high" in direct_failure_text(
+            await tools.run_subagent("Review", model="fast@low"),
+        )
+        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied.format("default")
+        assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker", model="fast@high"))
+        config.agents["worker"].model = "fast"
+        assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
+        set_room_model_override(paths, room_id="!room:example.org", model_name="default")
+        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied.format("default")
+        set_room_model_override(paths, room_id="!room:example.org", model_name="fast@high")
+        assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
+        set_thread_model_override(
+            paths,
+            thread_id="$thread",
+            model_name="default",
+            entity_names=("worker",),
+            config=config,
+        )
+        assert direct_failure_text(await tools.run_subagent("Review", agent_name="worker")) == denied.format("default")
+        set_thread_model_override(
+            paths,
+            thread_id="$thread",
+            model_name="fast@high",
+            entity_names=("worker",),
+            config=config,
+        )
+        assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
+    assert providers.built_models == ["fast@high", "fast", "fast@high", "fast@high"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+async def test_follow_up_reauthorizes_the_saved_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+    *,
+    native: bool,
+) -> None:
+    """Neither a follow-up nor a prepared child can run a saved model after the caller's policy changes."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
+    entity_ids(config, paths)
+    child_model = ScriptedModel([answer("First"), answer("Follow-up")])
+    providers = ScriptedAgents({"worker": child_model, "leader": ScriptedModel([])})
+    providers.install(monkeypatch)
+    live = config
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=identity),
+        config_provider=lambda: live,
+    )
+    owner = context.execution_identity
+    leader = DelegatingLeader(config, paths, owner, providers)
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        owner,
+        delegation_executor=default_delegation_executor(),
+    )
+
+    async def follow(subagent_id: str, turn: str, *, refused: bool = False) -> str:
+        if not native:
+            result = await tools.continue_subagent(subagent_id, "Next")
+            return direct_failure_text(result) if refused else str(result)
+        call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message="Next")
+        run = await leader.reply(calls(call), answer("Done"), run_id=turn)
+        return str(answer_of(run, turn).content)
+
+    with tool_runtime_context(context):
+        first = await tools.run_subagent("Report", agent_name="worker", model="fast@high")
+        subagent_id = str(first).split("Subagent ID: ")[1].splitlines()[0]
+        assert "Follow-up" in await follow(subagent_id, "allowed")
+        child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+        live = config.model_copy(deep=True)
+        live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
+        live.agents["worker"].model = "plain"
+        refusal = "Cannot delegate: model 'fast@high' is not allowed. Allowed models: plain."
+        assert refusal in await follow(subagent_id, "denied", refused=True)
+        assert (
+            await run_delegated_child_response(
+                child,
+                prompt="Next",
+                config=config,
+                runtime_paths=paths,
+                refresh_scheduler=None,
+            )
+            == refusal
+        )
+    assert len(child_model.requests) == 2
 
 
 def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path) -> None:

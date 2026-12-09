@@ -149,6 +149,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     depth: int
     storage_bindings: dict[str, dict[str, object]]
     status_provider: Callable[[], _ChildStatus] | None = None
+    requested_model_name: str | None = None
 
     def enqueue(self, message: str) -> SteeringReceipt | _Rejection:
         """Queue a note and return its receipt to the subagent's owner."""
@@ -182,6 +183,7 @@ def steering_channel(
     caller_depth: int,
     storage_bindings: dict[str, dict[str, object]],
     status_provider: Callable[[], _ChildStatus] | None = None,
+    requested_model_name: str | None = None,
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
@@ -193,6 +195,7 @@ def steering_channel(
         caller_depth,
         storage_bindings,
         status_provider,
+        requested_model_name,
     )
     with _registry_lock:
         _channels[key] = channel

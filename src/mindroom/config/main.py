@@ -32,7 +32,7 @@ from mindroom.agent_policy import (
     unsupported_team_agent_message,
 )
 from mindroom.config.access import OwnerPlaceholderUserIds, RoomDefaultsConfig
-from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig  # noqa: TC001
+from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig, validate_subagent_model_allowlist
 from mindroom.config.ai_policy import AIPolicyConfig  # noqa: TC001 - Pydantic needs the runtime model
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -69,6 +69,7 @@ from mindroom.config.models import (
     ModelTable,
     RouterConfig,
     reject_unmergeable_spellings,
+    split_model_reference,
     unsupported_level_message,
 )
 from mindroom.config.personal_agents import PersonalAgentTemplateConfig  # noqa: TC001
@@ -1669,19 +1670,44 @@ class Config(BaseModel):
             self._require_mid_turn_backend(mid_turn(self, agent_name), f"agents.{agent_name}.mid_turn")
         return self
 
-    def _validate_default_subagent_models(self) -> None:
-        """Validate the default alias for self-copies on agents and personal templates."""
-        for base, agent in (
-            *((f"agents.{name}", agent) for name, agent in self.agents.items()),
-            *((f"personal_agents.{name}.agent", template.agent) for name, template in self.personal_agents.items()),
+    def _validate_subagent_models(self) -> None:
+        """Validate subagent model choices for agents and personal templates."""
+        for name, base, agent in (
+            *((name, f"agents.{name}", agent) for name, agent in self.agents.items()),
+            *(
+                (name, f"personal_agents.{name}.agent", template.agent)
+                for name, template in self.personal_agents.items()
+            ),
         ):
             if (model := agent.default_subagent_model) is not None and model not in self.models:
                 raise ValueError(self._unknown_model_message(f"{base}.default_subagent_model", model))
+            if (allowed := agent.allowed_subagent_models) is not None:
+                self._validate_subagent_model_allowlist(name, base, agent, allowed)
+
+    def _validate_subagent_model_allowlist(self, name: str, base: str, agent: AgentConfig, allowed: list[str]) -> None:
+        field = f"{base}.allowed_subagent_models"
+        validate_subagent_model_allowlist(allowed, field_name=field)
+        for entry in allowed:
+            if entry not in self.models.keys():  # noqa: SIM118 - ModelTable.__contains__ accepts name@level
+                raise ValueError(self._unknown_model_message(field, entry))
+        default = f"{base}.default_subagent_model"
+        if (model := agent.default_subagent_model) is not None:
+            if split_model_reference(model)[0] not in allowed:
+                msg = f"{default} ({model!r}) is not in {field} ({allowed!r})"
+                raise ValueError(msg)
+        elif agent.model in self.models and (alias := split_model_reference(agent.model)[0]) not in allowed:
+            defaults = [entry.name for entry in self.defaults.tools] if agent.include_default_tools else []
+            if name in agent.delegate_to or "workflow" in self.expand_tool_names([*defaults, *agent.tool_names]):
+                msg = (
+                    f"{base}.model ({agent.model!r}) is not in {field} ({allowed!r}); "
+                    f"set {default} to an allowed model or include {alias!r}"
+                )
+                raise ValueError(msg)
 
     @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:
         """Validate aliases for self-copies, cold-cache turns, listens, and skill reviews."""
-        self._validate_default_subagent_models()
+        self._validate_subagent_models()
         if self.defaults.cheap_model is not None and self.defaults.cheap_model not in self.models:
             msg = self._unknown_model_message("defaults.cheap_model", self.defaults.cheap_model)
             raise ValueError(msg)

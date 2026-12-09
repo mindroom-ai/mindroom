@@ -378,6 +378,25 @@
             "reference": "model"
           }
         },
+        "allowed_subagent_models": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional allowlist of configured model aliases (without @<level>) for subagents and workflow agent() calls started by this agent; null allows all configured models",
+          "title": "Allowed Subagent Models",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "timezone": {
           "anyOf": [
             {

@@ -12,6 +12,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
+from mindroom.config.models import TOOL_PRESETS
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.worker_projection import worker_config_data
 
@@ -104,18 +105,72 @@ def test_every_config_field_has_description() -> None:
 @pytest.mark.parametrize("personal", [False, True])
 def test_default_subagent_model_references_a_model_without_requiring_delegation(personal: bool) -> None:
     """Both authored agents and personal templates validate this primary-only model alias."""
-    agent = {"display_name": "Writer", "default_subagent_model": "small", "tools": ["workflow"]}
-    models = {"default": {"provider": "openai", "id": "lead"}, "small": {"provider": "openai", "id": "worker"}}
+    agent = {
+        "display_name": "Writer",
+        "default_subagent_model": "small@high",
+        "allowed_subagent_models": ["small"],
+        "tools": ["workflow"],
+    }
+    models = {
+        "default": {"provider": "openai", "id": "lead"},
+        "small": {"provider": "openai", "id": "worker", "reasoning": {"levels": ["high"], "default": "high"}},
+    }
     group = {"personal_agents": {"writer": {"agent": agent}}} if personal else {"agents": {"writer": agent}}
     config = Config.model_validate({"models": models, **group})
     authored = config.personal_agents["writer"].agent if personal else config.agents["writer"]
-    assert authored.default_subagent_model == "small"
+    assert authored.default_subagent_model == "small@high"
+    assert authored.allowed_subagent_models == ["small"]
     assert not authored.delegate_to
     assert worker_config_data({"agents": {"writer": agent}})["agents"] == {
         "writer": {"display_name": "Writer", "tools": ["workflow"]},
     }
-    with pytest.raises(ValidationError, match=r"default_subagent_model: 'small'"):
+    with pytest.raises(ValidationError, match=r"default_subagent_model: 'small@high'"):
         Config.model_validate({"models": {"default": models["default"]}, **group})
+    agent["allowed_subagent_models"] = ["default"]
+    with pytest.raises(
+        ValidationError,
+        match=r"default_subagent_model .*small@high.* is not in .*allowed_subagent_models",
+    ):
+        Config.model_validate({"models": models, **group})
+
+
+@pytest.mark.parametrize(
+    ("allowed", "error"),
+    [
+        ([], "must not be empty; omit or set to null"),
+        (["default", "default"], "Duplicate allowed_subagent_models"),
+        (["default@high"], "must be a configured model alias without"),
+        (["missing"], "Unknown agents.writer.allowed_subagent_models: 'missing'"),
+    ],
+)
+def test_allowed_subagent_models_validate_configured_aliases(allowed: list[str], error: str) -> None:
+    """Reject invalid entries, including a reasoning reference instead of its base alias."""
+    with pytest.raises(ValidationError, match=error):
+        Config.model_validate({"agents": {"writer": {"display_name": "Writer", "allowed_subagent_models": allowed}}})
+
+
+@pytest.mark.parametrize("grant", ["self", "workflow", "default-preset", None])
+def test_allowed_subagent_models_require_a_usable_self_copy_default(
+    grant: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lead model may be excluded unless the agent would inherit it for a self-copy."""
+    monkeypatch.setitem(TOOL_PRESETS, "workflow_preset", ("workflow",))
+    agent = {"display_name": "Writer", "allowed_subagent_models": ["small"], "include_default_tools": grant is not None}
+    if grant == "self":
+        agent["delegate_to"] = ["writer"]
+    if grant == "workflow":
+        agent["tools"] = ["workflow"]
+    data = {
+        "agents": {"writer": agent},
+        "models": {name: {"provider": "openai", "id": name} for name in ("default", "small")},
+        "defaults": {"tools": ["workflow_preset"] if grant in (None, "default-preset") else []},
+    }
+    if grant is None:
+        assert Config.model_validate(data).agents["writer"].model == "default"
+    else:
+        with pytest.raises(ValidationError, match=r"set agents\.writer\.default_subagent_model to an allowed model"):
+            Config.model_validate(data)
 
 
 def test_schema_hints_use_known_vocabulary() -> None:

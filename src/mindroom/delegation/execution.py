@@ -872,6 +872,7 @@ async def _run_job_child(  # noqa: C901
                         owner=owner,
                         caller_depth=child.depth - 1,
                         storage_bindings=child.storage_bindings,
+                        requested_model_name=child.requested_model_name,
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
@@ -1199,6 +1200,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         args = {**args, "subagent_id": target.previous_child.subagent_id}
 
     # Recheck current authorization and output policy, including resumed calls.
+    previous_child = retained or target.previous_child
     authorization = authorize_delegation(
         caller,
         target.agent_name,
@@ -1207,7 +1209,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         runtime_paths=runtime_paths,
         execution_identity=caller_identity,
         depth=delegation_depth,
-        model=target.model,
+        model=previous_child.requested_model_name if previous_child is not None else target.model,
     )
     # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
     if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
@@ -1216,7 +1218,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         sandbox_refusal = validate_sandbox_target(
             caller_name=caller,
             target=target,
-            previous_child=retained or target.previous_child,
+            previous_child=previous_child,
             owner=caller_identity,
             config=authorization,
             runtime_paths=runtime_paths,

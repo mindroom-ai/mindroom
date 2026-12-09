@@ -210,7 +210,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
     def _model_catalog(self) -> str:
         """List configured model choices in the parameter schema, outside the tool description limit."""
-        return format_model_catalog(self._config.models)
+        caller = self._config.get_agent(self._agent_name)
+        return format_model_catalog(self._config.models, allowed=caller.allowed_subagent_models)
 
     def _build_run_subagent_description(self) -> str:
         """Build the model-facing function description with this caller's allowlist."""
@@ -352,6 +353,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             runtime_paths=self._runtime_paths,
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
+            model=channel.requested_model_name,
         )
         if isinstance(auth, str):
             return auth
@@ -493,7 +495,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             runtime_paths=self._runtime_paths,
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
-            model=target.model,
+            model=target.previous_child.requested_model_name if target.previous_child is not None else target.model,
         )
         if isinstance(config, str):
             return config
