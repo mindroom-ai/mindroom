@@ -447,11 +447,16 @@ async def test_the_terminal_toolkit_adds_nothing_to_what_the_shell_gives(tmp_pat
 
 
 PLUGIN_TOOLS = """
-from mindroom.plugin_api import ToolCategory, ToolFileAccess, Toolkit, register_tool_with_metadata, tool
+from mindroom.plugin_api import ConfigField, ToolCategory, ToolFileAccess, Toolkit, register_tool_with_metadata, tool
 
 
 class NotesTools(Toolkit):
     name = "notes"
+
+    def __init__(self, *, write: bool = True) -> None:
+        super().__init__()
+        if not write:
+            self.functions.pop("save_note")
 
     @tool
     def read_note(self, path: str) -> str:
@@ -477,6 +482,8 @@ class NotesTools(Toolkit):
     file_access=ToolFileAccess.{file_access},
     executes_code={executes_code},
     workspace_writers={writers!r},
+    config_fields=[ConfigField(name="write", label="Allow writes", type="boolean", required=False, default=True)],
+    disabled_functions=lambda values: () if values.get("write", True) else ("save_note",),
     display_name="Notes",
     description="Notes in the workspace",
     category=ToolCategory.PRODUCTIVITY,
@@ -494,6 +501,14 @@ def notes_tools() -> type[NotesTools]:
         ("NONE", True, (), {"notes": {"include_tools": []}}, "none"),
         ("NONE", True, (), {"notes": {"include_tools": ["read_note"]}}, "write"),
         ("AGENT", False, ("save_note",), "notes", "write"),
+        pytest.param(
+            "AGENT",
+            False,
+            ("save_note",),
+            {"notes": {"write": False}},
+            "read",
+            id="constructor-disables-writer",
+        ),
         ("AGENT", False, ("save_note",), {"notes": {"include_tools": ["save_note"]}}, "write"),
         ("AGENT", False, ("save_note",), {"notes": {"include_tools": ["read_note"]}}, "read"),
         ("NONE", True, ("save_note",), {"notes": {"include_tools": ["read_note"]}}, "read"),

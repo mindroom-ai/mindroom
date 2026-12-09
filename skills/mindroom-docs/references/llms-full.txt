@@ -21257,7 +21257,9 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `action_scoped_grants` | sequence of strings | `()` | Action-dispatched function names whose timed approval grants bind to `(tool_name, action)` instead of only `tool_name` (and whose scheduled calls never offer approving any arguments); a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `retired_functions` | dict of retired name to replacement name | `None` | Retired function names mapped to their replacement function name so config validation fails closed when `tool_approval.rules` still decides a retired name differently from its replacement; a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `function_action_toggles` | mapping of function name to tuple of setting names | `None` | Omit a function from the settings preview if all its constructor action toggles are off and `all` is not set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
-| `disabled_functions` | callable from effective settings to function names | `None` | Return functions the constructor omits due to its settings, even when `all` is set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
+| `disabled_functions` | callable from settings to function names | `None` | Return functions the constructor omits due to its settings, even when `all` is set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
+
+The `disabled_functions` callback may receive partial authored settings rather than fully merged settings, so use `.get(key, default)` to read settings that may be missing.
 
 Set `requires_primary_runtime=True` when the toolkit depends on primary-process services, keeps state or an open resource between calls, or needs what [`current_call()` or `get_tool_runtime_context()`](#tool-runtime-context) returns, since both return `None` in a worker.
 A worker builds a fresh toolkit for every call and accepts only JSON values and paths as arguments.

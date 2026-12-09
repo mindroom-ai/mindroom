@@ -667,9 +667,14 @@ def offered_functions(
         _normalize_string_array_override(values.get(name), preserve_empty_list=True)
         for name in ("include_tools", "exclude_tools")
     )
+    constructor_disabled = _constructor_disabled_functions(metadata, values)
 
     def offered(names: Iterable[str], *, validate: bool = False) -> frozenset[str]:
-        enabled = frozenset(name for name in names if values.get("all") or values.get(f"enable_{name}", True))
+        enabled = frozenset(
+            name
+            for name in names
+            if name not in constructor_disabled and (values.get("all") or values.get(f"enable_{name}", True))
+        )
         if validate:
             filtered = offered_function_names(
                 enabled,
@@ -691,8 +696,6 @@ def offered_functions(
         )
     ):
         available = tuple(name for name in available if name != "run_unsandboxed_shell_command")
-    if available is not None and (disabled := _constructor_disabled_functions(metadata, values)):
-        available = tuple(name for name in available if name not in disabled)
     functions = None if available is None else offered(available, validate=validate_filters)
     if metadata.name == "shell" and not runs_in_worker and values.get("local_sandbox") == "read_only":
         return functions, False

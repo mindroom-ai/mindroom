@@ -14,6 +14,8 @@ import subprocess
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import replace
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,6 +55,7 @@ from mindroom.tool_system.declarations import (
     ToolExecutionTarget,
     ToolFileAccess,
     ToolManagedInitArg,
+    ToolMetadata,
     ToolValidationInfo,
 )
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -124,6 +127,16 @@ def test_export_tools_metadata_json() -> None:
         for field in required_fields:
             assert field in first_tool, f"Missing required field: {field}"
         assert "managed_init_args" not in first_tool
+
+
+def test_export_omits_disabled_functions_bound_to_a_lock() -> None:
+    """The export neither deep-copies nor publishes the constructor callback."""
+    callback = partial(lambda _lock, _values: (), threading.Lock())
+    metadata = replace(_BUILTINS.entries["slack"], disabled_functions=callback)
+
+    (exported,) = export_tools_metadata({metadata.name: metadata})
+
+    assert "disabled_functions" not in exported
 
 
 def _icon_generator(expression: str, *args: str) -> str:
@@ -1608,6 +1621,37 @@ def test_constructor_exclusions_follow_registration_not_tool_name() -> None:
     settings = {"enable_action": False, "updates": False, "write": False}
     assert offered_functions(metadata, settings)[0] == {"example_jira_write"}
     assert offered_functions(metadata, {**settings, "all": True})[0] == {"example_jira_write", "dispatch"}
+
+
+@pytest.mark.parametrize("surface", ["declared", "unknown", "instance"])
+@pytest.mark.parametrize("exclusion", ["callback", "action_toggles"])
+def test_constructor_exclusions_remove_workspace_writers(surface: str, exclusion: str) -> None:
+    """Named writers count only while enabled, even when the full function surface is unknown or the tool runs code."""
+    names = ("read_note", "save_note")
+    available = names if surface == "instance" else None
+    metadata = ToolMetadata(
+        name="notes",
+        display_name="Notes",
+        description="Read and save notes.",
+        category=ToolCategory.PRODUCTIVITY,
+        file_access=ToolFileAccess.AGENT,
+        executes_code=True,
+        function_names=names if surface == "declared" else (),
+        workspace_writers=("save_note",),
+        disabled_functions=(lambda values: () if values.get("write", True) else ("save_note",))
+        if exclusion == "callback"
+        else None,
+        function_action_toggles={"save_note": ("write",)} if exclusion == "action_toggles" else {},
+    )
+
+    assert offered_functions(metadata, {}, available_functions=available) == (
+        None if surface == "unknown" else frozenset(names),
+        True,
+    )
+    assert offered_functions(metadata, {"write": False}, available_functions=available) == (
+        None if surface == "unknown" else frozenset({"read_note"}),
+        False,
+    )
 
 
 def test_searxng_include_tools_override_filters_registered_functions(tmp_path: Path) -> None:
