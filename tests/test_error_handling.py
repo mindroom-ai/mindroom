@@ -503,6 +503,14 @@ def test_anthropic_quota_replies_use_the_message_not_the_sdk_envelope(
             "proxy_budget_exceeded: Budget exceeded",
             id="supported-detail",
         ),
+        pytest.param(
+            {
+                "message": "Agent budget has been exceeded: nightly agent cap is $3.",
+                "code": "proxy_budget_exceeded",
+            },
+            "proxy_budget_exceeded: Agent budget has been exceeded: nightly agent cap is $3.",
+            id="top-level-message-and-code",
+        ),
         pytest.param({"custom": "Budget exceeded"}, None, id="unrecognized-envelope"),
     ],
 )

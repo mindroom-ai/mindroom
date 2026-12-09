@@ -218,11 +218,12 @@ def _extract_quota_json_detail(raw_error: str) -> tuple[bool, str, str | None]:
     if not isinstance(parsed, dict):
         return is_json, "", None
     detail = parsed.get("detail")
+    fields = detail if isinstance(detail, dict) else (parsed if detail is None else None)
     code = None
-    if isinstance(detail, dict):
-        raw_code = detail.get("code")
+    if fields is not None:
+        raw_code = fields.get("code")
         code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
-        detail = detail.get("message")
+        detail = fields.get("message")
     if not isinstance(detail, str) or not detail.strip() or _parse_json_envelope(detail)[0]:
         detail = ""
     return True, detail, code
