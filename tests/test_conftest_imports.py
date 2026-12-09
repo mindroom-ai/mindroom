@@ -1,14 +1,18 @@
 """Pin the root test fixtures' import and isolation guarantees."""
 
+import ast
 import os
 import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
 from textwrap import dedent
 from urllib.parse import urlsplit
 
 import pytest
+from _pytest.fixtures import FixtureFunctionDefinition
 
+from scripts.testing import pytest_plan
 from tests import conftest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -27,31 +31,83 @@ def _run_python(source: str, *args: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_fixture_plugin_registration_matches_directory() -> None:
+    """Every fixture plugin is registered once, with no stale registrations."""
+    expected = sorted(
+        f"tests.pytest_fixtures.{path.stem}"
+        for path in (_REPO_ROOT / "tests/pytest_fixtures").glob("*.py")
+        if path.name != "__init__.py"
+    )
+    assert sorted(conftest.pytest_plugins) == expected
+
+
 def test_conftest_has_no_runtime_imports() -> None:
     """Even transitive imports must not load the runtime, support helpers, or HTTP SDKs."""
     _run_python("""
         import sys
+        from importlib import import_module
+
         import structlog
 
         meta_path = sys.meta_path[:]
         log_config = structlog.get_config()
         configured = structlog.is_configured()
-        import tests.conftest
+        from tests import conftest
+
+        for plugin in conftest.pytest_plugins:
+            import_module(plugin)
 
         assert sys.meta_path == meta_path
         assert structlog.get_config() == log_config
         assert structlog.is_configured() == configured
 
         banned = (
-            "mindroom", "tests.support", "tests.runtime_fixture_helpers", "tests.test_helpers",
-            "openai", "aiohttp", "aioresponses",
+            "mindroom", "openai", "aiohttp", "aioresponses",
         )
+        allowed_tests = {"tests.conftest", "tests.pytest_fixtures", *conftest.pytest_plugins}
         loaded = sorted(
             name for name in sys.modules
             if any(name == root or name.startswith(root + ".") for root in banned)
+            or (name.startswith("tests.") and name not in allowed_tests)
         )
         assert not loaded, loaded
     """)
+
+
+@pytest.mark.parametrize("module_name", ["tests.pytest_fixtures", *conftest.pytest_plugins])
+def test_fixture_plugins_only_run_for_function_consumers(module_name: str) -> None:
+    """Each plugin fixture must execute for its consumers, without collection or lifecycle hooks."""
+    members = vars(import_module(module_name))
+    if module_name in conftest.pytest_plugins:
+        assert any(isinstance(value, FixtureFunctionDefinition) for value in members.values()), module_name
+    for name, value in members.items():
+        assert not (name.startswith("pytest_") and callable(value)), (module_name, name)
+        if isinstance(value, FixtureFunctionDefinition):
+            marker = value._fixture_function_marker
+            assert (marker.autouse, marker.scope) == (False, "function"), (module_name, name)
+
+
+def test_conftest_has_only_audited_static_dependencies() -> None:
+    """Only the Postgres lifecycle and plugin registration can create global repository edges."""
+    path = "tests/conftest.py"
+    tree, _ = pytest_plan._parse_python((_REPO_ROOT / path).read_bytes(), path)
+    tree = pytest_plan._without_passive_refs(tree)
+    # Allow only the literal registration tuple, then check the rest of the module independently.
+    registration = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "pytest_plugins"
+    )
+    assert ast.literal_eval(registration.value) == conftest.pytest_plugins
+    tree.body.remove(registration)
+    facts = pytest_plan._static_facts(tree, pytest_plan._compile_python(tree, path), "tests")
+    roots = {"mindroom", "tests"}
+    imports = {name for name, *_ in facts["imports"] if name.partition(".")[0] in roots}
+    assert imports == {"tests.support.postgres"}
+    assert not {name for name in facts["dotted_strings"] if name.partition(".")[0] in roots}
 
 
 def test_network_guard_uses_the_default_ollama_port() -> None:
@@ -114,6 +170,32 @@ def test_o200k_loads_only_when_tests_run(tmp_path: Path) -> None:
     _run_python(no_lookup, str(test_file), "--collect-only")
     _run_python(no_lookup, str(_REPO_ROOT / "tests/test_token_counting.py"), "--noconftest", "--setup-plan")
     _run_python(probe + '\nget_encoding.assert_called_once_with("o200k_base")\n', str(test_file))
+
+
+def test_o200k_stays_cold_when_all_selected_tests_skip(tmp_path: Path) -> None:
+    """Collecting the tokenizer does not trigger an offline vocabulary load for a skipped test."""
+    test_file = tmp_path / "test_skipped_encoder.py"
+    test_file.write_text(
+        dedent("""
+            import pytest
+            from mindroom.token_counting import families
+
+            assert "o200k_base" not in families._encoders
+
+            @pytest.mark.skip(reason="No live credentials")
+            def test_requires_credentials():
+                pytest.fail("Skipped test ran")
+        """),
+        encoding="utf-8",
+    )
+    offline = dedent("""
+        from unittest.mock import Mock
+
+        import tiktoken
+
+        tiktoken.get_encoding = Mock(side_effect=OSError("offline"))
+    """)
+    _run_python(offline + _CHILD_PYTEST + "\ntiktoken.get_encoding.assert_not_called()\n", str(test_file))
 
 
 def test_stock_avatar_default_starts_after_collection(tmp_path: Path) -> None:

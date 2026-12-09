@@ -7,10 +7,18 @@ import gzip
 import json
 import os
 import sys
+import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
+
+# Direct execution has no package context; type check the canonical import.
+if TYPE_CHECKING or __package__:
+    from .pytest_plan import _SCHEMA_VERSION, build_static_analysis
+else:
+    from pytest_plan import _SCHEMA_VERSION, build_static_analysis
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -29,12 +37,21 @@ class _Entry(TypedDict):
     opened: set[str]
     dirs: set[str]
     spawns_subprocess: bool
+    skipped: bool
     duration_s: float
     test_count: int
 
 
 def _entry() -> _Entry:
-    return _Entry(executed=set(), opened=set(), dirs=set(), spawns_subprocess=False, duration_s=0.0, test_count=0)
+    return _Entry(
+        executed=set(),
+        opened=set(),
+        dirs=set(),
+        spawns_subprocess=False,
+        skipped=False,
+        duration_s=0.0,
+        test_count=0,
+    )
 
 
 def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
@@ -46,6 +63,18 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
 
 _ACTIVE_PROBE: _Probe | None = None
 _AUDIT_INSTALLED = False
+_HARNESS_SPAWNS = threading.local()
+
+
+@contextmanager
+def ignore_harness_spawns() -> Iterator[None]:
+    """Exclude known harness spawns on this thread without silencing other dependency edges."""
+    depth = getattr(_HARNESS_SPAWNS, "depth", 0)
+    _HARNESS_SPAWNS.depth = depth + 1
+    try:
+        yield
+    finally:
+        _HARNESS_SPAWNS.depth = depth
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
@@ -53,7 +82,8 @@ def _dispatch_audit(event: str, args: tuple) -> None:
         return
     # A warm worker daemon can dispatch child work without another spawn.
     if event in _SPAWN_EVENTS or (event == "socket.connect" and len(args) > 1 and isinstance(args[1], (str, bytes))):
-        row["spawns_subprocess"] = True  # Never inspect the spawn details.
+        if not getattr(_HARNESS_SPAWNS, "depth", 0):
+            row["spawns_subprocess"] = True  # Never inspect the spawn details.
     elif event == "open" or event in _DIRECTORY_EVENTS:
         raw = "." if event == "os.scandir" and args[0] is None else args[0]
         if not isinstance(raw, (str, bytes, os.PathLike)):
@@ -133,6 +163,15 @@ class _Probe:
         row["duration_s"] += max(0.0, call.stop - call.start)
         row["test_count"] += call.when == "call"
 
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped:
+            self.files[report.nodeid.split("::", 1)[0]]["skipped"] = True
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        path = report.nodeid.split("::", 1)[0]
+        if report.skipped and path.startswith("tests/") and path.endswith(".py"):
+            self.files[path]["skipped"] = True
+
     def close(self) -> None:
         self.active = None
         global _ACTIVE_PROBE
@@ -200,6 +239,7 @@ def _merge(args: argparse.Namespace) -> None:
                 for field in ("executed", "opened", "dirs"):
                     merged[field].update(row[field])
                 merged["spawns_subprocess"] |= row["spawns_subprocess"]
+                merged["skipped"] |= row["skipped"]
                 merged["duration_s"] += row["duration_s"]
                 merged["test_count"] += row["test_count"]
                 found = True
@@ -214,10 +254,11 @@ def _merge(args: argparse.Namespace) -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(args.output, "wt", encoding="utf-8") as stream:
         data = {
-            "schema_version": 2,
+            "schema_version": _SCHEMA_VERSION,
             "sha": args.sha,
             "python_version": args.python_version,
             "files": _serializable(files),
+            "static_analysis": build_static_analysis(args.repo_root),
         }
         json.dump(data, stream, separators=(",", ":"))
 

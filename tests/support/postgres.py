@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,6 +23,7 @@ from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
     from uuid import UUID
 
     from psycopg import Connection
@@ -422,6 +423,11 @@ def finish_postgres_session(session: pytest.Session) -> None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+def _ignore_tia_harness_spawns() -> AbstractContextManager[None]:
+    probe = sys.modules.get("scripts.testing.pytest_probe")
+    return nullcontext() if probe is None else probe.ignore_harness_spawns()
+
+
 def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
     """Start or reuse one glibc Postgres server for event-journal parity tests.
 
@@ -433,10 +439,11 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("Docker is required for Postgres event-journal parity tests")
-    if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
-        pytest.skip("Docker daemon is unavailable for Postgres event-journal parity tests")
+    with _ignore_tia_harness_spawns():
+        if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
+            pytest.skip("Docker daemon is unavailable for Postgres event-journal parity tests")
+        image = ensure_docker_library_image(docker, _POSTGRES_JOURNAL_IMAGE)
 
-    image = ensure_docker_library_image(docker, _POSTGRES_JOURNAL_IMAGE)
     shared_across_workers = worker_id != "master"
     run_id = testrun_uid if shared_across_workers else uuid.uuid4().hex
     container_name = _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX)
@@ -444,24 +451,26 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
         # This process is the whole run, so it is its own owner. Under xdist the
         # controller has already done this, before any worker got to run.
         _hold_owner_pipe(run_id)
-    run_result = subprocess.run(
-        _postgres_run_command(docker, container_name, run_id, image=image),
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    created_container = run_result.returncode == 0
-    if not created_container:
-        if "is already in use by container" not in run_result.stderr:
-            msg = f"Could not start Postgres journal container: {run_result.stderr.strip()}"
-            raise RuntimeError(msg)
-        status = _wait_for_conflicting_postgres_container(docker, container_name)
-        if status in {"dead", "exited"}:
-            msg = f"Shared Postgres journal container is {status}"
-            raise RuntimeError(msg)
+    with _ignore_tia_harness_spawns():
+        run_result = subprocess.run(
+            _postgres_run_command(docker, container_name, run_id, image=image),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        created_container = run_result.returncode == 0
+        if not created_container:
+            if "is already in use by container" not in run_result.stderr:
+                msg = f"Could not start Postgres journal container: {run_result.stderr.strip()}"
+                raise RuntimeError(msg)
+            status = _wait_for_conflicting_postgres_container(docker, container_name)
+            if status in {"dead", "exited"}:
+                msg = f"Shared Postgres journal container is {status}"
+                raise RuntimeError(msg)
 
     try:
-        database_url = _wait_for_postgres_container_port(docker, container_name)
+        with _ignore_tia_harness_spawns():
+            database_url = _wait_for_postgres_container_port(docker, container_name)
         _wait_for_postgres_container(database_url)
         if shared_across_workers:
             database_url = _create_postgres_worker_database(database_url, worker_id)
@@ -470,7 +479,8 @@ def postgres_journal_server(worker_id: str, testrun_uid: str) -> Iterator[str]:
         if not shared_across_workers:
             # Only the run that created the container may destroy it.
             if created_container:
-                _remove_postgres_container(docker, container_name)
+                with _ignore_tia_harness_spawns():
+                    _remove_postgres_container(docker, container_name)
             shutil.rmtree(_owner_pipe_dir(run_id), ignore_errors=True)
 
 

@@ -13,21 +13,26 @@ import subprocess
 import warnings
 import zlib
 from collections import defaultdict
+from copy import deepcopy
 from fnmatch import fnmatchcase
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
 from types import CodeType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+_SCHEMA_VERSION = 3
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_CONFTEST = "tests/conftest.py"
+_FIXTURE_PLUGINS = "tests/pytest_fixtures/*"
 _GLOBAL = {
     "pyproject.toml",
     "uv.lock",
     ".python-version",
     ".github/workflows/pytest.yml",
-    "tests/conftest.py",
+    _CONFTEST,
     "scripts/testing/pytest_plan.py",
     "scripts/testing/pytest_probe.py",
     "hatch_build.py",
@@ -62,6 +67,16 @@ _PATH_RULES = {
         tests/test_skills.py tests/test_script_docs.py tests/test_skill_learning.py tests/test_cli_config.py
         tests/test_agent_system_prompt.py
     """,
+    "vulture_whitelist.py": "tests/test_vulture_whitelist.py",
+    "src/mindroom/tools_metadata.json": "tests/test_tools_metadata.py tests/test_model_defaults.py tests/test_hatch_build.py",
+    "src/mindroom/desktop/browser_extension/*": "tests/test_desktop_*.py tests/test_hatch_build.py",
+    "tests/fixtures/agno_parity/*": """
+        tests/agent_loop/test_*.py tests/api/test_connections_model_accounts.py tests/llm/test_codecs.py
+        tests/providers/test_*.py tests/teams/test_prompt_parity.py tests/test_agent_system_prompt.py
+        tests/test_ai_run_metadata_goldens.py tests/test_compaction_summary_golden.py tests/test_golden_regeneration.py
+        tests/test_history_replay_planning.py tests/test_knowledge_goldens.py tests/test_openai_compat_goldens.py
+        tests/test_request_size.py tests/tool_system/test_*.py
+    """,
 }
 _NON_TEST_MODULES = frozenset({"tests/test_helpers.py"})
 _TESTS_314 = {
@@ -81,27 +96,55 @@ def discover_tests(root: Path) -> set[str]:
     return _files(root, "tests", "test_*.py") - _NON_TEST_MODULES
 
 
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _valid_static_entry(row: dict) -> bool:
+    return (
+        _SHA.fullmatch(row["blob"]) is not None
+        and isinstance(row["imports"], list)
+        and all(
+            isinstance(item, list) and len(item) == 4 and _strings(item[:3]) and isinstance(item[3], bool)
+            for item in row["imports"]
+        )
+        and all(_strings(attrs) for attrs in row["import_requested"].values())
+        and isinstance(row["attr_reads"], list)
+        and all(
+            isinstance(item, list)
+            and len(item) == 3
+            and isinstance(item[0], str)
+            and _strings(item[1])
+            and (item[2] is None or isinstance(item[2], str))
+            for item in row["attr_reads"]
+        )
+        and all(_strings(row[key]) for key in ("used_locals", "top_calls", "dotted_strings"))
+    )
+
+
 def _read_map(path: Path) -> dict:
     try:
         with gzip.open(path, "rt", encoding="utf-8") as stream:
             data = json.load(stream)
         if (
-            data["schema_version"] == 2
+            data["schema_version"] == _SCHEMA_VERSION
             and data["python_version"] == "3.13"
             and data["files"]
             and all(
-                all(
-                    isinstance(row[key], list) and all(isinstance(edge, str) for edge in row[key])
-                    for key in ("executed", "opened", "dirs")
-                )
+                all(_strings(row[key]) for key in ("executed", "opened", "dirs"))
                 and isinstance(row["spawns_subprocess"], bool)
+                and isinstance(row["skipped"], bool)
                 and math.isfinite(row["duration_s"])
                 and row["duration_s"] >= 0
                 and isinstance(row["test_count"], int)
                 and row["test_count"] >= 0
                 for row in data["files"].values()
             )
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", data["sha"])
+            and _SHA.fullmatch(data["sha"])
+            and all(
+                path.startswith(("src/", "tests/")) and path.endswith(".py") and _valid_static_entry(row)
+                for path, row in data["static_analysis"].items()
+            )
         ):
             return data
     except (AttributeError, EOFError, KeyError, OSError, OverflowError, TypeError, ValueError, zlib.error):
@@ -118,15 +161,7 @@ def _commit(root: Path, ref: str) -> str:
 
 
 def _changed(root: Path, base: str, head: str) -> set[str]:
-    fields = iter(os.fsdecode(_git(root, "diff", "--name-status", "-z", "-M", "-C", base, head, "--")).split("\0")[:-1])
-    paths = set()
-    for status in fields:
-        path = next(fields)
-        if not status.startswith("C"):
-            paths.add(path)
-        if status.startswith(("R", "C")):
-            paths.add(next(fields))
-    return paths
+    return set(os.fsdecode(_git(root, "diff", "--name-only", "--no-renames", "-z", base, head, "--")).split("\0")[:-1])
 
 
 def _changes(root: Path, event: str, before: str, head: str, map_sha: str) -> set[str]:
@@ -160,13 +195,14 @@ def _module_prefixes(name: str, modules: dict[str, str], *, exclude: str = "") -
         name = name.rpartition(".")[0]
 
 
-def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iterator[tuple[ast.AST, bool]]:
-    pending = [(tree, True)]
+def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iterator[tuple[ast.AST, bool, ast.AST]]:
+    """Walk runtime nodes with their module-level flag and enclosing import scope."""
+    pending = [(tree, True, tree)]
     while pending:
-        node, top = pending.pop()
+        node, top, scope = pending.pop()
         match node:
             case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"), orelse=orelse):
-                pending.extend((child, top) for child in orelse)
+                pending.extend((child, top, scope) for child in orelse)
             case ast.If(
                 test=ast.Compare(
                     left=ast.Name(id="__name__"),
@@ -175,27 +211,31 @@ def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iter
                 ),
                 orelse=orelse,
             ):
-                pending.extend((child, top) for child in orelse)
-            case ast.FunctionDef() | ast.AsyncFunctionDef() if top and track_function_scopes:
+                pending.extend((child, top, scope) for child in orelse)
+            case ast.FunctionDef() | ast.AsyncFunctionDef() if track_function_scopes:
                 # Signatures and decorators execute outside the function; its body does not.
-                yield node, top
-                pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
+                yield node, top, scope
+                pending.extend(
+                    (child, False, node) if isinstance(child, ast.stmt) else (child, True, scope)
+                    for child in ast.iter_child_nodes(node)
+                    if top or isinstance(child, ast.stmt)
+                )
             case _:
-                yield node, top
+                yield node, top, scope
                 if top:
-                    pending.extend((child, True) for child in ast.iter_child_nodes(node))
+                    pending.extend((child, True, scope) for child in ast.iter_child_nodes(node))
                 else:  # Only compound statement blocks can contain nested imports.
                     for field in ("body", "orelse", "finalbody", "handlers", "cases"):
                         if block := getattr(node, field, None):
-                            pending.extend((child, False) for child in block)
+                            pending.extend((child, False, scope) for child in block)
 
 
 _ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
 _DOTTED_REF = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 
-def _string_module_refs(code: CodeType, modules: dict[str, str], roots: set[str], exclude: str) -> Iterator[str]:
-    """Find dotted targets as folded by Python, without executing repository code."""
+def _dotted_strings(code: CodeType) -> Iterator[str]:
+    """Extract dotted targets as folded by Python, without executing repository code."""
     pending: list[object] = [code]
     while pending:
         item = pending.pop()
@@ -203,10 +243,10 @@ def _string_module_refs(code: CodeType, modules: dict[str, str], roots: set[str]
             pending.extend(item.co_consts)
         elif isinstance(item, (tuple, frozenset)):
             pending.extend(item)
-        elif isinstance(item, str) and "." in item and item.partition(".")[0] in roots:
+        elif isinstance(item, str) and "." in item:
             target = item.partition(":")[0]
             if _DOTTED_REF.fullmatch(target):
-                yield from (path for _, path in _module_prefixes(target, modules, exclude=exclude))
+                yield target
 
 
 def _attribute_chain(expr: ast.expr) -> tuple[ast.expr, list[str]]:
@@ -218,49 +258,39 @@ def _attribute_chain(expr: ast.expr) -> tuple[ast.expr, list[str]]:
 
 
 def _record_module_access(
-    bindings: set[str],
-    attrs: list[str],
+    module: str,
+    attrs: tuple[str, ...],
     member: str | None,
     modules: dict[str, str],
     requested: dict[str, set[str]],
-) -> Iterator[str]:
-    for bound in bindings:
-        module = bound
-        for attr in reversed(attrs):
-            if module not in modules:
-                break
-            requested[module].add(attr)
-            module = f"{module}.{attr}"
+) -> str | None:
+    for attr in reversed(attrs):
         if module not in modules:
-            continue
+            return None
+        requested[module].add(attr)
+        module = f"{module}.{attr}"
+    if module in modules:
         if member is None:
-            yield modules[module]
-        else:
-            requested[module].add(member)
+            return modules[module]
+        requested[module].add(member)
+    return None
 
 
-def _function_bindings(
-    bindings: dict[str, set[str]],
-    args: ast.arguments,
-    local_imports: set[str],
-) -> dict[str, set[str]]:
-    # A parameter is not the imported module, unless a function can rebind it with an import.
-    shadowed = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)} - local_imports
+type _Bindings = dict[str, set[str]]
+type _Import = tuple[str, str, str, bool]
+
+
+def _without_parameters(bindings: _Bindings, args: ast.arguments) -> _Bindings:
+    shadowed = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)}
     if shadowed.isdisjoint(bindings):
         return bindings
     return {name: targets for name, targets in bindings.items() if name not in shadowed}
 
 
-def _module_reads(
-    tree: ast.AST,
-    bindings: dict[str, set[str]],
-    modules: dict[str, str],
-    requested: dict[str, set[str]],
-    local_imports: set[str],
-) -> set[str]:
-    """Record qualified members and return modules passed around as opaque objects."""
-    pending = [(tree, bindings)]
-    opaque = set()
+def _module_reads(tree: ast.Module, bindings: dict[ast.AST, _Bindings]) -> set[tuple[str, tuple[str, ...], str | None]]:
+    """Record qualified and opaque reads on imported bindings, even if not yet resolvable."""
+    pending: list[tuple[ast.AST, _Bindings]] = [(tree, bindings.get(tree, {}))]
+    reads = set()
     while pending:
         node, scope = pending.pop()
         member = None
@@ -269,7 +299,11 @@ def _module_reads(
                 pending.extend((child, scope) for child in orelse)
                 continue
             case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda():
-                body_scope = _function_bindings(scope, node.args, local_imports)
+                body_scope = _without_parameters(scope, node.args)
+                if local := bindings.get(node):
+                    body_scope = body_scope | {
+                        name: targets | body_scope.get(name, set()) for name, targets in local.items()
+                    }
                 pending.extend(
                     (child, body_scope if isinstance(child, ast.stmt) or child is node.body else scope)
                     for child in ast.iter_child_nodes(node)
@@ -290,8 +324,8 @@ def _module_reads(
         if not isinstance(expr, ast.Name):
             pending.append((expr, scope))
         elif isinstance(expr.ctx, ast.Load) and (bound := scope.get(expr.id)):
-            opaque.update(_record_module_access(bound, attrs, member, modules, requested))
-    return opaque
+            reads.update((target, tuple(attrs), member) for target in bound)
+    return reads
 
 
 def _import_names(
@@ -324,7 +358,7 @@ def _local_call_init(tree: ast.Module, calls: list[ast.expr]) -> tuple[set[str],
     names, imports = set(), set()
     for target in calls:  # Append newly reachable calls; each local helper is scanned at most once.
         if isinstance(target, ast.Name) and (function := functions.pop(target.id, None)) is not None:
-            for node, _ in _runtime_nodes(function, track_function_scopes=False):
+            for node, _, _ in _runtime_nodes(function, track_function_scopes=False):
                 match node:
                     case ast.Name(id=name, ctx=ast.Load()):
                         names.add(name)
@@ -335,39 +369,39 @@ def _local_call_init(tree: ast.Module, calls: list[ast.expr]) -> tuple[set[str],
     return names, imports
 
 
-def _called_modules(
-    calls: list[ast.expr],
-    imports: list[tuple[str, str, str, bool]],
-    modules: dict[str, str],
-) -> set[str]:
-    bindings: dict[str, set[str]] = defaultdict(set)
+def _call_targets(calls: list[ast.expr], imports: list[_Import]) -> Iterator[str]:
+    bindings: _Bindings = defaultdict(set)
     for _, local, bound, top in imports:
-        if top:
+        if top and local != "*":
             bindings[local].add(bound)
-    called = set()
     for func in calls:
         root, attrs = _attribute_chain(func)
         if isinstance(root, ast.Name):
             for bound in bindings.get(root.id, ()):
-                name = ".".join((bound, *reversed(attrs)))
-                if module := next(_module_prefixes(name, modules), None):
-                    called.add(module[1])
-    return called
+                yield ".".join((bound, *reversed(attrs)))
 
 
-def _imports(
-    tree: ast.Module,
-    package: str,
-    modules: dict[str, str],
-    requested: dict[str, set[str]],
-) -> tuple[list[tuple[str, str, str, bool]], set[str], set[str], set[str]]:
+class _StaticFacts(TypedDict):
+    imports: list[_Import]
+    import_requested: dict[str, list[str]]
+    used_locals: list[str]
+    attr_reads: list[tuple[str, tuple[str, ...], str | None]]
+    top_calls: list[str]
+    dotted_strings: list[str]
+
+
+class _CachedFacts(_StaticFacts):
+    blob: str
+
+
+def _static_facts(tree: ast.Module, code: CodeType, package: str) -> _StaticFacts:
     import_nodes = []
     used = set()
     top_calls: list[ast.expr] = []
-    for node, top in _runtime_nodes(tree):
+    for node, top, scope in _runtime_nodes(tree):
         match node:
             case ast.Import() | ast.ImportFrom():
-                import_nodes.append((node, top))
+                import_nodes.append((node, top, scope))
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
             case ast.Call() | ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef() if top:
@@ -384,18 +418,23 @@ def _imports(
                 )
     init_loads, init_imports = _local_call_init(tree, top_calls)
     used.update(init_loads)
+    requested: dict[str, set[str]] = defaultdict(set)
     imports = []
-    bindings: dict[str, set[str]] = defaultdict(set)
-    local_imports: set[str] = set()
-    for node, top in import_nodes:
+    bindings: dict[ast.AST, _Bindings] = defaultdict(dict)
+    for node, top, scope in import_nodes:
         for target, local, bound in _import_names(node, package, requested):
             imports.append((target, local, bound, top or node in init_imports))
-            if local != "*" and bound in modules:
-                bindings[local].add(bound)
-                if not top:
-                    local_imports.add(local)
-    opaque = _module_reads(tree, bindings, modules, requested, local_imports) if bindings else set()
-    return imports, used, opaque, _called_modules(top_calls, imports, modules)
+            if local != "*":
+                bindings[scope].setdefault(local, set()).add(bound)
+    reads = _module_reads(tree, bindings) if bindings else set()
+    return {
+        "imports": imports,
+        "import_requested": {name: sorted(attrs) for name, attrs in requested.items()},
+        "used_locals": sorted({local for _, local, _, top in imports if top} & used),
+        "attr_reads": sorted(reads, key=lambda read: (read[0], read[1], read[2] is not None, read[2] or "")),
+        "top_calls": sorted(set(_call_targets(top_calls, imports))),
+        "dotted_strings": sorted(set(_dotted_strings(code))),
+    }
 
 
 def _propagate_module_readers(
@@ -419,19 +458,139 @@ def _propagate_module_readers(
                 pending.add(dependency)
 
 
+def _compile_python(tree: ast.Module, path: str) -> CodeType:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return compile(tree, path, "exec", dont_inherit=True)
+
+
 def _parse_python(source: bytes, path: str) -> tuple[ast.Module, CodeType]:
     try:
         tree = ast.parse(source, filename=path)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            code = compile(tree, path, "exec", dont_inherit=True)
+        code = _compile_python(tree, path)
     except (SyntaxError, ValueError) as exc:
         msg = f"Cannot parse Python file {path!r}"
         raise ValueError(msg) from exc
     return tree, code
 
 
-def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
+def _without_passive_refs(tree: ast.Module) -> ast.Module:
+    """Neutralize only literal module names passed to audited isolation calls."""
+    tree = deepcopy(tree)
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(
+                func=ast.Name(id="when_loaded" | "patch_when_loaded" | "_loaded_module_for_isolation"),
+                args=[arg, *_],
+            ):
+                pass
+            # watch.when_loaded callbacks must operate only on the watched module;
+            # tests importing it already have their own dependency edge.
+            case ast.Call(
+                func=ast.Attribute(value=ast.Name(id="watch"), attr="when_loaded")
+                | ast.Name(id="_isolate_loaded_module_state"),
+                args=[_, arg, *_],
+            ):
+                pass
+            case _:
+                continue
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            arg.value = ""
+    return tree
+
+
+def _tracked_blobs(root: Path) -> dict[str, str]:
+    """Get clean, regular tracked Python file identities without reading any blobs."""
+    try:
+        tree = _git(root, "ls-tree", "-r", "-z", "HEAD", "--", "src", "tests")
+        status = _git(root, "status", "--porcelain", "--untracked-files=no", "--no-renames", "-z", "--", "src", "tests")
+    except subprocess.CalledProcessError:
+        return {}  # Non-Git or unborn repository; parse the working files instead.
+    dirty = {record[3:] for record in os.fsdecode(status).split("\0")[:-1]}
+    blobs = {}
+    for entry in os.fsdecode(tree).split("\0")[:-1]:
+        metadata, path = entry.split("\t", 1)
+        mode, _, sha = metadata.split()
+        if mode in {"100644", "100755"} and path.endswith(".py") and path not in dirty:
+            blobs[path] = sha
+    return blobs
+
+
+def _live_facts(root: Path, path: str) -> _StaticFacts:
+    tree, code = _parse_python((root / path).read_bytes(), path)
+    if path == _CONFTEST:
+        code = _compile_python(_without_passive_refs(tree), path)
+    module = _module(path)
+    return _static_facts(tree, code, module if path.endswith("/__init__.py") else module.rpartition(".")[0])
+
+
+def build_static_analysis(root: Path) -> dict[str, _CachedFacts]:
+    """Build reusable static facts for the clean tracked regular files at HEAD."""
+    analysis: dict[str, _CachedFacts] = {}
+    for path, blob in _tracked_blobs(root).items():
+        if not (root / path).is_file() or (root / path).is_symlink():
+            continue
+        try:
+            facts = _live_facts(root, path)
+        except ValueError:
+            continue  # Invalid test data is not cacheable; a live plan still fails closed.
+        analysis[path] = {"blob": blob, **facts}
+    return analysis
+
+
+def _analysis_entries(
+    root: Path,
+    existing: set[str],
+    cache: dict[str, _CachedFacts],
+) -> Iterator[tuple[str, _StaticFacts]]:
+    blobs = _tracked_blobs(root) if cache else {}
+    for path in existing:
+        if (cached := cache.get(path)) and cached["blob"] == blobs.get(path) and not (root / path).is_symlink():
+            yield path, cached
+        else:
+            yield path, _live_facts(root, path)
+
+
+def _string_module_refs(names: list[str], modules: dict[str, str], roots: set[str], path: str) -> Iterator[str]:
+    for name in names:
+        if name.partition(".")[0] in roots:
+            yield from (target for _, target in _module_prefixes(name, modules, exclude=path))
+
+
+def _called_modules(names: list[str], modules: dict[str, str], path: str) -> Iterator[str]:
+    for name in names:
+        if (callee := next(_module_prefixes(name, modules), None)) and callee[1] != path:
+            yield callee[1]
+
+
+def _resolve_module_reads(
+    facts: _StaticFacts,
+    modules: dict[str, str],
+    requested: dict[str, set[str]],
+) -> Iterator[str]:
+    for name, attrs in facts["import_requested"].items():
+        requested[name].update(attrs)
+    for bound, attrs, member in facts["attr_reads"]:
+        if dependency := _record_module_access(bound, attrs, member, modules, requested):
+            yield dependency
+
+
+def _eager_files(existing: set[str], top_deps: dict[str, set[str]]) -> set[str]:
+    """Find imports that run during root conftest and fixture plugin initialization."""
+    eager_files = {_CONFTEST} | {path for path in existing if fnmatchcase(path, _FIXTURE_PLUGINS)}
+    pending = list(eager_files)
+    while pending:
+        dependencies = top_deps.get(pending.pop(), set()) - eager_files
+        eager_files.update(dependencies)
+        pending.extend(dependencies)
+    return eager_files
+
+
+def _importers(
+    root: Path,
+    paths: set[str],
+    static_analysis: dict[str, _CachedFacts] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
     existing = _files(root, "src", "*.py") | _files(root, "tests", "*.py")
     modules = {_module(path): path for path in (*sorted(paths), *sorted(existing))}
     top_packages = {name.partition(".")[0] for name in modules}
@@ -441,31 +600,33 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
     dynamic: dict[str, set[str]] = defaultdict(set)
     bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
-    for path in existing:
-        module = _module(path)
+    top_deps: dict[str, set[str]] = defaultdict(set)
+    for path, facts in _analysis_entries(root, existing, static_analysis or {}):
         package = path.endswith("/__init__.py")
-        parent = module if package else module.rpartition(".")[0]
-        tree, code = _parse_python((root / path).read_bytes(), path)
-        imports, used, opaque, callees = _imports(tree, parent, modules, requested)
-        for dependency in _string_module_refs(code, modules, top_packages, path):
-            runtime[dependency].add(path)
-        for dependency in callees - {path}:
-            top_callers[dependency].add(path)
-        for dependency in opaque:
+        used = set(facts["used_locals"])
+        for dependency in _resolve_module_reads(facts, modules, requested):
             dynamic[dependency].add(path)
-        for imported, local, bound, top in imports:
+        for dependency in _string_module_refs(facts["dotted_strings"], modules, top_packages, path):
+            runtime[dependency].add(path)
+        for dependency in _called_modules(facts["top_calls"], modules, path):
+            top_callers[dependency].add(path)
+        for imported, local, bound, top in facts["imports"]:
             for target, dependency in _module_prefixes(imported, modules, exclude=path):
                 runtime[dependency].add(path)
                 if top:
                     # Defer implicit re-exports until all import requests are known.
+                    top_deps[path].add(dependency)
                     exposed[dependency].add((path, local, package or local == "*" or local in used))
                     if local != "*" and target in (imported, bound):
                         bindings[path].append((local, dependency))
+    eager_files = _eager_files(existing, top_deps)
     _propagate_module_readers(bindings, requested, dynamic)
     module_level = {}
     for target, edges in exposed.items():
         exported = {
-            path for path, local, explicit in edges if explicit or not requested[_module(path)].isdisjoint((local, "*"))
+            path
+            for path, local, explicit in edges
+            if explicit or path in eager_files or not requested[_module(path)].isdisjoint((local, "*"))
         }
         # Only the files using this module opaquely depend on all its re-exports.
         readers = {reader for path, _, _ in edges for reader in dynamic.get(path, ())}
@@ -474,9 +635,16 @@ def _importers(root: Path, paths: set[str]) -> tuple[dict[str, set[str]], dict[s
     return runtime, module_level, top_callers
 
 
-def _python_tests(root: Path, paths: set[str], tests: set[str], reverse: dict[str, set[str]]) -> dict[str, set[str]]:
+def _python_tests(
+    root: Path,
+    paths: set[str],
+    tests: set[str],
+    reverse: dict[str, set[str]],
+    static_analysis: dict[str, _CachedFacts] | None = None,
+) -> dict[str, set[str]]:
     """Follow module values and initializer calls, expanding ordinary runtime consumers by one hop."""
-    runtime, module_level, top_callers = _importers(root, paths)
+    runtime, module_level, top_callers = _importers(root, paths, static_analysis)
+    reverse = reverse | {_CONFTEST: tests}
     matched = {}
     for path in paths:
         pending, seen, consumers = [(path, False)], set(), set()
@@ -514,7 +682,13 @@ def _reverse(files: dict, mapped: set[str], field: str) -> dict[str, set[str]]:
     return reverse
 
 
-def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tuple[set[str], str]:
+def _select(
+    root: Path,
+    changed: set[str],
+    tests: set[str],
+    files: dict,
+    static_analysis: dict[str, _CachedFacts] | None = None,
+) -> tuple[set[str], str]:
     selected = (tests - files.keys()) | (tests & changed)
     mapped = tests & files.keys()
     reverse_exec = _reverse(files, mapped, "executed")
@@ -536,12 +710,13 @@ def _select(root: Path, changed: set[str], tests: set[str], files: dict) -> tupl
     if python_paths:
         # A deleted cached test is not a helper, but its consumers still need to run.
         non_test_python = {path for path in python_paths - tests if path not in files or (root / path).is_file()}
-        for path, consumers in sorted(_python_tests(root, python_paths, tests, reverse_exec).items()):
+        for path, consumers in sorted(_python_tests(root, python_paths, tests, reverse_exec, static_analysis).items()):
             if not consumers and path in non_test_python:
                 return tests, f"No tracked test consumers for Python file {path!r}"
             selected.update(consumers)
         # A child process can load runnable test modules as well as source and helpers.
-        selected.update(test for test in mapped if files[test]["spawns_subprocess"])
+        # A cached skip can also hide fixture dependencies from the probe, in setup or the test body.
+        selected.update(test for test in mapped if files[test]["spawns_subprocess"] or files[test]["skipped"])
     return selected, "TIA dependency edges and audited path rules" if selected else "No affected test files"
 
 
@@ -552,9 +727,11 @@ def _selection(root: Path, args: argparse.Namespace, tests: set[str], data: dict
         return "full", "Missing or invalid Python 3.13 TIA map", tests
     try:
         changed = _changes(root, args.event, args.before, args.head, data["sha"])
-        if invalidators := (changed & _GLOBAL) | {p for p in changed if fnmatchcase(p, "tests/*/conftest.py")}:
+        if invalidators := (changed & _GLOBAL) | {
+            p for p in changed if fnmatchcase(p, "tests/*/conftest.py") or fnmatchcase(p, _FIXTURE_PLUGINS)
+        }:
             return "full", f"Global invalidator {min(invalidators)!r}", tests
-        selected, reason = _select(root, changed, tests, data["files"])
+        selected, reason = _select(root, changed, tests, data["files"], data["static_analysis"])
     except ValueError as exc:
         reason = str(exc)
     except subprocess.CalledProcessError:
