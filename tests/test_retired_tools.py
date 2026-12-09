@@ -17,6 +17,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.script import ScriptTools
+from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.wire import WorkerScriptStatus
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
@@ -107,7 +108,12 @@ def test_retired_tool_points_to_explicit_replacement(tmp_path: Path, name: str, 
         ),
         (
             {"tools": ["yfinance", {"script": {"allowed_tools": ["openbb.openbb_get"]}}]},
-            r"script\.allowed_tools",
+            r"agents\.helper\.tools\[1\]\.script\.allowed_tools",
+            ConfigRuntimeValidationError,
+        ),
+        (
+            {"defaults": {"tools": [{"script": {"allowed_tools": "yfinance, openbb.openbb_get"}}]}},
+            r"defaults\.tools\[0\]\.script\.allowed_tools",
             ConfigRuntimeValidationError,
         ),
     ],
@@ -132,13 +138,36 @@ def test_retired_openbb_is_rejected_in_tool_restrictions_and_templates(
         validate_config_with_runtime(data, paths)
 
 
+def test_authored_script_allowlist_accepts_comma_separated_text(tmp_path: Path) -> None:
+    """YAML's text shorthand still becomes an explicit list before launch validation."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    settings = resolve_tool_settings(
+        "script",
+        paths,
+        tools=builtin_tool_registry(),
+        worker_target=None,
+        tool_config_overrides={"allowed_tools": "filesystem, calculator"},
+    )
+    assert settings.values["allowed_tools"] == ["filesystem", "calculator"]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allowlist", [["yfinance", "openbb"], ["openbb.openbb_get"], " openbb.openbb_get "])
-async def test_dashboard_script_allowlist_requires_explicit_retirement_migration(
+@pytest.mark.parametrize(
+    ("allowlist", "guidance"),
+    [
+        (["yfinance", "openbb"], _OPENBB_GUIDANCE),
+        (["openbb.openbb_get"], _OPENBB_GUIDANCE),
+        (" openbb.openbb_get ", _OPENBB_GUIDANCE),
+        ("filesystem", r"expected a list of strings.*Allowed Tools"),
+        (",", r"expected a list of strings.*Allowed Tools"),
+    ],
+)
+async def test_invalid_dashboard_script_allowlist_only_blocks_new_launches(
     tmp_path: Path,
     allowlist: list[str] | str,
+    guidance: str,
 ) -> None:
-    """Reject new saves and launches without rewriting the allowlist or hiding existing runs."""
+    """Reject invalid saves and launches without rewriting the allowlist or hiding existing runs."""
     context = make_script_context(tmp_path)
     paths = context.runtime_paths
     api_app = make_api_app(paths)
@@ -147,11 +176,9 @@ async def test_dashboard_script_allowlist_requires_explicit_retirement_migration
     endpoint = "/api/credentials/script"
     stored = {"allowed_tools": allowlist}
 
-    response = client.post(endpoint, json={"credentials": stored})
-    assert response.status_code == 400
-    assert "script.allowed_tools: Tool 'openbb' was removed;" in response.json()["detail"]
-
     manager, _, worker_client = make_script_manager(tmp_path)
+    manager.grant_resolver = lambda _context: (ScriptToolGrant("filesystem", "write_file"),)
+    manager.toolkit_name_resolver = lambda _context: frozenset({"filesystem"})
     with bound_worker_launch_config(context.config):
         existing = await manager.run(context, source="print('ok')\n")
     worker_client.status_results.append(WorkerScriptStatus(state="running"))
@@ -160,17 +187,22 @@ async def test_dashboard_script_allowlist_requires_explicit_retirement_migration
     toolkit = get_tool_by_name("script", paths, tools=tools, worker_target=None)
     assert isinstance(toolkit, ScriptTools)
     orchestrator = SimpleNamespace(script_runtime=SimpleNamespace(tool_manager=manager))
-    with tool_runtime_context(replace(context, orchestrator=orchestrator)):
+    with bound_worker_launch_config(context.config), tool_runtime_context(replace(context, orchestrator=orchestrator)):
         rejected = json.loads(await toolkit.script_write(action="start", source="print('ok')\n"))
         inspected = json.loads(await toolkit.script_read(action="get", run_id=existing.run_id))
         cancelled = json.loads(await toolkit.script_write(action="cancel", run_id=existing.run_id))
 
+    message = rf"script\.allowed_tools: {guidance}"
     assert rejected["status"] == "error"
-    assert re.search(rf"script\.allowed_tools: {_OPENBB_GUIDANCE}", rejected["message"])
+    assert re.search(message, rejected["message"])
     assert inspected["run"]["state"] == "running"
     assert cancelled["run"]["state"] == "cancelled"
     assert [run.run_id for run in manager.store.list_runs()] == [existing.run_id]
     assert client.get(endpoint).json()["credentials"] == stored
+
+    response = client.post(endpoint, json={"credentials": stored})
+    assert response.status_code == 400
+    assert re.search(message, response.json()["detail"])
 
     response = client.post(endpoint, json={"credentials": {"allowed_tools": ["yfinance"]}})
     assert response.status_code == 200

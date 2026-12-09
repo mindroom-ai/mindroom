@@ -18,7 +18,6 @@ from weakref import WeakValueDictionary
 from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.config.legacy_fields import retired_script_allowlist_message
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.constants import subprocess_path_with_prepends
@@ -1401,8 +1400,6 @@ def _validate_run_options(
     max_runtime_seconds: int | None,
     effective_limits: ScriptRunLimits,
 ) -> tuple[str, int]:
-    if run_kind == "script" and (guidance := retired_script_allowlist_message(effective_limits.allowed_tools or ())):
-        raise ScriptRunManagerError(guidance)
     if max_runtime_seconds is not None and max_runtime_seconds <= 0:
         msg = "max_runtime_seconds must be positive."
         raise ScriptRunManagerError(msg)

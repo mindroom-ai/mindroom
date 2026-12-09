@@ -59,7 +59,6 @@ __all__ = [
     "retired_builtin_approval_error",
     "retired_consolidated_approval_error",
     "retired_model_setting",
-    "retired_script_allowlist_message",
     "retired_stored_tool_setting",
     "retired_tool_message",
     "retired_tool_override",
@@ -319,14 +318,6 @@ def retired_tool_message(name: str) -> str | None:
     toolkit = name.partition(".")[0]
     if toolkit in _RETIRED_TOOL_REPLACEMENTS:
         return f"Tool {toolkit!r} was removed; {_RETIRED_TOOL_REPLACEMENTS[toolkit]}."
-    return None
-
-
-def retired_script_allowlist_message(names: Iterable[str]) -> str | None:
-    """Return the migration error for the first retired toolkit in a background script allowlist."""
-    for name in names:
-        if guidance := retired_tool_message(name):
-            return f"script.allowed_tools: {guidance}"
     return None
 
 

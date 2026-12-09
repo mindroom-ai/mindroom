@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.legacy_fields import (
-    retired_script_allowlist_message,
     retired_stored_tool_setting,
+    retired_tool_message,
     retired_tool_override,
 )
 from mindroom.config.tool_aliases import TOOL_ALIASES
@@ -46,7 +46,6 @@ __all__ = [
     "deserialize_tool_validation_snapshot",
     "export_tools_metadata",
     "load_toolkit_class",
-    "normalize_script_allowed_tools",
     "offered_function_names",
     "offered_functions",
     "pop_implicit_toolkit_filters",
@@ -178,9 +177,9 @@ def _validate_text_authored_override_value(
     agent_override_field = _agent_override_field(metadata, field.name)
     try:
         if field.type == "string[]":
-            if metadata.name == "script" and field.name == "allowed_tools":
-                return validate_script_allowed_tools(value)
             values = _normalize_string_array_override(value, preserve_empty_list=True)
+            if metadata.name == "script" and field.name == "allowed_tools":
+                _reject_retired_script_allowlist(values, path=full_path)
             pattern = (field.validation or {}).get("pattern")
             if pattern:
                 if values is None and isinstance(value, str):
@@ -964,21 +963,26 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
     return tools
 
 
-def normalize_script_allowed_tools(value: object) -> list[str] | None:
-    """Parse a script allowlist without checking launch eligibility."""
-    try:
-        return _normalize_string_array_override(value, preserve_empty_list=True)
-    except TypeError as exc:
-        msg = f"script.allowed_tools: {exc}."
-        raise ToolConfigOverrideError(msg) from exc
-
-
 def validate_script_allowed_tools(value: object) -> list[str] | None:
-    """Reject retired entries when authoring or saving an allowlist, without granting a replacement."""
-    names = normalize_script_allowed_tools(value)
-    if guidance := retired_script_allowlist_message(names or ()):
-        raise ToolConfigOverrideError(guidance)
+    """Validate the effective script allowlist before saving dashboard settings or starting a run."""
+    path = "script.allowed_tools"
+    msg = f"{path}: expected a list of strings; save a valid list in Background Scripts → Allowed Tools."
+    try:
+        names = _normalize_string_array_override(value, preserve_empty_list=True)
+    except TypeError as exc:
+        raise ToolConfigOverrideError(msg) from exc
+    _reject_retired_script_allowlist(names, path=path)
+    # Parse stored text only for retirement guidance: it must never become a grant or an unset restriction.
+    if isinstance(value, str):
+        raise ToolConfigOverrideError(msg)
     return names
+
+
+def _reject_retired_script_allowlist(names: list[str] | None, *, path: str) -> None:
+    for name in names or ():
+        if guidance := retired_tool_message(name):
+            msg = f"{path}: {guidance}"
+            raise ToolConfigOverrideError(msg)
 
 
 def _normalize_string_array_override(
