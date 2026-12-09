@@ -5,7 +5,8 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -37,6 +38,7 @@ from mindroom.tool_system.toolkits import toolkit_worker_stand_ins
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from contextlib import AbstractContextManager
 
     from mindroom.config.main import Config
@@ -52,11 +54,24 @@ __all__ = [
     "ValidatedConfig",
     "build_ad_hoc_agent_config",
     "headless_storage",
+    "isolate_session_storage",
     "load_and_check_plugins",
     "reachable_agents",
     "validate_config",
     "validated_config",
 ]
+
+_ISOLATE_SESSION_STORAGE = ContextVar("headless_isolate_session_storage", default=False)
+
+
+@contextmanager
+def isolate_session_storage() -> Iterator[None]:
+    """Keep CLI session databases in their private store, not an ambient dedicated volume."""
+    token = _ISOLATE_SESSION_STORAGE.set(True)
+    try:
+        yield
+    finally:
+        _ISOLATE_SESSION_STORAGE.reset(token)
 
 
 class HeadlessConfigError(ValueError):
@@ -361,8 +376,8 @@ def validated_config(
         config_dir=config_dir,
         storage_path=storage,
     )
-    if temporary_storage:
-        # Ambient session storage must not outlive the invocation-owned root.
+    if temporary_storage or _ISOLATE_SESSION_STORAGE.get():
+        # Use the private root's default storage layout, without redirecting sessions to another volume.
         def without_session_storage(values: Mapping[str, str]) -> dict[str, str]:
             return {name: value for name, value in values.items() if name != SESSION_STORAGE_PATH_ENV}
 

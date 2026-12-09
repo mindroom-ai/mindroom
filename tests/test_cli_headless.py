@@ -58,7 +58,6 @@ def test_rejects_invalid_launches_before_creating_storage(cli: Cli, args: list[s
     """Validation is non-interactive and machine-readable with no side effects."""
     result = cli.invoke("run", "hello", *args)
     if "ndjson" in args:
-        assert result.exit_code == 2
         assert json.loads(result.stdout)["type"] == "result"
     assert message in _run(result, 2)["error"]["message"]
     assert not cli.root.exists()
@@ -246,7 +245,7 @@ def test_resume_keeps_history_config_identity_and_private_sqlite(cli: Cli, monke
     assert json.loads(immutable)["config_path"] == str(path)
     for name in ("session.json", "run.json", "events-turn-1.ndjson", "events-turn-2.ndjson"):
         assert stat.S_IMODE((directory / name).stat().st_mode) == 0o600
-    assert list((directory / "store").rglob("*.db"))
+    assert (directory / "store" / "agent_state" / "agents" / "coder" / "sessions" / "coder.db").is_file()
     assert not outside_db.exists()
     assert list(live.iterdir()) == [live / "matrix_state.yaml"]
     assert os.getenv(SESSION_STORAGE_PATH_ENV) == str(outside_db)
@@ -304,31 +303,30 @@ def test_opt_in_to_local_tools(cli: Cli, monkeypatch: pytest.MonkeyPatch, target
     assert yaml.safe_load(path.read_text()) == data
 
 
-@pytest.mark.parametrize("feature", ["knowledge", "semantic", "graph", "oauth"])
-def test_local_tools_keeps_strict_headless_preflight(cli: Cli, feature: str) -> None:
+def test_local_tools_keeps_strict_headless_preflight(cli: Cli) -> None:
     """Opt-in is only about placement, not silently removing daemon-dependent features."""
     data = _config(tools=["shell"], worker_tools=["shell"])
     agent = data["agents"]["coder"]
-    if feature == "knowledge":
-        data["knowledge_bases"] = {"docs": {"path": str(cli.home)}}
-        agent["knowledge_bases"] = ["docs"]
-    elif feature == "semantic":
-        agent.update(memory_backend="file", memory_search={"mode": "semantic"})
-    elif feature == "graph":
-        data["knowledge_graph"] = {"model": "default"}
-        agent["knowledge_graph"] = True
-    else:
-        data["mcp_servers"] = {
-            "docs": {"transport": "streamable-http", "url": "https://example.com/mcp", "auth": {"type": "oauth"}},
-        }
-        agent["tools"].append("mcp_docs")
+    data["knowledge_bases"] = {"docs": {"path": str(cli.home)}}
+    data["knowledge_graph"] = {"model": "default"}
+    data["mcp_servers"] = {
+        "docs": {"transport": "streamable-http", "url": "https://example.com/mcp", "auth": {"type": "oauth"}},
+    }
+    agent.update(
+        knowledge_bases=["docs"],
+        memory_backend="file",
+        memory_search={"mode": "semantic"},
+        knowledge_graph=True,
+    )
+    agent["tools"].append("mcp_docs")
     cli.config(data)
     state = _run(cli.invoke("run", "hello", "-a", "coder", "--local-tools", "--ephemeral"), 2)
     assert "need" in state["error"]["message"]
-    assert len(state["error"]["problems"]) == 1
-    assert ("knowledge bases", "semantic memory_search", "knowledge graph", "OAuth-backed")[
-        ("knowledge", "semantic", "graph", "oauth").index(feature)
-    ] in state["error"]["problems"][0]
+    problems = state["error"]["problems"]
+    assert len(problems) == 4
+    for feature in ("knowledge bases", "semantic memory_search", "knowledge graph", "OAuth-backed"):
+        assert any(feature in problem for problem in problems)
+    assert not any("shell" in problem for problem in problems)
 
 
 @pytest.mark.parametrize("source", ["inline", "file", "bad json", "bad schema"])
@@ -353,6 +351,14 @@ def test_schema_parsing(cli: Cli, monkeypatch: pytest.MonkeyPatch, source: str) 
         assert not cli.root.exists()
     else:
         assert _run(result)["parsed"] == {"count": 2}
+
+
+def test_deeply_nested_schema_is_rejected(cli: Cli) -> None:
+    """Excessive JSON nesting is a schema error rather than a traceback."""
+    depth = sys.getrecursionlimit() + 10
+    schema = '{"not":' * depth + "{}" + "}" * depth
+    run = _run(cli.invoke("run", "hello", "--schema", schema), 2)
+    assert run["error"] == {"type": "schema_error", "message": "--schema is too deeply nested."}
 
 
 def test_streamed_events_and_terminal_limit(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:

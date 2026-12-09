@@ -157,12 +157,16 @@ def _schema(value: str | None) -> dict[str, Any] | None:
     # An inline object need not fit within the filesystem's pathname length limit.
     if not value.lstrip().startswith("{") and (path := Path(value).expanduser()).is_file():
         value = path.read_text(encoding="utf-8")
-    schema = json.loads(value)
-    if not isinstance(schema, dict):
-        msg = "--schema must be a JSON Schema object or a path to one."
-        raise runs.RunError(msg, "schema_error")
-    json.dumps(schema, allow_nan=False)
-    check_schema(schema)
+    try:
+        schema = json.loads(value)
+        if not isinstance(schema, dict):
+            msg = "--schema must be a JSON Schema object or a path to one."
+            raise runs.RunError(msg, "schema_error")
+        json.dumps(schema, allow_nan=False)
+        check_schema(schema)
+    except RecursionError as exc:
+        msg = "--schema is too deeply nested."
+        raise runs.RunError(msg, "schema_error") from exc
     return schema
 
 
@@ -218,7 +222,7 @@ def _start(
             from mindroom.cli.headless_worker import detach_run  # noqa: PLC0415
 
             assert lock is not None
-            return detach_run(directory, lock, request, new=not resume)
+            return detach_run(directory, lock, request, turn=turn, new=not resume)
         run = asyncio.run(execute_turn(directory, run, launch, request, emit=emit))
         if not ephemeral and not resume and run["status"] == "rejected":
             runs.discard_rejected_session(directory, run)

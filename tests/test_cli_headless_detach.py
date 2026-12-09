@@ -23,7 +23,7 @@ from mindroom.file_locks import file_lock_is_held, try_exclusive_file_lock
 from tests.providers.golden_support import ndjson_response
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Detached workers require inherited POSIX file descriptors.")
 _COMMAND = (sys.executable, "-P", "-m", "mindroom.cli.main", "headless")
@@ -154,12 +154,21 @@ teams:
                         os.kill(pid, signal.SIGKILL)
 
 
+def _until(predicate: Callable[[], bool], seconds: float = 10.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "Timed out waiting for the subprocess."
+        time.sleep(0.05)
+
+
 def _await_text_delta(run: dict[str, Any]) -> None:
     path = Path(run["events_path"])
-    deadline = time.monotonic() + 10
-    while '"type": "text_delta"' not in path.read_text():
-        assert time.monotonic() < deadline, path.read_text()
-        time.sleep(0.05)
+    _until(lambda: '"type": "text_delta"' in path.read_text())
+
+
+def _assert_no_orphan(terminal: Terminal, failed: dict[str, Any]) -> None:
+    assert (failed["status"], failed["session_id"], failed["events_path"]) == ("rejected", None, None)
+    assert list((terminal.root / "sessions").iterdir()) == []
 
 
 def test_detach_holds_lock_while_parent_has_exited_and_wait_returns_result(
@@ -221,10 +230,7 @@ def test_cancel_gracefully_interrupts_an_uncommitted_request(terminal: Terminal,
     """Before the first delta, SIGINT lets the SDK settle the in-flight request without escalating."""
     model_server.hold_first_delta.set()
     run = terminal.launch()
-    deadline = time.monotonic() + 8
-    while not model_server.requests:
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    _until(lambda: bool(model_server.requests), 8)
     done = terminal.invoke("cancel", run["session_id"], code=130)
     assert (done["status"], done["stop_reason"], done["text"]) == ("finished", "interrupted", "")
     assert done["model_calls"] == 1  # A hard task cancel cannot return SDK turn accounting.
@@ -256,11 +262,8 @@ def test_preflight_rejects_without_orphan(
     """Success is not acknowledged until the actual worker's setup has passed preflight."""
     mode = ("-d",) if detach else ()
     failed = terminal.invoke("run", "hello", "-c", str(terminal.config), *target, *mode, code=2)
-    assert failed["status"] == "rejected"
-    assert failed["session_id"] is None
-    assert failed["events_path"] is None
+    _assert_no_orphan(terminal, failed)
     assert "no " in failed["error"]["problems"][0]
-    assert list((terminal.root / "sessions").iterdir()) == []
     assert not model_server.requests
 
 
@@ -273,9 +276,8 @@ def test_detached_team_rejects_unavailable_required_mcp(terminal: Terminal, mode
     }
     terminal.config.write_text(yaml.safe_dump(data))
     failed = terminal.invoke("run", "hello", "-d", "-c", str(terminal.config), "-t", "crew", code=2)
-    assert failed["status"] == "rejected"
+    _assert_no_orphan(terminal, failed)
     assert "Required MCP servers failed discovery: missing" in failed["error"]["message"]
-    assert list((terminal.root / "sessions").iterdir()) == []
     assert not model_server.requests
 
 
@@ -314,9 +316,8 @@ socket.create_server = refuse_cli_listener
     monkeypatch.setenv("PYTHONPATH", str(site), prepend=os.pathsep)
 
     failed = terminal.invoke("run", "hello", "-d", "-c", str(terminal.config), "--local-tools", *target, code=2)
-    assert failed["status"] == "rejected"
+    _assert_no_orphan(terminal, failed)
     assert "test agent CLI listener bind failure" in failed["error"]["message"]
-    assert list((terminal.root / "sessions").iterdir()) == []
     assert not model_server.requests
 
 
@@ -367,12 +368,13 @@ socket.create_server = pause_cli_listener
     options = ("-d", "-a", "coder", "-c", str(terminal.config), "--minimal", "--local-tools")
     args = terminal.command("run", "hello", *options)
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
+
+        def paused() -> bool:
+            assert launcher.poll() is None
+            return (site / "paused").exists()
+
         try:
-            deadline = time.monotonic() + 10
-            while not (site / "paused").exists():
-                assert launcher.poll() is None
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
+            _until(paused)
             (directory,) = (terminal.root / "sessions").iterdir()
             state = json.loads((directory / "run.json").read_bytes())
             assert state["status"] == "starting"
@@ -389,6 +391,7 @@ socket.create_server = pause_cli_listener
                 launcher.kill()
     done = terminal.invoke("wait", state["session_id"], "--timeout", "5", code=130)
     assert (done["status"], done["stop_reason"], done["model_calls"]) == ("finished", "interrupted", 0)
+    assert not (directory / "turn_request.json").exists()
     if signum == signal.SIGTERM:
         reported = json.loads(stdout)
         assert done == reported
@@ -463,10 +466,7 @@ def test_killed_worker_is_persistently_lost_and_can_be_resumed(terminal: Termina
     run = terminal.launch()
     _await_text_delta(run)
     os.kill(run["pid"], signal.SIGKILL)
-    deadline = time.monotonic() + 5
-    while file_lock_is_held(terminal.directory(run) / "lock"):
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    _until(lambda: not file_lock_is_held(terminal.directory(run) / "lock"), 5)
     lost = terminal.invoke("status", run["session_id"])
     assert (lost["status"], lost["ok"], lost["error"]["type"]) == ("lost", False, "worker_lost")
     assert json.loads((terminal.directory(run) / "run.json").read_text()) == lost

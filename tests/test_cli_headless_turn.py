@@ -10,10 +10,12 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import TypeAdapter
 
 from mindroom import _headless_gateway
 from mindroom import headless as sdk
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.cli import headless_runs
 from mindroom.cli.headless_turn import _result_fields
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.providers import registry
@@ -112,19 +114,35 @@ def test_control_state_stays_private(cli: Cli, monkeypatch: pytest.MonkeyPatch, 
     assert os.getenv(CONTROL_STATE_PATH_ENV) == (external if with_env else None)
 
 
-def test_runtime_value_error_is_not_a_rejection(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("kind", ["value", "validation"])
+def test_runtime_value_error_is_not_a_rejection(cli: Cli, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     """A ValueError raised after readiness is an ordinary turn failure."""
     cli.config(configured_agent())
 
     async def fail(*_args: object, **_kwargs: object) -> None:
+        if kind == "validation":
+            TypeAdapter(int).validate_python("private input")
         msg = "mid-turn failure"
         raise ValueError(msg)
 
     monkeypatch.setattr(sdk, "ai_response", fail)
     run = run_state(cli.invoke("run", "hello", "-a", "coder"), 1)
     assert run["status"] == "finished"
-    assert run["error"] == {"type": "run_error", "message": "mid-turn failure"}
+    assert run["error"]["type"] == "run_error"
+    assert ("valid integer" if kind == "validation" else "mid-turn failure") in run["error"]["message"]
+    assert "private input" not in run["error"]["message"]
     assert cli.directory(run).is_dir()
+    assert run_state(cli.invoke("status", run["session_id"])) == run
+
+
+def test_lost_startup_discards_unread_request(tmp_path: Path) -> None:
+    """Reconciliation after worker EOF removes a private request left before worker setup."""
+    (tmp_path / "lock").touch()
+    headless_runs.write_json(tmp_path / "run.json", headless_runs.new_run(tmp_path))
+    request = tmp_path / "turn_request.json"
+    headless_runs.write_json(request, {"prompt": "private input"})
+    assert headless_runs.status_run(tmp_path)["status"] == "lost"
+    assert not request.exists()
 
 
 def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -145,14 +163,19 @@ def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytes
     assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed answer", 1)
 
 
-@pytest.mark.parametrize("close", ["session", "listener"])
-def test_signal_during_team_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch, close: str) -> None:
-    """The team result survives cancellation during either cleanup scope."""
-    config = configured_agent(delegate_to=["helper"])
-    config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell"], "include_default_tools": False}
-    config["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
+@pytest.mark.parametrize("close", ["team-session", "team-listener", "agent-listener"])
+def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch, close: str) -> None:
+    """Settled team and agent results survive cancellation during awaited cleanup."""
+    if close.startswith("team"):
+        config = configured_agent(delegate_to=["helper"])
+        config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell"], "include_default_tools": False}
+        config["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
+        target = ("-t", "crew")
+    else:
+        config = configured_agent(tools=["shell"])
+        target = ("-a", "coder", "--minimal")
     cli.config(config)
-    ScriptedProvider(["completed team answer"]).install(monkeypatch)
+    ScriptedProvider(["completed answer"]).install(monkeypatch)
     open_session = sdk._open_session
     listener = _headless_gateway.headless_listener
     closed = []
@@ -180,12 +203,14 @@ def test_signal_during_team_close_keeps_completed_result(cli: Cli, monkeypatch: 
             finally:
                 await run_coroutine_until_complete(signal_during_close())
 
-    if close == "listener":
+    if close.endswith("listener"):
         monkeypatch.setattr(_headless_gateway, "headless_listener", with_interrupting_listener)
     else:
         monkeypatch.setattr(sdk, "_open_session", with_interrupting_close)
-    run = run_state(cli.invoke("run", "hello", "-t", "crew", "--local-tools"))
-    assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed team answer", 1)
+    run = run_state(cli.invoke("run", "hello", *target, "--local-tools"))
+    assert run["status"] == "finished"
+    assert run["ok"] is True
+    assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed answer", 1)
     assert closed == [True]
 
 

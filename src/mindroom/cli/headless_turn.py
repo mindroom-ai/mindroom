@@ -136,25 +136,25 @@ def _enable_local_tools(raw: Run) -> None:
 
 @asynccontextmanager
 async def _session_storage(store: Path) -> AsyncIterator[None]:
+    from mindroom._headless_config import isolate_session_storage  # noqa: PLC0415
     from mindroom.providers.live_sessions import temporary_storage_live_sessions  # noqa: PLC0415
-    from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV, SESSION_STORAGE_PATH_ENV  # noqa: PLC0415
+    from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV  # noqa: PLC0415
 
     if store.is_symlink():
         msg = "Headless session store must not be a symbolic link."
         raise RunError(msg)
     store.mkdir(mode=0o700, exist_ok=True)
-    overrides = {SESSION_STORAGE_PATH_ENV: str(store), CONTROL_STATE_PATH_ENV: str(store / "control_state")}
-    previous = {key: os.environ.get(key) for key in overrides}
-    os.environ.update(overrides)
+    previous = os.environ.get(CONTROL_STATE_PATH_ENV)
+    os.environ[CONTROL_STATE_PATH_ENV] = str(store / "control_state")
     try:
-        async with temporary_storage_live_sessions(store):
-            yield
+        with isolate_session_storage():
+            async with temporary_storage_live_sessions(store):
+                yield
     finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        if previous is None:
+            os.environ.pop(CONTROL_STATE_PATH_ENV, None)
+        else:
+            os.environ[CONTROL_STATE_PATH_ENV] = previous
 
 
 def _result_fields(result: HeadlessResult) -> Run:
@@ -219,9 +219,7 @@ def _error_fields(exc: Exception, *, starting: bool) -> Run:
     from mindroom.mcp.errors import MCPConnectionError  # noqa: PLC0415
     from mindroom.redaction import redact_sensitive_text  # noqa: PLC0415
 
-    rejected = isinstance(exc, (RunError, HeadlessConfigError, ValidationError)) or (
-        starting and isinstance(exc, (ValueError, MCPConnectionError, OSError))
-    )
+    rejected = starting and isinstance(exc, (ValueError, MCPConnectionError, OSError))
     if isinstance(exc, ValidationError):
         message = "; ".join(
             f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
@@ -249,11 +247,10 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
     request: Request,
     *,
     emit: Emit,
-    ready: Emit | None = None,
 ) -> Run:
     """Execute and settle a turn under the caller's lock (or in a private temporary directory)."""
     from mindroom import headless as sdk  # noqa: PLC0415
-    from mindroom._headless_gateway import bind_team_result, bind_turn_readiness  # noqa: PLC0415
+    from mindroom._headless_gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
 
     start = time.monotonic()
     session: sdk.HeadlessSession | None = None
@@ -270,7 +267,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
         if run["session_id"] is not None:
             write_json(directory / "run.json", run)
 
-    def remember_team_result(value: object) -> None:
+    def remember_result(value: object) -> None:
         nonlocal result
         assert isinstance(value, sdk.HeadlessResult)
         result = value
@@ -294,11 +291,10 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             publish()
             fields = ("schema", "session_id", "turn", "target", "started_at")
             event({"type": "run_started", **{k: run[k] for k in fields}})
-            if ready is not None:
-                ready(run)
 
         with (
             bind_turn_readiness(running),
+            bind_turn_result(remember_result),
             _interruptions(request.timeout, lambda: session is not None and session.interrupt()) as stop_reason,
         ):
             run["pid"] = os.getpid()
@@ -324,8 +320,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 )
                 async with _session_storage(store):
                     if launch.kind == "team":
-                        with bind_team_result(remember_team_result):
-                            result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
+                        result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
                     else:
                         api = sdk.HeadlessSession(config, agent=name, minimal=launch.minimal, **options)
                         async with api as session:

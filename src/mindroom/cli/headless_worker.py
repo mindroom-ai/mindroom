@@ -16,10 +16,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.cli.headless_runs import (
+    ACTIVE,
     Launch,
     Run,
     discard_rejected_session,
     read_json,
+    reconcile_abandoned_run,
     run_exit_code,
     status_run,
     write_json,
@@ -51,29 +53,32 @@ def _stop_worker(worker: subprocess.Popen[bytes]) -> None:
 
 
 def _interrupted_run(directory: Path, turn: int) -> Run:
-    run = status_run(directory)
-    if run["turn"] == turn and run["status"] == "lost":
+    path = directory / "run.json"
+    if (lock := try_exclusive_file_lock(directory / "lock")) is None:
+        return read_json(path)
+    with lock:
+        run = read_json(path)
+        if run["turn"] != turn:
+            return reconcile_abandoned_run(directory, run)
+        (directory / "turn_request.json").unlink(missing_ok=True)
+        if run["status"] not in ACTIVE | {"lost"}:
+            return run
         run.update(
             status="finished",
             ok=False,
             stop_reason="interrupted",
             error={"type": "interrupted", "message": "Turn interrupted."},
         )
-        if (lock := try_exclusive_file_lock(directory / "lock")) is not None:
-            with lock:
-                path = directory / "run.json"
-                if read_json(path)["turn"] == turn:
-                    if events_path := run["events_path"]:
-                        fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-                        with os.fdopen(fd, "a", encoding="utf-8") as events:
-                            print(json.dumps({"type": "result", **run}, allow_nan=False), file=events)
-                    write_json(path, run)
-    return run
+        if events_path := run["events_path"]:
+            fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as events:
+                print(json.dumps({"type": "result", **run}, allow_nan=False), file=events)
+        write_json(path, run)
+        return run
 
 
-def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) -> tuple[Run, int]:
+def detach_run(directory: Path, lock: TextIO, request: Request, *, turn: int, new: bool) -> tuple[Run, int]:
     """Transfer the open-file description to a worker without an unlock gap."""
-    turn = read_json(directory / "run.json")["turn"]
     request_path = directory / "turn_request.json"
     write_json(request_path, asdict(request))
     ready_r, ready_w = os.pipe()
@@ -159,7 +164,9 @@ def _main() -> int:
         use_library_logging()
         logging.basicConfig(level=request.log_level)
 
-        def ready(_state: Run) -> None:
+        def emit(record: Run) -> None:
+            if record["type"] != "run_started":
+                return
             try:
                 with pipe:
                     json.dump({"ok": True}, pipe)
@@ -167,7 +174,7 @@ def _main() -> int:
                 # No one received the handoff. Unwind startup before dispatching any model work.
                 raise asyncio.CancelledError from exc
 
-        run = asyncio.run(execute_turn(args.directory, run, launch, request, emit=lambda _: None, ready=ready))
+        run = asyncio.run(execute_turn(args.directory, run, launch, request, emit=emit))
         if not pipe.closed:
             with suppress(BrokenPipeError), pipe:
                 json.dump({"ok": False, "result": run}, pipe)

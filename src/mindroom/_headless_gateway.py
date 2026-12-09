@@ -17,7 +17,7 @@ from mindroom.api.listener import serve_listener
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from starlette.types import ASGIApp
 
@@ -28,53 +28,53 @@ if TYPE_CHECKING:
 
 __all__ = [
     "agent_cli_scope",
-    "bind_team_result",
     "bind_turn_readiness",
+    "bind_turn_result",
     "cli_reachable",
     "headless_listener",
     "include_agent_cli",
-    "take_team_result_callback",
     "take_turn_readiness",
+    "take_turn_result_callback",
 ]
 
 _TURN_READY: ContextVar[Callable[[], None] | None] = ContextVar("headless_turn_ready", default=None)
-_TEAM_RESULT: ContextVar[Callable[[object], None] | None] = ContextVar("headless_team_result", default=None)
+_TURN_RESULT: ContextVar[Callable[[object], None] | None] = ContextVar("headless_turn_result", default=None)
 
 
 @contextmanager
-def bind_turn_readiness(callback: Callable[[], None]) -> Iterator[None]:
-    """Let the CLI observe startup without adding readiness to the SDK API."""
-    token = _TURN_READY.set(callback)
+def _bound[T](slot: ContextVar[T | None], value: T) -> Iterator[None]:
+    token = slot.set(value)
     try:
         yield
     finally:
-        _TURN_READY.reset(token)
+        slot.reset(token)
+
+
+def _take[T](slot: ContextVar[T | None]) -> T | None:
+    value = slot.get()
+    if value is not None:
+        slot.set(None)
+    return value
+
+
+def bind_turn_readiness(callback: Callable[[], None]) -> AbstractContextManager[None]:
+    """Let the CLI observe startup without adding readiness to the SDK API."""
+    return _bound(_TURN_READY, callback)
 
 
 def take_turn_readiness() -> Callable[[], None] | None:
     """Claim the callback before opening the listener so its tasks cannot inherit it."""
-    callback = _TURN_READY.get()
-    if callback is not None:
-        _TURN_READY.set(None)
-    return callback
+    return _take(_TURN_READY)
 
 
-@contextmanager
-def bind_team_result(callback: Callable[[object], None]) -> Iterator[None]:
-    """Expose a team's result to the CLI before cancellable teardown."""
-    token = _TEAM_RESULT.set(callback)
-    try:
-        yield
-    finally:
-        _TEAM_RESULT.reset(token)
+def bind_turn_result(callback: Callable[[object], None]) -> AbstractContextManager[None]:
+    """Expose a turn's result to the CLI before cancellable teardown."""
+    return _bound(_TURN_RESULT, callback)
 
 
-def take_team_result_callback() -> Callable[[object], None] | None:
-    """Consume the callback before the team opens resources and starts child tasks."""
-    callback = _TEAM_RESULT.get()
-    if callback is not None:
-        _TEAM_RESULT.set(None)
-    return callback
+def take_turn_result_callback() -> Callable[[object], None] | None:
+    """Consume the callback before other tasks can inherit it."""
+    return _take(_TURN_RESULT)
 
 
 def headless_listener(app: ASGIApp, name: str) -> AbstractAsyncContextManager[int]:

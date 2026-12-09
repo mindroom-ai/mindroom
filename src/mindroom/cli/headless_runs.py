@@ -27,6 +27,7 @@ __all__ = [
     "discard_rejected_session",
     "new_run",
     "read_json",
+    "reconcile_abandoned_run",
     "run_exit_code",
     "session_dir",
     "status_run",
@@ -145,9 +146,10 @@ def new_run(directory: Path | None = None, launch: Launch | None = None, turn: i
     }
 
 
-def _lost(directory: Path, run: Run) -> Run:
+def reconcile_abandoned_run(directory: Path, run: Run) -> Run:
     """Reconcile only while holding the lock so a concurrent resume cannot be overwritten."""
     if run["status"] in ACTIVE:
+        (directory / "turn_request.json").unlink(missing_ok=True)
         error = {"type": "worker_lost", "message": "The turn stopped without recording its result."}
         run.update(status="lost", ok=False, stop_reason="error", error=error)
         write_json(directory / "run.json", run)
@@ -160,7 +162,7 @@ def status_run(directory: Path) -> Run:
     run = read_json(path)
     if run["status"] in ACTIVE and (lock := try_exclusive_file_lock(directory / "lock")) is not None:
         with lock:
-            return _lost(directory, read_json(path))
+            return reconcile_abandoned_run(directory, read_json(path))
     return run
 
 
@@ -168,7 +170,7 @@ def wait_run(directory: Path, timeout: float | None) -> tuple[Run, int]:
     """Wait for ownership to drain, or return a snapshot and exit 3."""
     with (directory / "lock").open("r+b") as lock:
         if wait_for_exclusive_lock(lock.fileno(), timeout_seconds=float("inf") if timeout is None else timeout):
-            run = _lost(directory, read_json(directory / "run.json"))
+            run = reconcile_abandoned_run(directory, read_json(directory / "run.json"))
             return run, run_exit_code(run)
     return read_json(directory / "run.json"), 3
 
