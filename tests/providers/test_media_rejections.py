@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
 
 pytestmark = pytest.mark.filterwarnings(CLAUDE_DEPRECATION_FILTER)
 
@@ -179,6 +180,13 @@ def shared_codex_runtime(tmp_path: Path) -> RuntimePaths:
         },
     )
     return paths
+
+
+def _dashboard_codex(paths: RuntimePaths, wire: Wire) -> ModelProvider:
+    return build_provider(
+        ModelConfig(provider="codex", id="gpt-6.2-sol"),
+        provider_runtime(paths, http_client=wire.client),
+    )
 
 
 def _claude_rejected(message: str) -> httpx.Response:
@@ -738,12 +746,8 @@ async def test_dashboard_codex_transcodes_rejected_webp_instead_of_dropping_it(
     rejection = _rejected({"code": "image_parse_error", "message": "Could not parse the image. Use another format."})
     wire = Wire(rejection, FAMILIES["openai_responses"].reply())
     request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_webp_photo()])])
-    async with wire.client as client:
-        adapter = build_provider(
-            ModelConfig(provider="codex", id="gpt-6.2-sol"),
-            provider_runtime(shared_codex_runtime, http_client=client),
-        )
-        turn = await complete(pipeline_provider(adapter), request)
+    async with wire.client:
+        turn = await complete(pipeline_provider(_dashboard_codex(shared_codex_runtime, wire)), request)
     assert turn.content == "ok"
     assert len(wire.requests) == 2
     assert user_parts(wire.body(0))[1]["image_url"].startswith("data:image/webp;base64,")
@@ -789,13 +793,12 @@ async def test_dashboard_codex_keeps_reset_details_but_sanitizes_auth_failures(
         }
     )
     wire = Wire(httpx.Response(status, json={"error": detail}))
-    async with wire.client as client:
-        adapter = build_provider(
-            ModelConfig(provider="codex", id="gpt-6.2-sol"),
-            provider_runtime(shared_codex_runtime, http_client=client),
-        )
+    async with wire.client:
         with pytest.raises(expected_type) as raised:
-            await complete(adapter, ModelRequest(messages=[Message(role="user", content=_PROMPT)]))
+            await complete(
+                _dashboard_codex(shared_codex_runtime, wire),
+                ModelRequest(messages=[Message(role="user", content=_PROMPT)]),
+            )
     failure = raised.value
     assert failure.status_code == status
     assert failure.code == expected_marker

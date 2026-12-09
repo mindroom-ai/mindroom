@@ -528,7 +528,8 @@ When no config exists and MindRoom runs in a terminal, it checks for local login
    - For Anthropic, OpenAI, or OpenRouter, paste the API key (input is hidden).
      MindRoom verifies it with a cheap, non-billable check (unless a custom endpoint variable such as `OPENAI_BASE_URL` is set) and lets you retry or press Enter to skip, then connect later through the [dashboard](https://docs.mindroom.chat/dashboard/#connect-your-ai-provider) or by editing `~/.mindroom/.env` and restarting `mindroom run`.
      MindRoom does not ask when the key is already set in your environment.
-   - For Codex, start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**. If the Codex CLI is installed, the wizard can also run `codex login` inline as an optional host fallback.
+   - For Codex, start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**.
+     If the Codex CLI is installed, the wizard can also run `codex login` inline as an optional host fallback.
    - If Claude Code or GitHub Copilot is installed but signed out, MindRoom can run `claude auth login` or `copilot login` inline.
    - For `ollama` when local chat models are already pulled, pick the default model directly from your pulled models.
    - Other presets print their remaining step instead, such as `ollama pull` or the Azure, Bedrock, or Vertex AI settings to add to `~/.mindroom/.env` before restarting.
@@ -2861,7 +2862,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -20199,7 +20200,9 @@ The Slack app's credentials (`slack_app`: bot token, signing secret, and app-lev
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
 The dashboard-managed shared Codex login stays in `primary_runtime_scoped_credentials/model_accounts/codex/shared/` under the same policy and is used only at the official Codex endpoint.
-The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`. With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed. The Olm client API does not expose these routes.
+The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`.
+With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed.
+The Olm client API does not expose these routes.
 MindRoom exchanges the device code directly with OpenAI over HTTPS and keeps the exchange in memory until publication, when it writes the validated credentials encrypted if runtime credential encryption is enabled.
 
 Egress broker secrets (credential services named `egress_*`) are stored in primary-only credential stores and never reach worker-writable locations, matching the placement of primary-built tool settings.
@@ -30493,7 +30496,8 @@ mindroom config init --force
 
 Some presets need a sign-in or a local server before MindRoom can answer:
 
-- `codex`: start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**. For an optional host fallback, run `codex login` as the server user and set `CODEX_HOME` if the login is outside `~/.codex`. See [Codex Models](https://docs.mindroom.chat/configuration/models/#codex-models-with-chatgpt-login).
+- [`codex`](https://docs.mindroom.chat/configuration/models/#codex-models-with-chatgpt-login): start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**.
+  For an optional host fallback, run `codex login` as the server user and set `CODEX_HOME` if the login is outside `~/.codex`.
 - `kimi`: run `kimi` and `/login` first; see [Kimi Models](https://docs.mindroom.chat/configuration/models/#kimi-models-with-kimi-code-login).
 - `claude_code`: run `claude auth login` first; see [Claude Models with a Claude Subscription](https://docs.mindroom.chat/configuration/models/#claude-models-with-a-claude-subscription).
 - `github_copilot` (alias `copilot`): run `copilot login` or [configure a token](https://docs.mindroom.chat/configuration/models/#models-with-github-copilot).

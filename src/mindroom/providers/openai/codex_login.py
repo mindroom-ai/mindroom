@@ -24,8 +24,8 @@ from mindroom.providers.openai.codex_auth import (
     delete_codex_auth,
     exchange_codex_code,
     shared_codex_home,
+    user_codex_cooldown_scope,
     user_codex_home,
-    user_codex_scope_key,
     write_codex_auth,
 )
 from mindroom.providers.pipeline.fallback import clear_cooldowns_for_scope
@@ -65,9 +65,9 @@ class _LoginOwner:
             else user_codex_home(self.storage_root, self.user_id)
         )
 
-    @property
-    def cooldown_scope(self) -> str:
-        return SHARED_CODEX_COOLDOWN_SCOPE if self.user_id is None else f":user:{user_codex_scope_key(self.user_id)}"
+
+def _owner(runtime_paths: RuntimePaths, user_id: str | None = None) -> _LoginOwner:
+    return _LoginOwner(runtime_paths.storage_root.resolve(), user_id)
 
 
 class CodexLoginUnavailableError(RuntimeError):
@@ -99,7 +99,9 @@ class _Login:
 
 
 def _credentials_changed(owner: _LoginOwner) -> None:
-    clear_cooldowns_for_scope(owner.cooldown_scope)
+    clear_cooldowns_for_scope(
+        SHARED_CODEX_COOLDOWN_SCOPE if owner.user_id is None else user_codex_cooldown_scope(owner.user_id),
+    )
     if owner.user_id is not None:
         reset_disconnected_notice(owner.storage_root, owner.user_id, "codex")
 
@@ -137,10 +139,7 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
             body = codex_oauth_json(response)
             code = codex_oauth_string(body.get("user_code", body.get("usercode")))
             device = {"device_auth_id": codex_oauth_string(body.get("device_auth_id")), "user_code": code}
-            interval = body.get("interval", 5)
-            if not isinstance(interval, int | str) or isinstance(interval, bool):
-                return "failed"
-            delay = max(1, int(interval))
+            delay = max(1, int(str(body.get("interval", 5))))
             deadline = time.monotonic() + _LOGIN_TTL
             challenge = CodexLoginChallenge(secrets.token_hex(16), _VERIFICATION_URL, code, time.time() + _LOGIN_TTL)
             login.ready.set_result(challenge)
@@ -169,11 +168,12 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
             credentials_manager=get_runtime_credentials_manager(paths),
             before_write=login.can_publish,
         )
-        if written:
-            _credentials_changed(owner)
+        if not written:
+            return "failed"
+        _credentials_changed(owner)
     except (httpx.HTTPError, CodexAuthError, OSError, ValueError, RecursionError):
         return "failed"
-    return "completed" if written else "failed"
+    return "completed"
 
 
 class _CodexLoginManager:
@@ -199,11 +199,11 @@ class _CodexLoginManager:
         user_id: str,
     ) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
         """Read the user's credentials status and challenge."""
-        return await self._snapshot(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve(), user_id))
+        return await self._snapshot(runtime_paths, _owner(runtime_paths, user_id))
 
     async def shared_snapshot(self, runtime_paths: RuntimePaths) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
         """Read the dashboard's shared credential status and challenge."""
-        return await self._snapshot(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve()))
+        return await self._snapshot(runtime_paths, _owner(runtime_paths))
 
     async def _snapshot(
         self,
@@ -225,10 +225,7 @@ class _CodexLoginManager:
 
     async def start_login(self, runtime_paths: RuntimePaths, user_id: str) -> CodexLoginChallenge:
         """Start or reuse a personal device sign-in."""
-        return await self._start_login(
-            runtime_paths,
-            _LoginOwner(runtime_paths.storage_root.resolve(), user_id),
-        )
+        return await self._start_login(runtime_paths, _owner(runtime_paths, user_id))
 
     async def start_shared_login(
         self,
@@ -237,11 +234,7 @@ class _CodexLoginManager:
         can_publish: Callable[[], bool] | None = None,
     ) -> CodexLoginChallenge:
         """Start or reuse the dashboard's shared device sign-in."""
-        return await self._start_login(
-            runtime_paths,
-            _LoginOwner(runtime_paths.storage_root.resolve()),
-            can_publish=can_publish,
-        )
+        return await self._start_login(runtime_paths, _owner(runtime_paths), can_publish=can_publish)
 
     async def _start_login(
         self,
@@ -286,11 +279,11 @@ class _CodexLoginManager:
 
     async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str) -> None:
         """Cancel this user's pending sign-in without changing their existing login."""
-        await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve(), user_id))
+        await self._cancel_login(_owner(runtime_paths, user_id))
 
     async def cancel_shared_login(self, runtime_paths: RuntimePaths) -> None:
         """Cancel the shared sign-in, leaving the saved credentials alone."""
-        await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve()))
+        await self._cancel_login(_owner(runtime_paths))
 
     async def _cancel_revoked_login(self, owner: _LoginOwner) -> bool:
         if (login := self._active.get(owner)) is None or login.may_publish():
@@ -307,11 +300,11 @@ class _CodexLoginManager:
 
     async def disconnect(self, runtime_paths: RuntimePaths, user_id: str) -> bool:
         """Cancel device login and forget the stored login, if present."""
-        return await self._disconnect(_LoginOwner(runtime_paths.storage_root.resolve(), user_id))
+        return await self._disconnect(_owner(runtime_paths, user_id))
 
     async def disconnect_shared(self, runtime_paths: RuntimePaths) -> bool:
         """Drain the shared device sign-in and forget only the dashboard's stored login."""
-        return await self._disconnect(_LoginOwner(runtime_paths.storage_root.resolve()))
+        return await self._disconnect(_owner(runtime_paths))
 
     async def _disconnect(self, owner: _LoginOwner) -> bool:
         await self._cancel_login(owner)

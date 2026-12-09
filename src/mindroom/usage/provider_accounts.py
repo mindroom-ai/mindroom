@@ -251,15 +251,15 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
             continue
         route, identity, extra = provider_route(mc.provider), model_identity(mc), mc.extra_kwargs or {}
         if route == "codex":
-            codex = (
-                shared
-                if uses_dashboard_shared_codex(mc)
-                else resolve_shared_codex_home(runtime_paths, extra.get("codex_home"), allow_dashboard=False)
-            )
-            if codex.source == "explicit" and codex.codex_home is None:
-                continue  # An invalid override has no login to probe or attribute usage to.
-            scope = shared_scope if codex.managed else normalize_codex_scope_key(codex.codex_home)
-            _, keys, ukeys = grouped["codex"].setdefault(scope, (codex.codex_home, [], set()))
+            if uses_dashboard_shared_codex(mc):
+                scope, target = shared_scope, shared.codex_home
+            else:
+                codex = resolve_shared_codex_home(runtime_paths, extra.get("codex_home"), allow_dashboard=False)
+                if codex.invalid_override:
+                    continue
+                target = codex.codex_home
+                scope = normalize_codex_scope_key(target)
+            _, keys, ukeys = grouped["codex"].setdefault(scope, (target, [], set()))
         elif route == "claude_code":
             raw_cli = extra.get("cli_path") if isinstance(extra.get("cli_path"), str) else None
             target, scope = _resolve_cli_scope(raw_cli)

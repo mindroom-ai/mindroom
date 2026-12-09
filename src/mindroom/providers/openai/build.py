@@ -691,8 +691,7 @@ def _managed_codex_client(
     auth_headers = {"Authorization": f"Bearer {token}"}
     if account_id:
         auth_headers["ChatGPT-Account-ID"] = account_id
-    defaults = settings.client_default_headers(merge_authored_defaults=True)
-    headers = merge_headers(without_codex_auth_headers(defaults), auth_headers)
+    headers = merge_headers(without_codex_auth_headers(settings.merged_client_default_headers()), auth_headers)
     kwargs = _sdk_client_kwargs(options, settings, http_client)
     kwargs["api_key"] = token
     kwargs["default_headers"] = headers

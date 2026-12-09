@@ -118,7 +118,7 @@ def build_window(
 
 
 def normalize_codex_scope_key(codex_home: str | Path | None, owner: str | None = None) -> str:
-    """Return the canonical in-memory scope key for a Codex home directory (never exposed externally)."""
+    """Key private limit readings by Codex home and, for managed credentials, login generation."""
     raw = str(codex_home).strip() if codex_home is not None else ""
     path = Path(raw or "~/.codex").expanduser().resolve(strict=False)
     return str(path) if owner is None else f"{path}\0{owner}"

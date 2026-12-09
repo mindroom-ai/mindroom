@@ -12,7 +12,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import time as dt_time
-from functools import partial
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
@@ -270,16 +269,11 @@ async def _probe_account(account: AccountSpec, now: datetime, config: Config, pa
             manager = get_runtime_credentials_manager(paths) if account.managed_credentials else None
         except (OSError, ValueError):
             return ProbeResult(unavailable_reason="not_signed_in")
-        probe = (
-            partial(
-                probe_codex,
-                credentials_manager=manager,
-                expected_scope=account.scope_key,
-            )
-            if account.managed_credentials
-            else probe_codex
+        return (
+            await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+            if manager is not None
+            else await probe_codex(account.target, now)
         )
-        return await probe(account.target, now)
     if account.probe_kind == "claude_code":
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":

@@ -10,6 +10,7 @@ import { StatusLabel } from "./ToolRow";
 import type {
   ModelAccount,
   ModelAccountChallenge,
+  ModelAccountsResponse,
   SharedModelAccount,
 } from "./types";
 
@@ -103,12 +104,6 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
                 connected: false,
                 has_credentials: false,
                 plan_type: null,
-                ...("active_source" in current &&
-                  ({
-                    active_source: current.host_fallback_connected
-                      ? "host"
-                      : "none",
-                  } as const)),
               }),
             },
         );
@@ -135,7 +130,10 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
     const { signal } = controller;
     async function readStatus() {
       try {
-        const { accounts } = await send<{ accounts: Account[] }>(path, signal);
+        const { accounts } = await send<ModelAccountsResponse<Account>>(
+          path,
+          signal,
+        );
         if (!signal.aborted) setAccount(accounts[0] ?? null);
       } catch (cause) {
         if (!signal.aborted)
@@ -199,7 +197,10 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
   const configured = models.length > 0;
   const canDisconnect = connected || has_credentials;
   const usingHost =
-    "active_source" in account && account.active_source === "host";
+    "host_fallback_connected" in account &&
+    !has_credentials &&
+    account.host_fallback_connected;
+  const sharedUnusable = shared && has_credentials && !connected;
   const plan = connected
     ? plan_type
     : usingHost
@@ -210,7 +211,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
       ? "Connected (Dashboard-managed)"
       : "Connected"
     : has_credentials
-      ? shared
+      ? sharedUnusable
         ? "Stored dashboard login needs attention"
         : "Needs reconnect"
       : usingHost
@@ -283,7 +284,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
               )}
             </div>
           </div>
-          {shared && has_credentials && !connected && (
+          {sharedUnusable && (
             <Alert variant="destructive">
               <AlertDescription>
                 The saved dashboard login is unusable (for example, unreadable

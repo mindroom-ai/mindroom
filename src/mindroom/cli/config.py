@@ -41,6 +41,7 @@ from mindroom.cli.setup_matrix import (
     unconfigured_self_hosted_matrix_selection,
 )
 from mindroom.cli.setup_wizard import (
+    CODEX_CONNECTION_GUIDANCE,
     PROVIDER_CHOICES,
     StarterModelSelection,
     WizardIO,
@@ -404,26 +405,21 @@ def _print_config_init_next_steps(
     *,
     env_changed: bool,
     matrix_selection: StarterMatrixSelection,
-    selected_preset: _ProviderPreset,
-    model_selection: StarterModelSelection | None = None,
+    model_selection: StarterModelSelection,
 ) -> None:
     """Print post-init guidance for the selected Matrix server and provider."""
-    provider_ready = model_selection is not None and model_selection.ready
-    uses_detected_ollama = model_selection is not None and model_selection.uses_detected_ollama_models
-    setup_hint = model_selection.setup_hint if model_selection is not None else None
-    if selected_preset == "codex" and not provider_ready and not setup_hint:
-        codex_setup = _PROVIDER_PRESETS["codex"].setup
-        assert codex_setup is not None
-        setup_hint = codex_setup.first_run
+    selected_preset, setup_hint = model_selection.primary_preset, model_selection.setup_hint
+    if selected_preset == "codex" and not model_selection.ready and not setup_hint:
+        setup_hint = f"Open {CODEX_CONNECTION_GUIDANCE}"
     console.print("\nNext steps:")
     if env_changed:
-        if provider_ready or setup_hint:
+        if model_selection.ready or setup_hint:
             if not matrix_selection.configured:
                 print_literal("  [cyan]Edit[/cyan] ", env_path, "  Set your Matrix homeserver")
         else:
             env_hint = _config_init_env_hint(matrix_selection, selected_preset)
             print_literal("  [cyan]Edit[/cyan] ", env_path, f"  {env_hint}")
-    if not provider_ready and not uses_detected_ollama:
+    if not model_selection.ready and not model_selection.uses_detected_ollama_models:
         _print_local_model_commands(selected_preset)
     console.print("  [cyan]mindroom config edit[/cyan]      Customize your config")
     console.print("  [cyan]mindroom config validate[/cyan]  Verify it's valid")
@@ -648,7 +644,6 @@ def config_init(
         env_path,
         env_changed=env_changed,
         matrix_selection=resolved.matrix,
-        selected_preset=resolved.models.primary_preset,
         model_selection=resolved.models,
     )
 
@@ -1817,20 +1812,17 @@ def _provider_env_template(  # noqa: C901, PLR0911
     """
     combined = model_selection is not None and model_selection.combined_claude_codex
     if combined or provider_preset == "codex":
-        claude = (
-            "# Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).\n\n"
-            if combined
-            else ""
-        )
-        return (
-            claude
-            + textwrap.dedent("""\
+        codex = textwrap.dedent(f"""\
         # Codex ChatGPT authentication
-        # Start MindRoom, then open Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex.
+        # Start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}.
         # Optional host fallback: run `codex login` as the user that runs MindRoom.
         # CODEX_HOME changes where MindRoom looks for the host CLI login (default: ~/.codex).
         # CODEX_HOME=~/.codex
         """).rstrip()
+        return (
+            f"# Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).\n\n{codex}"
+            if combined
+            else codex
         )
 
     if provider_preset == "claude_code":

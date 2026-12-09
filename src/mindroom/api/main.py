@@ -65,7 +65,7 @@ from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.api.secret_requests import router as secret_requests_router
-from mindroom.api.shared_model_accounts import SHARED_MODEL_ACCOUNTS_PATH
+from mindroom.api.shared_model_accounts import SHARED_MODEL_ACCOUNTS_PATH, SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS
 from mindroom.api.shared_model_accounts import router as shared_model_accounts_router
 from mindroom.api.skills import router as skills_router
 from mindroom.api.tailnet_ssh_gateway import active_tailnet_ssh_worker_keys
@@ -183,7 +183,7 @@ def _forced_response_headers(path: str) -> tuple[tuple[bytes, bytes], ...]:
     if path == "/api/plugins" or path.startswith("/api/plugins/"):
         return _PLUGIN_RESPONSE_HEADERS
     if path == SHARED_MODEL_ACCOUNTS_PATH or path.startswith(f"{SHARED_MODEL_ACCOUNTS_PATH}/"):
-        return ((b"cache-control", b"private, no-store"), (b"referrer-policy", b"no-referrer"))
+        return SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS
     return _NO_STORE if _is_client_origin_path(path) else ()
 
 

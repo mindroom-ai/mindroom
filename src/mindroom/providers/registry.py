@@ -52,7 +52,7 @@ from mindroom.providers.openai.build import supports_tool_free_requests as opena
 from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
     is_user_scoped_codex_model,
-    user_codex_scope_key,
+    user_codex_cooldown_scope,
     uses_dashboard_shared_codex,
 )
 from mindroom.providers.pipeline.compose import wrap_provider
@@ -400,7 +400,7 @@ def _cooldown_key(
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
     if is_user_scoped_codex_model(model):
         owner = _codex_owner(config, runtime_paths, execution_identity)
-        key += f":user:{user_codex_scope_key(owner) if owner is not None else 'anonymous'}"
+        key += user_codex_cooldown_scope(owner)
     elif uses_dashboard_shared_codex(model):
         key += SHARED_CODEX_COOLDOWN_SCOPE
     return key

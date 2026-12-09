@@ -127,11 +127,9 @@ class _WireSettings:
         body, params = self.effective_extra_body(), self._body_request_params()
         return any(name in body or name in params for name in names)
 
-    def client_default_headers(self, *, merge_authored_defaults: bool = False) -> Mapping[str, Any] | None:
-        """Return authored SDK defaults, before the client applies ambient headers."""
-        if merge_authored_defaults:
-            return merge_headers(self.default_headers, (self.client_params or {}).get("default_headers"))
-        return (self.client_params or {}).get("default_headers", self.default_headers)
+    def merged_client_default_headers(self) -> dict[str, Any]:
+        """Merge both authored layers for managed Codex, whose auth headers are set separately."""
+        return merge_headers(self.default_headers, (self.client_params or {}).get("default_headers"))
 
     def routing_headers(
         self,
@@ -151,7 +149,9 @@ class _WireSettings:
                     "OpenAI-Project": os.getenv("OPENAI_PROJECT_ID") if use_env and project is None else project,
                 },
                 parse_custom_headers_env("OPENAI_CUSTOM_HEADERS") if use_env else None,
-                self.client_default_headers(merge_authored_defaults=merge_authored_defaults),
+                self.merged_client_default_headers()
+                if merge_authored_defaults
+                else options.get("default_headers", self.default_headers),
             )
         extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
         return non_secret_routing_headers(merge_headers(defaults, session, extra))

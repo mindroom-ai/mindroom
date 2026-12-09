@@ -42,14 +42,16 @@ const pending = (expiresIn = 900): ModelAccountChallenge => ({
   status: "pending",
   error: null,
 });
-const json = (value: ModelAccountsResponse | ModelAccountChallenge) =>
-  new Response(JSON.stringify(value));
+const json = <A extends ModelAccount>(
+  value: ModelAccountsResponse<A> | ModelAccountChallenge,
+) => new Response(JSON.stringify(value));
 const requests = () =>
   vi.mocked(fetch).mock.calls.filter(([url]) => url === path);
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => act(async () => fireEvent.click(button(name)));
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
-const show = () => act(async () => render(<ModelAccounts />));
+const show = (shared = false) =>
+  act(async () => render(<ModelAccounts shared={shared} />));
 
 let account: ModelAccount | null;
 let read: () => Response | Promise<Response>;
@@ -389,7 +391,7 @@ it("lets an administrator override host fallback before any models are configure
     .mockResolvedValueOnce(json({ accounts: [dashboardHost] }))
     .mockResolvedValueOnce(json(pending()))
     .mockImplementationOnce(() => new Promise(() => {}));
-  await act(async () => render(<ModelAccounts shared />));
+  await show(true);
   expect(
     screen.getByRole("heading", { name: "Shared Model Connections" }),
   ).toBeVisible();
@@ -433,7 +435,7 @@ it.each([true, false])(
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       // The badge should update optimistically, even before the status read returns.
       .mockImplementationOnce(() => new Promise(() => {}));
-    await act(async () => render(<ModelAccounts shared />));
+    await show(true);
     expect(screen.getByText("Models: sol")).toBeVisible();
     expect(
       screen.getByText(
@@ -467,7 +469,7 @@ it.each([true, false])(
 
 it("uses an administrator-specific 403 message and keeps status retry available", async () => {
   vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 403 }));
-  await act(async () => render(<ModelAccounts shared />));
+  await show(true);
   expect(screen.getByRole("alert")).toHaveTextContent(
     "Administrator access required.",
   );

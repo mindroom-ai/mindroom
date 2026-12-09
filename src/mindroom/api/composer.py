@@ -277,7 +277,7 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
                 extra.get("codex_home"),
                 allow_dashboard=uses_dashboard_shared_codex(model),
             )
-            if resolved.source == "explicit" and resolved.codex_home is None:
+            if resolved.invalid_override:
                 return False
             status = await asyncio.to_thread(
                 codex_login_status,

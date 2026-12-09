@@ -122,8 +122,8 @@ export interface ModelAccount {
   challenge: ModelAccountChallenge | null;
 }
 
-export interface ModelAccountsResponse {
-  accounts: ModelAccount[];
+export interface ModelAccountsResponse<A extends ModelAccount = ModelAccount> {
+  accounts: A[];
 }
 
 export interface SharedModelAccount extends ModelAccount {

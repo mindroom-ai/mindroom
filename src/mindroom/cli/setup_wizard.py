@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "CODEX_CONNECTION_GUIDANCE",
     "PROVIDER_CHOICES",
     "PROVIDER_PRESETS",
     "PresetInfo",
@@ -139,7 +140,7 @@ def _login_hints(command: str) -> SetupHints:
     )
 
 
-_CONNECT_CODEX = "Open Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex"
+CODEX_CONNECTION_GUIDANCE = "Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex"
 
 # Every provider preset in menu order, default first.
 PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
@@ -150,9 +151,9 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
         "Codex",
         "ChatGPT sign-in in the Admin Dashboard (optional host fallback: `codex login`)",
         setup=SetupHints(
-            first_run=_CONNECT_CODEX,
-            hosted=f"Start MindRoom, then {_CONNECT_CODEX}",
-            self_hosted=f"Set your Matrix homeserver, start MindRoom, then {_CONNECT_CODEX}",
+            first_run=f"Open {CODEX_CONNECTION_GUIDANCE}",
+            hosted=f"Start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}",
+            self_hosted=f"Set your Matrix homeserver, start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}",
         ),
     ),
     "claude_code": PresetInfo(
@@ -342,10 +343,8 @@ def _detected_provider_badge(detected: DetectedProvider) -> str:
         return f"✓ {detected.status_detail}"
     if detected.cli_path is not None:
         if detected.preset == "codex":
-            hint = "optional host CLI available"
-        else:
-            hint = "CLI installed · sign in now" if inline_cli_login_command(detected.preset) else "CLI installed"
-        return f"○ {hint}"
+            return "○ optional host CLI available"
+        return "○ CLI installed · sign in now" if inline_cli_login_command(detected.preset) else "○ CLI installed"
     return f"○ {detected.status_detail}"
 
 
@@ -592,19 +591,17 @@ def _finalize_interactive_choice(
             None,
         )
 
-    if choice in {"codex", "claude_code", "github_copilot"}:
-        detected = _maybe_run_inline_cli_login(choice, snapshot.get(choice), runtime_paths, io=io)
+    if choice in {"codex", "claude_code", "github_copilot", "kimi"}:
+        detected = snapshot.get(choice)
+        if choice != "kimi":
+            detected = _maybe_run_inline_cli_login(choice, detected, runtime_paths, io=io)
+        if choice == "codex":
+            return _codex_selection(detected), None
         if choice == "github_copilot":
             _warn_unusable_copilot_token(detected, io=io)
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
         return (
-            _codex_selection(detected)
-            if choice == "codex"
-            else default_model_selection(
-                choice,
-                claude_cli_path=claude_cli_path,
-                ready=bool(detected and detected.ready),
-            ),
+            default_model_selection(choice, claude_cli_path=claude_cli_path, ready=bool(detected and detected.ready)),
             None,
         )
 
@@ -621,10 +618,6 @@ def _finalize_interactive_choice(
             )
             return _ollama_model_selection(chosen_model, detected.ollama_models), None
         return default_model_selection("ollama", ready=False), None
-
-    if choice == "kimi":
-        detected = snapshot.get("kimi")
-        return default_model_selection("kimi", ready=bool(detected and detected.ready)), None
 
     api_key, key_ready = _prompt_provider_key(
         choice,

@@ -34,7 +34,7 @@ from mindroom.providers.claude_code.session import LiveSession
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
 from mindroom.providers.openai.codex_auth import CodexAuthError, delete_codex_auth, shared_codex_home, write_codex_auth
-from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -444,12 +444,15 @@ async def test_passive_hooks_codex_stream_and_claude_active_and_parked(tmp_path:
         default_headers={},
         responses=SimpleNamespace(create=AsyncMock(return_value=_FakeStream())),
     )
+    auth = CodexClientAuth(codex_home)
     adapter = ResponsesAdapter(
         identity=ModelIdentity(id="gpt-5.4", provider="OpenAI Codex", endpoint="https://chatgpt.com/backend-api/codex"),
         capabilities=Capabilities(structured_output="native"),
         wire=ResponsesWire(route="codex", store=False, explicit_breakpoint=False, default_instructions=""),
-        settings=ResponsesSettings(codex_home=codex_home),
+        settings=ResponsesSettings(),
         clients=SDKClients(lambda: fake_client, per_request=True),
+        codex_auth=lambda: auth,
+        client_auth=lambda _: auth,
     )
     events = [event async for event in adapter.stream(ModelRequest(messages=[]))]
     assert events == []

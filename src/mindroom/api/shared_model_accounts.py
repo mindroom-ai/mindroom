@@ -10,7 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from mindroom.api import config_lifecycle
 from mindroom.api.auth import is_administrator, verify_user
 from mindroom.api.auth_user import AuthUser
-from mindroom.api.connection_agents import EmptyMutation  # noqa: TC001 - FastAPI resolves route annotations.
+from mindroom.api.connection_agents import (
+    CONNECTIONS_HEADERS,
+    EmptyMutation,
+)
 from mindroom.api.connections_model_accounts import ModelAccountEntry
 from mindroom.providers.openai.codex_auth import (
     codex_login_status,
@@ -19,9 +22,20 @@ from mindroom.providers.openai.codex_auth import (
 )
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 
-__all__ = ["SHARED_MODEL_ACCOUNTS_PATH", "cancel", "connect", "disconnect", "model_accounts", "router"]
+__all__ = [
+    "SHARED_MODEL_ACCOUNTS_PATH",
+    "SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS",
+    "cancel",
+    "connect",
+    "disconnect",
+    "model_accounts",
+    "router",
+]
 
 SHARED_MODEL_ACCOUNTS_PATH = "/api/model-accounts"
+SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS = tuple(
+    (key.lower().encode("ascii"), value.encode("ascii")) for key, value in CONNECTIONS_HEADERS.items()
+)
 router = APIRouter(prefix=SHARED_MODEL_ACCOUNTS_PATH, tags=["credentials"])
 
 
@@ -59,22 +73,17 @@ async def model_accounts(snapshot: _CurrentSnapshot) -> dict[str, list[_SharedCo
     except (OSError, ValueError):
         raise HTTPException(503, "Could not read shared Codex status.") from None
     models = snapshot.runtime_config.models if snapshot.runtime_config is not None else {}
-    return {
-        "accounts": [
-            _SharedCodexAccount(
-                models=[
-                    model.display_name or name for name, model in models.items() if uses_dashboard_shared_codex(model)
-                ],
-                connected=status.signed_in,
-                has_credentials=status.has_credentials,
-                plan_type=status.plan_type,
-                active_source="dashboard" if status.has_credentials else "host" if host.signed_in else "none",
-                host_fallback_connected=host.signed_in,
-                host_fallback_plan_type=host.plan_type,
-                challenge=challenge,
-            ),
-        ],
-    }
+    account = _SharedCodexAccount(
+        models=[model.display_name or name for name, model in models.items() if uses_dashboard_shared_codex(model)],
+        connected=status.signed_in,
+        has_credentials=status.has_credentials,
+        plan_type=status.plan_type,
+        active_source="dashboard" if status.has_credentials else "host" if host.signed_in else "none",
+        host_fallback_connected=host.signed_in,
+        host_fallback_plan_type=host.plan_type,
+        challenge=challenge,
+    )
+    return {"accounts": [account]}
 
 
 @router.post("/codex/connect")
@@ -88,13 +97,10 @@ async def connect(
     state = config_lifecycle.require_api_state(request.app)
     uid = user.matrix_user_id
 
-    def can_publish() -> bool:
-        return is_administrator(uid, state.snapshot)
-
     try:
         return await CODEX_LOGINS.start_shared_login(
             snapshot.runtime_paths,
-            can_publish=can_publish if uid is not None else None,
+            can_publish=None if uid is None else lambda: is_administrator(uid, state.snapshot),
         )
     except CodexLoginUnavailableError as error:
         raise HTTPException(503, str(error)) from None

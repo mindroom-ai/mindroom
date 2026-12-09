@@ -58,8 +58,8 @@ __all__ = [
     "resolve_shared_codex_home",
     "shared_codex_home",
     "shared_login_required_error",
+    "user_codex_cooldown_scope",
     "user_codex_home",
-    "user_codex_scope_key",
     "uses_dashboard_shared_codex",
     "uses_official_codex_endpoint",
     "without_codex_auth_headers",
@@ -74,7 +74,9 @@ SHARED_CODEX_COOLDOWN_SCOPE = ":codex:shared"
 _CODEX_REFRESH_SKEW_SECONDS = 30
 _CODEX_INSTALLATION_ID_HEADER = "x-codex-installation-id"
 _CODEX_WINDOW_ID_HEADER = "x-codex-window-id"
-_CODEX_USER_CREDENTIAL_SERVICE = "codex_model_account"
+_MANAGED_CODEX_DIR = Path("primary_runtime_scoped_credentials/model_accounts/codex")
+_AUTH_LOCK_NAME = "auth.json.lock"
+_CODEX_CREDENTIAL_SERVICE = "codex_model_account"
 _CODEX_AUTH_HEADERS = frozenset({"authorization", "chatgpt-account-id"})
 _REJECTED_REFRESH_CODES = frozenset(
     {
@@ -96,21 +98,23 @@ class _CodexRefreshRejectedError(CodexAuthError):
     """The token endpoint definitively rejected the saved refresh grant."""
 
 
-def user_codex_scope_key(user_id: str) -> str:
-    """Fingerprint the canonical Matrix owner without revealing their ID in paths or keys."""
+def _user_codex_scope_key(user_id: str) -> str:
     return hashlib.sha256(user_id.strip().encode()).hexdigest()[:32]
+
+
+def user_codex_cooldown_scope(user_id: str | None) -> str:
+    """Return the provider cooldown suffix for a personal or anonymous requester."""
+    return f":user:{_user_codex_scope_key(user_id) if user_id is not None else 'anonymous'}"
 
 
 def user_codex_home(storage_root: Path, user_id: str) -> Path:
     """Locate the user's Codex login in primary-only storage."""
-    return (
-        storage_root / "primary_runtime_scoped_credentials" / "model_accounts" / "codex" / user_codex_scope_key(user_id)
-    )
+    return storage_root / _MANAGED_CODEX_DIR / _user_codex_scope_key(user_id)
 
 
 def shared_codex_home(storage_root: Path) -> Path:
     """Locate the dashboard's shared Codex login in primary-only storage."""
-    return storage_root / "primary_runtime_scoped_credentials" / "model_accounts" / "codex" / "shared"
+    return storage_root / _MANAGED_CODEX_DIR / "shared"
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +128,11 @@ class ResolvedCodexHome:
     def managed(self) -> bool:
         """Return whether the dashboard manages this login."""
         return self.source == "dashboard"
+
+    @property
+    def invalid_override(self) -> bool:
+        """Return whether an explicit override is present but not a usable path string."""
+        return self.source == "explicit" and self.codex_home is None
 
 
 def _auth_file_present(auth_path: Path) -> bool:
@@ -209,7 +218,7 @@ def shared_login_required_error() -> AuthenticationFailed:
 
 
 def without_codex_auth_headers[V](headers: Mapping[str, V] | None) -> dict[str, V]:
-    """Keep only headers that cannot override the personal Codex login."""
+    """Keep only headers that cannot override a managed Codex login."""
     return (
         {name: value for name, value in headers.items() if name.casefold() not in _CODEX_AUTH_HEADERS}
         if isinstance(headers, Mapping)
@@ -231,7 +240,7 @@ def _write_auth(
     if credentials_manager is None:
         write_private_json(auth_path, auth)
     else:
-        write_private_bytes(auth_path, credentials_manager.encode_credentials(_CODEX_USER_CREDENTIAL_SERVICE, auth))
+        write_private_bytes(auth_path, credentials_manager.encode_credentials(_CODEX_CREDENTIAL_SERVICE, auth))
 
 
 def codex_oauth_json(response: httpx.Response) -> dict[str, object]:
@@ -288,7 +297,7 @@ def write_codex_auth(
     payload = dict(auth_payload)
     payload["mindroom_login_id"] = secrets.token_hex(16)
     _mkdir_private(codex_home)
-    with advisory_file_lock(codex_home / "auth.json.lock"):
+    with advisory_file_lock(codex_home / _AUTH_LOCK_NAME):
         if before_write is not None and not before_write():
             return False
         _write_auth(codex_home / "auth.json", payload, credentials_manager)
@@ -301,11 +310,11 @@ def delete_codex_auth(
     rejected_access_token: str | None = None,
     credentials_manager: CredentialsManager | None = None,
 ) -> bool:
-    """Delete the user's login without racing a refresh or replacing the lock's inode."""
+    """Forget a managed login without racing a refresh or replacing the lock's inode."""
     auth_path = codex_home / "auth.json"
     try:
         codex_home.stat()
-        with advisory_file_lock(codex_home / "auth.json.lock"):
+        with advisory_file_lock(codex_home / _AUTH_LOCK_NAME):
             auth_path.stat()
             if rejected_access_token is not None:
                 _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
@@ -319,7 +328,7 @@ def delete_codex_auth(
 
 @dataclass(frozen=True, slots=True)
 class CodexLoginStatus:
-    """Read-only status of the local Codex CLI ChatGPT login."""
+    """Read-only status of a managed or host Codex login."""
 
     signed_in: bool
     plan_type: str | None = None
@@ -449,14 +458,14 @@ def _borrow_codex_key(
         msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
         raise CodexAuthError(msg)
 
-    managed = credentials_manager is not None
-    if not managed and not user_scoped:
+    locked = user_scoped or credentials_manager is not None
+    if not locked:
         # Keep the shared CLI's unlocked fast path, which also works with a read-only login directory.
         _, tokens = _read_codex_auth(auth_path)
         if (access_token := _usable_access_token(tokens)) is not None:
             return BorrowedCodexLogin(access_token, _account_id(tokens), "")
 
-    with advisory_file_lock(auth_path.with_name("auth.json.lock")):
+    with advisory_file_lock(auth_path.with_name(_AUTH_LOCK_NAME)):
         auth, tokens = _read_codex_auth(auth_path, credentials_manager=credentials_manager)
         access_token = _usable_access_token(tokens)
         if access_token is None or access_token == rejected_access_token:
@@ -469,7 +478,7 @@ def _borrow_codex_key(
                 credentials_manager=credentials_manager,
             )
             access_token = str(tokens["access_token"])
-        owner = _login_owner_tag(codex_home, auth, tokens) if managed or user_scoped else ""
+        owner = _login_owner_tag(codex_home, auth, tokens) if locked else ""
         return BorrowedCodexLogin(access_token, _account_id(tokens), owner)
 
 
@@ -482,9 +491,10 @@ def _refresh_codex_auth(
     rejected_access_token: str | None,
     credentials_manager: CredentialsManager | None,
 ) -> None:
+    locked = user_scoped or credentials_manager is not None
     refresh_token = tokens.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token.strip():
-        # Local expiry alone isn't a rejection. Delete only the exact login Codex actually refused.
+        # Local expiry alone isn't a rejection. Forget only the exact login Codex actually refused.
         if rejected_access_token == tokens["access_token"]:
             _mark_rejected(auth_path, auth, credentials_manager, user_scoped=user_scoped)
         msg = "No Codex refresh token found. Run `codex login` to re-authenticate."
@@ -493,7 +503,7 @@ def _refresh_codex_auth(
     try:
         refreshed = _refresh_codex_tokens(refresh_token)
     except CodexAuthError as error:
-        if not user_scoped and credentials_manager is None:
+        if not locked:
             raise
         # The refresh lock still owns this exact login. An outage must never delete it.
         if isinstance(error, _CodexRefreshRejectedError):
@@ -501,7 +511,7 @@ def _refresh_codex_auth(
             raise
         raise _refresh_unavailable() from None
     if not isinstance(refreshed.get("access_token"), str) or not refreshed["access_token"].strip():
-        if user_scoped or credentials_manager is not None:
+        if locked:
             raise _refresh_unavailable()
         msg = "Codex token refresh response did not include an access token."
         raise CodexAuthError(msg)
@@ -534,7 +544,7 @@ def reject_shared_codex_login(
     """Mark a definitively rejected dashboard login without overwriting a concurrent reconnect."""
     path = Path(codex_home) / "auth.json"
     try:
-        with advisory_file_lock(path.with_name("auth.json.lock")):
+        with advisory_file_lock(path.with_name(_AUTH_LOCK_NAME)):
             auth, tokens = _read_codex_auth(path, credentials_manager=credentials_manager)
             if tokens["access_token"] == token and _login_owner_tag(codex_home, auth, tokens) == owner:
                 _mark_rejected(path, auth, credentials_manager, user_scoped=False)
@@ -565,7 +575,7 @@ def _read_codex_auth(
             with auth_path.open(encoding="utf-8") as auth_file:
                 auth = json.load(auth_file)
         else:
-            auth = credentials_manager.decode_credentials(_CODEX_USER_CREDENTIAL_SERVICE, auth_path.read_bytes())
+            auth = credentials_manager.decode_credentials(_CODEX_CREDENTIAL_SERVICE, auth_path.read_bytes())
     except (OSError, TypeError, ValueError, RecursionError, InvalidTag):
         msg = "Cannot read Codex auth.json. Run `codex login` again."
         raise CodexAuthError(msg) from None

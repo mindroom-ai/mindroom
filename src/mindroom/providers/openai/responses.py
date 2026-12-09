@@ -201,10 +201,9 @@ class ResponsesAdapter:
         return codex_login_owner(codex_home=auth.home, credentials_manager=auth.manager)
 
     def _codex_home(self, auth: CodexClientAuth | None) -> str | None:
-        if self.wire.route != "codex":
+        if auth is None:
             return None
-        home = auth.home if auth is not None else self.settings.codex_home
-        return home or ("~/.codex" if self.settings.auth_scope == "shared" else None)
+        return auth.home or ("~/.codex" if self.settings.auth_scope == "shared" else None)
 
     @property
     def native_history_route(self) -> NativeHistoryRoute:
@@ -227,25 +226,21 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> dict[str, str]:
         settings = self.settings
-        session = {}
+        session = (
+            codex_session_headers(settings.session_id) if self.wire.route == "codex" and settings.session_id else {}
+        )
         account = None
         if defaults is None and self.codex_auth is not None:
             auth = self.codex_auth()
         managed = auth is not None and auth.manager is not None
-        if self.wire.route == "codex":
-            if settings.session_id:
-                session = codex_session_headers(settings.session_id)
-            if (
-                defaults is None
-                and (home := self._codex_home(auth)) is not None
-                and (managed or "default_headers" not in (settings.client_params or {}))
-            ):
-                account = codex_account_id(
-                    codex_home=home,
-                    credentials_manager=auth.manager if auth is not None else None,
-                )
-                if account is not None:
-                    session["ChatGPT-Account-ID"] = account
+        if (
+            auth is not None
+            and defaults is None
+            and (home := self._codex_home(auth)) is not None
+            and (managed or "default_headers" not in (settings.client_params or {}))
+            and (account := codex_account_id(codex_home=home, credentials_manager=auth.manager)) is not None
+        ):
+            session["ChatGPT-Account-ID"] = account
         headers = settings.routing_headers(defaults=defaults, session=session, merge_authored_defaults=managed)
         if managed:
             # Authored request headers cannot route a managed request to a different account.
@@ -414,7 +409,7 @@ class ResponsesAdapter:
         route = None if has_bound_request_headers() else self.cache_route_key
         return request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
 
-    def _marked(self, failure: ProviderError, *, dashboard: bool) -> ProviderError:
+    def _marked(self, failure: ProviderError, *, dashboard: bool) -> None:
         """Sanitize dashboard errors or mark an OpenRouter rejection of encrypted replay."""
         if dashboard and isinstance(failure, AuthenticationFailed):
             failure.args = shared_login_required_error().args
@@ -427,7 +422,6 @@ class ResponsesAdapter:
             and _STICKY_PROVIDER_ERROR in str(failure).casefold()
         ):
             failure.code = ENCRYPTED_REPLAY_REJECTED
-        return failure
 
     def _request_args(
         self,
@@ -522,12 +516,12 @@ class ResponsesAdapter:
         kwargs: dict[str, Any] = {}
         replay, client = None, None
         auth = None
-        managed = dashboard = False
+        managed = False
+        personal = self.settings.auth_scope == "user"
         try:
             client = await self.clients.client()
             auth = self.client_auth(client) if self.client_auth is not None else None
             managed = auth is not None and auth.manager is not None
-            dashboard = managed and self.settings.auth_scope != "user"
             headers = self._routing_headers(client.default_headers, auth)
             encrypted_owner = auth.owner if auth is not None else None
             routing_injected = without_codex_auth_headers(injected) if managed else injected
@@ -582,9 +576,9 @@ class ResponsesAdapter:
                     client,
                     auth,
                     refresh_login=refresh_login,
-                    user_scoped=self.settings.auth_scope == "user",
+                    user_scoped=personal,
                 )
-            self._marked(failure, dashboard=dashboard)
+            self._marked(failure, dashboard=managed and not personal)
             if replay is not None:
                 failure.rejected_media = rejected_media(
                     error,
@@ -597,7 +591,7 @@ class ResponsesAdapter:
             raise failure from (None if managed else error)
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.
-            self._marked(failure, dashboard=dashboard)
+            self._marked(failure, dashboard=managed and not personal)
             raise
         if not accumulator.ended:
             # The stream stopped before the response ended, so the turn did not finish.
