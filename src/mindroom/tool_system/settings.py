@@ -635,33 +635,15 @@ class _ToolSettings:
     credentials_manager: CredentialsManager | None
 
 
-# These consolidated functions can vanish when all of their constructor actions are disabled.
-_FUNCTION_ACTION_TOGGLES = {
-    "serper": {"serper": ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage")},
-    "hackernews": {"hackernews": ("enable_get_top_stories", "enable_get_user_details")},
-    "google_bigquery": {
-        "google_bigquery_inspect": ("list_tables", "describe_table"),
-        "google_bigquery_run_sql_query": ("run_sql_query",),
-    },
-}
-
-
 def _constructor_disabled_functions(metadata: ToolMetadata, values: Mapping[str, object]) -> set[str]:
-    if metadata.name == "slack" and not values.get("write", True):
-        return {"slack_send", "slack_manage"}
-    if metadata.name == "atlassian" or metadata.name.endswith("_atlassian"):
-        prefix = metadata.name.removesuffix("atlassian")
-        return {
-            f"{prefix}{product}_{operation}"
-            for product in ("jira", "confluence")
-            for operation in ("read", "write")
-            if values.get(f"{product}_spaces") == [] or (operation == "write" and not values.get("write", True))
-        }
-    return {
+    disabled = {
         name
-        for name, toggles in _FUNCTION_ACTION_TOGGLES.get(metadata.name, {}).items()
+        for name, toggles in metadata.function_action_toggles.items()
         if not (values.get("all") or any(values.get(toggle, True) for toggle in toggles))
     }
+    if metadata.disabled_functions is not None:
+        disabled.update(metadata.disabled_functions(values))
+    return disabled
 
 
 def offered_functions(
@@ -674,10 +656,10 @@ def offered_functions(
 ) -> tuple[frozenset[str] | None, bool]:
     """Return the toolkit's functions its settings leave on, and whether one it names as writing is among them.
 
-    A function stays on by ``all`` or ``enable_<function>``, then the filters. The functions are None when the
-    toolkit declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that
-    names no writing functions writes when it runs code. Request filter validation only when the declared functions
-    and enable flags predict what the constructor registers, as they do for shell.
+    Constructor exclusions apply first, then ``all`` or ``enable_<function>``, then the filters. The functions are
+    None when the toolkit declares no function names, as a plugin or MCP server may, and no allowlist names them.
+    A toolkit that names no writing functions writes when it runs code. Request filter validation only when the
+    declared functions and enable flags predict what the constructor registers, as they do for shell.
     ``available_functions`` can supply the exact instance surface while keeping declared exclusions valid.
     """
     values = {config_field.name: config_field.default for config_field in metadata.config_fields or ()} | dict(settings)
@@ -931,7 +913,9 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
 
     for metadata in tool_metadata.values():
         # asdict copies every value deeply, which code such as a judge bound to a lock cannot survive.
-        tool_dict = asdict(replace(metadata, factory=None, approval_aliases={}))
+        tool_dict = asdict(
+            replace(metadata, factory=None, approval_aliases={}, function_action_toggles={}, disabled_functions=None),
+        )
         tool_dict.pop("ai_service_tool")
         tool_dict["category"] = metadata.category.value
         tool_dict["status"] = metadata.status.value
@@ -948,6 +932,8 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
         tool_dict.pop("approval_aliases", None)
         tool_dict.pop("action_scoped_grants", None)
         tool_dict.pop("retired_functions", None)
+        tool_dict.pop("function_action_toggles", None)
+        tool_dict.pop("disabled_functions", None)
         tool_dict.pop("authored_override_validator", None)
         tool_dict.pop("managed_init_args", None)
         tool_dict.pop("workspace_writers", None)

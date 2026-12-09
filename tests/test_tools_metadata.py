@@ -1551,23 +1551,63 @@ def test_validate_authored_overrides_rejects_an_empty_required_list(config_path_
 
 
 @pytest.mark.parametrize(
-    ("toolkit", "toggles", "expected"),
+    ("toolkit", "toggles", "dispatcher"),
     [
-        ("serper", ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage"), set()),
-        ("hackernews", ("enable_get_top_stories", "enable_get_user_details"), set()),
-        ("google_bigquery", ("list_tables", "describe_table"), {"google_bigquery_run_sql_query"}),
+        ("serper", ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage"), "serper"),
+        ("hackernews", ("enable_get_top_stories", "enable_get_user_details"), "hackernews"),
+        ("google_bigquery", ("list_tables", "describe_table"), "google_bigquery_inspect"),
+        ("google_bigquery", ("run_sql_query",), "google_bigquery_run_sql_query"),
     ],
 )
 def test_offered_functions_omit_dispatchers_with_no_enabled_actions(
+    tmp_path: Path,
     toolkit: str,
     toggles: tuple[str, ...],
-    expected: set[str],
+    dispatcher: str,
 ) -> None:
-    """A consolidated function with no enabled actions is not registered by its constructor."""
-    metadata = builtin_tool_registry().entries[toolkit]
-    settings = dict.fromkeys(toggles, False)
-    assert offered_functions(metadata, settings)[0] == expected
-    assert offered_functions(metadata, {**settings, "all": True})[0] == set(metadata.function_names)
+    """Both the settings preview and the constructor need at least one enabled action or `all`."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    metadata = _BUILTINS.entries[toolkit]
+    configured = {"project": "test", "dataset": "events", "location": "US"} if toolkit == "google_bigquery" else {}
+    disabled = dict.fromkeys(toggles, False)
+    declared = set(metadata.function_names)
+    for actions, expected in (
+        (disabled, declared - {dispatcher}),
+        ({**disabled, toggles[-1]: True}, declared),
+        ({**disabled, "all": True}, declared),
+    ):
+        settings: dict[str, object] = {**configured, **actions}
+        built = get_tool_by_name(
+            toolkit,
+            paths,
+            tools=_BUILTINS,
+            worker_target=None,
+            runs_in_worker=False,
+            tool_config_overrides=settings,
+        )
+        assert offered_functions(metadata, settings)[0] == set(toolkit_function_names(built)) == expected
+
+
+def test_constructor_exclusions_follow_registration_not_tool_name() -> None:
+    """An unrelated toolkit with an Atlassian-like name gets only its own exclusions."""
+
+    @register_tool_with_metadata(
+        name="example_atlassian",
+        display_name="Example",
+        description="An unrelated test toolkit.",
+        category=ToolCategory.DEVELOPMENT,
+        file_access=ToolFileAccess.NONE,
+        function_names=("example_jira_write", "dispatch", "update"),
+        function_action_toggles={"dispatch": ("enable_action",)},
+        disabled_functions=lambda values: () if values.get("updates", True) else ("update",),
+    )
+    def _example() -> type[Toolkit]:
+        return Toolkit
+
+    metadata = _BUILTINS.entries["example_atlassian"]
+    settings = {"enable_action": False, "updates": False, "write": False}
+    assert offered_functions(metadata, settings)[0] == {"example_jira_write"}
+    assert offered_functions(metadata, {**settings, "all": True})[0] == {"example_jira_write", "dispatch"}
 
 
 def test_searxng_include_tools_override_filters_registered_functions(tmp_path: Path) -> None:

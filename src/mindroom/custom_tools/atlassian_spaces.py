@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     from mindroom.oauth.atlassian import AtlassianProduct
 
@@ -19,6 +19,7 @@ __all__ = [
     "JIRA_PROJECT_KEY_PATTERN",
     "AtlassianSpaces",
     "UnconfinableQueryError",
+    "atlassian_disabled_functions",
     "space_limit_sentence",
 ]
 
@@ -28,6 +29,16 @@ _KEY_PATTERNS = {"jira": JIRA_PROJECT_KEY_PATTERN, "confluence": CONFLUENCE_SPAC
 _QUERY_FIELDS = {"jira": "project", "confluence": "space"}
 _EXAMPLE_KEYS = {"jira": "ENG", "confluence": "DOCS"}
 _ORDER_BY_PATTERN = re.compile(r"order\s+by\b", re.IGNORECASE)
+
+
+def atlassian_disabled_functions(values: Mapping[str, object], *, prefix: str = "") -> set[str]:
+    """Predict the functions omitted by an empty space list or read-only mode."""
+    return {
+        f"{prefix}{product}_{operation}"
+        for product in _KEY_PATTERNS
+        for operation in ("read", "write")
+        if values.get(f"{product}_spaces") == [] or (operation == "write" and not values.get("write", True))
+    }
 
 
 def _space_keys(product: AtlassianProduct, value: object) -> tuple[str, ...] | None:

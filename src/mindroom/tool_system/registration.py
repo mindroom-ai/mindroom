@@ -19,7 +19,7 @@ from mindroom.tool_system.declarations import (
 from mindroom.tool_system.registry import register_tool
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
 def register_tool_with_metadata(
@@ -53,6 +53,8 @@ def register_tool_with_metadata(
     approval_aliases: Mapping[str, ApprovalAlias] | None = None,
     action_scoped_grants: Sequence[str] = (),
     retired_functions: Mapping[str, str] | None = None,
+    function_action_toggles: Mapping[str, tuple[str, ...]] | None = None,
+    disabled_functions: Callable[[Mapping[str, object]], Iterable[str]] | None = None,
     worker_inert_agent_functions: tuple[str, ...] = (),
     managed_init_args: tuple[ToolManagedInitArg, ...] = (),
     supports_toolkit_filters: bool = True,
@@ -103,6 +105,8 @@ def register_tool_with_metadata(
             approval_aliases=dict(approval_aliases or {}),
             action_scoped_grants=tuple(action_scoped_grants),
             retired_functions=dict(retired_functions or {}),
+            function_action_toggles=dict(function_action_toggles or {}),
+            disabled_functions=disabled_functions,
             managed_init_args=managed_init_args,
             supports_toolkit_filters=supports_toolkit_filters,
             factory=factory,

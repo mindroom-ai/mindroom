@@ -84,6 +84,7 @@ __all__ = ["slack_tools"]
     ),
     function_names=("slack_read", "slack_send", "slack_manage"),
     action_scoped_grants=("slack_read", "slack_send", "slack_manage"),
+    disabled_functions=lambda values: () if values.get("write", True) else ("slack_send", "slack_manage"),
 )
 def slack_tools() -> type[SlackTools]:
     """Return Slack tools that act as the requester or as the MindRoom Slack app in a project's channels."""
