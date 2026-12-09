@@ -24,13 +24,13 @@ from collections.abc import (
     Iterator,
     MutableMapping,
 )
-from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import httpcore
 import httpcore2
@@ -43,7 +43,6 @@ from structlog.testing import ReturnLoggerFactory
 from structlog.typing import BindableLogger, Context, Processor, WrappedLogger
 
 if TYPE_CHECKING:
-    from contextlib import AbstractContextManager
     from importlib.abc import Loader
     from importlib.machinery import ModuleSpec
     from types import ModuleType
@@ -52,16 +51,22 @@ if TYPE_CHECKING:
     from aioresponses import aioresponses
     from openai import AsyncOpenAI, OpenAI
     from pluggy import Result
-    from rich.console import Console
     from xdist.workermanage import WorkerController
 
     from mindroom.authorization import _ReplyAuthorizationDecision
-    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-    from mindroom.event_journal.store import EventJournalStore
-    from mindroom.session_storage.store import ConversationStore
-    from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
-    from tests.team_turn_helpers import ProbeToolkit
+
+
+# Runtime-importing fixtures run only for their consumers, so TIA can record the plugin per test file.
+pytest_plugins = (
+    "tests.pytest_fixtures.cli",
+    "tests.pytest_fixtures.database",
+    "tests.pytest_fixtures.plugins",
+    "tests.pytest_fixtures.storage",
+    "tests.pytest_fixtures.tls",
+    "tests.pytest_fixtures.turns",
+    "tests.pytest_fixtures.workers",
+)
 
 
 # Shared by the xdist controller and workers before pytest-shm switches to per-process directories.
@@ -183,19 +188,13 @@ class _ImportWatch:
 _IMPORT_WATCH = pytest.StashKey[_ImportWatch]()
 
 
-def _ignore_tia_fixture_replay() -> "AbstractContextManager[None]":
-    probe = sys.modules.get("scripts.testing.pytest_probe")
-    return nullcontext() if probe is None else probe.ignore_fixture_replay()
-
-
 @pytest.fixture(autouse=True, scope="session")
 def _loaded_o200k(pytestconfig: pytest.Config) -> Iterator[None]:
     """Warm the tokenizer only in real test runs, including on lazy import and reload."""
     # A cold vocabulary load may download data; never do this during collection or a setup plan.
     with ExitStack() as subscriptions:
         watch = pytestconfig.stash[_IMPORT_WATCH]
-        with _ignore_tia_fixture_replay():
-            watch.when_loaded(subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
+        watch.when_loaded(subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
         yield
 
 
@@ -221,142 +220,6 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     from tests.support import postgres  # noqa: PLC0415
 
     yield from postgres.postgres_journal_server(worker_id, testrun_uid)
-
-
-def _parity_database(request: pytest.FixtureRequest, *, prefix: str) -> "ResolvedStoreDatabase":
-    from mindroom.config.database import ResolvedStoreDatabase  # noqa: PLC0415
-
-    if request.param == "sqlite":
-        return ResolvedStoreDatabase(backend="sqlite")
-
-    from tests.support.postgres import postgres_schema_target  # noqa: PLC0415
-
-    return postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix=prefix).store_database()
-
-
-@pytest.fixture(params=("sqlite", "postgres"))
-def conversation_database(request: pytest.FixtureRequest) -> "ResolvedStoreDatabase":
-    """Use SQLite or a separate PostgreSQL schema per conversation parity case."""
-    return _parity_database(request, prefix="session")
-
-
-@pytest.fixture(params=("sqlite", "postgres"))
-def workflow_database(request: pytest.FixtureRequest) -> "ResolvedStoreDatabase":
-    """Use SQLite or a separate PostgreSQL schema per workflow parity case."""
-    return _parity_database(request, prefix="workflow")
-
-
-@pytest_asyncio.fixture(params=("sqlite", "postgres"), ids=("sqlite", "postgres"))
-async def journal_database(
-    request: pytest.FixtureRequest,
-    tmp_path: Path,
-) -> AsyncGenerator[Callable[[], "EventJournalStore"]]:
-    """Return an opener onto one empty database, per supported backend.
-
-    Parametrized rather than duplicated so a rule can only be proven for one
-    backend by also proving it for the other.
-
-    An opener rather than a store, because a store is one process's connections
-    and not the database itself. Whether two bots sharing a database can step on
-    each other is a question only a second store over the same database can ask,
-    and every store this hands out is closed when the test ends.
-    """
-    from mindroom.event_journal.store import EventJournalStore  # noqa: PLC0415
-
-    backend = str(request.param)
-    if backend == "sqlite":
-        database_path = tmp_path / "event_journal.db"
-
-        def connect() -> EventJournalStore:
-            return EventJournalStore.open_sqlite(database_path)
-    else:
-        from tests.support import postgres  # noqa: PLC0415
-
-        scoped_url = postgres.postgres_journal_schema_url(request.getfixturevalue("postgres_journal_url"))
-
-        def connect() -> EventJournalStore:
-            return EventJournalStore.open_postgres(scoped_url)
-
-    opened: list[EventJournalStore] = []
-
-    def opener() -> EventJournalStore:
-        store = connect()
-        opened.append(store)
-        return store
-
-    try:
-        yield opener
-    finally:
-        for store in opened:
-            await store.close()
-
-
-@pytest.fixture
-def journal_store(journal_database: Callable[[], "EventJournalStore"]) -> "EventJournalStore":
-    """Return one open event-journal store per supported backend.
-
-    Opening is synchronous and closing belongs to ``journal_database``, so this
-    is a plain fixture. The store is still parametrized over both backends,
-    because that comes from the fixture it asks for.
-    """
-    return journal_database()
-
-
-@pytest.fixture
-def thread_summary_baselines(monkeypatch: pytest.MonkeyPatch) -> "_ThreadSummaryBaselines":
-    """Give the test its own process-wide thread-summary baselines and locks."""
-    from tests.support import turn_inputs  # noqa: PLC0415
-
-    return turn_inputs.fresh_thread_summary_baselines(monkeypatch)
-
-
-def _cli_consoles() -> tuple["Console", ...]:
-    from mindroom.cli import config, desktop, service  # noqa: PLC0415
-
-    return (
-        config.console,
-        config._err_console,
-        desktop._console,
-        desktop._error_console,
-        service._console,
-        service._err_console,
-    )
-
-
-@pytest.fixture
-def wide_cli_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Render the CLI's consoles at a width no output line with a temporary path reaches.
-
-    `normalize_console_output` rejoins a line wrapped at a space without that space, so a temporary path in the middle
-    of a line breaks the assertion at some path lengths. The CLI builds its consoles at import, which fixes a `COLUMNS`
-    exported when pytest starts, and with `FORCE_COLOR` set the root conftest's dumb terminal makes Rich use 80 columns.
-    Rich takes a pinned width and height before either.
-    """
-    for console in _cli_consoles():
-        monkeypatch.setattr(console, "_width", 1000)
-        monkeypatch.setattr(console, "_height", 25)
-
-
-@pytest.fixture
-def narrow_markup_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Return a folder whose path Rich would read as markup and that passes 80 columns, with the CLI at 80 columns.
-
-    On a console that reads the path as markup, `[work]` disappears and `[/x]` raises `MarkupError`.
-    """
-    directory = tmp_path / "[work]" / "[" / "x]" / ("a-folder-name-that-pushes-the-path-past-eighty-columns-" * 2)
-    directory.mkdir(parents=True)
-    for console in _cli_consoles():
-        monkeypatch.setattr(console, "_width", 80)
-    return directory
-
-
-@pytest.fixture
-def restored_builtin_tools() -> Iterator[None]:
-    """Restore the built-in tools the test registers or replaces when it ends."""
-    from tests.support import plugins as plugin_support  # noqa: PLC0415
-
-    with plugin_support.preserved_builtin_tools():
-        yield
 
 
 @pytest.fixture(autouse=True)
@@ -430,14 +293,6 @@ def build_private_template_dir(tmp_path: Path) -> Callable[..., Path]:
         return template_dir
 
     return _build
-
-
-@pytest.fixture
-def test_ca_pem() -> str:
-    """Return a valid test CA certificate in PEM format."""
-    from tests import test_helpers  # noqa: PLC0415
-
-    return test_helpers.make_test_ca_pem()
 
 
 _AIORESPONSES_PATCHED = False
@@ -726,22 +581,6 @@ def _refuse_model_connection(request: httpx2.Request) -> NoReturn:
 
 async def _offline_stock_avatar(url: str) -> bytes:
     _refuse_connection(httpx.Request("GET", url))
-
-
-@pytest.fixture
-def current_static_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Answer the static sandbox runner's health probe as a runner of this release, for tests that fake no runner."""
-    from mindroom.workers.backends import static_runner  # noqa: PLC0415
-    from mindroom.workers.compatibility import worker_health_payload  # noqa: PLC0415
-
-    def current(runner_root: str) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json=asdict(worker_health_payload(mindroom_version="test")),
-            request=httpx.Request("GET", f"{runner_root}/healthz"),
-        )
-
-    monkeypatch.setattr(static_runner, "_read_runner_health", current)
 
 
 def _offline_sync_client(original: Callable[["OpenAIEmbedder"], "OpenAI"]) -> Callable[["OpenAIEmbedder"], "OpenAI"]:
@@ -1330,44 +1169,6 @@ def _reset_voice_transcript_locks() -> Generator[None]:
 @pytest.fixture
 def enforce_turn_authorization() -> None:
     """Keep final TurnPolicy authorization active for tests that exercise it."""
-
-
-@pytest.fixture
-def commands_aimed_at_bot_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Aim every command at the bot under test, whatever its entity.
-
-    Whom a command is aimed at is `TurnPolicy.aims_command_at_me`'s own test; these tests are about what running one does.
-    """
-    from mindroom.turn_policy import TurnPolicy  # noqa: PLC0415
-
-    monkeypatch.setattr(TurnPolicy, "aims_command_at_me", AsyncMock(return_value=True))
-
-
-@pytest.fixture
-def squad_probe() -> Iterator[type["ProbeToolkit"]]:
-    """Register the probe toolkit the team suites' ``squad`` members offer, with cleared records, for the test."""
-    from tests.team_turn_helpers import registered_probe  # noqa: PLC0415 - team test helpers are only needed here
-
-    with registered_probe() as toolkit:
-        yield toolkit
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> "ConversationStore":
-    """Open the conversation database ``code`` under ``tmp_path`` as production opens one, with every table."""
-    from mindroom.history.types import HistoryScope  # noqa: PLC0415
-    from mindroom.session_storage.agent_storage import create_state_storage  # noqa: PLC0415
-
-    return create_state_storage("code", tmp_path, HistoryScope(kind="agent", scope_id="code"))
-
-
-@pytest.fixture
-def team_store(tmp_path: Path) -> "ConversationStore":
-    """Open team ``crew``'s conversation database, named ``code`` as ``store``'s is, so tests query the same tables."""
-    from mindroom.history.types import HistoryScope  # noqa: PLC0415
-    from mindroom.session_storage.agent_storage import create_state_storage  # noqa: PLC0415
-
-    return create_state_storage("code", tmp_path / "team", HistoryScope(kind="team", scope_id="crew"))
 
 
 @pytest.fixture

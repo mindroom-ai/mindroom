@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import gzip
 import json
 import os
@@ -12,11 +11,10 @@ import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from functools import cache
-from inspect import unwrap
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
 
-from scripts.testing.pytest_plan import _CONFTEST, _MODULE, _SCHEMA_VERSION, _conftest_owner, build_static_analysis
+from scripts.testing.pytest_plan import _SCHEMA_VERSION, build_static_analysis
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -62,7 +60,6 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
 _ACTIVE_PROBE: _Probe | None = None
 _AUDIT_INSTALLED = False
 _HARNESS_SPAWNS = threading.local()
-_IGNORE_FIXTURE_REPLAY = threading.local()
 
 
 @contextmanager
@@ -74,17 +71,6 @@ def ignore_harness_spawns() -> Iterator[None]:
         yield
     finally:
         _HARNESS_SPAWNS.depth = depth
-
-
-@contextmanager
-def ignore_fixture_replay() -> Iterator[None]:
-    """Keep harness-only fixture setup on this test without replaying it onto cache hits."""
-    depth = getattr(_IGNORE_FIXTURE_REPLAY, "depth", 0)
-    _IGNORE_FIXTURE_REPLAY.depth = depth + 1
-    try:
-        yield
-    finally:
-        _IGNORE_FIXTURE_REPLAY.depth = depth
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
@@ -121,27 +107,12 @@ def _claim_tool() -> int:
     raise RuntimeError(msg)
 
 
-def _conftest_lines(root: Path) -> dict[int, str]:
-    path = root / _CONFTEST
-    if not path.is_file():
-        return {}
-    owners = {}
-    for node in ast.parse(path.read_bytes(), filename=_CONFTEST).body:
-        key = f"{_CONFTEST}::{_conftest_owner(node)}"
-        first = min((d.lineno for d in getattr(node, "decorator_list", ())), default=node.lineno)
-        owners.update(dict.fromkeys(range(first, (node.end_lineno or node.lineno) + 1), key))
-    return owners
-
-
 class _Probe:
     def __init__(self, root: Path, output: Path) -> None:
         self.root, self.output = root, output
         self.files: dict[str, _Entry] = defaultdict(_entry)
         self.current = ""
         self.active: _Entry | None = None
-        self.conftest_lines = _conftest_lines(root)
-        self.fixture_dependencies: dict[pytest.FixtureDef[object], set[str]] = {}
-        self.fixture_stack: list[set[str]] = []
         self.prefix = f"{root}/"
         prefix = self.prefix
         self.relative = cache(lambda filename: filename.removeprefix(prefix))
@@ -166,64 +137,8 @@ class _Probe:
             return None  # multiprocessing spawn bypasses the subprocess audit events.
         path = self.relative(code.co_filename)
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
-            key = self._conftest_key(code) if path == _CONFTEST else path
-            row["executed"].add(key)
-            if self.fixture_stack and not getattr(_IGNORE_FIXTURE_REPLAY, "depth", 0):
-                for dependencies in self.fixture_stack:
-                    dependencies.add(key)
-        return None if self.fixture_stack else sys.monitoring.DISABLE
-
-    def _conftest_key(self, code: CodeType) -> str:
-        if code.co_name == _MODULE:
-            return f"{_CONFTEST}::{_MODULE}"
-        return self.conftest_lines.get(code.co_firstlineno, f"{_CONFTEST}::{_MODULE}")
-
-    def _fixture_keys(self, fixturedef: pytest.FixtureDef[object]) -> Iterator[str]:
-        code = getattr(unwrap(fixturedef.func), "__code__", None)
-        if code is not None and self.relative(code.co_filename) == _CONFTEST:
-            yield self._conftest_key(code)
-        yield from self.fixture_dependencies.get(fixturedef, ())
-
-    @contextmanager
-    def _capture_fixture_dependencies(
-        self,
-        fixturedef: pytest.FixtureDef[object],
-        request: pytest.FixtureRequest,
-    ) -> Iterator[None]:
-        self.fixture_dependencies.pop(fixturedef, None)  # Setup creates a new cache entry.
-        if request.scope == "function":
-            yield
-            return
-
-        from pytest import MonkeyPatch  # noqa: PLC0415, PT013 - the merge CLI is stdlib-only.
-
-        # Cache hits repeat neither setup code nor dynamic requests. Cached dynamic fixtures
-        # contribute their recorded dependencies even when they execute no code here.
-        dependencies: set[str] = set()
-        getfixturevalue = request.getfixturevalue
-
-        def record(argname: str) -> object:
-            value = getfixturevalue(argname)
-            if (dependency := request._fixture_defs.get(argname)) is not None:
-                dependencies.update(self._fixture_keys(dependency))
-            return value
-
-        with MonkeyPatch.context() as patch:
-            patch.setitem(vars(request), "getfixturevalue", record)  # Shadow only this SubRequest.
-            if not self.fixture_stack and self.tool is not None:
-                sys.monitoring.restart_events()  # A helper may already have run in this test file.
-            self.fixture_stack.append(dependencies)
-            try:
-                yield
-            finally:
-                self.fixture_stack.pop()
-                if dependencies:
-                    self.fixture_dependencies[fixturedef] = dependencies
-
-    def _record_fixtures(self, item: pytest.Item) -> None:
-        if (row := self.active) is not None and (request := getattr(item, "_request", None)) is not None:
-            for fd in request._fixture_defs.values():
-                row["executed"].update(self._fixture_keys(fd))
+            row["executed"].add(path)
+        return sys.monitoring.DISABLE
 
     def _activate(self, path: str) -> None:
         if not self.current and self.tool is not None and not sys.monitoring.get_events(self.tool):
@@ -280,23 +195,6 @@ def pytest_configure(config: pytest.Config) -> None:
     from pytest import Collector, Module, hookimpl  # noqa: PLC0415, PT013 - the merge CLI is stdlib-only.
 
     class Probe(_Probe):
-        @hookimpl(hookwrapper=True, tryfirst=True)
-        def pytest_fixture_setup(
-            self,
-            fixturedef: pytest.FixtureDef[object],
-            request: pytest.FixtureRequest,
-        ) -> Iterator[None]:
-            with self._capture_fixture_dependencies(fixturedef, request):
-                yield
-
-        @hookimpl(hookwrapper=True)
-        def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
-            self._record_fixtures(item)
-            try:
-                yield
-            finally:
-                self._record_fixtures(item)
-
         @hookimpl(hookwrapper=True)
         def pytest_make_collect_report(self, collector: Collector) -> Iterator[None]:
             module = collector.getparent(Module)

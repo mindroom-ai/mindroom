@@ -9,7 +9,7 @@ import subprocess
 import sys
 from fnmatch import filter as matching_files
 from pathlib import Path
-from textwrap import dedent, indent
+from textwrap import dedent
 
 import pytest
 import yaml
@@ -852,138 +852,99 @@ def _probe_serial(root: Path, *args: str) -> dict:
     return json.loads((output / "master.json").read_text())
 
 
-def test_root_conftest_cached_fixture_owners_include_dynamic_requests(tmp_path: Path) -> None:
-    """A cached fixture need not execute again to carry the dependencies of its helper."""
-    fixture, target = "tests/conftest.py", "src/pkg/target.py"
-    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
+def test_fixture_plugin_execution_selects_sync_and_async_consumers(tmp_path: Path) -> None:
+    """Local fixture imports remain test-file dependencies even after the target module is warm."""
+    plugin, target = "tests/pytest_fixtures/limits.py", "src/pkg/target.py"
+    sync, async_, other = (f"tests/test_{name}.py" for name in ("sync", "async", "other"))
     _write_sources(
         tmp_path,
         {
-            "pytest.ini": "[pytest]\npythonpath = src\n",
-            fixture: """
-            import pytest
-
-            def _value():
-                from pkg.target import LIMIT
-                return LIMIT
-
-            @pytest.fixture(scope="session", name="limit")
-            def _cached_value():
-                return _value()
-        """,
-            target: "LIMIT = 5\n",
-            first: "def test_limit(limit): assert limit == 5\n",
-            second: 'def test_limit(request): assert request.getfixturevalue("limit") == 5\n',
-            other: "def test_ok(): pass\n",
-        },
-    )
-    report = _probe_serial(tmp_path, first, second, other)
-    assert {target, f"{fixture}::_value", f"{fixture}::_cached_value"} <= set(report[first]["executed"])
-    assert set(report[second]["executed"]) == {target, f"{fixture}::_value", f"{fixture}::_cached_value"}
-    assert report[other]["executed"] == []
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
-
-
-@pytest.mark.parametrize("preload", [False, True], ids=["cold", "already-active"])
-def test_root_conftest_cached_fixture_replays_its_own_dynamic_requests(tmp_path: Path, preload: bool) -> None:
-    """Later files depend on a dynamic fixture even if pytest only returns the outer cached value."""
-    conftest, target = "tests/conftest.py", "src/pkg/target.py"
-    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
-    first_args = "limit, cached" if preload else "cached"
-    _write_sources(
-        tmp_path,
-        {
-            "pytest.ini": "[pytest]\npythonpath = src\n",
-            conftest: """
-            import pytest
-
-            @pytest.fixture(scope="session")
-            def limit():
-                from pkg.target import LIMIT
-                return LIMIT
-
-            @pytest.fixture(scope="session")
-            def middle(request):
-                return request.getfixturevalue("limit")
-
-            @pytest.fixture(scope="session")
-            def cached(request):
-                return request.getfixturevalue("middle")
-            """,
-            target: "LIMIT = 5\n",
-            first: f"def test_limit({first_args}): assert cached == 5\n",
-            second: "def test_limit(cached): assert cached == 5\n",
-            other: "def test_ok(): pass\n",
-        },
-    )
-    report = _probe_serial(tmp_path, first, second, other)
-    assert set(report[second]["executed"]) == {
-        target,
-        *(f"{conftest}::{name}" for name in ("cached", "limit", "middle")),
-    }
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
-
-
-@pytest.mark.parametrize("preload", [False, True], ids=["cold", "helper-already-called"])
-def test_subdirectory_cached_fixture_replays_executed_dependencies(tmp_path: Path, preload: bool) -> None:
-    """Both users of a cached fixture depend on its ordinary root-conftest helper."""
-    target, conftest = "src/pkg/flags.py", "tests/conftest.py"
-    positive, exact = "tests/sub/test_positive.py", "tests/sub/test_exact.py"
-    other = "tests/sub/test_unrelated.py"
-    warmup = "from tests.conftest import get_limit\ndef test_warm_helper(): assert get_limit() > 0\n" if preload else ""
-    _write_sources(
-        tmp_path,
-        {
-            "pytest.ini": "[pytest]\npythonpath = src\n",
+            "pytest.ini": "[pytest]\npythonpath = . src\n",
             "tests/__init__.py": "",
-            target: "LIMIT = 5\n",
-            conftest: "def get_limit():\n    from pkg.flags import LIMIT\n    return LIMIT\n",
-            "tests/sub/conftest.py": """
-            import pytest
-            from tests.conftest import get_limit
+            "tests/pytest_fixtures/__init__.py": "",
+            "tests/conftest.py": 'pytest_plugins = ("tests.pytest_fixtures.limits",)\n',
+            plugin: """
+                import pytest
+                import pytest_asyncio
 
-            @pytest.fixture(scope="session")
-            def limit():
-                return get_limit()
+                @pytest.fixture
+                def limit():
+                    from pkg.target import LIMIT
+                    return LIMIT
+
+                @pytest_asyncio.fixture
+                async def async_limit():
+                    from pkg.target import LIMIT
+                    return LIMIT
             """,
-            positive: warmup + "def test_positive(limit): assert limit > 0\n",
-            exact: "def test_exact(limit): assert limit == 5\n",
-            other: "def test_unrelated(): pass\n",
+            target: "LIMIT = 1\n",
+            sync: "def test_limit(limit): assert limit == 1\n",
+            async_: "import pytest\n@pytest.mark.asyncio\nasync def test_limit(async_limit): assert async_limit == 1\n",
+            other: "def test_ok(): pass\n",
         },
     )
-    report = _probe_serial(tmp_path, positive, exact, other)
-    owner = f"{conftest}::get_limit"
-    assert {target, owner} <= set(report[positive]["executed"])
+    report = _probe_serial(tmp_path, "-p", "pytest_asyncio.plugin", sync, async_, other)
+    assert plugin in report[sync]["executed"]
+    assert plugin in report[async_]["executed"]
+    assert plugin not in report[other]["executed"]
+    assert target not in report[async_]["executed"]
 
-    _write(tmp_path, target, "LIMIT = 6\n")
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {positive, exact}
-    assert owner in report[exact]["executed"]
-    assert report[other]["executed"] == []
+    _write(tmp_path, target, "LIMIT = 2\n")
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {sync, async_}
 
 
-@pytest.mark.parametrize("dynamic", [False, True], ids=["setup", "call"])
-def test_cached_fixture_skips_do_not_hide_consumers(tmp_path: Path, dynamic: bool) -> None:
-    """Pytest can cache a skip without recording a fixture definition on later consumers."""
-    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
-    target = "src/pkg/availability.py"
-    consumer = (
-        'def test_available(request): assert request.getfixturevalue("available")\n'
-        if dynamic
-        else "def test_available(available): assert available\n"
+@pytest.mark.parametrize("path", ["tests/pytest_fixtures/limits.py", "tests/pytest_fixtures/data/limits.json"])
+def test_fixture_plugin_directory_is_a_global_invalidator(tmp_path: Path, path: str) -> None:
+    """Changes anywhere in the plugin directory invalidate even a complete TIA map."""
+    repo = _init_repo(tmp_path)
+    tests = {"tests/test_one.py", "tests/test_two.py"}
+    base = _commit(repo, dict.fromkeys(tests, "def test_ok(): pass\n") | {"tests/conftest.py": ""})
+    tia_map = tmp_path / "tia-map.json.gz"
+    _map(tia_map, base, {test: _row() for test in tests}, static_analysis=pytest_plan.build_static_analysis(repo))
+    _git(repo, "switch", "-qc", "branch")
+    _commit(repo, {path: "\n"})
+    _merge_into_main(repo, "branch")
+
+    outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
+    assert outputs["mode"] == "full"
+    assert outputs["reason"] == f"Global invalidator {path!r}"
+    assert set(_selected(outputs)) == tests
+
+
+def test_fixture_plugin_top_level_import_fails_closed(tmp_path: Path) -> None:
+    """A plugin imports its top-level dependencies on behalf of the entire suite."""
+    plugin, target = "tests/pytest_fixtures/example.py", "src/pkg/target.py"
+    _write_sources(
+        tmp_path,
+        {
+            "tests/conftest.py": 'pytest_plugins = ("tests.pytest_fixtures.example",)\n',
+            plugin: "import pkg.target\n",  # Even an unused import runs on plugin load.
+            target: "VALUE = 1\n",
+        },
     )
+    tests = {"tests/test_consumer.py", "tests/test_other.py"}
+    reverse = {plugin: {"tests/test_consumer.py"}}
+    assert pytest_plan._python_tests(tmp_path, {target}, tests, reverse)[target] == tests
+
+
+def test_cached_fixture_skips_do_not_hide_consumers(tmp_path: Path) -> None:
+    """A skip still selects a consumer whose cached fixture ran in a different test file."""
+    first, second, other = (f"tests/sub/test_{name}.py" for name in ("first", "second", "other"))
+    target = "src/pkg/availability.py"
+    consumer = "def test_available(available): assert available\n"
     _write_sources(
         tmp_path,
         {
             "pytest.ini": "[pytest]\npythonpath = src\n",
-            "tests/conftest.py": """
-            import pytest
+            "tests/sub/conftest.py": """
+                import pytest
 
-            @pytest.fixture(scope="session")
-            def available():
-                from pkg.availability import ENABLED
-                if not ENABLED:
-                    pytest.skip("unavailable")
-                return ENABLED
+                @pytest.fixture(scope="session")
+                def available():
+                    from pkg.availability import ENABLED
+                    if not ENABLED:
+                        pytest.skip("unavailable")
+                    return ENABLED
             """,
             target: "ENABLED = False\n",
             first: consumer,
@@ -992,212 +953,38 @@ def test_cached_fixture_skips_do_not_hide_consumers(tmp_path: Path, dynamic: boo
         },
     )
     report = _probe_serial(tmp_path, first, second, other)
-    _write(tmp_path, target, "ENABLED = True\n")
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
+    assert "tests/sub/conftest.py" not in report[second]["executed"]
     assert report[first]["skipped"]
     assert report[second]["skipped"]
+    _write(tmp_path, target, "ENABLED = True\n")
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
     updated = _probe_serial(tmp_path, first, second)
     assert not any(row["skipped"] for row in updated.values())
 
 
 @pytest.mark.parametrize(
-    ("expression", "scope"),
+    ("expression", "passive"),
     [
-        ('_loaded_module_for_isolation("pkg.target")', "passive"),
-        ('watch.when_loaded(stack, "pkg.target", callback)', "passive"),
-        ('when_loaded("pkg.target", callback)', "passive"),
-        ('patch_when_loaded("pkg.target", callback)', "passive"),
-        ('_isolate_loaded_module_state(patch, "pkg.target", attr, factory)', "passive"),
-        ('sys.modules.get("pkg.target").VALUE', "fixture"),
-        ('sys.modules["pkg.target"].VALUE', "fixture"),
-        ('"pkg.target" in sys.modules', "fixture"),
-        ('_loaded_module_for_isolation("pkg." + "target")', "fixture"),
-        ('when_loaded("pkg.target", importlib.import_module("pkg.target"))', "fixture"),
-        ('monkeypatch.setattr("pkg.target.VALUE", 2)', "fixture"),
-        ("from pkg import target", "fixture"),
-        ("import pkg.target", "module"),
+        ('_loaded_module_for_isolation("pkg.target")', True),
+        ('watch.when_loaded(stack, "pkg.target", callback)', True),
+        ('when_loaded("pkg.target", callback)', True),
+        ('patch_when_loaded("pkg.target", callback)', True),
+        ('_isolate_loaded_module_state(patch, "pkg.target", attr, factory)', True),
+        ('sys.modules.get("pkg.target").VALUE', False),
+        ('_loaded_module_for_isolation("pkg." + "target")', False),
+        ('when_loaded("pkg.target", importlib.import_module("pkg.target"))', False),
+        ("from pkg import target", False),
     ],
 )
-def test_root_conftest_static_dependencies_are_scoped(tmp_path: Path, expression: str, scope: str) -> None:
-    """Only audited isolation calls are exempt, and module-scope imports are fail-closed."""
+def test_conftest_global_edges_except_passive(tmp_path: Path, expression: str, passive: bool) -> None:
+    """Only audited isolation calls are exempt; any other conftest dependency selects all tests."""
     target, conftest = "src/pkg/target.py", "tests/conftest.py"
-    importer, fixture_user, other = (f"tests/test_{name}.py" for name in ("importer", "fixture", "other"))
-    _write(tmp_path, conftest, expression if scope == "module" else f"async def fixture():\n    {expression}\n")
+    importer, other = "tests/test_importer.py", "tests/test_other.py"
+    _write(tmp_path, conftest, f"def fixture():\n    {expression}\n")
     _write(tmp_path, target, "VALUE = 1\n")
     _write(tmp_path, importer, "import pkg.target\ndef test_ok(): pass\n")
-    files = {importer: _row(), fixture_user: _row(f"{conftest}::fixture"), other: _row()}
-    expected = {"module": set(files), "fixture": {importer, fixture_user}, "passive": {importer}}
-    assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == expected[scope]
-
-
-def test_root_conftest_fixture_keeps_reads_from_preloaded_modules(tmp_path: Path) -> None:
-    """Reading a constant from an already-loaded module is a real fixture dependency."""
-    target, conftest = "src/pkg/flags.py", "tests/conftest.py"
-    importer, consumer, other = (f"tests/test_{name}.py" for name in ("importer", "consumer", "other"))
-    _write_sources(
-        tmp_path,
-        {
-            "pytest.ini": "[pytest]\npythonpath = src\n",
-            target: "DEFAULT_LIMIT = 5\n",
-            conftest: """
-            import sys
-            import pytest
-
-            @pytest.fixture
-            def limit():
-                return sys.modules.get("pkg.flags").DEFAULT_LIMIT
-            """,
-            importer: "import pkg.flags\ndef test_imported(): assert pkg.flags.DEFAULT_LIMIT == 5\n",
-            consumer: "def test_limit(limit): assert limit == 5\n",
-            other: "def test_unrelated(): pass\n",
-        },
-    )
-    report = _probe_serial(tmp_path, importer, consumer, other)
-    assert target in report[importer]["executed"]
-    assert report[consumer]["executed"] == [f"{conftest}::limit"]
-
-    _write(tmp_path, target, "DEFAULT_LIMIT = 6\n")
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {importer, consumer}
-
-
-def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path: Path) -> None:
-    """Only undecorated and known-deferred function bodies can be scoped to their consumers."""
-    used, other = "tests/test_used.py", "tests/test_other.py"
-    conftest = "tests/conftest.py"
-    eager = {
-        f"src/pkg/{name}.py"
-        for name in (
-            "body",
-            "base",
-            "class_decorator",
-            "method_default",
-            "method_body",
-            "unknown_decorator",
-            "unknown_body",
-            "function_annotation",
-            "function_default",
-            "fixture_arg",
-            "fixture_default",
-        )
-    }
-    deferred = {f"src/pkg/{name}.py" for name in ("function_body", "fixture_body")}
-    _write_sources(
-        tmp_path,
-        {
-            **dict.fromkeys(eager | deferred, "VALUE = 1\n"),
-            conftest: """
-            import importlib
-            import pytest
-
-            @importlib.import_module("pkg.class_decorator").decorator
-            class Example(importlib.import_module("pkg.base").Base):
-                from pkg.body import VALUE
-
-            class Plain:
-                def method(self, default=importlib.import_module("pkg.method_" + "default")):
-                    return importlib.import_module("pkg.method_body")
-
-            @importlib.import_module("pkg.unknown_decorator").decorator
-            async def eager():
-                from pkg.unknown_body import VALUE
-
-            def _default():
-                from pkg.function_default import VALUE
-                return VALUE
-
-            def helper(default: importlib.import_module("pkg.function_annotation").VALUE = _default()):
-                from pkg.function_body import VALUE
-
-            @pytest.fixture(name=importlib.import_module("pkg.fixture_arg").VALUE)
-            def fixture(default=importlib.import_module("pkg.fixture_default").VALUE):
-                from pkg.fixture_body import VALUE
-            """,
-        },
-    )
-    reverse = {f"{conftest}::{name}": {used} for name in ("eager", "helper", "fixture")}
-    matched = pytest_plan._python_tests(tmp_path, eager | deferred, {used, other}, reverse)
-    assert matched == ({path: {used, other} for path in eager} | {path: {used} for path in deferred})
-
-
-@pytest.mark.parametrize(
-    "initializer",
-    [
-        pytest.param("_configure()", id="direct-call"),
-        pytest.param("@_configure\ndef wrap(): pass", id="decorator"),
-        pytest.param('configure = locals()["_configure"]\nconfigure()', id="class-namespace"),
-        pytest.param("initializer = Initialize()", id="descriptor-set-name"),
-    ],
-)
-def test_root_conftest_class_initializer_reselects_tests_without_a_direct_import(
-    tmp_path: Path,
-    initializer: str,
-) -> None:
-    """A class-local helper can configure the whole suite during class creation."""
-    target = "src/pkg/flags.py"
-    importer, dependent = "tests/test_importer.py", "tests/test_dependent.py"
-    conftest = dedent("""\
-        enabled = None
-
-        class Initialize:
-            def __set_name__(self, owner, name):
-                owner._configure()
-
-        class Startup:
-            def _configure(decorated=None):
-                from pkg.flags import ENABLED
-                global enabled
-                enabled = ENABLED
-                return decorated
-        """)
-    _write_sources(
-        tmp_path,
-        {
-            "pytest.ini": "[pytest]\npythonpath = src\n",
-            "tests/conftest.py": conftest + indent(initializer, "    ") + "\n",
-            target: "ENABLED = True\n",
-            importer: "from pkg.flags import ENABLED\ndef test_type(): assert isinstance(ENABLED, bool)\n",
-            dependent: "from conftest import enabled\ndef test_enabled(): assert enabled\n",
-        },
-    )
-    report = _probe_serial(tmp_path, importer, dependent)
-    assert report[dependent]["executed"] == []
-    _write(tmp_path, target, "ENABLED = False\n")
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {importer, dependent}
-
-
-def test_root_conftest_unknown_decorator_reselects_tests_without_a_direct_import(tmp_path: Path) -> None:
-    """One eager decorator can run the body even if another is known to defer it."""
-    target = "src/pkg/flags.py"
-    importer, dependent = "tests/test_importer.py", "tests/test_dependent.py"
-    _write_sources(
-        tmp_path,
-        {
-            "pytest.ini": "[pytest]\npythonpath = src\n",
-            "tests/conftest.py": """
-            import pytest
-
-            enabled = None
-
-            def initialize(function):
-                function()
-                return function
-
-            @pytest.fixture
-            @initialize
-            def _configure():
-                from pkg.flags import ENABLED
-                global enabled
-                enabled = ENABLED
-            """,
-            target: "ENABLED = True\n",
-            importer: "from pkg.flags import ENABLED\ndef test_type(): assert isinstance(ENABLED, bool)\n",
-            dependent: "from conftest import enabled\ndef test_enabled(): assert enabled\n",
-        },
-    )
-    report = _probe_serial(tmp_path, importer, dependent)
-    assert report[dependent]["executed"] == []
-    _write(tmp_path, target, "ENABLED = False\n")
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {importer, dependent}
+    tests = {importer, other}
+    assert pytest_plan._python_tests(tmp_path, {target}, tests, {})[target] == ({importer} if passive else tests)
 
 
 def test_root_conftest_worker_hook_dependencies_select_non_fixture_users(tmp_path: Path) -> None:
@@ -1219,21 +1006,6 @@ def test_root_conftest_worker_hook_dependencies_select_non_fixture_users(tmp_pat
     )
     files = {"tests/test_uses_postgres.py": _row(target), "tests/test_other.py": _row()}
     assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == set(files)
-
-
-def test_root_conftest_qualified_global_reads_follow_reexports(tmp_path: Path) -> None:
-    """Scoping fixture bodies must not hide their reads on module-level imports."""
-    target = "src/pkg/target.py"
-    _write_sources(
-        tmp_path,
-        {
-            target: "VALUE = 1\n",
-            "src/pkg/settings.py": "from .target import VALUE\n",
-            "tests/conftest.py": "from pkg import settings\ndef fixture(): return settings.VALUE\n",
-        },
-    )
-    tests = {"tests/test_first.py", "tests/test_second.py"}
-    assert pytest_plan._python_tests(tmp_path, {target}, tests, {})[target] == tests
 
 
 def test_ignore_harness_spawns_is_reentrant_and_thread_local(tmp_path: Path) -> None:
@@ -1426,44 +1198,6 @@ def test_imported_initializer_calls_reach_warm_consumers(tmp_path: Path, initial
     _write(tmp_path, defaults, "TIMEOUT = 6\n")
     selected, _ = pytest_plan._select(tmp_path, {defaults}, {first, second, unrelated}, report)
     assert selected == {first, second}
-
-
-@pytest.mark.parametrize("reexport", [False, True], ids=["direct", "reexport"])
-@pytest.mark.parametrize("via_facade", [False, True], ids=["local-import", "facade"])
-def test_root_conftest_initializer_calls_reach_warm_consumers(tmp_path: Path, reexport: bool, via_facade: bool) -> None:
-    """An import-time call to a conftest helper must reach readers of its cached result."""
-    target, conftest, helper = "src/pkg/settings.py", "tests/conftest.py", "tests/helper.py"
-    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
-    source = "tests.reexports" if reexport else "tests.conftest"
-    sources = {
-        "pytest.ini": "[pytest]\npythonpath = src\n",
-        "tests/__init__.py": "",
-        target: "DEFAULT_LIMIT = 5\n",
-        conftest: "def get_default_limit():\n    from pkg.settings import DEFAULT_LIMIT\n    return DEFAULT_LIMIT\n",
-        helper: f"from {source} import get_default_limit\nLIMIT = get_default_limit()\n",
-        first: "from tests.helper import LIMIT\ndef test_positive(): assert LIMIT > 0\n",
-        second: "from tests.helper import LIMIT\ndef test_exact(): assert LIMIT == 5\n",
-        other: "def test_unrelated(): pass\n",
-    }
-    if reexport:
-        sources["tests/reexports.py"] = "from tests.conftest import get_default_limit\n"
-    cold_only = {target, f"{conftest}::get_default_limit", helper}
-    if via_facade:
-        resolver, facade = "src/pkg/resolver.py", "src/pkg/facade.py"
-        sources[resolver] = (
-            "def resolve_limit():\n    from pkg.settings import DEFAULT_LIMIT\n    return DEFAULT_LIMIT\n"
-        )
-        sources[facade] = 'from pkg.resolver import resolve_limit\n__all__ = ["resolve_limit"]\n'
-        # An opaque read makes the conftest owner reachable only after expanding the resolver's re-exports.
-        sources[conftest] = 'from pkg import facade\ndef get_default_limit(): return vars(facade)["resolve_limit"]()\n'
-        cold_only.add(resolver)
-    _write_sources(tmp_path, sources)
-    report = _probe_serial(tmp_path, first, second, other)
-    assert cold_only <= set(report[first]["executed"])
-    assert cold_only.isdisjoint(report[second]["executed"])
-
-    _write(tmp_path, target, "DEFAULT_LIMIT = 6\n")
-    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
 
 
 @pytest.mark.parametrize(

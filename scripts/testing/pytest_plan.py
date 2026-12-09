@@ -13,7 +13,7 @@ import subprocess
 import warnings
 import zlib
 from collections import defaultdict
-from copy import copy, deepcopy
+from copy import deepcopy
 from fnmatch import fnmatchcase
 from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 _SCHEMA_VERSION = 3
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFTEST = "tests/conftest.py"
-_MODULE = "<module>"
+_FIXTURE_PLUGINS = "tests/pytest_fixtures/*"
 _GLOBAL = {
     "pyproject.toml",
     "uv.lock",
@@ -142,10 +142,7 @@ def _read_map(path: Path) -> dict:
             )
             and _SHA.fullmatch(data["sha"])
             and all(
-                path.startswith(("src/", "tests/"))
-                and path.endswith(".py")
-                and path != _CONFTEST
-                and _valid_static_entry(row)
+                path.startswith(("src/", "tests/")) and path.endswith(".py") and _valid_static_entry(row)
                 for path, row in data["static_analysis"].items()
             )
         ):
@@ -187,13 +184,7 @@ def _changes(root: Path, event: str, before: str, head: str, map_sha: str) -> se
     return changed if map_sha == base else changed | _changed(root, map_sha, base)
 
 
-def _owner_path(owner: str) -> str:
-    """Return the physical file for a scoped conftest owner or ordinary path."""
-    return _CONFTEST if owner.startswith(f"{_CONFTEST}::") else owner
-
-
 def _module(path: str) -> str:
-    path = _owner_path(path)
     return path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
 
 
@@ -407,12 +398,7 @@ class _CachedFacts(_StaticFacts):
     blob: str
 
 
-def _static_facts(
-    tree: ast.Module,
-    code: CodeType,
-    package: str,
-    global_imports: tuple[_Import, ...] = (),
-) -> _StaticFacts:
+def _static_facts(tree: ast.Module, code: CodeType, package: str) -> _StaticFacts:
     import_nodes = []
     used = set()
     top_calls: list[ast.expr] = []
@@ -444,15 +430,14 @@ def _static_facts(
             imports.append((target, local, bound, top or node in init_imports))
             if not top:
                 local_imports.add(local)
-    visible_imports = [*imports, *global_imports]
-    bindings = _import_bindings(visible_imports)
+    bindings = _import_bindings(imports)
     reads = _module_reads(tree, bindings, local_imports) if bindings else set()
     return {
         "imports": imports,
         "import_requested": {name: sorted(attrs) for name, attrs in requested.items()},
         "used_locals": sorted({local for _, local, _, top in imports if top} & used),
         "attr_reads": sorted(reads, key=lambda read: (read[0], read[1], read[2] is not None, read[2] or "")),
-        "top_calls": sorted(set(_call_targets(top_calls, visible_imports))),
+        "top_calls": sorted(set(_call_targets(top_calls, imports))),
         "dotted_strings": sorted(set(_dotted_strings(code))),
     }
 
@@ -494,35 +479,6 @@ def _parse_python(source: bytes, path: str) -> tuple[ast.Module, CodeType]:
     return tree, code
 
 
-def _conftest_owner(node: ast.stmt) -> str:
-    return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else _MODULE
-
-
-_DEFERRED_CONFTEST_DECORATORS = frozenset(
-    {
-        "pytest.fixture",
-        "pytest_asyncio.fixture",
-        "pytest.hookimpl",
-        "contextmanager",
-        "contextlib.contextmanager",
-        "asynccontextmanager",
-        "contextlib.asynccontextmanager",
-    },
-)
-
-
-def _definition_time(node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.FunctionDef | ast.AsyncFunctionDef:
-    """Keep headers eager, and keep bodies eager if a decorator could call them."""
-    for decorator in node.decorator_list:
-        expr = decorator.func if isinstance(decorator, ast.Call) else decorator
-        root, attrs = _attribute_chain(expr)
-        if not (isinstance(root, ast.Name) and ".".join((root.id, *reversed(attrs))) in _DEFERRED_CONFTEST_DECORATORS):
-            return node
-    node = copy(node)
-    node.body = [ast.copy_location(ast.Pass(), node)]
-    return node
-
-
 def _without_passive_refs(tree: ast.Module) -> ast.Module:
     """Neutralize only literal module names passed to audited isolation calls."""
     tree = deepcopy(tree)
@@ -546,49 +502,6 @@ def _without_passive_refs(tree: ast.Module) -> ast.Module:
     return tree
 
 
-def _conftest_facts(source: bytes) -> Iterator[tuple[str, _StaticFacts]]:
-    tree, _ = _parse_python(source, _CONFTEST)  # Validate the original, unmodified file first.
-    nodes = [(node, _conftest_owner(node)) for node in tree.body]
-    names = {owner for _, owner in nodes} - {_MODULE}
-    eager: dict[ast.stmt, ast.stmt] = {
-        node: _definition_time(node) for node, _ in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    references: dict[str, set[str]] = defaultdict(set)
-    references[_MODULE] = set()  # Analyze module-level imports first, as globals for the other scopes.
-    for node, owner in [*nodes, *((node, _MODULE) for node in eager.values())]:
-        references[owner].update(
-            load.id
-            for load, _ in _runtime_nodes(node, track_function_scopes=False)
-            if isinstance(load, ast.Name) and isinstance(load.ctx, ast.Load) and load.id in names
-        )
-    futures = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "__future__"]
-    global_imports: tuple[_Import, ...] = ()
-    for owner in references:
-        # Cached fixtures can call private helpers without hitting PY_START in every consumer.
-        reachable = {owner}
-        if owner == _MODULE:
-            # Root conftest hooks can run before item attribution, including on the xdist controller.
-            reachable.update(name for name in references if name.startswith("pytest_"))
-        pending = list(reachable)
-        while pending:
-            new = references[pending.pop()] - reachable
-            reachable.update(new)
-            pending.extend(new)
-        if owner == _MODULE:
-            # Class creation can run methods; only function bodies can be proven deferred here.
-            body = [node if key in reachable else eager[node] for node, key in nodes]
-        else:
-            body = [node for node, key in nodes if key in reachable]
-        scoped = ast.Module(body=body, type_ignores=[])
-        filtered = _without_passive_refs(scoped)
-        if owner != _MODULE:
-            filtered.body[:0] = futures
-        facts = _static_facts(scoped, _compile_python(filtered, _CONFTEST), "tests", global_imports)
-        if owner == _MODULE:
-            global_imports = tuple(entry for entry in facts["imports"] if entry[3])
-        yield f"{_CONFTEST}::{owner}", facts
-
-
 def _tracked_blobs(root: Path) -> dict[str, str]:
     """Get clean, regular tracked Python file identities without reading any blobs."""
     try:
@@ -601,13 +514,15 @@ def _tracked_blobs(root: Path) -> dict[str, str]:
     for entry in os.fsdecode(tree).split("\0")[:-1]:
         metadata, path = entry.split("\t", 1)
         mode, _, sha = metadata.split()
-        if mode in {"100644", "100755"} and path.endswith(".py") and path != _CONFTEST and path not in dirty:
+        if mode in {"100644", "100755"} and path.endswith(".py") and path not in dirty:
             blobs[path] = sha
     return blobs
 
 
 def _live_facts(root: Path, path: str) -> _StaticFacts:
     tree, code = _parse_python((root / path).read_bytes(), path)
+    if path == _CONFTEST:
+        code = _compile_python(_without_passive_refs(tree), path)
     module = _module(path)
     return _static_facts(tree, code, module if path.endswith("/__init__.py") else module.rpartition(".")[0])
 
@@ -633,9 +548,7 @@ def _analysis_entries(
 ) -> Iterator[tuple[str, _StaticFacts]]:
     blobs = _tracked_blobs(root) if cache else {}
     for path in existing:
-        if path == _CONFTEST:
-            yield from _conftest_facts((root / path).read_bytes())
-        elif (cached := cache.get(path)) and cached["blob"] == blobs.get(path) and not (root / path).is_symlink():
+        if (cached := cache.get(path)) and cached["blob"] == blobs.get(path) and not (root / path).is_symlink():
             yield path, cached
         else:
             yield path, _live_facts(root, path)
@@ -679,24 +592,24 @@ def _importers(
     dynamic: dict[str, set[str]] = defaultdict(set)
     bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
-    for owner, facts in _analysis_entries(root, existing, static_analysis or {}):
-        path = _owner_path(owner)
-        package = path.endswith("/__init__.py")
+    for path, facts in _analysis_entries(root, existing, static_analysis or {}):
+        # Top-level imports in a pytest plugin run for the whole suite, even if their names are unused.
+        eager_imports = path.endswith("/__init__.py") or fnmatchcase(path, _FIXTURE_PLUGINS)
         used = set(facts["used_locals"])
         for dependency in _resolve_module_reads(facts, modules, requested):
-            dynamic[dependency].add(owner)
+            dynamic[dependency].add(path)
         for dependency in _string_module_refs(facts["dotted_strings"], modules, top_packages, path):
-            runtime[dependency].add(owner)
+            runtime[dependency].add(path)
         for dependency in _called_modules(facts["top_calls"], modules, path):
-            top_callers[dependency].add(owner)
+            top_callers[dependency].add(path)
         for imported, local, bound, top in facts["imports"]:
             for target, dependency in _module_prefixes(imported, modules, exclude=path):
-                runtime[dependency].add(owner)
+                runtime[dependency].add(path)
                 if top:
                     # Defer implicit re-exports until all import requests are known.
-                    exposed[dependency].add((owner, local, package or local == "*" or local in used))
+                    exposed[dependency].add((path, local, eager_imports or local == "*" or local in used))
                     if local != "*" and target in (imported, bound):
-                        bindings[owner].append((local, dependency))
+                        bindings[path].append((local, dependency))
     _propagate_module_readers(bindings, requested, dynamic)
     module_level = {}
     for target, edges in exposed.items():
@@ -719,7 +632,7 @@ def _python_tests(
 ) -> dict[str, set[str]]:
     """Follow module values and initializer calls, expanding ordinary runtime consumers by one hop."""
     runtime, module_level, top_callers = _importers(root, paths, static_analysis)
-    reverse = reverse | {f"{_CONFTEST}::{_MODULE}": tests}
+    reverse = reverse | {_CONFTEST: tests}
     matched = {}
     for path in paths:
         pending, seen, consumers = [(path, False)], set(), set()
@@ -740,15 +653,10 @@ def _python_tests(
             if not via_call:
                 reexports = list(callees)
                 while reexports:
-                    target = reexports.pop()
-                    neighbors = module_level.get(target, set())
-                    # Conftest can be reached as a scoped owner but imported by its file.
-                    if (physical := _owner_path(target)) != target:
-                        neighbors = neighbors.union(module_level.get(physical, ()))
-                    new = neighbors.difference(callees, tests)
+                    new = module_level.get(reexports.pop(), set()).difference(callees, tests)
                     callees.update(new)
                     reexports.extend(new)
-            for callee in {_owner_path(owner) for owner in callees}:
+            for callee in callees:
                 pending.extend((caller, True) for caller in top_callers.get(callee, ()))
         matched[path] = consumers
     return matched
@@ -807,7 +715,9 @@ def _selection(root: Path, args: argparse.Namespace, tests: set[str], data: dict
         return "full", "Missing or invalid Python 3.13 TIA map", tests
     try:
         changed = _changes(root, args.event, args.before, args.head, data["sha"])
-        if invalidators := (changed & _GLOBAL) | {p for p in changed if fnmatchcase(p, "tests/*/conftest.py")}:
+        if invalidators := (changed & _GLOBAL) | {
+            p for p in changed if fnmatchcase(p, "tests/*/conftest.py") or fnmatchcase(p, _FIXTURE_PLUGINS)
+        }:
             return "full", f"Global invalidator {min(invalidators)!r}", tests
         selected, reason = _select(root, changed, tests, data["files"], data["static_analysis"])
     except ValueError as exc:
