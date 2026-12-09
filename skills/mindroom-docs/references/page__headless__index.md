@@ -167,7 +167,6 @@ The request limit and structured schema apply to the leader, and shared `request
 With `run_team(..., goal=True)`, only the leader gets goal instructions and `complete_goal`; members run normally.
 Configured workflow tools are not exposed inside headless team runs.
 Use explicit storage and `session_id` to reopen a team's conversation.
-An optional zero-argument `on_ready` callback runs after startup, including discovery of required MCP servers, and before the team starts answering.
 
 ## Decide tool approvals inline
 

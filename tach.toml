@@ -9358,6 +9358,7 @@ visibility = ["mindroom.cli.headless", "mindroom.cli.headless_turn", "mindroom.c
 path = "mindroom.cli.headless_turn"
 depends_on = [
     "mindroom._headless_config",
+    "mindroom._headless_gateway",
     "mindroom.cli.headless_runs",
     "mindroom.config.tool_aliases",
     "mindroom.config.yaml_includes",
@@ -21407,7 +21408,7 @@ depends_on = [
     "mindroom.api.agent_cli",
     "mindroom.api.listener",
 ]
-visibility = ["mindroom._headless_workflow", "mindroom.headless"]
+visibility = ["mindroom._headless_workflow", "mindroom.cli.headless_turn", "mindroom.headless"]
 
 [[modules]]
 path = "mindroom._headless_workflow"

@@ -273,6 +273,47 @@ def test_detached_team_rejects_unavailable_required_mcp(terminal: Terminal, mode
     assert not model_server.requests
 
 
+@pytest.mark.parametrize("target", [("-a", "coder", "--minimal"), ("-t", "crew")])
+def test_detached_rejects_listener_bind_failure(
+    terminal: Terminal,
+    model_server: ModelServer,
+    monkeypatch: pytest.MonkeyPatch,
+    target: tuple[str, ...],
+) -> None:
+    """Bind failure in the inherited-lock worker is a startup rejection, not an accepted launch."""
+    data = yaml.safe_load(terminal.config.read_text())
+    coder = data["agents"]["coder"]
+    if "--minimal" in target:
+        coder["tools"] = ["shell"]
+    else:
+        coder["delegate_to"] = ["helper"]
+        data["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell"], "include_default_tools": False}
+    terminal.config.write_text(yaml.safe_dump(data))
+
+    # The worker is a fresh interpreter. Fail only the ephemeral loopback bind used by its CLI listener.
+    site = terminal.config.parent
+    (site / "sitecustomize.py").write_text("""\
+import errno
+import socket
+
+create_server = socket.create_server
+
+def refuse_cli_listener(address, *args, **kwargs):
+    if address == ("127.0.0.1", 0):
+        raise OSError(errno.EADDRINUSE, "test agent CLI listener bind failure")
+    return create_server(address, *args, **kwargs)
+
+socket.create_server = refuse_cli_listener
+""")
+    monkeypatch.setenv("PYTHONPATH", str(site), prepend=os.pathsep)
+
+    failed = terminal.invoke("run", "hello", "-d", "-c", str(terminal.config), "--local-tools", *target, code=2)
+    assert failed["status"] == "rejected"
+    assert "test agent CLI listener bind failure" in failed["error"]["message"]
+    assert list((terminal.root / "sessions").iterdir()) == []
+    assert not model_server.requests
+
+
 @pytest.mark.parametrize(("settled", "code"), [(True, 0), (False, 3)])
 def test_cancel_reports_completed_or_still_owned_turn(
     tmp_path: Path,

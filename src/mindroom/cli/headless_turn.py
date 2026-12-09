@@ -205,7 +205,7 @@ def _error_fields(exc: Exception, *, starting: bool) -> Run:
     from mindroom.mcp.errors import MCPConnectionError  # noqa: PLC0415
     from mindroom.redaction import redact_sensitive_text  # noqa: PLC0415
 
-    rejected = isinstance(exc, ValueError) or (starting and isinstance(exc, MCPConnectionError))
+    rejected = isinstance(exc, ValueError) or (starting and isinstance(exc, (MCPConnectionError, OSError)))
     if isinstance(exc, ValidationError):
         message = "; ".join(
             f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
@@ -237,6 +237,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
 ) -> Run:
     """Execute and settle a turn under the caller's lock (or in a private temporary directory)."""
     from mindroom import headless as sdk  # noqa: PLC0415
+    from mindroom._headless_gateway import bind_turn_readiness  # noqa: PLC0415
 
     start = time.monotonic()
     session: sdk.HeadlessSession | None = None
@@ -274,7 +275,10 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             if ready is not None:
                 ready(run)
 
-        with _interruptions(request.timeout, lambda: session is not None and session.interrupt()) as stop_reason:
+        with (
+            bind_turn_readiness(running),
+            _interruptions(request.timeout, lambda: session is not None and session.interrupt()) as stop_reason,
+        ):
             run["pid"] = os.getpid()
             publish()
             try:
@@ -298,18 +302,10 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 )
                 async with _session_storage(store):
                     if launch.kind == "team":
-                        result = await sdk.run_team(
-                            config,
-                            team=name,
-                            prompt=request.prompt,
-                            on_ready=running,
-                            **options,
-                            **turn,
-                        )
+                        result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)
                     else:
                         api = sdk.HeadlessSession(config, agent=name, minimal=launch.minimal, **options)
                         async with api as session:
-                            running()
                             result = await session.send(request.prompt, max_cost_usd=request.max_cost_usd, **turn)
                 run.update(_result_fields(result), status="finished")
             except (asyncio.CancelledError, KeyboardInterrupt):

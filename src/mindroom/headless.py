@@ -35,7 +35,7 @@ from mindroom._headless_config import (
     validate_config,
     validated_config,
 )
-from mindroom._headless_gateway import agent_cli_scope
+from mindroom._headless_gateway import agent_cli_scope, take_turn_readiness
 from mindroom._headless_team import run_detached_team
 from mindroom._headless_workflow import (
     execute_tool_workflow,
@@ -743,6 +743,7 @@ async def _turn_scope(
     minimal: bool = False,
 ) -> AsyncIterator[None]:
     config, paths, identity = authority.config, authority.runtime_paths, opened.identity
+    ready = take_turn_readiness()
     async with agent_cli_scope(
         config,
         paths,
@@ -759,6 +760,8 @@ async def _turn_scope(
             background_runtime_scope(paths, None),
             _headers_scope(identity.agent_name, request_headers),
         ):
+            if ready is not None:
+                ready()
             yield
 
 
@@ -823,7 +826,6 @@ class _RunTeamOptions(_RuntimeOptions, total=False):
     config_path: str | Path | None
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]]
     on_event: EventHandler | None
-    on_ready: Callable[[], None] | None
     include_reasoning: bool
     session_id: str | None
 
@@ -1484,17 +1486,13 @@ async def run_team(
     goal: bool = False,
     max_model_calls: int | None = None,
     on_event: EventHandler | None = None,
-    on_ready: Callable[[], None] | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
     on_approval: ApprovalHandler | None = None,
     approval_timeout: float | None = None,
     session_id: str | None = None,
 ) -> HeadlessResult:
-    """Run one configured team turn, optionally notifying ``on_ready`` after opening the session.
-
-    The result's text is only the leader's answer, not the members' prose.
-    """
+    """Run one configured team turn; the result's text is only the leader's answer, not the members' prose."""
     _validate_goal(goal)
     _validate_model_call_limit(max_model_calls)
     _validate_approval(on_approval, approval_timeout)
@@ -1520,8 +1518,6 @@ async def run_team(
         session_id=session_id,
     )
     try:
-        if on_ready is not None:
-            on_ready()
         observer = None if on_event is None else _Events(on_event, include_reasoning).emit
         async with _turn_scope(opened, opened.authority, request_headers):
             turn = await run_detached_team(

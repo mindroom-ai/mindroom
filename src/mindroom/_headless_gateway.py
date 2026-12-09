@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,7 @@ from mindroom.api.agent_cli import router as agent_cli_router
 from mindroom.api.listener import serve_listener
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from contextlib import AbstractAsyncContextManager
 
     from starlette.types import ASGIApp
@@ -25,7 +26,34 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["agent_cli_scope", "cli_reachable", "headless_listener", "include_agent_cli"]
+__all__ = [
+    "agent_cli_scope",
+    "bind_turn_readiness",
+    "cli_reachable",
+    "headless_listener",
+    "include_agent_cli",
+    "take_turn_readiness",
+]
+
+_TURN_READY: ContextVar[Callable[[], None] | None] = ContextVar("headless_turn_ready", default=None)
+
+
+@contextmanager
+def bind_turn_readiness(callback: Callable[[], None]) -> Iterator[None]:
+    """Let the CLI observe startup without adding readiness to the SDK API."""
+    token = _TURN_READY.set(callback)
+    try:
+        yield
+    finally:
+        _TURN_READY.reset(token)
+
+
+def take_turn_readiness() -> Callable[[], None] | None:
+    """Claim the callback before opening the listener so its tasks cannot inherit it."""
+    callback = _TURN_READY.get()
+    if callback is not None:
+        _TURN_READY.set(None)
+    return callback
 
 
 def headless_listener(app: ASGIApp, name: str) -> AbstractAsyncContextManager[int]:
