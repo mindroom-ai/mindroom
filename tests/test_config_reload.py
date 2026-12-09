@@ -2000,89 +2000,15 @@ def _entity_edit_plan(
 
 
 @pytest.mark.parametrize(
-    ("model", "live", "restart"),
+    ("model", "restart_fields"),
     [
-        (
-            AgentConfig,
-            {
-                "access",
-                "allow_ai_tags",
-                "allow_self_config",
-                "automations",
-                "cheap_model",
-                "cold_cache",
-                "compaction",
-                "contacts",
-                "context_files",
-                "created_agents_per_owner",
-                "credential_managers",
-                "dedicated_subagent_workers",
-                "default_subagent_model",
-                "delegate_to",
-                "file_access",
-                "include_default_tools",
-                "instructions",
-                "knowledge_bases",
-                "knowledge_graph",
-                "knowledge_graph_edits",
-                "listen",
-                "markdown",
-                "max_model_calls_per_turn",
-                "max_tool_calls_from_history",
-                "max_tool_calls_per_turn",
-                "mcp_gateway_shared_credentials",
-                "memory_backend",
-                "memory_search",
-                "mid_turn",
-                "minimal_instructions",
-                "model",
-                "named_workers",
-                "num_history_messages",
-                "num_history_runs",
-                "participation",
-                "role",
-                "room_activity",
-                "room_thread_modes",
-                "rooms",
-                "show_reasoning",
-                "show_tool_calls",
-                "skill_learning",
-                "skills",
-                "tailnet_ssh",
-                "terminals",
-                "thread_exports",
-                "thread_mode",
-                "timezone",
-                "tools",
-                "worker_scope",
-                "worker_tools",
-            },
-            {"accept_invites", "display_name", "matrix_username", "private"},
-        ),
-        (
-            TeamConfig,
-            {
-                "access",
-                "agents",
-                "compaction",
-                "max_model_calls_per_turn",
-                "max_tool_calls_from_history",
-                "max_tool_calls_per_turn",
-                "mode",
-                "model",
-                "num_history_messages",
-                "num_history_runs",
-                "role",
-                "rooms",
-            },
-            {"accept_invites", "display_name"},
-        ),
+        (AgentConfig, {"display_name", "accept_invites", "private", "matrix_username"}),
+        (TeamConfig, {"display_name", "accept_invites"}),
     ],
 )
-def test_entity_reload_field_parity(model: type[BaseModel], live: set[str], restart: set[str]) -> None:
-    """The marker preserves every previous live and restart field for agents and teams."""
-    assert live_reload_fields(model) == live
-    assert model.model_fields.keys() - live_reload_fields(model) == restart
+def test_entity_reload_fields_requiring_restart(model: type[BaseModel], restart_fields: set[str]) -> None:
+    """Require an explicit classification for new fields; room lists reconcile separately."""
+    assert model.model_fields.keys() - live_reload_fields(model) == restart_fields
 
 
 def test_reload_plan_restarts_for_an_unmarked_field(tmp_path: Path) -> None:
@@ -3137,6 +3063,7 @@ def test_config_update_plan_reconciles_agent_and_router_room_changes_without_res
 
     assert plan.restart == set()
     assert plan.reconcile_rooms == {ROUTER_AGENT_NAME, "general", "editors"}
+    assert not plan.live_updated
 
 
 def test_config_update_plan_stops_call_agents_when_calls_are_disabled() -> None:

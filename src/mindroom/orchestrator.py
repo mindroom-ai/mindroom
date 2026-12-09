@@ -183,7 +183,7 @@ if TYPE_CHECKING:
     from .config.main import Config
     from .constants import RuntimePaths
     from .orchestration.config_updates import ConfigUpdatePlan
-    from .orchestration.services import RoomEventObserver, RuntimeBinder, RuntimeService
+    from .orchestration.services import RuntimeBinder, RuntimeService
     from .workflow_runs.engine import WorkflowEngine
 
 __all__ = ["main"]
@@ -324,7 +324,7 @@ class _MultiAgentOrchestrator:
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
     thread_auto_reopen: ThreadAutoReopenCoordinator = field(init=False)
     reactive_triggers: ReactiveTriggerService = field(init=False)
-    room_observers: RoomEventObserver = field(init=False, repr=False)
+    room_observers: RoomObservers = field(init=False, repr=False)
     # The one journal every bot in this process borrows a store from, opened on
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
@@ -1794,6 +1794,7 @@ class _MultiAgentOrchestrator:
         self._hook_lifetime.end()
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
+        # Unbind these explicitly; the call transcript runtime unbinds in its own stop().
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
         # Join startup maintenance before tearing down the runtime support it can publish.

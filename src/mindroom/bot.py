@@ -1327,7 +1327,11 @@ class AgentBot:
             )
         if event.type != THREAD_TAGS_EVENT_TYPE:
             return
-        await self.orchestrator.room_observers.on_thread_tag_state(room.room_id, event.source)
+        await self.orchestrator.room_observers.on_thread_tag_state(
+            room.room_id,
+            event.source,
+            agent_name=self.agent_name,
+        )
 
     async def change_local_membership(
         self,
@@ -1665,7 +1669,7 @@ class AgentBot:
         if record.room_id is None:
             return
         source = record.clear if record.clear is not None else record.source
-        self.orchestrator.room_observers.on_live_timeline_event(record.room_id, source)
+        self.orchestrator.room_observers.on_live_timeline_event(record.room_id, source, agent_name=self.agent_name)
 
     def _before_ingestion_admission(
         self,

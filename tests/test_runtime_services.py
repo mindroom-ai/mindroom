@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
+from nio.durable import RecordKind, SyncRecord
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -185,6 +186,7 @@ async def test_joined_room_restores_each_service_in_order(tmp_path: Path) -> Non
 def test_room_observers_route_activity_and_isolate_an_auto_reopen_failure(tmp_path: Path) -> None:
     """The two timeline boundaries are distinct, and a broken auto-reopen does not abort ingestion."""
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    bot = Mock(spec=AgentBot, orchestrator=orchestrator, agent_name="code")
     room_id = "!room:localhost"
     source = {"type": "m.room.message"}
     with (
@@ -196,11 +198,13 @@ def test_room_observers_route_activity_and_isolate_an_auto_reopen_failure(tmp_pa
         patch.object(orchestrator._thread_export_runner, "mark_room_activity") as mark,
         capture_logs() as logs,
     ):
-        orchestrator.room_observers.on_live_timeline_event(room_id, source)
+        AgentBot._observe_timeline_record(bot, SyncRecord(RecordKind.TIMELINE, room_id, source))
         reopen.assert_called_once_with(room_id, source)
         mark.assert_not_called()
         orchestrator.room_observers.on_admitted_room_activity(room_id)
         mark.assert_called_once_with(room_id)
         assert reopen.call_count == 1
 
-    assert [(log["event"], log["room_id"]) for log in logs] == [("thread_auto_reopen_observe_failed", room_id)]
+    assert [(log["event"], log["room_id"], log["agent"]) for log in logs] == [
+        ("thread_auto_reopen_observe_failed", room_id, "code"),
+    ]

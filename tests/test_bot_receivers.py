@@ -1,9 +1,9 @@
-"""The receiver assembly attaches the real callbacks and waits for email-invite recovery."""
+"""The receiver assembly attaches the real callbacks in startup order."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch, sentinel
+from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import nio
 import pytest
@@ -18,13 +18,12 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
 
 @pytest.mark.asyncio
-async def test_register_bot_receivers_finishes_email_recovery_before_registering_claims(tmp_path: Path) -> None:
-    """All auxiliary receivers attach, and abandoned sends are handled before email claims can arrive."""
+async def test_register_bot_receivers_revokes_abandoned_sends_before_registering_claims(tmp_path: Path) -> None:
+    """Attach auxiliary receivers and revoke links left sending before email claims can arrive."""
     paths = orchestrator_runtime_paths(tmp_path)
     config = validate_config_with_runtime(
         {
@@ -43,18 +42,18 @@ async def test_register_bot_receivers_finishes_email_recovery_before_registering
     registrations: list[object] = []
     client.add_to_device_callback.side_effect = lambda _callback, event_type: registrations.append(event_type)
 
-    def wrap(_callback: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
-        async def record_recovery(abandoned: object) -> None:
-            registrations.append(abandoned)
+    def abandon_sending(*_args: object, **_kwargs: object) -> list[object]:
+        registrations.append(sentinel.revoked_sends)
+        return [sentinel.abandoned]
 
-        return record_recovery
+    with patch.object(store, "abandon_sending", side_effect=abandon_sending) as revoke:
+        await register_bot_receivers(bot, client, callback_wrapper=lambda _callback: AsyncMock())
 
-    with patch.object(store, "abandon_sending", return_value=sentinel.abandoned):
-        await register_bot_receivers(bot, client, callback_wrapper=wrap)
+    revoke.assert_called_once_with(paths, agent_name="code")
 
     assert callable(client.on_matrix_http_event)
     assert registrations == [
         *([nio.AuthenticatedToDeviceEvent] * 4),  # pairing, model catalog, command catalog and provider usage
-        sentinel.abandoned,
+        sentinel.revoked_sends,
         nio.UnknownToDeviceEvent,
     ]

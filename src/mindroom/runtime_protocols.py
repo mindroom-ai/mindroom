@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.matrix.http_receiver import MatrixHttpTarget
     from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle
+    from mindroom.orchestration.room_observers import RoomObservers
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
-    from mindroom.orchestration.services import RoomEventObserver
     from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
     from mindroom.reactive_triggers.service import ReactiveTriggerService
     from mindroom.response_admission import ResponseAdmissionGate
@@ -94,7 +94,7 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
     def thread_snooze(self) -> ThreadSnoozeRuntimeCoordinator: ...  # noqa: D102
 
     @property
-    def room_observers(self) -> RoomEventObserver: ...  # noqa: D102
+    def room_observers(self) -> RoomObservers: ...  # noqa: D102
 
     @property
     def reactive_triggers(self) -> ReactiveTriggerService: ...  # noqa: D102

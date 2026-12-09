@@ -39,24 +39,24 @@ class RoomObservers:
         await self.thread_snooze.restore_room(bot, room_id)
         await self.reactive_triggers.restore_room(bot, room_id)
 
-    async def on_thread_tag_state(self, room_id: str, source: Mapping[str, Any]) -> None:
+    async def on_thread_tag_state(self, room_id: str, source: Mapping[str, Any], *, agent_name: str) -> None:
         """Notify both tag observers even if either fails to process this event."""
         try:
             self.thread_snooze.observe_state_event(room_id, source)
         except Exception:
-            logger.exception("thread_snooze_observe_failed", room_id=room_id)
+            logger.exception("thread_snooze_observe_failed", room_id=room_id, agent=agent_name)
         try:
             await self.reactive_triggers.observe_state_event(room_id, source)
         except Exception:
-            logger.exception("reactive_triggers_observe_failed", room_id=room_id)
+            logger.exception("reactive_triggers_observe_failed", room_id=room_id, agent=agent_name)
 
     def on_admitted_room_activity(self, room_id: str) -> None:
         """Let thread exports know about new activity in the room."""
         self.thread_export_runner.mark_room_activity(room_id)
 
-    def on_live_timeline_event(self, room_id: str, source: Mapping[str, Any]) -> None:
+    def on_live_timeline_event(self, room_id: str, source: Mapping[str, Any], *, agent_name: str) -> None:
         """Offer new live cleartext to auto-reopen without interrupting ingestion on failure."""
         try:
             self.thread_auto_reopen.observe_timeline_event(room_id, source)
         except Exception:
-            logger.exception("thread_auto_reopen_observe_failed", room_id=room_id)
+            logger.exception("thread_auto_reopen_observe_failed", room_id=room_id, agent=agent_name)

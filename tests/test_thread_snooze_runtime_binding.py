@@ -891,7 +891,7 @@ def test_thread_tag_state_event_parses_as_unknown_event() -> None:
 @pytest.mark.asyncio
 async def test_decrypted_thread_tag_event_is_ignored() -> None:
     """Only clear state events count: a decrypted look-alike or a non-state event is not a snooze."""
-    bot = MagicMock()
+    bot = MagicMock(agent_name="code")
     observe = bot.orchestrator.room_observers.on_thread_tag_state = AsyncMock()
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")
 
@@ -902,14 +902,14 @@ async def test_decrypted_thread_tag_event_is_ignored() -> None:
     observe.assert_not_called()
 
     await AgentBot._on_room_state_event(bot, room, _tag_event(_snooze_source()))
-    observe.assert_awaited_once_with(ROOM, _snooze_source())
+    observe.assert_awaited_once_with(ROOM, _snooze_source(), agent_name="code")
 
 
 @pytest.mark.asyncio
 async def test_thread_tag_callback_isolates_observer_failures(tmp_path: Path) -> None:
     """A broken observer does not block the next one or let an error escape into nio."""
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
-    bot = MagicMock(orchestrator=orchestrator)
+    bot = MagicMock(orchestrator=orchestrator, agent_name="code")
     source = _snooze_source()
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")
     with (
@@ -925,9 +925,9 @@ async def test_thread_tag_callback_isolates_observer_failures(tmp_path: Path) ->
 
     snooze.assert_called_once_with(ROOM, source)
     reactive.assert_awaited_once_with(ROOM, source)
-    assert [(log["event"], log["room_id"]) for log in logs] == [
-        ("thread_snooze_observe_failed", ROOM),
-        ("reactive_triggers_observe_failed", ROOM),
+    assert [(log["event"], log["room_id"], log["agent"]) for log in logs] == [
+        ("thread_snooze_observe_failed", ROOM, "code"),
+        ("reactive_triggers_observe_failed", ROOM, "code"),
     ]
 
 

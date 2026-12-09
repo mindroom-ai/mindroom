@@ -266,7 +266,9 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
+    # The Matrix profile name is set at login.
     display_name: str = Field(description="Human-readable name for the agent")
+    # Reload checks the localpart against the persisted account; a change after provisioning is rejected.
     matrix_username: str | None = Field(
         default=None,
         description=(
@@ -348,6 +350,7 @@ class AgentConfig(BaseModel):
             "without the agent's instructions; agents with per-user scopes are available without it"
         ),
     )
+    # The policy determines which pending room invites the bot loads at startup.
     accept_invites: InviteAcceptancePolicy = Field(
         default=True,
         description=(
@@ -408,6 +411,7 @@ class AgentConfig(BaseModel):
         default=None,
         description="Per-agent required-compaction overrides",
     )
+    # Requester-private storage and session identity are set when the bot is built.
     private: AgentPrivateConfig | None = Field(
         default=None,
         description="Optional requester-private state materialized per private.per partition",
@@ -596,6 +600,7 @@ class TeamConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Like agents, teams apply their Matrix profile name and invite policy at startup.
     display_name: str = Field(description="Human-readable name for the team")
     role: LiveReload[str] = Field(
         description="Description of the team's purpose",
