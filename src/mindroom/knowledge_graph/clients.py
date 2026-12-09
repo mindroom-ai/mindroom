@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import json
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast, override
 from uuid import uuid4
 
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.relate import RelateStore, RelateTransaction
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
 from graphiti_core.driver.relate._session._store import StoreState
+from graphiti_core.driver.relate.operations.search_ops import RelateSearchOperations
 from graphiti_core.driver.relate_driver import RelateDriver
 from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.llm_client.client import LLMClient
@@ -37,8 +38,12 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
     from os import PathLike
 
+    from graphiti_core.driver.query_executor import QueryExecutor
     from graphiti_core.driver.relate import QueryResult
+    from graphiti_core.edges import EntityEdge
+    from graphiti_core.nodes import EntityNode
     from graphiti_core.prompts.models import Message
+    from graphiti_core.search.search_filters import SearchFilters
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -256,6 +261,35 @@ class _GuardedRelateStore(RelateStore):
         return super()._execute_native(cypher, parameters, commit)
 
 
+class _ScopedRelateSearchOperations(RelateSearchOperations):
+    """Normalize entity and fact BM25 terms before Graphiti builds the lexical query."""
+
+    # Graphiti 0.32.1 escapes individual uppercase letters (e.g. OpenAI becomes \Open\AI),
+    # splitting words in RelateDB 1.0.1. Lowercase only BM25 input, not embedding input.
+    # Also skip the group clause, which can hide matches even though the store already isolates the scope.
+    @override
+    async def node_fulltext_search(
+        self,
+        executor: QueryExecutor,
+        query: str,
+        search_filter: SearchFilters,
+        group_ids: list[str] | None = None,
+        limit: int = 10,
+    ) -> list[EntityNode]:
+        return await super().node_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
+
+    @override
+    async def edge_fulltext_search(
+        self,
+        executor: QueryExecutor,
+        query: str,
+        search_filter: SearchFilters,
+        group_ids: list[str] | None = None,
+        limit: int = 10,
+    ) -> list[EntityEdge]:
+        return await super().edge_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
+
+
 class MindRoomRelateDriver(RelateDriver):
     """Graphiti's Relate driver adapted to one physical store per scope."""
 
@@ -263,7 +297,9 @@ class MindRoomRelateDriver(RelateDriver):
     async def open(cls, database: str | PathLike[str] = ":memory:", *, namespace: str = "neo4j") -> Self:
         """Open a persistent store (or an in-memory one) guarded against indeterminate commits."""
         store = await _GuardedRelateStore.open(database, namespace=namespace)
-        return cls(store=store)
+        driver = cls(store=store)
+        driver._search_ops = _ScopedRelateSearchOperations()
+        return driver
 
     @property
     def failed(self) -> bool:
@@ -275,18 +311,8 @@ class MindRoomRelateDriver(RelateDriver):
         cypher_query_: str | list[Any],
         **kwargs: object,
     ) -> tuple[list[dict[str, Any]], list[str], None]:
-        """Adapt Graphiti's generated queries before handing them to Relate."""
+        """Run Graphiti's query without reading entity and fact embeddings back."""
         if isinstance(cypher_query_, str):
             for selected, projected in _WITHOUT_EMBEDDINGS:
                 cypher_query_ = cypher_query_.replace(selected, projected)
-            # Graphiti 0.32.1 adds a `group_id:"…" AND (…)` BM25 clause even during ingestion's
-            # duplicate/contradiction searches. RelateDB 1.0.1 can miss matches with that clause.
-            # The store already isolates the scope; keep any Cypher predicates and drop only the BM25 prefix.
-            query = kwargs.get("query")
-            if (
-                cypher_query_.startswith("CALL db.index.fulltext.query")
-                and isinstance(query, str)
-                and query.startswith('group_id:"')
-            ):
-                kwargs["query"] = query.split(" AND ", 1)[-1]
         return await super().execute_query(cypher_query_, **kwargs)

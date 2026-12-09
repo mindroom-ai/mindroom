@@ -222,26 +222,36 @@ async def test_search_ignores_queries_without_words(store: GraphitiStore, query:
 
 
 @pytest.mark.asyncio
-async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: GraphitiStore) -> None:
-    """A lexical-only match must not disappear behind the redundant group-ID fulltext filter."""
-    fact_id = await _seed_fact(
-        store,
-        ALPHA,
-        fact="Alice leads Project Atlas",
-        source_description="conversation: a",
-        valid_at=JAN,
-    )
-    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]):
-        hits = await store.search_facts(ALPHA, "Atlas", limit=5)
+@pytest.mark.parametrize("query", ["openai", "OpenAI"])
+async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: GraphitiStore, query: str) -> None:
+    """Mixed-case lexical matches must not depend on vector similarity or change the embedding input."""
+    alice = await _seed_entity(store, ALPHA, "Alice")
+    company = await _seed_entity(store, ALPHA, "OpenAI")
+    fact_id = await _seed_edge(store, ALPHA, alice, company, "Alice works for OpenAI")
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
+        hits = await store.search_facts(ALPHA, query, limit=5)
+    embed.assert_awaited_once_with([query], purpose="query")
     assert [fact.uuid for fact in hits] == [fact_id]
+
+
+@pytest.mark.asyncio
+async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore) -> None:
+    """A fuzzy lookup can find a mixed-case name solely by its text."""
+    entity_id = await _seed_entity(store, ALPHA, "OpenAI Research")
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]):
+        entity = await store.entity(ALPHA, "OpenAI")
+    assert entity is not None
+    assert entity.uuid == entity_id
 
 
 @pytest.mark.asyncio
 async def test_ingestion_invalidates_a_fact_found_only_by_bm25(store: GraphitiStore) -> None:
     """The resolver sees the old fact even when the new fact's vector is dissimilar."""
     scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
-    old_fact, new_fact = "Alice leads Project Atlas", "Bob now leads Project Atlas"
-    fact_id = await _seed_fact(store, scope, fact=old_fact, source_description="conversation: a", valid_at=JAN)
+    old_fact, new_fact = "Alice runs OpenAI", "Bob now leads OpenAI"
+    alice = await _seed_entity(store, scope, "Alice")
+    company = await _seed_entity(store, scope, "OpenAI")
+    fact_id = await _seed_edge(store, scope, alice, company, old_fact, source_description="conversation: a")
     embed = _HashEmbedder.aembed
 
     async def embed_dissimilar(self: _HashEmbedder, texts: list[str], *, purpose: str) -> list[list[float]]:
@@ -255,7 +265,7 @@ async def test_ingestion_invalidates_a_fact_found_only_by_bm25(store: GraphitiSt
             return {
                 "extracted_entities": [
                     {"name": name, "entity_type_id": list(ENTITY_TYPES).index(kind) + 1}
-                    for name, kind in (("Bob", "Person"), ("Project Atlas", "Project"))
+                    for name, kind in (("Bob", "Person"), ("OpenAI", "Organization"))
                 ],
             }
         if response_model is ExtractedEdges:
@@ -263,7 +273,7 @@ async def test_ingestion_invalidates_a_fact_found_only_by_bm25(store: GraphitiSt
                 "edges": [
                     {
                         "source_entity_name": "Bob",
-                        "target_entity_name": "Project Atlas",
+                        "target_entity_name": "OpenAI",
                         "relation_type": "LEADS",
                         "fact": new_fact,
                         "valid_at": MAR.isoformat(),
