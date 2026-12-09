@@ -56,7 +56,7 @@ from mindroom.desktop.os_safety import (
     tag_macos_synthetic_event,
 )
 from mindroom.desktop.protocol import DESKTOP_APP_ACTIONS, DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
-from mindroom.desktop.provider import DesktopProviderError, PyAutoGuiDesktopProvider
+from mindroom.desktop.provider import DesktopProviderError, LocalDesktopProvider
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.desktop_helpers import (
     APP_ID,
@@ -487,7 +487,7 @@ def test_provider_and_accessibility_block_primary_screen_capture_and_input(monke
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*LocalAuthentication\.UIAgent"):
         kb_target.guard()
 
-    # 3. PyAutoGuiDesktopProvider.screenshot fails closed even on post-capture TOCTOU (security prompt pops during grab).
+    # 3. LocalDesktopProvider.screenshot fails closed even on post-capture TOCTOU (security prompt pops during grab).
     visible_protected = None
 
     def _capture_triggers_prompt() -> Image.Image:
@@ -495,19 +495,12 @@ def test_provider_and_accessibility_block_primary_screen_capture_and_input(monke
         visible_protected = "com.apple.SecurityAgent"
         return Image.new("RGB", (800, 600), color="white")
 
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        size=lambda: SimpleNamespace(width=800, height=600),
-        screenshot=_capture_triggers_prompt,
-        click=lambda **_kw: None,
-        press=lambda *_a: None,
-        write=lambda *_a, **_kw: None,
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    local_input = SimpleNamespace(screen_size=lambda: (800, 600), capture=_capture_triggers_prompt)
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
         accessibility_backend=backend,
+        local_input=local_input,
     )
     with pytest.raises(DesktopProviderError, match=r"Primary-screen access is blocked.*com\.apple\.SecurityAgent"):
         provider.screenshot(app_id=PRIMARY_SCREEN_APP_ID, state_id=state.state_id)
@@ -1046,7 +1039,7 @@ def test_is_physical_escape_event_filters_synthetic_and_non_escape() -> None:
     assert tagged_esc[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA
     assert _is_physical_escape_event(quartz, quartz.kCGEventKeyDown, tagged_esc, own_pid=9999) is False
 
-    # Same-PID synthetic Esc (e.g. pyautogui) is ignored.
+    # Same-PID synthetic Esc is ignored.
     assert (
         _is_physical_escape_event(quartz, quartz.kCGEventKeyDown, {9: 53, 42: 0, 41: 9999, 45: 1}, own_pid=9999)
         is False
@@ -1351,7 +1344,7 @@ def _make_macos_chunked_input_bridge(
     *,
     allowed_app_ids: frozenset[str] = frozenset({APP_ID}),
 ) -> tuple[DesktopBridge, list[object]]:
-    """Build a DesktopBridge backed by a real PyAutoGuiDesktopProvider on simulated macOS."""
+    """Build a DesktopBridge backed by a real LocalDesktopProvider on simulated macOS."""
     captured_callback: list[object] = []
 
     class _FakeMonitor(EscapeInterruptMonitor):
@@ -1399,14 +1392,6 @@ def _make_macos_chunked_input_bridge(
                 )
             return AccessibilityCapture(replace(STATE, app_id=app_id, window_id=77), process_id=42, window_id=77)
 
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1920, height=1080),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=lambda: Image.new("RGB", (1920, 1080), color="white"),
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
     monkeypatch.setattr(
@@ -1420,7 +1405,7 @@ def _make_macos_chunked_input_bridge(
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_window_location", lambda *_args: True)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.window_location_is_window_local", lambda: False)
 
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=allowed_app_ids,
         accessibility_backend=_FakeMacAccessibility(),  # type: ignore[arg-type]
     )
@@ -1485,26 +1470,23 @@ async def test_portable_typing_rechecks_control_lease_between_writes(
     now = NOW_SECONDS
     writes: list[str] = []
 
-    def write(text: str, *, interval: float) -> None:
+    def type_chunks(text: str, *, before_chunk: Callable[[], None]) -> None:
         nonlocal now
-        assert interval == 0.01
-        writes.append(text)
-        if lease_expires and len(writes) == 1:
-            now += 60
+        for offset in range(0, len(text), 32):
+            before_chunk()
+            writes.append(text[offset : offset + 32])
+            if lease_expires and len(writes) == 1:
+                now += 60
 
-    monkeypatch.setitem(
-        sys.modules,
-        "pyautogui",
-        SimpleNamespace(
-            size=lambda: SimpleNamespace(width=1920, height=1080),
-            screenshot=lambda: pytest.fail("Tree-only typing must not capture the screen"),
-            write=write,
-        ),
+    local_input = SimpleNamespace(
+        screen_size=lambda: (1920, 1080),
+        capture=lambda: pytest.fail("Tree-only typing must not capture the screen"),
+        type_text=type_chunks,
     )
     allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
     bridge = DesktopBridge(
         client=object(),
-        provider=PyAutoGuiDesktopProvider(allowed_app_ids=allowed_app_ids),
+        provider=LocalDesktopProvider(allowed_app_ids=allowed_app_ids, local_input=local_input),
         policy=DesktopBridgePolicy(
             controller=_CONTROLLER,
             allowed_requester_ids=frozenset({"@alice:example.org"}),
@@ -1557,7 +1539,7 @@ async def test_primary_screen_typing_stops_when_live_policy_changes(
     transport = _stub_bridge_transport(monkeypatch)
     allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
     bridge, _ = _make_macos_chunked_input_bridge(monkeypatch, allowed_app_ids=allowed_app_ids)
-    assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
     posted: list[dict[str, object]] = []
     locked = False
 
@@ -1633,7 +1615,7 @@ async def test_window_typing_stops_at_live_policy_boundary(
     """Recheck lock, grant and target scope at delivery even when they change during AX revalidation."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
-    assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
     backend, services, workspace = _fake_mac_backend()
     bridge.provider._accessibility = backend
     app_id = APP_ID
@@ -1754,7 +1736,7 @@ async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
     """Distinguish shutdown, HUD Stop, and narrower scope before and after text delivery."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
-    assert isinstance(bridge.provider, PyAutoGuiDesktopProvider)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
     backend, services, workspace = _fake_mac_backend()
     bridge.provider._accessibility = backend
     app_id = workspace.applications[0].bundle_id = APP_ID if ending == "stop_access" else "com.example.UnsavedEditor"
@@ -2551,20 +2533,11 @@ class _TestPasteboard:
 
 
 def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """PyAutoGuiDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
+    """LocalDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
     from mindroom.desktop.os_safety import UserInterruptedError  # noqa: PLC0415
 
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(time, "sleep", lambda _s: None)
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1920, height=1080),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=lambda: Image.new("RGB", (10, 10)),
-        hotkey=lambda *_a: None,
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
 
     pb = _TestPasteboard([_TestPasteboardItem({"public.utf8-plain-text": b"original-clipboard"})])
     fake_appkit = SimpleNamespace(
@@ -2594,7 +2567,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
         perform_menu_shortcut=_fail_if_sent,
         paste_selected_text=lambda *_args, **_kwargs: False,
     )
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({APP_ID}),
         accessibility_backend=fake_ax,  # type: ignore[arg-type]
     )
@@ -2723,14 +2696,8 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     from mindroom.desktop.provider import _capture_macos_primary_screen  # noqa: PLC0415
 
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1440, height=900),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=lambda: Image.new("RGB", (10, 10)),
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.macos_input.screen_size", lambda: (1440, 900))
 
     screen_state = AccessibilityState(
         "ps-1",
@@ -2743,7 +2710,7 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     fake_ax = SimpleNamespace(
         prepare_capture=lambda _app, _sid: AccessibilityCapture(screen_state, None),
     )
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
         accessibility_backend=fake_ax,  # type: ignore[arg-type]
     )

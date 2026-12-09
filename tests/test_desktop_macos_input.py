@@ -12,19 +12,23 @@ import pytest
 
 from mindroom.desktop import macos_skylight
 from mindroom.desktop.accessibility import AccessibilityError, DesktopRect
+from mindroom.desktop.displays import DisplayMappingError, macos_displays
 from mindroom.desktop.macos_input import (
     click,
     click_background,
+    cursor_position,
     drag,
     drag_background,
+    keypress,
     keypress_background,
     move_background,
+    screen_size,
     scroll,
     scroll_background,
     type_text_background,
 )
 from mindroom.desktop.os_safety import _MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
-from mindroom.desktop.provider import PyAutoGuiDesktopProvider, _scroll_clicks
+from mindroom.desktop.provider import LocalDesktopProvider, _scroll_clicks
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -350,8 +354,8 @@ class TestNativeMacOSScroll:
         monkeypatch.setattr(quartz, "CGEventPost", capture_hid)
         monkeypatch.setattr(quartz, "CGEventPostToPid", capture_pid)
         monkeypatch.setattr(macos_skylight, "post_to_pid", capture_pid)
-        # _scroll_input needs no instance state on Darwin. Avoid PyAutoGUI and AX initialization.
-        provider = PyAutoGuiDesktopProvider.__new__(PyAutoGuiDesktopProvider)
+        # _scroll_input needs no instance state on Darwin. Avoid provider and AX initialization.
+        provider = LocalDesktopProvider.__new__(LocalDesktopProvider)
 
         def send(direction: str, point: tuple[int, int], pid: int | None) -> object:
             posted.clear()
@@ -588,3 +592,67 @@ def test_keypress_background_brackets_chord_with_pid_local_modifier_transitions(
         "sl_fields" not in ev and ev["fields"] == {42: _MINDROOM_SYNTHETIC_EVENT_USER_DATA}
         for _, ev in quartz.pid_posted
     )
+
+
+def test_macos_primary_geometry_matches_display_logical_points(quartz: SimpleNamespace) -> None:
+    """Retina backing pixels do not affect primary geometry; uncertain bounds fail closed."""
+    quartz.CGMainDisplayID = lambda: 5
+    quartz.CGGetActiveDisplayList = lambda *_args: (0, (5,), 1)
+    bounds = SimpleNamespace(origin=SimpleNamespace(x=0.0, y=0.0), size=SimpleNamespace(width=1512.0, height=982.0))
+    quartz.CGDisplayBounds = lambda _display: bounds
+    quartz.CGDisplayPixelsWide = lambda _display: 3024
+    quartz.CGDisplayPixelsHigh = lambda _display: 1964
+    quartz.CGEventCreate = lambda _source: "cursor"
+    quartz.CGEventGetLocation = lambda _event: SimpleNamespace(x=-2.0, y=20.0)
+    screen = macos_displays()[0]
+    assert screen_size() == (screen.bounds.width, screen.bounds.height) == (1512, 982)
+    assert cursor_position() == (-2, 20)
+    bounds.size.width = 1512.5
+    with pytest.raises(DisplayMappingError, match="uncertain logical bounds"):
+        screen_size()
+
+
+def test_macos_hid_keypress_guard_flags_and_tagging(quartz: SimpleNamespace) -> None:
+    """Guard before posting, preserve the chord flags on the key, and stamp all six HID events."""
+    checked = False
+
+    def check() -> None:
+        nonlocal checked
+        assert not quartz.posted
+        checked = True
+
+    keypress(("command", "shift", "f"), before_deliver=check)
+    assert checked
+    events = quartz.posted
+    assert [(e["keycode"], e["down"], e.get("kind")) for e in events] == [
+        (55, True, 12),
+        (56, True, 12),
+        (3, True, None),
+        (3, False, None),
+        (56, False, 12),
+        (55, False, 12),
+    ]
+    cmd, shift = 0x00100008, 0x00020002
+    assert [e["flags"] for e in events] == [cmd, cmd | shift, cmd | shift, cmd | shift, cmd, 0]
+    assert all(e[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA for e in events)
+
+
+@pytest.mark.parametrize("guard_fails", [True, False])
+def test_macos_hid_keypress_releases_only_posted_downs(quartz: SimpleNamespace, *, guard_fails: bool) -> None:
+    """A guard rejection posts nothing, and a mid-chord failure releases only the delivered modifier."""
+    post = quartz.CGEventPost
+
+    def fail_on_shift(tap: int, event: dict[str, object]) -> None:
+        assert tap == quartz.kCGHIDEventTap
+        if event["keycode"] == 56:
+            raise UserInterruptedError(input_sent=True)
+        post(tap, event)
+
+    def guard() -> None:
+        if guard_fails:
+            raise UserInterruptedError(input_sent=False)
+
+    quartz.CGEventPost = fail_on_shift
+    with pytest.raises(UserInterruptedError):
+        keypress(("command", "shift", "f"), before_deliver=guard)
+    assert [(e["keycode"], e["down"]) for e in quartz.posted] == ([] if guard_fails else [(55, True), (55, False)])

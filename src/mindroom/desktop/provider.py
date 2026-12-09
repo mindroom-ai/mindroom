@@ -341,8 +341,50 @@ class DesktopProvider(Protocol):
         ...
 
 
-class PyAutoGuiDesktopProvider:
-    """Accessibility-first provider with PyAutoGUI screenshots and fallback input."""
+class _LocalInput(Protocol):
+    """Primary-screen input and capture on X11 or Windows."""
+
+    def capture(self) -> PillowImage: ...
+    def screen_size(self) -> tuple[int, int]: ...
+    def cursor_position(self) -> tuple[int, int]: ...
+    def move(self, x: int, y: int) -> None: ...
+    def click(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str,
+        count: int,
+        modifiers: Sequence[str] = (),
+        check: Callable[[tuple[int, int]], None] | None = None,
+    ) -> None: ...
+    def drag(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        *,
+        duration: float,
+        before_press: Callable[[], object],
+    ) -> None: ...
+    def scroll(self, x: int, y: int, *, clicks: int, horizontal: bool) -> None: ...
+    def keypress(self, keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None: ...
+    def type_text(self, text: str, *, before_chunk: Callable[[], None] | None = None) -> None: ...
+
+
+def _platform_local_input() -> _LocalInput | None:
+    if sys.platform == "linux":
+        from mindroom.desktop import x11_input  # noqa: PLC0415
+
+        return x11_input
+    if sys.platform == "win32":
+        from mindroom.desktop import windows_input  # noqa: PLC0415
+
+        return windows_input
+    return None
+
+
+class LocalDesktopProvider:
+    """Accessibility-first provider with native screenshots and fallback input."""
 
     def __init__(
         self,
@@ -351,6 +393,7 @@ class PyAutoGuiDesktopProvider:
         max_screenshot_width: int = 1600,
         jpeg_quality: int = 80,
         accessibility_backend: AccessibilityBackend | None = None,
+        local_input: _LocalInput | None = None,
     ) -> None:
         if not allowed_app_ids:
             msg = "Desktop provider requires at least one allowed application."
@@ -361,17 +404,9 @@ class PyAutoGuiDesktopProvider:
         if not MIN_JPEG_QUALITY <= jpeg_quality <= MAX_JPEG_QUALITY:
             msg = f"jpeg_quality must be between {MIN_JPEG_QUALITY} and {MAX_JPEG_QUALITY}."
             raise ValueError(msg)
-        try:
-            import pyautogui  # noqa: PLC0415
-        except ImportError as exc:
-            msg = "Desktop bridge support is missing. Install MindRoom with the 'desktop' extra."
-            raise DesktopProviderError(msg) from exc
-
-        pyautogui.FAILSAFE = False  # ty: ignore[invalid-assignment]  # pyautogui leaves the flag unannotated
-        pyautogui.PAUSE = 0.05
-        self._pyautogui: Any = pyautogui
-        self._capture_screen: Callable[[], PillowImage] = (
-            _capture_macos_primary_screen if sys.platform == "darwin" else pyautogui.screenshot
+        self._local_input = local_input if local_input is not None else _platform_local_input()
+        self._capture_screen = (
+            _capture_macos_primary_screen if sys.platform == "darwin" else self._require_local_input().capture
         )
         self._capture_app_window: Callable[..., PillowImage] | None = (
             _capture_macos_window if sys.platform == "darwin" else None
@@ -385,19 +420,26 @@ class PyAutoGuiDesktopProvider:
             self._screen_size,
         )
 
+    def _require_local_input(self) -> _LocalInput:
+        if self._local_input is None:
+            msg = "Local desktop input is available only on macOS, X11, or Windows."
+            raise DesktopProviderError(msg)
+        return self._local_input
+
     def status(self) -> dict[str, object]:
         """Return coarse geometry without reading clipboard or disallowed applications."""
         try:
             displays = [display.to_result() for display in self._display_geometry()]
-            screen = self._pyautogui.size()
-            cursor = self._pyautogui.position()
+            width, height = self._screen_size()
+            input_api = macos_input if sys.platform == "darwin" else self._require_local_input()
+            x, y = input_api.cursor_position()
         except DesktopProviderError:
             raise
         except Exception as exc:
             raise DesktopProviderError(str(exc)) from exc
         return {
-            "screen": {"width": int(screen.width), "height": int(screen.height)},
-            "cursor": {"x": int(cursor.x), "y": int(cursor.y)},
+            "screen": {"width": width, "height": height},
+            "cursor": {"x": x, "y": y},
             "accessibility": self._accessibility.availability(),
             "displays": displays,
         }
@@ -854,11 +896,7 @@ class PyAutoGuiDesktopProvider:
         if sys.platform == "darwin":
             _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
-            # PyAutoGUI sleeps between keys without rechecking policy during a write.
-            chunk_size = 32
-            for start in range(0, len(text), chunk_size):
-                chunk_guard()
-                self._pyautogui.write(text[start : start + chunk_size], interval=0.01)
+            self._require_local_input().type_text(text, before_chunk=chunk_guard)
 
     def scroll(
         self,
@@ -977,8 +1015,7 @@ class PyAutoGuiDesktopProvider:
                 check_clipboard()
 
             if process_id is None:
-                before_deliver()
-                self._pyautogui.hotkey("command", "v")
+                macos_input.keypress(("command", "v"), before_deliver=before_deliver)
             elif not self._accessibility.perform_menu_shortcut(
                 destination.app_id,
                 destination.state_id,
@@ -1141,11 +1178,8 @@ class PyAutoGuiDesktopProvider:
                 return
             macos_input.keypress_background(target_pid, resolved_window_id, normalized, before_deliver=target)
             return
-        _interruptible_keyboard_target(target, is_interrupted)()
-        if len(normalized) == 1:
-            self._pyautogui.press(normalized[0])
-        else:
-            self._pyautogui.hotkey(*normalized)
+        input_api = macos_input if sys.platform == "darwin" else self._require_local_input()
+        input_api.keypress(normalized, before_deliver=_interruptible_keyboard_target(target, is_interrupted))
 
     def hover(
         self,
@@ -1179,7 +1213,7 @@ class PyAutoGuiDesktopProvider:
         else:
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=False)
-            self._pyautogui.moveTo(*point)
+            self._require_local_input().move(*point)
 
     def double_click(
         self,
@@ -1218,13 +1252,16 @@ class PyAutoGuiDesktopProvider:
         start = _normalized_point(target.state.window, x=start_x, y=start_y)
         end = _normalized_point(target.state.window, x=end_x, y=end_y)
         self._mapped_display(target.state.window)
+
+        def before_press() -> AccessibilityCapture:
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=True)
+            refreshed = self._accessibility.prepare_fallback(destination)
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=True)
+            return refreshed
+
         if sys.platform == "darwin":
-
-            def before_press() -> AccessibilityCapture:
-                if is_interrupted is not None and is_interrupted():
-                    raise UserInterruptedError(input_sent=True)
-                return self._accessibility.prepare_fallback(destination)
-
             if target.process_id is not None:
                 bg = self._background_pointer_target(
                     target.process_id,
@@ -1256,17 +1293,7 @@ class PyAutoGuiDesktopProvider:
             return
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=False)
-        self._pyautogui.moveTo(*start)
-        if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=True)
-        self._accessibility.prepare_fallback(destination)
-        if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=True)
-        try:
-            self._pyautogui.mouseDown(button="left")
-            self._pyautogui.moveTo(*end, duration=duration_ms / 1000)
-        finally:
-            self._pyautogui.mouseUp(button="left")
+        self._require_local_input().drag(start, end, duration=duration_ms / 1000, before_press=before_press)
 
     def _fallback_target(
         self,
@@ -1434,24 +1461,9 @@ class PyAutoGuiDesktopProvider:
             else:
                 macos_input.click(x, y, button=button, count=count, check=check, modifiers=modifiers)
             return
-        held: list[str] = []
-        pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
-        try:
-            if is_interrupted is not None and is_interrupted():
-                raise UserInterruptedError(partial=ax_scroll_sent)
-            for modifier in modifiers:
-                key_name = pyautogui_modifiers[modifier]
-                self._pyautogui.keyDown(key_name)
-                held.append(key_name)
-            for index in range(count):
-                if index:
-                    time.sleep(0.1)
-                if check is not None:
-                    check((x, y))
-                self._pyautogui.click(x=x, y=y, button=button, _pause=index == count - 1)
-        finally:
-            for key_name in reversed(held):
-                self._pyautogui.keyUp(key_name)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(partial=ax_scroll_sent)
+        self._require_local_input().click(x, y, button=button, count=count, modifiers=modifiers, check=check)
 
     def _scroll_input(
         self,
@@ -1501,8 +1513,7 @@ class PyAutoGuiDesktopProvider:
             return
         if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(partial=ax_scroll_sent)
-        operation = self._pyautogui.hscroll if direction in {"left", "right"} else self._pyautogui.scroll
-        operation(clicks, x=x, y=y)
+        self._require_local_input().scroll(x, y, clicks=clicks, horizontal=direction in {"left", "right"})
 
     def _primary_display_geometry(self) -> tuple[DisplayGeometry, ...]:
         width, height = self._screen_size()
@@ -1516,8 +1527,9 @@ class PyAutoGuiDesktopProvider:
             raise error(str(exc)) from exc
 
     def _screen_size(self) -> tuple[int, int]:
-        size = self._pyautogui.size()
-        return int(size.width), int(size.height)
+        if sys.platform == "darwin":
+            return macos_input.screen_size()
+        return self._require_local_input().screen_size()
 
 
 def _validate_region(region: DesktopRect, *, screen_width: int, screen_height: int) -> None:
@@ -2053,7 +2065,7 @@ __all__ = [
     "BackgroundClickEffectUnverifiedError",
     "DesktopProvider",
     "DesktopProviderError",
-    "PyAutoGuiDesktopProvider",
+    "LocalDesktopProvider",
     "ScreenCapture",
     "missing_macos_desktop_permissions",
     "request_macos_desktop_permissions",

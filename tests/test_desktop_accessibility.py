@@ -38,7 +38,7 @@ from mindroom.desktop.accessibility import (
     matches_wait_condition,
     state_fingerprint,
 )
-from mindroom.desktop.provider import PyAutoGuiDesktopProvider
+from mindroom.desktop.provider import LocalDesktopProvider
 
 
 @pytest.fixture(autouse=True)
@@ -1428,7 +1428,7 @@ def test_macos_type_text_fails_closed_on_ax_focus_errors(
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kw: 101)
     monkeypatch.setattr("mindroom.desktop.macos_input._post_pid_key", post_key)
-    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider = object.__new__(LocalDesktopProvider)
     provider._accessibility = backend
     state = backend.get_app_state("com.example.Editor")
     error = AccessibilityActionOutcomeUnknownError if sent_first_chunk else AccessibilityError
@@ -1462,7 +1462,7 @@ def test_macos_type_text_reports_partial_if_secure_focus_changes_between_chunks(
         services.focused_element = "password"
 
     monkeypatch.setattr("mindroom.desktop.macos_input._post_pid_key", post_key)
-    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider = object.__new__(LocalDesktopProvider)
     provider._accessibility = backend
     state = backend.get_app_state("com.example.Editor")
     with pytest.raises(AccessibilityActionOutcomeUnknownError, match=r"secure text field took focus.*may be partial"):
@@ -1536,7 +1536,7 @@ def test_macos_keyboard_checks_secure_focus_of_xpc_recipient(
         "mindroom.desktop.macos_paste.paste_with_clipboard",
         lambda *, send_paste, **_kw: send_paste(lambda: None),
     )
-    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider = object.__new__(LocalDesktopProvider)
     provider._accessibility = backend
     error = AccessibilityActionOutcomeUnknownError if allowed_chunks else AccessibilityError
     message = "outcome may be partial" if allowed_chunks else "no keyboard input was sent"
@@ -3768,7 +3768,7 @@ def test_mac_missing_menu_binding_uses_guarded_pinned_pid_input(monkeypatch: pyt
         sent.append((pid, window_id, keys))
 
     monkeypatch.setattr("mindroom.desktop.macos_input.keypress_background", send_key)
-    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider = object.__new__(LocalDesktopProvider)
     provider._accessibility = backend
     state = backend.get_app_state("com.example.Editor", window_id=202)
     provider.keypress(destination=InputDestination(state.app_id, state.state_id), keys=["cmd", "l"])
@@ -4157,7 +4157,7 @@ def _assert_pinned_save_checks_secure_focus(
         "mindroom.desktop.provider._macos_window_id",
         lambda _pid, _rect, *, expected_window_id: expected_window_id,
     )
-    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider = object.__new__(LocalDesktopProvider)
     provider._accessibility = backend
     field = next(el for el in state.elements if el.name == "Editor field")
     provider.keypress(
