@@ -77,7 +77,10 @@ def test_conftest_has_no_runtime_imports() -> None:
 @pytest.mark.parametrize("module_name", ["tests.pytest_fixtures", *conftest.pytest_plugins])
 def test_fixture_plugins_only_run_for_function_consumers(module_name: str) -> None:
     """Each plugin fixture must execute for its consumers, without collection or lifecycle hooks."""
-    for name, value in vars(import_module(module_name)).items():
+    members = vars(import_module(module_name))
+    if module_name in conftest.pytest_plugins:
+        assert any(isinstance(value, FixtureFunctionDefinition) for value in members.values()), module_name
+    for name, value in members.items():
         assert not (name.startswith("pytest_") and callable(value)), (module_name, name)
         if isinstance(value, FixtureFunctionDefinition):
             marker = value._fixture_function_marker

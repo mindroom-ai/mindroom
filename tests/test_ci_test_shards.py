@@ -1113,6 +1113,25 @@ def test_warm_dotted_patch_target_selects_autouse_fixture_consumers(tmp_path: Pa
     assert selected == {warmer, consumer}
 
 
+@pytest.mark.parametrize(
+    "invocation",
+    [("-m", "scripts.testing.pytest_probe"), ("scripts/testing/pytest_probe.py",)],
+    ids=["module", "script"],
+)
+def test_probe_cli_help_without_pythonpath(invocation: tuple[str, ...]) -> None:
+    """Both CLI entry points work without PYTHONPATH putting the repository on sys.path."""
+    result = subprocess.run(
+        [sys.executable, *invocation, "--help"],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert "--expected-shards" in result.stdout
+
+
 def _merge_command(root: Path, input_dir: Path, output: Path, count: int) -> list[str]:
     command = [sys.executable, "-S", "-m", "scripts.testing.pytest_probe", "merge"]
     return [

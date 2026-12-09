@@ -14,8 +14,6 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
 
-from scripts.testing.pytest_plan import _SCHEMA_VERSION, build_static_analysis
-
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from types import CodeType
@@ -223,6 +221,12 @@ def _under(path: str, dirs: set[str]) -> bool:
 
 
 def _merge(args: argparse.Namespace) -> None:
+    # The planner is only needed for merging. Type check the canonical package import.
+    if TYPE_CHECKING or __package__:
+        from .pytest_plan import _SCHEMA_VERSION, build_static_analysis  # noqa: PLC0415
+    else:
+        from pytest_plan import _SCHEMA_VERSION, build_static_analysis  # noqa: PLC0415
+
     files: dict[str, _Entry] = defaultdict(_entry)
     for shard in range(1, args.expected_shards + 1):
         found = False

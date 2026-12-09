@@ -489,6 +489,8 @@ def _without_passive_refs(tree: ast.Module) -> ast.Module:
                 args=[arg, *_],
             ):
                 pass
+            # watch.when_loaded callbacks must operate only on the watched module;
+            # tests importing it already have their own dependency edge.
             case ast.Call(
                 func=ast.Attribute(value=ast.Name(id="watch"), attr="when_loaded")
                 | ast.Name(id="_isolate_loaded_module_state"),
