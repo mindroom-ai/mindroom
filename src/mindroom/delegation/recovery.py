@@ -37,17 +37,21 @@ from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import TokenCounts
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -58,6 +62,7 @@ __all__ = [
     "interrupt_stopped_child",
     "load_settled_subagent",
     "paused_for_approval",
+    "read_child_attempt_usage",
     "read_child_run",
     "settled_subagent",
 ]
@@ -153,23 +158,70 @@ async def read_child_run(
     else:
         identity = parse_tool_execution_identity_payload(child["execution_identity"])
         bindings, run_id = child["storage_bindings"], child["run_id"]
-    session_id = identity.session_id
-    if session_id is None:
-        msg = "Delegation execution identity has no session"
-        raise RuntimeError(msg)
+    session_id = _child_session_id(identity)
     storage = partial(open_child_storage, delegation_storage_config(config, bindings), paths, identity)
 
     def read(storage: ConversationStore) -> RunRecord | None:
-        # Each turn owns its exact run even after later follow-ups reuse the session.
-        response = storage.get_run(run_id)
-        if not isinstance(response, RunRecord):
-            return None
-        if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
-            msg = "Delegation session contains an outcome outside its requester identity"
-            raise RuntimeError(msg)
-        return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
+        response = _exact_child_run(storage, run_id, session_id, identity.requester_id)
+        if response is None or tool_evidence is None:
+            return response
+        return _with_child_evidence(storage, response, session_id, tool_evidence)
 
     return await run_session_storage_operation(storage, read, session_id=session_id)
+
+
+async def read_child_attempt_usage(
+    child: DirectChildRun,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    run_ids: Sequence[str],
+    tool_evidence: ChildToolEvidence,
+) -> dict[str, tuple[TokenCounts, Sequence[ProviderCall]]]:
+    """Read only named attempts, never following predecessor IDs from their metadata."""
+    identity = parse_tool_execution_identity_payload(child["execution_identity"])
+    session_id = _child_session_id(identity)
+    storage = partial(open_child_storage, delegation_storage_config(config, child["storage_bindings"]), paths, identity)
+
+    def read(storage: ConversationStore) -> dict[str, tuple[TokenCounts, Sequence[ProviderCall]]]:
+        usage: dict[str, tuple[TokenCounts, Sequence[ProviderCall]]] = {}
+        tools: ChildToolEvidence = {}
+        for run_id in run_ids:
+            if (run := _exact_child_run(storage, run_id, session_id, identity.requester_id)) is not None:
+                tools[run_id] = run.tools or []
+                usage[run_id] = (TokenCounts() if run.metrics is None else run.metrics.tokens, run.provider_calls)
+            elif run_id != child["run_id"]:
+                # An empty reply saves its spend but no conversation run before the turn retries it.
+                spent = storage.run_usage_evidence(session_id, run_id, requester_id=identity.requester_id)
+                if spent is not None:
+                    usage[run_id] = spent
+        tool_evidence.update(tools)
+        return usage
+
+    return await run_session_storage_operation(storage, read, session_id=session_id)
+
+
+def _child_session_id(identity: ToolExecutionIdentity) -> str:
+    if identity.session_id is None:
+        msg = "Delegation execution identity has no session"
+        raise RuntimeError(msg)
+    return identity.session_id
+
+
+def _exact_child_run(
+    storage: ConversationStore,
+    run_id: str,
+    session_id: str,
+    requester_id: str | None,
+) -> RunRecord | None:
+    # Each turn owns its exact run even after later follow-ups reuse the session.
+    response = storage.get_run(run_id)
+    if not isinstance(response, RunRecord):
+        return None
+    if response.run_id != run_id or response.session_id != session_id or response.user_id != requester_id:
+        msg = "Delegation session contains an outcome outside its requester identity"
+        raise RuntimeError(msg)
+    return response
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:

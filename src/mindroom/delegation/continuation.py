@@ -27,6 +27,7 @@ from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
     CONTINUE_SUBAGENT,
+    SPENT_COST_UNKNOWN_KEY,
     SPENT_DELEGATIONS_KEY,
     SPENT_RUNS_KEY,
     WORKFLOW_PROVENANCE_START_KEY,
@@ -258,6 +259,10 @@ async def _record_continuation_adapter(
         spec.adapter[SPENT_DELEGATIONS_KEY] = {
             **job.adapter.get(SPENT_DELEGATIONS_KEY, {}),
             child.run_id: child.delegation_id,
+        }
+        spec.adapter[SPENT_COST_UNKNOWN_KEY] = {
+            **job.adapter.get(SPENT_COST_UNKNOWN_KEY, {}),
+            child.run_id: child.subagents_cost_unknown,
         }
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.

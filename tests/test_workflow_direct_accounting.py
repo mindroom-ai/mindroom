@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -315,19 +316,12 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     )
     stack.script_agents(monkeypatch, provider=pipeline_provider)
 
-    async def read(
-        child: DelegationChild | DirectChildRun,
-        config: Config,
-        paths: RuntimePaths,
-        *,
-        tool_evidence: ChildToolEvidence | None = None,
-    ) -> RunRecord | None:
-        if unreadable and isinstance(child, dict):
-            msg = "Child evidence could not be read"
-            raise OSError(msg)
-        return await read_child_run(child, config, paths, tool_evidence=tool_evidence)
-
-    monkeypatch.setattr(agent_nodes, "read_child_run", read)
+    if unreadable:
+        monkeypatch.setattr(
+            agent_nodes,
+            "read_child_attempt_usage",
+            AsyncMock(side_effect=OSError("Child evidence could not be read")),
+        )
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
     record = await _stored_child_run(turn, stack.node_job("@0"))
@@ -502,12 +496,20 @@ async def _accept_root(stack: WorkflowStack) -> None:
     )
 
 
-@pytest.mark.parametrize("overlap", [True, False], ids=["also-spent", "prior-only"])
+@pytest.mark.parametrize(
+    ("overlap", "spent_saved"),
+    [
+        pytest.param(True, True, id="also-spent"),
+        pytest.param(False, True, id="prior-only"),
+        pytest.param(True, False, id="missing-spent"),
+    ],
+)
 async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carries_it(
     direct: tuple[_Turn, WorkflowStack],
     overlap: bool,
+    spent_saved: bool,
 ) -> None:
-    """The same attempt can appear in primary attempt lineage and the final run's prior usage."""
+    """Prior usage does not authorize another turn's attempt in the same session."""
     _, stack = direct
     owner = stack.context.execution_identity
     config, paths = stack.context.config, stack.context.runtime_paths
@@ -544,8 +546,9 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup")],
         provider_calls=[],
     )
-    for record in (spent, final):
-        storage.save_run(session, record, record_usage=True)
+    if spent_saved:
+        storage.save_run(session, spent, record_usage=True)
+    storage.save_run(session, final, record_usage=True)
 
     await _accept_root(stack)
     key = WorkflowDelegationKey("root", "parent", child.delegation_id)
@@ -555,14 +558,19 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     if overlap:
         await stack.jobs.note_workflow_child_attempt(key, initial, final.run_id)
     await stack.jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
+    config.models["default"].pricing = ModelPricing(input=1, output=2)
+    provider, model_id = next(iter(model_prices(config)))
     parent = RunRecord(
         run_id="parent",
+        model_provider=provider,
+        model=model_id,
+        metrics=RunMetrics(tokens=usage(1, 1).tokens),
         tools=[ToolExecution(tool_call_id="", tool_name="anonymous") for _ in range(2)],
     )
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
     entry = await agent_nodes._spent(
         parent,
-        None,
+        parent.metrics,
         runtime,
         "workflow",
         root_job_id="root",
@@ -570,10 +578,12 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )
-    assert entry["tokens"] == usage(18, 5).tokens.to_dict()
-    assert entry["tools"] == 4
-    assert entry["tool_errors"] == 1
-    assert [call["provider_attempt_id"] for call in entry["provider_calls"]] == ["spent-call"]
+    counted = overlap and spent_saved
+    assert entry["tokens"] == (usage(19, 6) if counted else usage(8, 3)).tokens.to_dict()
+    assert entry["tools"] == (4 if counted else 3)
+    assert entry["tool_errors"] == int(counted)
+    assert [call["provider_attempt_id"] for call in entry["provider_calls"]] == (["spent-call"] if counted else [])
+    assert entry["cost_unknown"] is (not spent_saved)
 
 
 async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tuple[_Turn, WorkflowStack]) -> None:
@@ -687,6 +697,7 @@ async def test_consecutive_subagent_turns_and_retry_are_counted_once(
     assert (entry["tokens"], entry["tools"], len(entry["provider_calls"])) == (usage(32, 6).tokens.to_dict(), 2, 6)
     report = await _finish_and_read_run(stack, task, ended)
     assert report.tokens == usage(32, 6).tokens
+    assert entry["cost_unknown"] is report.cost_unknown is False
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["tracked", "legacy"])

@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.config.models import ToolConfigEntry
+from mindroom.config.models import ModelPricing, ToolConfigEntry
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import WORKFLOW_PROVENANCE_VERSION_KEY
@@ -168,6 +168,43 @@ async def test_restart_keeps_each_turns_received_delegations(stack: WorkflowStac
     assert earlier.delegation_id != later.delegation_id
     entries = [entry for entry in stack.tree_usage_entries() if "tokens" in entry]
     assert sorted((entry["input_tokens"], entry["tokens"]["input_tokens"]) for entry in entries) == [(2, 15), (5, 28)]
+
+
+@pytest.mark.asyncio
+async def test_restart_preserves_partial_workflow_receipt_cost(stack: WorkflowStack) -> None:
+    """A cut turn's independently resumed workflow can supply a subtotal without pricing all its work."""
+    pricing = ModelPricing(input=1, output=2)
+    stack.owner_options["pricing"] = pricing
+    stack.context.config.models["default"].pricing = pricing
+    outer = stack.run_id
+    independent = await stack.start("def main(args): return 'Independent.'")
+    await stack.finish_attempt("Initial report.")
+    stack.run_id = outer
+    model = stack.child_script(
+        calls(
+            tool_call("workflow_write", "resume", action="resume", run_id=independent.run_id),
+            metrics=usage(100_000, 0),
+        ),
+        [Await(asyncio.Event().wait)],
+    )
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: stack.store.get_run(independent.run_id).attempt == 2)
+    stack.store.add_usage(independent.run_id, "@0", 1, 1, 2, {"cost_usd": 0.40, "cost_unknown": True})
+    stack.run_id = independent.run_id
+    await stack.finish_attempt("Resumed report.")
+    stack.run_id = outer
+    await stack.until(lambda: len(model.requests) == 2)
+
+    await _restarted(stack, answer("Done.", usage(200_000, 0)))
+    assert await stack.result("@0", "agent", _PROMPT) == "Done."
+
+    totals = stack.store.usage_summary(outer).totals
+    assert totals["cost_usd"] == pytest.approx(0.70)
+    assert totals["cost_unknown"] is True
+    entries = {
+        entry["input_tokens"]: entry["cost_unknown"] for entry in stack.tree_usage_entries() if "tokens" in entry
+    }
+    assert entries == {100_000: True, 200_000: False}
 
 
 @pytest.mark.asyncio

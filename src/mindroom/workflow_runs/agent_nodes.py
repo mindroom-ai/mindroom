@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
+from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import remaining_cost_usd, validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
@@ -24,7 +24,6 @@ from mindroom.budgets.run_budget import (
     mark_workflow_budget_stopped,
     run_cost_budget_scope,
 )
-from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import SubagentCost, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
@@ -36,11 +35,12 @@ from mindroom.delegation.lifecycle import (
     reload_stopped_child_result,
     running_child_id,
 )
-from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.recovery import read_child_attempt_usage, read_child_run
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
     RESTART_INTERRUPTION_REASON,
     RUN_SUBAGENT,
+    SPENT_COST_UNKNOWN_KEY,
     SPENT_DELEGATIONS_KEY,
     SPENT_RUNS_KEY,
     WORKFLOW_PROVENANCE_START_KEY,
@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.llm.runs import RunRecord, ToolExecution
-    from mindroom.llm.usage import RunMetrics
+    from mindroom.llm.usage import ProviderCall, RunMetrics
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -777,9 +777,15 @@ async def write_turn_usage(store: WorkflowRunStore, node: WorkflowNode, epoch: i
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     child = delegation_child(job)
     delegations = job.adapter.get(SPENT_DELEGATIONS_KEY, {})
+    unknown = job.adapter.get(SPENT_COST_UNKNOWN_KEY, {})
     return [
         *(
-            replace(child, run_id=run_id, delegation_id=delegations.get(run_id, child.delegation_id))
+            replace(
+                child,
+                run_id=run_id,
+                delegation_id=delegations.get(run_id, child.delegation_id),
+                subagents_cost_unknown=unknown.get(run_id, False),
+            )
             for run_id in job.adapter.get(SPENT_RUNS_KEY, ())
         ),
         child,
@@ -861,7 +867,7 @@ async def _job_outcome(
         # An older cut turn without saved lineage must not query using the current turn's ID.
         delegation_id = (turn.delegation_id if is_final else lineage.get(turn.run_id)) if versioned else None
         incomplete = delegation_id is None or index < coverage_start
-        if worked or incomplete or (is_final and job.status == "completed"):
+        if worked or incomplete or turn.subagents_cost_unknown or (is_final and job.status == "completed"):
             entry = await _spent(
                 rec,
                 used,
@@ -871,7 +877,7 @@ async def _job_outcome(
                 turn_delegation_id=delegation_id,
                 node_name=node_name,
                 evidence=tools,
-                cost_unknown=incomplete or (is_final and child.subagents_cost_unknown),
+                cost_unknown=incomplete or turn.subagents_cost_unknown,
             )
             usage.append((key, attempt, entry))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
@@ -941,43 +947,53 @@ async def _received_runs(
     runtime: AgentRuntime,
     seen: set[str],
     tool_evidence: ChildToolEvidence,
-) -> tuple[list[RunRecord], bool]:
+) -> tuple[TokenCounts, list[ProviderCall], bool]:
     """Read only descendants with a primary-owned handoff to this turn."""
     try:
         children = await runtime.jobs.received_workflow_children(root_job_id, parent_delegation_id)
     except Exception:
         logger.exception("workflow_child_provenance_unavailable", parent_delegation_id=parent_delegation_id)
-        return [], True
-    records = []
+        return TokenCounts(), [], True
+    tokens = TokenCounts()
+    calls: list[ProviderCall] = []
     incomplete = False
     for child in children:
         incomplete |= child.cost_unknown
-        for run_id in (child.binding.run_id, *child.spent_run_ids):
-            if run_id in seen:
-                continue
-            seen.add(run_id)
+        candidates = dict.fromkeys((child.binding.run_id, *child.spent_run_ids))
+        run_ids = tuple(run_id for run_id in candidates if run_id not in seen)
+        seen.update(run_ids)
+        if run_ids:
             try:
-                record = await read_child_run(
+                usage = await read_child_attempt_usage(
                     {
-                        "run_id": run_id,
+                        "run_id": child.binding.run_id,
                         "execution_identity": json.loads(child.binding.execution_identity_json),
                         "storage_bindings": json.loads(child.binding.storage_bindings_json),
                     },
                     runtime.config,
                     runtime.paths,
+                    run_ids=run_ids,
                     tool_evidence=tool_evidence,
                 )
             except Exception:
-                logger.exception("workflow_child_evidence_unavailable", child_run_id=run_id)
-                record = None
-            if record is None:
+                logger.exception("workflow_child_evidence_unavailable", child_run_id=child.binding.run_id)
                 incomplete = True
             else:
-                records.append(record)
-        descendants, missing = await _received_runs(root_job_id, child.delegation_id, runtime, seen, tool_evidence)
-        records.extend(descendants)
+                incomplete |= len(usage) < len(run_ids)
+                for attempt_tokens, attempt_calls in usage.values():
+                    tokens += attempt_tokens
+                    calls.extend(attempt_calls)
+        descendant_tokens, descendant_calls, missing = await _received_runs(
+            root_job_id,
+            child.delegation_id,
+            runtime,
+            seen,
+            tool_evidence,
+        )
+        tokens += descendant_tokens
+        calls.extend(descendant_calls)
         incomplete |= missing
-    return records, incomplete
+    return tokens, calls, incomplete
 
 
 async def _spent(
@@ -993,25 +1009,15 @@ async def _spent(
     cost_unknown: bool = False,
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
-    own_tokens = tokens = used.tokens if used is not None else TokenCounts()
+    own_tokens = used.tokens if used is not None else TokenCounts()
     tool_evidence = evidence.copy()
     # Evidence is keyed by run; each execution in a run counts even if its provider reused the call ID.
     own_tools = [tool for tools in tool_evidence.values() for tool in tools]
-    children, incomplete = (
+    tokens, calls, incomplete = (
         await _received_runs(root_job_id, turn_delegation_id, runtime, {run.run_id}, tool_evidence)
         if turn_delegation_id is not None
-        else ([], True)
+        else (TokenCounts(), [], True)
     )
-    prior_views = []
-    for child in children:
-        prior = prior_usage_by_run(child.metadata)
-        # Legacy sums have no attempt ID and cannot be matched to another child's usage.
-        if legacy := prior.pop(LEGACY_COST_ID, None):
-            tokens += legacy.tokens
-        prior_views.append(prior)
-    own_views = {child.run_id: child.metrics for child in children if child.metrics is not None}
-    for metrics in merge_usage(*prior_views, own_views).values():
-        tokens += metrics.tokens
     tools = [tool for tools in tool_evidence.values() for tool in tools]
     prices = model_prices(runtime.config)
     cost, own_unknown, own_calls = price_run_usage(
@@ -1022,7 +1028,7 @@ async def _spent(
         prices=prices,
     )
     child_calls, children_unknown = price_provider_calls(
-        {call.provider_attempt_id: call for child in children for call in child.provider_calls}.values(),
+        {call.provider_attempt_id: call for call in calls}.values(),
         prices,
     )
     unknown = (cost is None, cost_unknown, own_unknown, children_unknown, incomplete)
@@ -1033,7 +1039,7 @@ async def _spent(
         "mutating_tool_calls": sum(not tool.read_only for tool in own_tools),
         "cost_usd": cost,
         "cost_unknown": any(unknown),
-        "tokens": tokens.to_dict(),
+        "tokens": (own_tokens + tokens).to_dict(),
         "tools": len(tools),
         "tool_errors": sum(tool.is_error is True for tool in tools),
         "provider_calls": [

@@ -67,7 +67,11 @@ async def test_an_accepted_id_is_never_accepted_again(journal_store: EventJourna
 
 
 @pytest.mark.asyncio
-async def test_workflow_provenance_lives_and_dies_with_the_root(journal_store: EventJournalStore) -> None:
+@pytest.mark.parametrize("legacy_delete", [False, True], ids=["store-delete", "parent-only-delete"])
+async def test_workflow_provenance_lives_and_dies_with_the_root(
+    journal_store: EventJournalStore,
+    legacy_delete: bool,
+) -> None:
     """Only its owner can change the binding; only matching handoffs become readable."""
     jobs = journal_store.tool_jobs("first")
     await jobs.take_ownership()
@@ -97,7 +101,11 @@ async def test_workflow_provenance_lives_and_dies_with_the_root(journal_store: E
         with pytest.raises(_ToolJobOwnershipLostError):
             await write
     assert await newer.received_workflow_children("root", "parent") == (row,)
-    await newer.delete("root")
+    if legacy_delete:
+        # An older binary deletes the job without knowing about provenance.
+        await journal_store.backend.write(lambda tx: tx.execute("DELETE FROM tool_jobs WHERE job_id = ?", ("root",)))
+    else:
+        await newer.delete("root")
     assert await newer.load_by_id("root") is None
     assert not await newer.received_workflow_children("root", "parent")
 

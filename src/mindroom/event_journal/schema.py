@@ -506,7 +506,7 @@ _TABLES = (
     """,
     """
     CREATE TABLE IF NOT EXISTS workflow_delegation_provenance (
-        root_job_id TEXT NOT NULL REFERENCES tool_jobs (job_id),
+        root_job_id TEXT NOT NULL REFERENCES tool_jobs (job_id) ON DELETE CASCADE,
         parent_delegation_id TEXT NOT NULL,
         delegation_id TEXT NOT NULL,
         child_agent_name TEXT NOT NULL,

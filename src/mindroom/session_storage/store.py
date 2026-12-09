@@ -37,7 +37,7 @@ from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_sta
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
-from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, RequestUsage, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.postgres_utils import run_with_retry
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
@@ -793,6 +793,30 @@ class ConversationStore:
         if not records or records[0].run.run_id != run_id:
             return []
         return [cast("RunRecord", entry.run) for entry in records]
+
+    def run_usage_evidence(
+        self,
+        session_id: str,
+        run_id: str,
+        *,
+        requester_id: str | None,
+    ) -> tuple[TokenCounts, tuple[ProviderCall, ...]] | None:
+        """Read a single bound attempt's ledger evidence, even if it has no conversation run."""
+        with self._read_connection() as connection:
+            row = connection.execute(
+                f"SELECT usage_data FROM {relation(connection, self.names.usage)} "  # noqa: S608
+                "WHERE session_id = ? AND run_id = ?",
+                (session_id, run_id),
+            ).fetchone()
+        snapshot = None if row is None else decoded_mapping(row[0])
+        if snapshot is None or snapshot.get("user_id") != requester_id:
+            return None
+        metrics = snapshot.get("metrics")
+        counts = {key: metrics[key] for key in TOKEN_FIELDS if key in metrics} if isinstance(metrics, dict) else {}
+        if any(type(value) is not int or value < 0 for value in counts.values()):
+            return None
+        calls = provider_calls_from_dicts(snapshot.get("provider_calls")) or ()
+        return (TokenCounts(**counts), calls) if counts or calls else None
 
     def run_provider_calls(
         self,
