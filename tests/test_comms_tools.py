@@ -419,6 +419,13 @@ def test_telegram_rejects_invalid_tokens(invalid: str) -> None:
         telegram_tools()(token=f"{_TELEGRAM_KEY}{invalid}")
 
 
+@pytest.mark.parametrize("token", ["123456", ":secret", "123456:", "123:abc:def"])
+def test_telegram_rejects_malformed_tokens(token: str) -> None:
+    """A bot token must contain two non-empty parts separated by one colon."""
+    with pytest.raises(ValueError, match=r"^Invalid Telegram bot token\.$"):
+        telegram_tools()(token=token)
+
+
 def test_telegram_preserves_validation_order(telegram_http: _TelegramHTTP) -> None:
     """Disabled/missing parameters do not require a chat, but a valid chat action does."""
     with pytest.raises(

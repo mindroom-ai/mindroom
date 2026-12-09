@@ -146,7 +146,13 @@ class _TelegramTools(Toolkit):
         if not token:
             msg = "TELEGRAM_TOKEN not set. Please set the TELEGRAM_TOKEN environment variable."
             raise ValueError(msg)
-        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "/\\?#@%" for ch in token):
+        bot_id, _, secret = token.partition(":")
+        if (
+            not bot_id
+            or not secret
+            or ":" in secret
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "/\\?#@%" for ch in token)
+        ):
             msg = "Invalid Telegram bot token."
             raise ValueError(msg)
 
