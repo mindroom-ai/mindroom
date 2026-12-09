@@ -411,6 +411,10 @@ def _print_config_init_next_steps(
     provider_ready = model_selection is not None and model_selection.ready
     uses_detected_ollama = model_selection is not None and model_selection.uses_detected_ollama_models
     setup_hint = model_selection.setup_hint if model_selection is not None else None
+    if selected_preset == "codex" and not provider_ready and not setup_hint:
+        codex_setup = _PROVIDER_PRESETS["codex"].setup
+        assert codex_setup is not None
+        setup_hint = codex_setup.first_run
     console.print("\nNext steps:")
     if env_changed:
         if provider_ready or setup_hint:
@@ -419,13 +423,13 @@ def _print_config_init_next_steps(
         else:
             env_hint = _config_init_env_hint(matrix_selection, selected_preset)
             print_literal("  [cyan]Edit[/cyan] ", env_path, f"  {env_hint}")
-    if setup_hint:
-        print_literal("  ", setup_hint)
     if not provider_ready and not uses_detected_ollama:
         _print_local_model_commands(selected_preset)
     console.print("  [cyan]mindroom config edit[/cyan]      Customize your config")
     console.print("  [cyan]mindroom config validate[/cyan]  Verify it's valid")
     console.print("  [cyan]mindroom run[/cyan]              Start the system")
+    if setup_hint:
+        print_literal("  ", setup_hint)
     if matrix_selection.is_hosted:
         console.print("  On first run, MindRoom prints a link to approve with your MindRoom Chat account.")
     elif matrix_selection.uses_provisioning:
@@ -645,7 +649,7 @@ def config_init(
         env_changed=env_changed,
         matrix_selection=resolved.matrix,
         selected_preset=resolved.models.primary_preset,
-        model_selection=resolved.models if resolved.interactive_provider_wizard else None,
+        model_selection=resolved.models,
     )
 
 
@@ -714,6 +718,14 @@ def _resolve_config_init_selections(
     elif can_prompt_provider and matrix_selection.preset == "self-hosted":
         selection = default_model_selection(prompt_provider_preset(select_fn=io.select))
         provider_api_key = None
+    elif explicit_preset == "codex" and not print_config:
+        selection, provider_api_key = resolve_interactive_setup(
+            detection_runtime,
+            explicit_preset=explicit_preset,
+            interactive=False,
+            for_config_init=True,
+            io=io,
+        )
     else:
         selection = default_model_selection(explicit_preset or "openai")
         provider_api_key = None
@@ -1792,7 +1804,7 @@ def _ollama_env_template(*, uses_detected_models: bool, ollama_host: str | None)
     )
 
 
-def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
+def _provider_env_template(  # noqa: C901, PLR0911
     provider_preset: _ProviderPreset,
     provider_api_key: str | None,
     *,
@@ -1803,21 +1815,23 @@ def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
 
     Without a `provider_api_key` typed at first run, the preset's key is an uncommented placeholder to edit.
     """
-    if model_selection is not None and model_selection.combined_claude_codex:
-        return textwrap.dedent("""\
-        # Claude subscription through Claude Code + Codex CLI ChatGPT authentication
-        # Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).
-        # Codex CLI: `codex login` (MindRoom reads ChatGPT OAuth tokens from ~/.codex/auth.json by default).
+    combined = model_selection is not None and model_selection.combined_claude_codex
+    if combined or provider_preset == "codex":
+        claude = (
+            "# Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).\n\n"
+            if combined
+            else ""
+        )
+        return (
+            claude
+            + textwrap.dedent("""\
+        # Codex ChatGPT authentication
+        # Start MindRoom, then open Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex.
+        # Optional host fallback: run `codex login` as the user that runs MindRoom.
+        # CODEX_HOME changes where MindRoom looks for the host CLI login (default: ~/.codex).
         # CODEX_HOME=~/.codex
         """).rstrip()
-
-    if provider_preset == "codex":
-        return textwrap.dedent("""\
-        # Codex CLI ChatGPT authentication
-        # Run `codex login` before starting MindRoom.
-        # MindRoom reads ChatGPT OAuth tokens from ~/.codex/auth.json by default.
-        # CODEX_HOME=~/.codex
-        """).rstrip()
+        )
 
     if provider_preset == "claude_code":
         return textwrap.dedent("""\

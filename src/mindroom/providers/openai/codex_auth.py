@@ -119,7 +119,11 @@ class ResolvedCodexHome:
 
     codex_home: str | None
     source: Literal["explicit", "dashboard", "host"]
-    managed: bool
+
+    @property
+    def managed(self) -> bool:
+        """Return whether the dashboard manages this login."""
+        return self.source == "dashboard"
 
 
 def _auth_file_present(auth_path: Path) -> bool:
@@ -146,12 +150,13 @@ def resolve_shared_codex_home(
     """Select shared credentials by presence, never by whether their contents can be read."""
     if _has_explicit_codex_home(configured_codex_home):
         configured = configured_codex_home.strip() if isinstance(configured_codex_home, str) else None
-        return ResolvedCodexHome(configured, "explicit", False)
+        return ResolvedCodexHome(configured, "explicit")
     if allow_dashboard:
         home = shared_codex_home(runtime_paths.storage_root)
         if _auth_file_present(home / "auth.json"):
-            return ResolvedCodexHome(str(home), "dashboard", True)
-    return ResolvedCodexHome(get_secret_from_env("CODEX_HOME", runtime_paths), "host", False)
+            return ResolvedCodexHome(str(home), "dashboard")
+    host = (get_secret_from_env("CODEX_HOME", runtime_paths) or "").strip() or None
+    return ResolvedCodexHome(host, "host")
 
 
 def uses_official_codex_endpoint(extra: Mapping[str, object]) -> bool:

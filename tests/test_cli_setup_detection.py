@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -33,7 +34,7 @@ from mindroom.cli.setup_detection import (
 )
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
-from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import resolve_shared_codex_home, shared_codex_home, write_codex_auth
 from tests.support.common import normalize_console_output
 from tests.support.config_reload import load_config_yaml
 
@@ -55,6 +56,16 @@ def test_setup_detects_the_shared_dashboard_login(tmp_path: Path) -> None:
     detected = detect_single_provider("codex", runtime_paths=paths)
     assert detected is not None
     assert detected.ready
+
+
+def test_blank_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blank home is neither selected nor passed through to the CLI subprocess."""
+    paths = _runtime(tmp_path, {"CODEX_HOME": " \t"})
+    monkeypatch.setenv("CODEX_HOME", " \t")
+    assert resolve_shared_codex_home(paths, allow_dashboard=False).codex_home is None
+    with patch.object(subprocess, "run", return_value=Mock(returncode=0)) as run:
+        assert run_inline_cli_login("codex", "/usr/bin/codex", runtime_paths=paths)
+    assert "CODEX_HOME" not in run.call_args.kwargs["env"]
 
 
 def test_setup_points_to_dashboard_when_shared_codex_blocks_host_login(
@@ -993,16 +1004,17 @@ class TestInlineCliLogin:
                 "select",
                 side_effect=lambda msg, _c: "mindroom.chat" if "Matrix server" in msg else "codex",
             ),
-            patch.object(config_cli, "confirm", return_value=False),
+            patch.object(config_cli, "confirm", return_value=False) as confirm,
             patch.object(setup_detection, "run_inline_cli_login") as mock_login_no,
         ):
             config_cli.create_first_run_config(rt_no, provider=None, interactive=True)
 
         mock_login_no.assert_not_called()
+        confirm.assert_any_call("Use the optional host fallback (`codex login`) now?", default=False)
         out_no = capsys.readouterr().out
         assert "Setup created" in out_no
         assert "MindRoom keeps starting; your agents can answer once you:" in out_no
-        assert "codex login" in out_no
+        assert "choose Connect Codex" in " ".join(out_no.split())
 
 
 class TestOllamaModelDiscoverySetup:
@@ -1126,8 +1138,11 @@ class TestInteractiveConfigInit:
         assert "Setup ready" in result.output
         assert "Run `claude auth login`" not in result.output
         assert "Set your Matrix homeserver" not in result.output
+        env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+        assert "# Claude Code: `claude auth login`" in env_text
+        assert "Shared Model Connections and choose Connect Codex" in env_text
+        assert "Optional host fallback: run `codex login`" in env_text
         if matrix_server == "self-hosted":
-            env_text = (tmp_path / ".env").read_text(encoding="utf-8")
             assert "MATRIX_HOMESERVER=https://matrix.corp.example\n" in env_text
             assert "MATRIX_SERVER_NAME=corp.example\n" in env_text
 

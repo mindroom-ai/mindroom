@@ -55,15 +55,7 @@ type _Status = Literal["pending", "completed", "failed", "expired"]
 @dataclass(frozen=True, slots=True)
 class _LoginOwner:
     storage_root: Path
-    scope: Literal["user", "shared"]
     user_id: str | None = None
-
-    def __post_init__(self) -> None:
-        if (self.scope == "user" and not (self.user_id or "").strip()) or (
-            self.scope == "shared" and self.user_id is not None
-        ):
-            msg = "A user ID is required for personal Codex and forbidden for shared Codex."
-            raise ValueError(msg)
 
     @property
     def codex_home(self) -> Path:
@@ -168,7 +160,7 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
         if not login.may_publish():
             return "failed"
         login.saving = True
-        if owner.scope == "shared":
+        if owner.user_id is None:
             payload["mindroom_shared_login"] = True
         written = await asyncio.to_thread(
             write_codex_auth,
@@ -207,11 +199,11 @@ class _CodexLoginManager:
         user_id: str,
     ) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
         """Read the user's credentials status and challenge."""
-        return await self._snapshot(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve(), "user", user_id))
+        return await self._snapshot(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve(), user_id))
 
     async def shared_snapshot(self, runtime_paths: RuntimePaths) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
         """Read the dashboard's shared credential status and challenge."""
-        return await self._snapshot(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve(), "shared"))
+        return await self._snapshot(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve()))
 
     async def _snapshot(
         self,
@@ -235,7 +227,7 @@ class _CodexLoginManager:
         """Start or reuse a personal device sign-in."""
         return await self._start_login(
             runtime_paths,
-            _LoginOwner(runtime_paths.storage_root.resolve(), "user", user_id),
+            _LoginOwner(runtime_paths.storage_root.resolve(), user_id),
         )
 
     async def start_shared_login(
@@ -247,7 +239,7 @@ class _CodexLoginManager:
         """Start or reuse the dashboard's shared device sign-in."""
         return await self._start_login(
             runtime_paths,
-            _LoginOwner(runtime_paths.storage_root.resolve(), "shared"),
+            _LoginOwner(runtime_paths.storage_root.resolve()),
             can_publish=can_publish,
         )
 
@@ -261,7 +253,7 @@ class _CodexLoginManager:
         await self._cancel_revoked_login(owner)
         login = self._active.get(owner)
         if login is None:
-            if owner.scope == "user" and sum(key.scope == "user" for key in self._active) >= _MAX_ACTIVE_LOGINS:
+            if owner.user_id is not None and sum(key.user_id is not None for key in self._active) >= _MAX_ACTIVE_LOGINS:
                 msg = "Too many Codex sign-ins are in progress. Try again shortly."
                 raise CodexLoginUnavailableError(msg)
             now = time.time()
@@ -294,11 +286,11 @@ class _CodexLoginManager:
 
     async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str) -> None:
         """Cancel this user's pending sign-in without changing their existing login."""
-        await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve(), "user", user_id))
+        await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve(), user_id))
 
     async def cancel_shared_login(self, runtime_paths: RuntimePaths) -> None:
         """Cancel the shared sign-in, leaving the saved credentials alone."""
-        await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve(), "shared"))
+        await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve()))
 
     async def _cancel_revoked_login(self, owner: _LoginOwner) -> bool:
         if (login := self._active.get(owner)) is None or login.may_publish():
@@ -315,11 +307,11 @@ class _CodexLoginManager:
 
     async def disconnect(self, runtime_paths: RuntimePaths, user_id: str) -> bool:
         """Cancel device login and forget the stored login, if present."""
-        return await self._disconnect(_LoginOwner(runtime_paths.storage_root.resolve(), "user", user_id))
+        return await self._disconnect(_LoginOwner(runtime_paths.storage_root.resolve(), user_id))
 
     async def disconnect_shared(self, runtime_paths: RuntimePaths) -> bool:
         """Drain the shared device sign-in and forget only the dashboard's stored login."""
-        return await self._disconnect(_LoginOwner(runtime_paths.storage_root.resolve(), "shared"))
+        return await self._disconnect(_LoginOwner(runtime_paths.storage_root.resolve()))
 
     async def _disconnect(self, owner: _LoginOwner) -> bool:
         await self._cancel_login(owner)

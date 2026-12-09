@@ -239,8 +239,9 @@ def run_inline_cli_login(preset: str, cli_path: str, *, runtime_paths: RuntimePa
         env = _scrubbed_claude_env()
     elif preset == "codex" and runtime_paths is not None:
         host = resolve_shared_codex_home(runtime_paths, allow_dashboard=False)
+        env = {name: value for name, value in os.environ.items() if name != "CODEX_HOME"}
         if host.codex_home:
-            env = {**os.environ, "CODEX_HOME": str(Path(host.codex_home).expanduser())}
+            env["CODEX_HOME"] = str(Path(host.codex_home).expanduser())
     elif preset == "github_copilot":
         # Use the same home and keychain as the SDK runtime, not a shell-specific login or token override.
         overrides = {"COPILOT_HOME", COPILOT_GITHUB_TOKEN_ENV, "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_DISABLE_KEYTAR"}

@@ -10,7 +10,13 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
+from mindroom.llm.errors import (
+    ENCRYPTED_REPLAY_REJECTED,
+    AuthenticationFailed,
+    InvalidRequest,
+    ProviderError,
+    RateLimited,
+)
 from mindroom.llm.provider import NativeCompactionReplay
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
@@ -410,9 +416,9 @@ class ResponsesAdapter:
 
     def _marked(self, failure: ProviderError, *, dashboard: bool) -> ProviderError:
         """Sanitize dashboard errors or mark an OpenRouter rejection of encrypted replay."""
-        if dashboard:
-            # Keep the typed failure and retry hints, but not the upstream body or provider-supplied code.
-            failure.args = ("The shared Codex request failed.",)
+        if dashboard and isinstance(failure, AuthenticationFailed):
+            failure.args = shared_login_required_error().args
+            failure.code = None
             failure.provider_code = None
         elif (
             self.wire.reset_scope is not None

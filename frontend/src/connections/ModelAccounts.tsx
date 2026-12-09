@@ -103,6 +103,12 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
                 connected: false,
                 has_credentials: false,
                 plan_type: null,
+                ...("active_source" in current &&
+                  ({
+                    active_source: current.host_fallback_connected
+                      ? "host"
+                      : "none",
+                  } as const)),
               }),
             },
         );
@@ -192,11 +198,11 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
     account;
   const configured = models.length > 0;
   const canDisconnect = connected || has_credentials;
-  const host =
-    "host_fallback_connected" in account && account.host_fallback_connected;
+  const usingHost =
+    "active_source" in account && account.active_source === "host";
   const plan = connected
     ? plan_type
-    : !has_credentials && host
+    : usingHost
       ? account.host_fallback_plan_type
       : null;
   const status = connected
@@ -207,7 +213,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
       ? shared
         ? "Stored dashboard login needs attention"
         : "Needs reconnect"
-      : host
+      : usingHost
         ? "Using host CLI login"
         : "Not connected";
   const connectLabel =
@@ -254,11 +260,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
                       ? "No configured models use this shared connection yet."
                       : "No models currently configured"}
                 </p>
-                <StatusLabel
-                  tone={
-                    connected || (host && !has_credentials) ? "set" : "unset"
-                  }
-                >
+                <StatusLabel tone={connected || usingHost ? "set" : "unset"}>
                   {status}
                   {plan ? ` · ${plan}` : ""}
                 </StatusLabel>
@@ -290,7 +292,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
               </AlertDescription>
             </Alert>
           )}
-          {host && !has_credentials && (
+          {usingHost && (
             <p className="text-sm text-muted-foreground">
               Using <code>CODEX_HOME</code> or <code>~/.codex</code> on the
               server. Connect Codex to override it with a dashboard-managed

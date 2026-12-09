@@ -62,7 +62,9 @@ async def model_accounts(snapshot: _CurrentSnapshot) -> dict[str, list[_SharedCo
     return {
         "accounts": [
             _SharedCodexAccount(
-                models=[name for name, model in models.items() if uses_dashboard_shared_codex(model)],
+                models=[
+                    model.display_name or name for name, model in models.items() if uses_dashboard_shared_codex(model)
+                ],
                 connected=status.signed_in,
                 has_credentials=status.has_credentials,
                 plan_type=status.plan_type,

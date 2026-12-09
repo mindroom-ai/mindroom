@@ -433,7 +433,7 @@ async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldow
     host_saved, personal_saved = (home.joinpath("auth.json").read_bytes() for home in (host, personal))
     mark_disconnected_notice_sent(root, _ALICE, "codex")
     models = {
-        "default": _SHARED_CODEX | {"provider": "openai_codex"},
+        "default": _SHARED_CODEX | {"provider": "openai_codex", "display_name": "Shared Sol"},
         "personal": _CODEX,
         "override": _SHARED_CODEX | {"extra_kwargs": {"codex_home": str(host)}},
         "invalid": _SHARED_CODEX | {"extra_kwargs": {"codex_home": 123}},
@@ -491,7 +491,7 @@ async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldow
             auth_file.write_bytes(b"corrupt")
             publish_api_payload(main.app, {"administrators": [_ALICE], "models": models})
             entry = await read()
-            assert entry["models"] == ["default"]
+            assert entry["models"] == ["Shared Sol"]
             assert (entry["active_source"], entry["has_credentials"], entry["connected"]) == ("dashboard", True, False)
             assert (await mutate("connect")).status_code == 200
             assert (await mutate("cancel")).status_code == 204

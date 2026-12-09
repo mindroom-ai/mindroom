@@ -431,7 +431,8 @@ it.each([true, false])(
     vi.mocked(fetch)
       .mockResolvedValueOnce(json({ accounts: [saved] }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(json({ accounts: [dashboardHost] }));
+      // The badge should update optimistically, even before the status read returns.
+      .mockImplementationOnce(() => new Promise(() => {}));
     await act(async () => render(<ModelAccounts shared />));
     expect(screen.getByText("Models: sol")).toBeVisible();
     expect(
