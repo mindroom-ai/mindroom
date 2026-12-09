@@ -1196,7 +1196,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
         return result
 
-    if retained is not None and retained.result is None:
+    if retained is not None:
         # Parent metadata is not authoritative for the identity or models of the paused attempt.
         try:
             stored = await load_retained_subagent_turn(retained, runtime_paths, owner=caller_identity)

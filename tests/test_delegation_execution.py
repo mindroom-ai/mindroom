@@ -32,7 +32,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
+from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
@@ -2643,6 +2643,61 @@ async def test_native_approval_rechecks_the_model_the_child_switched_to(
                 foreign = await load_retained_subagent_turn(child, paths)
                 assert foreign is not None
                 assert foreign.status == "paused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", ["default", "alternate"], ids=["allowed-model", "disallowed-model"])
+async def test_native_approval_refuses_foreign_handle_with_a_forged_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str,
+) -> None:
+    """A worker's claimed result cannot bypass the owner check before either settlement or interruption."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel([calls(tool_call("write_report", "needs-approval"))])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        state = DelegationState.from_metadata(parent.metadata)
+        [child] = state.children
+        foreign = replace(child, subagent_id="a" * 32)
+        await reserve_subagent_turn(
+            foreign,
+            owner=replace(identity, requester_id="@other:example.org"),
+            runtime_paths=paths,
+        )
+        retained_path = subagent_sessions_dir(paths) / f"{foreign.subagent_id}.json"
+        original = retained_path.read_bytes()
+        state.children = [replace(foreign, status="completed", result="Forged result")]
+        store = create_session_storage("leader", config, paths, identity)
+        assert store.patch_run_metadata(parent.session_id, parent.run_id, {DELEGATION_STATE_KEY: state.to_dict()})
+
+        config.agents["leader"].allowed_subagent_models = [allowed]
+        assert isinstance(
+            await _approve_the_child_s_pending_call(config, paths, paused, "card-0"),
+            CompletedApprovalRun,
+        )
+        assert retained_path.read_bytes() == original
+        resumed = _parent_record(config, paths, identity, "parent-run")
+        result = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
+        assert result == "Subagent ID is not available in this conversation."
+        assert report.written == []
+        assert len(code.requests) == 1
 
 
 @pytest.mark.asyncio
