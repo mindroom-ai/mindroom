@@ -265,6 +265,61 @@ def test_reexported_modules_preserve_direct_and_transitive_consumers(tmp_path: P
     assert matched[other] == {"tests/test_other.py"}
 
 
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_opaque_module_reads_follow_lexical_imports(tmp_path: Path, warm: bool) -> None:
+    """Unrelated imports cannot unshadow parameters, but imports in the body can rebind them."""
+    repo = _init_repo(tmp_path)
+    settings, other = "src/mindroom/settings_impl.py", "src/mindroom/other_impl.py"
+    unrelated, direct, nested, consumer = (
+        f"tests/test_{name}.py" for name in ("unrelated", "direct", "nested", "consumer")
+    )
+    _commit(
+        repo,
+        {
+            settings: "VALUE = 1\n",
+            other: "VALUE = 1\n",
+            "src/mindroom/settings.py": "from mindroom.settings_impl import VALUE\n",
+            "src/mindroom/other.py": "from mindroom.other_impl import VALUE\n",
+            unrelated: """
+                import mindroom.settings as settings
+
+                def external():
+                    import external as settings
+
+                def other(settings):
+                    return vars(settings)
+            """,
+            direct: """
+                import mindroom.settings as settings
+
+                def f(settings):
+                    import mindroom.other as settings
+                    return vars(settings)
+            """,
+            nested: """
+                import mindroom.settings as settings
+
+                def outer(settings):
+                    vars(settings)
+
+                    def inner():
+                        import mindroom.other as settings
+                        return vars(settings)
+
+                    return inner()
+            """,
+            consumer: "import mindroom.settings_impl\nimport mindroom.other_impl\n",
+        },
+    )
+    cache = pytest_plan.build_static_analysis(repo) if warm else None
+    _commit(repo, {settings: "VALUE = 2\n", other: "VALUE = 2\n"})
+    tests = pytest_plan.discover_tests(repo)
+    assert pytest_plan._python_tests(repo, {settings, other}, tests, {}, cache) == {
+        settings: {consumer},
+        other: {consumer, direct, nested},
+    }
+
+
 def test_module_values_propagate_through_reexports_but_not_typing_edges(tmp_path: Path) -> None:
     """Follow package, implicit and explicit exports through module-level values, not typing-only uses."""
     impl = "src/pkg/_impl.py"
@@ -911,20 +966,32 @@ def test_fixture_plugin_directory_is_a_global_invalidator(tmp_path: Path, path: 
     assert set(_selected(outputs)) == tests
 
 
-def test_fixture_plugin_top_level_import_fails_closed(tmp_path: Path) -> None:
-    """A plugin imports its top-level dependencies on behalf of the entire suite."""
-    plugin, target = "tests/pytest_fixtures/example.py", "src/pkg/target.py"
+@pytest.mark.parametrize(
+    ("source", "eager"),
+    [
+        pytest.param("import pkg.target\n", True, id="direct"),
+        pytest.param("import pkg.helper\n", True, id="transitive"),
+        pytest.param("def fixture():\n    import pkg.helper\n", False, id="deferred"),
+    ],
+)
+def test_fixture_plugin_imports_fail_closed_only_when_eager(tmp_path: Path, source: str, eager: bool) -> None:
+    """Only a plugin's eager imports run on behalf of the entire suite, even if unused."""
+    plugin, target = "tests/pytest_fixtures/extra.py", "src/pkg/target.py"
+    consumer, other = "tests/test_consumer.py", "tests/test_other.py"
     _write_sources(
         tmp_path,
         {
-            "tests/conftest.py": 'pytest_plugins = ("tests.pytest_fixtures.example",)\n',
-            plugin: "import pkg.target\n",  # Even an unused import runs on plugin load.
+            "tests/conftest.py": 'pytest_plugins = ("tests.pytest_fixtures.extra",)\n',
+            plugin: source,
+            "src/pkg/helper.py": "import pkg.target\n",
             target: "VALUE = 1\n",
+            consumer: "import pkg.target\n",
+            other: "def test_ok(): pass\n",
         },
     )
-    tests = {"tests/test_consumer.py", "tests/test_other.py"}
-    reverse = {plugin: {"tests/test_consumer.py"}}
-    assert pytest_plan._python_tests(tmp_path, {target}, tests, reverse)[target] == tests
+    files = {consumer: _row(plugin), other: _row()}
+    selected, _ = pytest_plan._select(tmp_path, {target}, set(files), files)
+    assert selected == (set(files) if eager else {consumer})
 
 
 def test_module_level_skip_selects_file_for_python_changes(tmp_path: Path) -> None:

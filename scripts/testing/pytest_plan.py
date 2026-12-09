@@ -195,13 +195,14 @@ def _module_prefixes(name: str, modules: dict[str, str], *, exclude: str = "") -
         name = name.rpartition(".")[0]
 
 
-def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iterator[tuple[ast.AST, bool]]:
-    pending = [(tree, True)]
+def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iterator[tuple[ast.AST, bool, ast.AST]]:
+    """Walk runtime nodes with their module-level flag and enclosing import scope."""
+    pending = [(tree, True, tree)]
     while pending:
-        node, top = pending.pop()
+        node, top, scope = pending.pop()
         match node:
             case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"), orelse=orelse):
-                pending.extend((child, top) for child in orelse)
+                pending.extend((child, top, scope) for child in orelse)
             case ast.If(
                 test=ast.Compare(
                     left=ast.Name(id="__name__"),
@@ -210,19 +211,23 @@ def _runtime_nodes(tree: ast.AST, *, track_function_scopes: bool = True) -> Iter
                 ),
                 orelse=orelse,
             ):
-                pending.extend((child, top) for child in orelse)
-            case ast.FunctionDef() | ast.AsyncFunctionDef() if top and track_function_scopes:
+                pending.extend((child, top, scope) for child in orelse)
+            case ast.FunctionDef() | ast.AsyncFunctionDef() if track_function_scopes:
                 # Signatures and decorators execute outside the function; its body does not.
-                yield node, top
-                pending.extend((child, not isinstance(child, ast.stmt)) for child in ast.iter_child_nodes(node))
+                yield node, top, scope
+                pending.extend(
+                    (child, False, node) if isinstance(child, ast.stmt) else (child, True, scope)
+                    for child in ast.iter_child_nodes(node)
+                    if top or isinstance(child, ast.stmt)
+                )
             case _:
-                yield node, top
+                yield node, top, scope
                 if top:
-                    pending.extend((child, True) for child in ast.iter_child_nodes(node))
+                    pending.extend((child, True, scope) for child in ast.iter_child_nodes(node))
                 else:  # Only compound statement blocks can contain nested imports.
                     for field in ("body", "orelse", "finalbody", "handlers", "cases"):
                         if block := getattr(node, field, None):
-                            pending.extend((child, False) for child in block)
+                            pending.extend((child, False, scope) for child in block)
 
 
 _ATTRIBUTE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
@@ -271,36 +276,20 @@ def _record_module_access(
     return None
 
 
-def _function_bindings(
-    bindings: dict[str, set[str]],
-    args: ast.arguments,
-    local_imports: set[str],
-) -> dict[str, set[str]]:
-    # A parameter is not the imported module, unless a function can rebind it with an import.
-    shadowed = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)} - local_imports
+type _Bindings = dict[str, set[str]]
+type _Import = tuple[str, str, str, bool]
+
+
+def _without_parameters(bindings: _Bindings, args: ast.arguments) -> _Bindings:
+    shadowed = {arg.arg for arg in ast.iter_child_nodes(args) if isinstance(arg, ast.arg)}
     if shadowed.isdisjoint(bindings):
         return bindings
     return {name: targets for name, targets in bindings.items() if name not in shadowed}
 
 
-type _Import = tuple[str, str, str, bool]
-
-
-def _import_bindings(imports: list[_Import], *, top_only: bool = False) -> dict[str, set[str]]:
-    bindings: dict[str, set[str]] = defaultdict(set)
-    for _, local, bound, top in imports:
-        if local != "*" and (top or not top_only):
-            bindings[local].add(bound)
-    return bindings
-
-
-def _module_reads(
-    tree: ast.AST,
-    bindings: dict[str, set[str]],
-    local_imports: set[str],
-) -> set[tuple[str, tuple[str, ...], str | None]]:
+def _module_reads(tree: ast.Module, bindings: dict[ast.AST, _Bindings]) -> set[tuple[str, tuple[str, ...], str | None]]:
     """Record qualified and opaque reads on imported bindings, even if not yet resolvable."""
-    pending = [(tree, bindings)]
+    pending: list[tuple[ast.AST, _Bindings]] = [(tree, bindings.get(tree, {}))]
     reads = set()
     while pending:
         node, scope = pending.pop()
@@ -310,7 +299,11 @@ def _module_reads(
                 pending.extend((child, scope) for child in orelse)
                 continue
             case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda():
-                body_scope = _function_bindings(scope, node.args, local_imports)
+                body_scope = _without_parameters(scope, node.args)
+                if local := bindings.get(node):
+                    body_scope = body_scope | {
+                        name: targets | body_scope.get(name, set()) for name, targets in local.items()
+                    }
                 pending.extend(
                     (child, body_scope if isinstance(child, ast.stmt) or child is node.body else scope)
                     for child in ast.iter_child_nodes(node)
@@ -365,7 +358,7 @@ def _local_call_init(tree: ast.Module, calls: list[ast.expr]) -> tuple[set[str],
     names, imports = set(), set()
     for target in calls:  # Append newly reachable calls; each local helper is scanned at most once.
         if isinstance(target, ast.Name) and (function := functions.pop(target.id, None)) is not None:
-            for node, _ in _runtime_nodes(function, track_function_scopes=False):
+            for node, _, _ in _runtime_nodes(function, track_function_scopes=False):
                 match node:
                     case ast.Name(id=name, ctx=ast.Load()):
                         names.add(name)
@@ -377,7 +370,10 @@ def _local_call_init(tree: ast.Module, calls: list[ast.expr]) -> tuple[set[str],
 
 
 def _call_targets(calls: list[ast.expr], imports: list[_Import]) -> Iterator[str]:
-    bindings = _import_bindings(imports, top_only=True)
+    bindings: _Bindings = defaultdict(set)
+    for _, local, bound, top in imports:
+        if top and local != "*":
+            bindings[local].add(bound)
     for func in calls:
         root, attrs = _attribute_chain(func)
         if isinstance(root, ast.Name):
@@ -402,10 +398,10 @@ def _static_facts(tree: ast.Module, code: CodeType, package: str) -> _StaticFact
     import_nodes = []
     used = set()
     top_calls: list[ast.expr] = []
-    for node, top in _runtime_nodes(tree):
+    for node, top, scope in _runtime_nodes(tree):
         match node:
             case ast.Import() | ast.ImportFrom():
-                import_nodes.append((node, top))
+                import_nodes.append((node, top, scope))
             case ast.Name(id=name, ctx=ast.Load()) if top:
                 used.add(name)
             case ast.Call() | ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef() if top:
@@ -424,14 +420,13 @@ def _static_facts(tree: ast.Module, code: CodeType, package: str) -> _StaticFact
     used.update(init_loads)
     requested: dict[str, set[str]] = defaultdict(set)
     imports = []
-    local_imports: set[str] = set()
-    for node, top in import_nodes:
+    bindings: dict[ast.AST, _Bindings] = defaultdict(dict)
+    for node, top, scope in import_nodes:
         for target, local, bound in _import_names(node, package, requested):
             imports.append((target, local, bound, top or node in init_imports))
-            if not top:
-                local_imports.add(local)
-    bindings = _import_bindings(imports)
-    reads = _module_reads(tree, bindings, local_imports) if bindings else set()
+            if local != "*":
+                bindings[scope].setdefault(local, set()).add(bound)
+    reads = _module_reads(tree, bindings) if bindings else set()
     return {
         "imports": imports,
         "import_requested": {name: sorted(attrs) for name, attrs in requested.items()},
@@ -580,6 +575,17 @@ def _resolve_module_reads(
             yield dependency
 
 
+def _eager_files(existing: set[str], top_deps: dict[str, set[str]]) -> set[str]:
+    """Find imports that run during root conftest and fixture plugin initialization."""
+    eager_files = {_CONFTEST} | {path for path in existing if fnmatchcase(path, _FIXTURE_PLUGINS)}
+    pending = list(eager_files)
+    while pending:
+        dependencies = top_deps.get(pending.pop(), set()) - eager_files
+        eager_files.update(dependencies)
+        pending.extend(dependencies)
+    return eager_files
+
+
 def _importers(
     root: Path,
     paths: set[str],
@@ -594,9 +600,9 @@ def _importers(
     dynamic: dict[str, set[str]] = defaultdict(set)
     bindings: dict[str, list[tuple[str, str]]] = defaultdict(list)
     exposed: dict[str, set[tuple[str, str, bool]]] = defaultdict(set)
+    top_deps: dict[str, set[str]] = defaultdict(set)
     for path, facts in _analysis_entries(root, existing, static_analysis or {}):
-        # Top-level imports in a pytest plugin run for the whole suite, even if their names are unused.
-        eager_imports = path.endswith("/__init__.py") or fnmatchcase(path, _FIXTURE_PLUGINS)
+        package = path.endswith("/__init__.py")
         used = set(facts["used_locals"])
         for dependency in _resolve_module_reads(facts, modules, requested):
             dynamic[dependency].add(path)
@@ -609,14 +615,18 @@ def _importers(
                 runtime[dependency].add(path)
                 if top:
                     # Defer implicit re-exports until all import requests are known.
-                    exposed[dependency].add((path, local, eager_imports or local == "*" or local in used))
+                    top_deps[path].add(dependency)
+                    exposed[dependency].add((path, local, package or local == "*" or local in used))
                     if local != "*" and target in (imported, bound):
                         bindings[path].append((local, dependency))
+    eager_files = _eager_files(existing, top_deps)
     _propagate_module_readers(bindings, requested, dynamic)
     module_level = {}
     for target, edges in exposed.items():
         exported = {
-            path for path, local, explicit in edges if explicit or not requested[_module(path)].isdisjoint((local, "*"))
+            path
+            for path, local, explicit in edges
+            if explicit or path in eager_files or not requested[_module(path)].isdisjoint((local, "*"))
         }
         # Only the files using this module opaquely depend on all its re-exports.
         readers = {reader for path, _, _ in edges for reader in dynamic.get(path, ())}
