@@ -2509,6 +2509,68 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", ["default", "alternate"])
+async def test_native_approval_rechecks_the_model_the_child_switched_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str,
+) -> None:
+    """A native approval resumes the saved attempt, not the model in the original call."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    config.agents["leader"].allowed_subagent_models = ["default", "alternate"]
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report", model="default")),
+            answer("Parent done"),
+        ],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+            calls(tool_call("write_report", "needs-approval")),
+            answer("Child resumed"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        assert child.requested_model_name == "alternate"
+        assert report.written == []
+        assert len(code.requests) == 2
+
+        live = config.model_copy(deep=True)
+        live.agents["leader"].allowed_subagent_models = [allowed]
+        assert isinstance(await _approve_the_child_s_pending_call(live, paths, paused, "card-0"), CompletedApprovalRun)
+        parent = _parent_record(live, paths, identity, "parent-run")
+        result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
+        assert isinstance(result, str)
+        if allowed == "alternate":
+            assert "Child resumed" in result
+            assert report.written == ["written"]
+            assert len(code.requests) == 3
+            assert agents.built_models[-1] == "alternate"
+        else:
+            assert "Cannot delegate: model is not allowed. Allowed models: default." in result
+            assert "alternate" not in result
+            assert report.written == []
+            assert len(code.requests) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [2, 3])
 async def test_a_delegated_child_keeps_its_model_budget_after_approval_and_switch(
     tmp_path: Path,

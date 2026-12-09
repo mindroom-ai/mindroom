@@ -1071,7 +1071,8 @@ def _model_refusal(
             return f"Cannot delegate: {detail}."
         return None
 
-    effective = model if model is not None else saved_model
+    # A resumed child runs its saved choice, which can differ from the original call's model.
+    effective = saved_model if saved_model is not None else model
     if effective is None:
         effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
     detail = f"model is not allowed. Allowed models: {', '.join(sorted(allowed))}"
