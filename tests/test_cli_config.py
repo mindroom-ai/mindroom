@@ -1322,6 +1322,24 @@ class TestConfigInit:
         assert (f"CODEX_HOME={host}\n" in env_path.read_text(encoding="utf-8")) is not force
         assert ("Shared Model Connections and choose Connect Codex" in normalize_console_output(result.output)) is force
 
+    def test_init_piped_self_hosted_codex_checks_saved_dashboard_login(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The piped provider picker uses the same readiness probe as --provider codex."""
+        monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: False)
+        monkeypatch.setattr(config_cli, "select", lambda *_: "codex")
+        home = shared_codex_home(tmp_path / "mindroom_data")
+        home.mkdir(parents=True)
+        (home / "auth.json").write_bytes(b"unreadable login")
+        args = ["config", "init", "--path", str(tmp_path / "config.yaml"), "--matrix-server", "self-hosted"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        output = normalize_console_output(result.output)
+        assert "Reconnect or disconnect shared Codex in the Admin Dashboard" in output
+        assert "choose Connect Codex" not in output
+
     def test_init_github_copilot_and_print_alias(self, tmp_path: Path) -> None:
         """Copilot starts with the portable `auto` model and documents its login and token options."""
         target = tmp_path / "config.yaml"

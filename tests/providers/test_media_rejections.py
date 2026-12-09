@@ -37,6 +37,7 @@ from mindroom.providers.errors import part_at, path_tokens
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini.wire import rejected_media as gemini_rejected_media
 from mindroom.providers.openai import chat as chat_adapter
+from mindroom.providers.openai import codex_auth
 from mindroom.providers.openai import responses as responses_adapter
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
@@ -174,7 +175,7 @@ def shared_codex_runtime(tmp_path: Path) -> RuntimePaths:
         {
             "auth_mode": "chatgpt",
             "mindroom_shared_login": True,
-            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})},
+            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "refresh_token": "stored-refresh"},
         },
     )
     return paths
@@ -756,6 +757,7 @@ async def test_dashboard_codex_transcodes_rejected_webp_instead_of_dropping_it(
     [
         (429, "rate_limit_exceeded", RateLimited, None),
         (429, "usage_limit_reached", ProviderError, QUOTA_EXHAUSTED),
+        (401, "usage_limit_reached", ProviderError, QUOTA_EXHAUSTED),
         (403, "authentication_error", AuthenticationFailed, None),
     ],
 )
@@ -766,12 +768,20 @@ async def test_dashboard_codex_keeps_reset_details_but_sanitizes_auth_failures(
     upstream_code: str,
     expected_type: type[ProviderError],
     expected_marker: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keep native quota detail; strip upstream authentication bodies and codes."""
-    message = "The ChatGPT plan resets in 90 seconds." if status == 429 else "upstream-private-auth-body"
+    auth_path = shared_codex_home(shared_codex_runtime.storage_root) / "auth.json"
+    original_auth = auth_path.read_bytes()
+
+    def unexpected_refresh(_token: str) -> dict[str, Any]:
+        pytest.fail("A quota error must not trigger a token refresh")
+
+    monkeypatch.setattr(codex_auth, "_refresh_codex_tokens", unexpected_refresh)
+    message = "The ChatGPT plan resets in 90 seconds." if status != 403 else "upstream-private-auth-body"
     detail = (
         {"message": message, "code": upstream_code, "resets_in_seconds": 90}
-        if status == 429
+        if status != 403
         else {
             "message": message,
             "code": "private-upstream-code",
@@ -790,7 +800,9 @@ async def test_dashboard_codex_keeps_reset_details_but_sanitizes_auth_failures(
     assert failure.status_code == status
     assert failure.code == expected_marker
     assert failure.__cause__ is None
-    if status == 429:
+    assert len(wire.requests) == 1
+    assert auth_path.read_bytes() == original_auth
+    if status != 403:
         assert str(failure) == message
         assert failure.provider_code == upstream_code
         assert failure.retry_after_seconds == 90

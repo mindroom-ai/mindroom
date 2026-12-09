@@ -68,13 +68,16 @@ def test_blank_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "CODEX_HOME" not in run.call_args.kwargs["env"]
 
 
+@pytest.mark.parametrize("bad_encryption_key", [False, True])
 def test_setup_points_to_dashboard_when_shared_codex_blocks_host_login(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    *,
+    bad_encryption_key: bool,
 ) -> None:
     """Even when host Codex works, its CLI cannot fix an unusable dashboard login."""
-    paths = _runtime(tmp_path)
+    paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"} if bad_encryption_key else None)
     write_codex_auth(
         tmp_path / "codex-home",
         {"auth_mode": "chatgpt", "tokens": {"access_token": _make_jwt({"exp": 4102444800})}},

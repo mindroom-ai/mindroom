@@ -321,11 +321,14 @@ def _custom_endpoint_variables(preset: str, env_key: str, runtime_paths: Runtime
 def _probe_codex(runtime_paths: RuntimePaths) -> DetectedProvider | None:
     resolved = resolve_shared_codex_home(runtime_paths)
     cli_path = _resolve_cli_path("codex")
-    status = codex_login_status(
-        codex_home=resolved.codex_home,
-        credentials_manager=get_runtime_credentials_manager(runtime_paths) if resolved.managed else None,
-    )
-    if status.signed_in:
+    try:
+        status = codex_login_status(
+            codex_home=resolved.codex_home,
+            credentials_manager=get_runtime_credentials_manager(runtime_paths) if resolved.managed else None,
+        )
+    except (OSError, ValueError):
+        status = None
+    if status is not None and status.signed_in:
         return DetectedProvider("codex", True, _format_codex_plan(status.plan_type), cli_path=cli_path)
     if resolved.managed:
         return DetectedProvider("codex", False, "Reconnect or disconnect shared Codex in the Admin Dashboard")

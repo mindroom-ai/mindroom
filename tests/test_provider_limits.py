@@ -2727,3 +2727,24 @@ async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_t
     # Priced cost uses full 400k uncached input (400k*3 + 900k*0.3 + 100k*15 = 1.2 + 0.27 + 1.5 = $2.97).
     assert _acct(priced_snap, "vertexai_claude:default").cost_usd_7d == pytest.approx(2.97)
     assert _acct(underscored_snap, "vertexai_claude:default").cost_usd_7d == pytest.approx(2.97)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_shared_codex_credentials_manager_does_not_fall_back_to_host(tmp_path: Path) -> None:
+    """Discovery and quota probing keep an unreadable dashboard login separate from host credentials."""
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(
+        storage_path=tmp_path,
+        process_env={"CODEX_HOME": str(host), "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"},
+    )
+    home = shared_codex_home(paths.storage_root)
+    token = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
+    write_codex_auth(host, token)
+    write_codex_auth(home, token)
+    config = Config(models={"default": ModelConfig(provider="codex", id="gpt-6.2-sol")})
+    [spec] = discover_accounts(config, paths)
+    assert spec.managed_credentials
+    assert spec.target == str(home)
+    snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=paths)
+    [account] = snapshot.accounts
+    assert account.unavailable_reason == "not_signed_in"

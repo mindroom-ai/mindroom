@@ -255,7 +255,7 @@ def _usage_sources_signature(config: Config) -> str:
 
 async def _probe_account(account: AccountSpec, now: datetime, config: Config, paths: RuntimePaths) -> ProbeResult:
     # Discovery binds each probe to its configured models; only official OpenRouter endpoints receive that probe kind.
-    if (
+    if account.probe_kind == "unsupported" or (
         config.ai_policy is not None
         and account.probe_kind in {"codex", "claude_code", "openrouter"}
         and not any(
@@ -266,10 +266,14 @@ async def _probe_account(account: AccountSpec, now: datetime, config: Config, pa
     ):
         return ProbeResult(unavailable_reason="unsupported")
     if account.probe_kind == "codex":
+        try:
+            manager = get_runtime_credentials_manager(paths) if account.managed_credentials else None
+        except (OSError, ValueError):
+            return ProbeResult(unavailable_reason="not_signed_in")
         probe = (
             partial(
                 probe_codex,
-                credentials_manager=get_runtime_credentials_manager(paths),
+                credentials_manager=manager,
                 expected_scope=account.scope_key,
             )
             if account.managed_credentials
@@ -280,8 +284,6 @@ async def _probe_account(account: AccountSpec, now: datetime, config: Config, pa
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":
         return await probe_openrouter(account.target, now)
-    if account.probe_kind == "unsupported":
-        return ProbeResult(unavailable_reason="unsupported")
     return ProbeResult(plan="Pay-as-you-go", account_label="Pay-as-you-go", observed_at=now, succeeded=True)
 
 

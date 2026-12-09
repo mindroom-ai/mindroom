@@ -522,8 +522,7 @@ class ResponsesAdapter:
         kwargs: dict[str, Any] = {}
         replay, client = None, None
         auth = None
-        managed = False
-        dashboard = False
+        managed = dashboard = False
         try:
             client = await self.clients.client()
             auth = self.client_auth(client) if self.client_auth is not None else None
@@ -576,7 +575,8 @@ class ResponsesAdapter:
                 async for event in events:
                     yield event
         except sdk_failures() as error:
-            if client is not None and auth is not None:
+            failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
+            if isinstance(failure, AuthenticationFailed) and client is not None and auth is not None:
                 await _handle_codex_rejection(
                     error,
                     client,
@@ -584,10 +584,7 @@ class ResponsesAdapter:
                     refresh_login=refresh_login,
                     user_scoped=self.settings.auth_scope == "user",
                 )
-            failure = self._marked(
-                provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),
-                dashboard=dashboard,
-            )
+            self._marked(failure, dashboard=dashboard)
             if replay is not None:
                 failure.rejected_media = rejected_media(
                     error,

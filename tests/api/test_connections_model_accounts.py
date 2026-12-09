@@ -68,6 +68,23 @@ def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
     return paths, headers
 
 
+@pytest.mark.asyncio
+async def test_shared_status_with_unresolvable_host_home(tmp_path: Path) -> None:
+    paths = _runtime_paths(
+        tmp_path,
+        trusted_upstream_env() | {"CODEX_HOME": "~definitely_nonexistent_mindroom_user"},
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    publish_api_payload(main.app, {"administrators": [_ALICE]})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        response = await client.get(_SHARED_PATH, headers=trusted_upstream_headers())
+    assert response.status_code == 200
+    [account] = response.json()["accounts"]
+    assert account["host_fallback_connected"] is False
+    assert account["active_source"] == "none"
+
+
 @pytest.mark.parametrize("deny_home", [True, False])
 @pytest.mark.asyncio
 async def test_shared_disconnect_reports_inaccessible_credentials(

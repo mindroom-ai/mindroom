@@ -339,7 +339,10 @@ def codex_login_status(
         if _usable_access_token(tokens) is not None or has_refresh:
             plan_type = _id_token_claim(tokens, "chatgpt_plan_type")
             return CodexLoginStatus(signed_in=True, plan_type=plan_type, has_credentials=True)
-    auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
+    try:
+        auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
+    except CodexAuthError:
+        return CodexLoginStatus(signed_in=False)
     return CodexLoginStatus(signed_in=False, has_credentials=_auth_file_present(auth_path))
 
 
@@ -393,8 +396,8 @@ def _chatgpt_auth(
     credentials_manager: CredentialsManager | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Read the optional ChatGPT login shared by the static routing and login status probes."""
-    auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     try:
+        auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
         return _read_codex_auth(auth_path, credentials_manager=credentials_manager)
     except CodexAuthError:
         return None, None
@@ -544,7 +547,11 @@ def _refresh_unavailable() -> ProviderUnavailable:
 
 
 def _codex_home_path(*, codex_home: str | Path | None) -> Path:
-    return Path(codex_home if codex_home is not None else "~/.codex").expanduser()
+    try:
+        return Path(codex_home if codex_home is not None else "~/.codex").expanduser()
+    except RuntimeError:
+        msg = "Cannot expand Codex home path."
+        raise CodexAuthError(msg) from None
 
 
 def _read_codex_auth(

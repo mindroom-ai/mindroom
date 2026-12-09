@@ -231,14 +231,13 @@ def _spec(
 def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[AccountSpec]:
     """Group configured models into distinct billing accounts with opaque external IDs."""
     shared = resolve_shared_codex_home(runtime_paths)
-    generation = (
-        codex_login_owner(
-            codex_home=shared.codex_home,
-            credentials_manager=get_runtime_credentials_manager(runtime_paths),
-        )
-        if shared.managed
-        else None
-    )
+    generation = None
+    if shared.managed:
+        with suppress(OSError, ValueError):
+            generation = codex_login_owner(
+                codex_home=shared.codex_home,
+                credentials_manager=get_runtime_credentials_manager(runtime_paths),
+            )
     shared_scope = normalize_codex_scope_key(shared.codex_home, generation)
     defaults = {"claude_code": _resolve_cli_scope(None)[1], "codex": shared_scope}
     grouped: dict[str, dict[str, tuple[str | None, list[str], set[tuple[str, str]]]]] = {
