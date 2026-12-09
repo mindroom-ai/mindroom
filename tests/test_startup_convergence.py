@@ -134,7 +134,7 @@ async def test_read_only_database_open_treats_a_file_disappearing_after_stat_as_
 ) -> None:
     """A real SQLite error is not suppressed if the file still exists."""
     database = tmp_path / "agent_a.db"
-    database.touch()
+    database.write_bytes(b"\x00" * 100)
 
     def connect(*_args: object, **_kwargs: object) -> None:
         if vanishes:
@@ -848,7 +848,7 @@ async def test_shared_cursor_blocks_only_if_ownership_is_uncertain(
         assert json.loads(graph.read_bytes())["sessions"]["history"]["markers"]["conversation"] == [1, RUN_DONE]
 
 
-@pytest.mark.parametrize("failure", ["relocated-path", "missing-meta-row", "invalid-version"])
+@pytest.mark.parametrize("failure", ["relocated-path", "missing-meta-row", "invalid-version", "empty-db"])
 async def test_unusable_session_database_blocks_only_its_own_progress(tmp_path: Path, failure: str) -> None:
     """A refused session path or damaged metadata does not freeze other owners' cursors."""
     paths = resolve_runtime_paths(
@@ -869,20 +869,22 @@ async def test_unusable_session_database_blocks_only_its_own_progress(tmp_path: 
     flush, broken_graph = _legacy_progress_files(paths, config, "broken", history="covered")
     _, healthy_graph = _legacy_progress_files(paths, config, "healthy", history="covered")
     broken_before = broken_graph.read_bytes()
+    flush_blocker = "could not open the session database"
+    graph_blocker = "could not read the session database"
     if failure == "relocated-path":
         broken_root = broken.path.parents[1]
         outside = broken_root.rename(tmp_path / "outside-session-volume")
         broken_root.symlink_to(outside, target_is_directory=True)
         flush_blocker = "cannot verify the session database owner"
         graph_blocker = flush_blocker
+    elif failure == "empty-db":
+        broken.path.write_bytes(b"")
     else:
         with broken.transaction(write=True) as connection:
             if failure == "missing-meta-row":
                 connection.execute("DELETE FROM broken_sessions_log_meta WHERE id = 1")
             else:
                 connection.execute("UPDATE broken_sessions_log_meta SET version = 'invalid' WHERE id = 1")
-        flush_blocker = "could not open the session database"
-        graph_blocker = "could not read the session database"
 
     blockers = await prepare_configured_storage(paths, config)
 

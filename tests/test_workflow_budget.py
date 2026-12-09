@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
 
-from mindroom.budgets.run_budget import RunCostBudget, lookup_workflow_budget_binding, run_cost_budget_scope
+from mindroom.budgets.run_budget import (
+    RunCostBudget,
+    lookup_workflow_budget_binding,
+    run_cost_budget_scope,
+    workflow_budget_reporting,
+    workflow_budget_stopped,
+)
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import (
@@ -35,6 +41,7 @@ from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
 from tests.workflow_helpers import CallFailed, NodeFailed, WorkflowStack, tool_args, workflow_stack
 
@@ -376,6 +383,38 @@ async def test_restart_rechecks_a_budget_refused_wait(stack: WorkflowStack, kind
     assert (refused.state, refused.handle, refused.waiting_on) == (WorkflowNodeState.CANCELLED, None, None)
     assert stack.counting_tool.lines == ["once"]
     assert _questions(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_maintenance_settles_a_cancelled_budget_attempt_as_interrupted(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Maintenance can end the run before the task that stopped its script gets to end it."""
+    reconcile = stack.scripts.reconcile_durable
+    reconciled = asyncio.Event()
+
+    async def pause_after_reconcile(*, run_id: str) -> ScriptRunRecord:
+        attempt = await reconcile(run_id=run_id)
+        reconciled.set()
+        await asyncio.Event().wait()  # Settlement cancels the engine's stop task.
+        return attempt
+
+    with workflow_budget_reporting():
+        await stack.start(**_LIMIT)
+        stack.child_script(_turn(1.2))
+        assert await stack.result("@0", "agent", {"prompt": "Go over the cap"}) == "done"
+        monkeypatch.setattr(stack.scripts, "reconcile_durable", pause_after_reconcile)
+        assert await _agent(stack, 1) == "queued"
+
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await reconciled.wait()
+            assert stack.attempt.state is ScriptRunState.CANCELLED
+            await stack.maintain()
+
+        done = stack.store.get_run(stack.run_id)
+        assert (done.state, workflow_budget_stopped(done.run_id)) == (WorkflowRunState.INTERRUPTED, True)
+        assert done.error == "Stopped at the cost limit ($1.20 of $1.00)."
 
 
 @pytest.mark.asyncio
@@ -921,6 +960,45 @@ async def test_reload_interrupts_budget_refusal_after_unattached_agent_finishes(
     assert _states(stack)["@1"] == "completed"
     assert stack.counting_tool.lines == ["once"]
     assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_maintenance_defers_a_contended_budget_recheck(stack: WorkflowStack) -> None:
+    """One maintenance pass must recheck after the run lock opens, without waiting for it inline."""
+    await stack.start(**_LIMIT)
+    finish = asyncio.Event()
+    model = stack.child_script([Await(finish.wait), *_turn()], _turn(1.2))
+    assert await _agent(stack, 0) == "running"
+    await stack.until(lambda: len(model.requests) == 1)
+    assert await stack.result("@1", "agent", {"prompt": "Go over the cap"}) == "done"
+
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=PLUGIN_TOOLS_CHANGED)
+    assert await stack.maintain() == [stack.run_id]
+    assert await _agent(stack, 2) == "queued"
+    run = stack.store.get_run(stack.run_id)
+    assert stack.engine.places_for(run).budget_recheck
+    finish.set()
+    await stack.until(lambda: stack.node_job("@0").status == "completed")
+
+    cond = stack.engine.condition(stack.run_id)
+    locked, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_condition() -> None:
+        async with cond:
+            locked.set()
+            await release.wait()
+
+    async with asyncio.TaskGroup() as tasks, asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        tasks.create_task(hold_condition())
+        await locked.wait()
+        await stack.maintain()
+        release.set()
+
+    async with cond:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await cond.wait_for(lambda: stack.store.get_run(stack.run_id).state is not WorkflowRunState.RUNNING)
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.INTERRUPTED
 
 
 @pytest.mark.parametrize("wait_before_reload", [True, False], ids=["parked-before-reload", "parked-after-reload"])

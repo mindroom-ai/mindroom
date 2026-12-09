@@ -269,6 +269,19 @@ def _fold(
 # --- seq ----------------------------------------------------------------------------------------------------------
 
 
+def test_prepared_store_distinguishes_an_empty_database_from_an_absent_one(tmp_path: Path) -> None:
+    """An empty database blocks cursor migration without being created or initialized by the probe."""
+    path = tmp_path / "sessions" / "code.db"
+    path.parent.mkdir()
+    assert open_prepared_conversation_store(path) is None
+    assert not path.exists()
+    path.touch()
+    with pytest.raises(ValueError, match="Conversation database is not yet in the current layout:"):
+        open_prepared_conversation_store(path)
+    assert path.read_bytes() == b""
+    assert list(path.parent.iterdir()) == [path]
+
+
 def test_prepared_database_path_proof_does_not_read_a_table_named_like_the_pragma(store: ConversationStore) -> None:
     """A table in the DB cannot replace SQLite's report of the path it actually opened."""
     with store.transaction(write=True) as connection:

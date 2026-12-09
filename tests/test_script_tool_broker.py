@@ -18,6 +18,7 @@ import pytest
 
 import mindroom.tools  # noqa: F401
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
@@ -1594,6 +1595,144 @@ async def test_script_broker_cancel_run_closes_accepted_receipt_as_indeterminate
     receipt = broker.get_call(request.run_id, request.call_id)
     assert receipt.state is ScriptCallState.INDETERMINATE
     assert broker._tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_waits_for_in_flight_receipt_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revocation drains an entered publication instead of orphaning a completed tool's result."""
+    broker, token = _broker(tmp_path, events=[])
+    request = _request()
+    publishing, release_publish, published = threading.Event(), threading.Event(), threading.Event()
+    cancel_requested = asyncio.Event()
+    publish = ScriptToolBroker._publish
+
+    def pause_publication(
+        self: ScriptToolBroker,
+        call: ScriptCallRecord,
+        **kwargs: Any,  # noqa: ANN401 - Forwards _publish's keyword arguments.
+    ) -> ScriptCallRecord:
+        publishing.set()
+        release_publish.wait()
+        try:
+            return publish(self, call, **kwargs)
+        finally:
+            published.set()
+
+    def cancel_then_notify(task: asyncio.Task[ScriptCallRecord], *, process_shutdown: bool) -> None:
+        request_task_cancel(task, process_shutdown=process_shutdown)
+        # Cancellation wakes the execution task before this event wakes the test.
+        cancel_requested.set()
+
+    monkeypatch.setattr(ScriptToolBroker, "_publish", pause_publication)
+    monkeypatch.setattr(broker_module, "request_task_cancel", cancel_then_notify)
+    await broker.accept_authenticated(request, f"Bearer {token}")
+    [execution] = broker._tasks.values()
+    cancellation = None
+    try:
+        assert await asyncio.to_thread(publishing.wait, SETTLE_TIMEOUT_SECONDS)
+        broker.store.request_cancel(request.run_id)
+        cancellation = asyncio.create_task(broker.cancel_run(request.run_id))
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await cancel_requested.wait()
+            assert not execution.done(), "The execution task exited while receipt publication was still blocked."
+            release_publish.set()
+            await cancellation
+            assert published.is_set()
+    finally:
+        release_publish.set()
+        if cancellation is not None:
+            await asyncio.gather(cancellation, return_exceptions=True)
+        if publishing.is_set():
+            assert await asyncio.to_thread(published.wait, SETTLE_TIMEOUT_SECONDS)
+
+    receipt = broker.store.get_call(request.run_id, request.call_id)
+    assert receipt.state is ScriptCallState.COMPLETED
+    assert receipt.result == '{"operation": "addition", "result": 3.0}'
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_timeout_retains_blocked_receipt_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown deadline stops waiting without abandoning the execution task's receipt write."""
+    broker, token = _broker(tmp_path, events=[])
+    request = _request()
+    publishing, release_publish = threading.Event(), threading.Event()
+    publish = broker.store.publish_call_result
+
+    def pause_publication(**kwargs: Any) -> ScriptCallRecord:  # noqa: ANN401 - Forwards publish_call_result's keywords.
+        publishing.set()
+        release_publish.wait()
+        return publish(**kwargs)
+
+    monkeypatch.setattr(broker.store, "publish_call_result", pause_publication)
+    await broker.accept_authenticated(request, f"Bearer {token}")
+    [execution] = broker._tasks.values()
+    cancellation = None
+    try:
+        assert await asyncio.to_thread(publishing.wait, SETTLE_TIMEOUT_SECONDS)
+        run = broker.store.request_cancel(request.run_id)
+        cancellation = asyncio.create_task(asyncio.wait_for(broker.cancel_run(run.run_id), timeout=1.0))
+        # Observe expiry without cancelling the waiter again or unblocking the publish thread.
+        done, _pending = await asyncio.wait({cancellation}, timeout=3.0)
+        assert cancellation in done, "cancel_run outlived its deadline while receipt publication was blocked."
+        with pytest.raises(TimeoutError):
+            await cancellation
+        assert execution.cancelling() == 1
+        assert not await drain_script_tool_cleanup(broker, timeout_seconds=0.0)
+
+        release_publish.set()
+        assert await drain_script_tool_cleanup(broker, timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        receipt = broker.store.get_call(request.run_id, request.call_id)
+        assert receipt.state is ScriptCallState.COMPLETED
+        assert receipt.result == '{"operation": "addition", "result": 3.0}'
+    finally:
+        release_publish.set()
+        if cancellation is not None:
+            await asyncio.gather(cancellation, return_exceptions=True)
+        await asyncio.gather(execution, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_run_id", [None, "workflow-1"], ids=["script", "workflow"])
+async def test_cancel_run_preserves_receipt_committed_after_pending_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_run_id: str | None,
+) -> None:
+    """A stale pending scan cannot overwrite or conflict with a concurrently published receipt."""
+    broker, _token = _broker(tmp_path, events=[], workflow_run_id=workflow_run_id)
+    request = _request()
+    _claim_unowned(broker, request)
+    broker.store.request_cancel(request.run_id)
+    pending_read, release_read = threading.Event(), threading.Event()
+    pending_calls = broker.store.pending_calls
+
+    def pause_after_pending_scan(run_id: str) -> list[ScriptCallRecord]:
+        pending = pending_calls(run_id)
+        pending_read.set()
+        release_read.wait()
+        return pending
+
+    monkeypatch.setattr(broker.store, "pending_calls", pause_after_pending_scan)
+    cancellation = asyncio.create_task(broker.cancel_run(request.run_id))
+    try:
+        assert await asyncio.to_thread(pending_read.wait, SETTLE_TIMEOUT_SECONDS)
+        winner = broker.store.publish_call_result(
+            run_id=request.run_id,
+            call_id=request.call_id,
+            state=ScriptCallState.COMPLETED,
+            result=3,
+        )
+    finally:
+        release_read.set()
+        await asyncio.wait_for(cancellation, timeout=SETTLE_TIMEOUT_SECONDS)
+
+    assert broker.store.get_call(request.run_id, request.call_id) == winner
 
 
 @pytest.mark.asyncio

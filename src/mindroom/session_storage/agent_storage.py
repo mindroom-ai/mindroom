@@ -238,7 +238,7 @@ def probe_agent_storage(
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         return postgres_state_storage(path, settings, agent_store_key(agent_name, resolved.execution))
-    connection = connect_read_only_by_name(path, rollback_only=True)
+    connection = connect_read_only_by_name(path)
     if connection is None:
         return None
     with closing(connection):
@@ -249,7 +249,7 @@ def probe_agent_storage(
             return None
     if version != LOG_VERSION:
         return None
-    return ConversationStore(path, read_only=True, sqlite_rollback_only=True, read_timeout=BUSY_TIMEOUT_SECONDS)
+    return ConversationStore(path, read_only=True, read_timeout=BUSY_TIMEOUT_SECONDS)
 
 
 def postgres_state_storage(
