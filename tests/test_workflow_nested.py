@@ -38,7 +38,7 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, receive_workflow_attempt_cost, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.recovery import recover_runs
-from mindroom.workflow_runs.replay import CALLING_NODE
+from mindroom.workflow_runs.replay import CALLING_NODE, RUN_ENDED
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -369,9 +369,14 @@ async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(
 
 
 @pytest.mark.asyncio
-async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_reply(stack: WorkflowStack) -> None:
-    """An explicit resume is not covered by the already-completed group handle of the original start."""
-    root = await stack.start(_SOURCE, owner="turn:reply:delivery")
+@pytest.mark.parametrize("finish_root_first", [True, False], ids=["root-finishes-first", "root-paused"])
+async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_reply(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    finish_root_first: bool,
+) -> None:
+    """The root stops the resumed child by owner in one pass, despite the original group already being complete."""
+    root = await stack.start(_SOURCE, owner="turn:reply:delivery", created_at="2100-01-01T00:00:00Z")
     start = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
     started = await stack.submit("@0", "tool", start)
     child = await _nested(stack, root.run_id)
@@ -382,16 +387,83 @@ async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_
     resume = tool_args("workflow", "workflow_write", action="resume", run_id=child.run_id)
     await stack.submit("@1", "tool", resume)
     await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
-    assert stack.store.get_run(child.run_id).attempt == 2
+    resumed = stack.store.get_run(child.run_id)
+    assert resumed.attempt == 2
+    assert (resumed.owner or "").startswith(f"nested-caller:{root.run_id}:")
+
+    # Recovery visits newest first, so this unrelated reply runs either between root and child or last.
+    probe_date = "2099-01-01T00:00:00Z" if finish_root_first else "2000-01-01T00:00:00Z"
+    stack.reserve(owner="turn:probe:delivery", created_at=probe_date)
+    await stack.restart(kill=True)
+    release_root, root_finished = asyncio.Event(), asyncio.Event()
+    cancel = stack.engine.cancel
+    stops: list[tuple[str, WorkflowRunState, str]] = []
+
+    async def recorded(
+        run_id: str,
+        *,
+        state: WorkflowRunState = WorkflowRunState.CANCELLED,
+        reason: str,
+        **fence: Any,  # noqa: ANN401 - forwards to cancel
+    ) -> WorkflowRun:
+        stops.append((run_id, state, reason))
+        if run_id == root.run_id:
+            await release_root.wait()
+            try:
+                return await cancel(run_id, state=state, reason=reason, **fence)
+            finally:
+                root_finished.set()
+        if run_id == child.run_id and fence.get("epoch") is not None:
+            # If recovery tries to stop the child itself, keep it live until the owner's cleanup finds it too.
+            await root_finished.wait()
+        return await cancel(run_id, state=state, reason=reason, **fence)
+
+    monkeypatch.setattr(stack.engine, "cancel", recorded)
 
     async def reply_closed(entity: str, reply_id: str, delivery_id: str) -> bool:
-        assert (entity, reply_id, delivery_id) == (root.agent_name, "reply", "delivery")
+        assert (entity, delivery_id) == (root.agent_name, "delivery")
+        if reply_id == "probe":
+            # For the last probe, this only wakes the root once the pass yields to its final gather.
+            release_root.set()
+            if finish_root_first:
+                await root_finished.wait()
+            return True
+        assert reply_id == "reply"
         return False
 
-    await stack.restart(kill=True)
-    assert await stack.maintain(reply_open=reply_closed) == []
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            assert await stack.maintain(reply_open=reply_closed) == []
+    finally:
+        release_root.set()
     assert stack.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
-    assert stack.store.get_run(child.run_id).state is WorkflowRunState.INTERRUPTED
+    saved = stack.store.get_run(child.run_id)
+    assert (saved.state, saved.error) == (WorkflowRunState.CANCELLED, RUN_ENDED)
+    child_stops = [stop for stop in stops if stop[0] == child.run_id]
+    assert child_stops == [(child.run_id, WorkflowRunState.CANCELLED, RUN_ENDED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("open_reply", [True, False], ids=["terminal-root", "terminal-intermediate-owner"])
+async def test_recovery_stops_a_surviving_child_of_a_terminal_reply_owner(
+    stack: WorkflowStack,
+    open_reply: bool,
+) -> None:
+    """Neither an open reply nor a live root across a terminal owner can keep the child alive."""
+    root = stack.reserve(owner="turn:reply:delivery")
+    owner = root if open_reply else stack.reserve(owner="nested:middle", parent_run_id=root.run_id)
+    child = stack.reserve(owner="nested:child", parent_run_id=owner.run_id)
+    set_run(stack.store, owner.run_id, state=WorkflowRunState.COMPLETED)
+
+    async def reply_open(_entity: str, _reply_id: str, _delivery_id: str) -> bool:
+        return open_reply
+
+    assert await stack.maintain(reply_open=reply_open) == []
+    assert stack.store.get_run(owner.run_id).state is WorkflowRunState.COMPLETED
+    if not open_reply:
+        assert stack.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
+    saved = stack.store.get_run(child.run_id)
+    assert (saved.state, saved.error) == (WorkflowRunState.CANCELLED, RUN_ENDED)
 
 
 @pytest.mark.asyncio
