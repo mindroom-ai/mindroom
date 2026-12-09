@@ -1,8 +1,8 @@
 """Compose the request pipeline around one provider adapter.
 
 Outermost first: the conversation's held system prompt, portable deferred tool search, media fallback, remote media
-downloads, the malformed tool-call guidance retry, stream retry with the idle limit, the safeguard refusal, the stream
-repetition guard, and request logging. Stages close their inner streams so request logging sees each dispatch end even on
+downloads, the malformed tool-call guidance retry, stream retry, the safeguard refusal, the stream
+guard for repetition and idle reads, and request logging. Stages close their inner streams so request logging sees each dispatch end even on
 early close, repetition, or cancellation.
 Refused attempts are logged too. A URL that cannot be downloaded fails inside the media fallback, which sends its
 note instead. Retries never resend media a route rejected or download media again, since the guidance retry resends
@@ -40,9 +40,9 @@ def wrap_provider(
 ) -> ModelProvider:
     """Return ``adapter`` with the full request pipeline around its ``stream``."""
     provider = WrappedProvider(adapter, partial(logged_stream, log=request_log))
-    provider = WrappedProvider(provider, stream_guard_stream)
+    provider = WrappedProvider(provider, partial(stream_guard_stream, idle_timeout_seconds=idle_timeout_seconds))
     provider = WrappedProvider(provider, refusal_stream)
-    provider = WrappedProvider(provider, partial(retrying_stream, idle_timeout_seconds=idle_timeout_seconds))
+    provider = WrappedProvider(provider, retrying_stream)
     provider = WrappedProvider(provider, guidance_retry_stream)
     provider = WrappedProvider(provider, remote_media_stream)
     provider = WrappedProvider(

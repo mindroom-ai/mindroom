@@ -917,6 +917,7 @@ async def test_repetition_retry_waits_for_its_slot(
     cli = fake_cli(tmp_path / "request", {"turns": [[{"tools": [looping]}]]}, {"turns": [text_turn("Done.")]})
     closing, release = asyncio.Event(), asyncio.Event()
     original_close = ClaudeProcess.close
+    idle_limit = 1.0
 
     async def hold_first_close(process: ClaudeProcess) -> None:
         if not closing.is_set():
@@ -925,11 +926,14 @@ async def test_repetition_retry_waits_for_its_slot(
         await original_close(process)
 
     monkeypatch.setattr(ClaudeProcess, "close", hold_first_close)
+    provider = pipeline_provider(cli.provider(), idle_timeout_seconds=idle_limit)
     with capture_logs() as logs:
         async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
-            turn = tasks.create_task(complete(pipeline_provider(cli.provider()), request))
+            turn = tasks.create_task(complete(provider, request))
             try:
                 await closing.wait()
+                # Retirement deliberately outlasts the full idle limit, not just the rest of the current read's limit.
+                await asyncio.sleep(idle_limit + 0.1)
                 early_retry = any(entry["event"] == "provider_request_retried" for entry in logs)
             finally:
                 release.set()

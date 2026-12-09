@@ -1,15 +1,21 @@
-"""Stop model streams whose recent output repeats exactly.
+"""Stop model streams that stall or whose recent output repeats exactly.
 
 The guard sees only emitted deltas: Chat Completions can hold leading whitespace while looking for an inline thinking
 block, so a whitespace-only stream in that state is not checked in flight.
+
+The idle limit ends attempts with no provider activity for too long. Adapters report semantic provider data
+without output as ``StreamProgress``, so long tool-call arguments or hosted-tool work keep an attempt alive.
+HTTP read timeouts cannot catch a stall when a proxy sends keepalives while an upstream hangs. SDKs may drop
+SSE comments but decode named heartbeat frames (such as ``event: keepalive``), which the wire adapters filter.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.llm.errors import STREAM_DEGENERATE, ProviderUnavailable
+from mindroom.llm.errors import STREAM_DEGENERATE, STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -70,12 +76,41 @@ class _Tail:
         return None
 
 
-async def stream_guard_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+async def _next_event(
+    stream: AsyncIterator[StreamEvent],
+    *,
+    idle_timeout_seconds: float | None,
+    provider: str,
+) -> StreamEvent | None:
+    """Return the next event, raising once the provider stays silent past the idle limit."""
+    if idle_timeout_seconds is None:
+        return await anext(stream, None)
+    deadline = asyncio.timeout(idle_timeout_seconds)
+    try:
+        async with deadline:
+            return await anext(stream, None)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        msg = f"Model stream stalled: no provider event for {idle_timeout_seconds:g}s"
+        raise ProviderUnavailable(msg, provider=provider, status_code=504, code=STREAM_STALLED) from None
+
+
+async def stream_guard_stream(
+    inner: ModelProvider,
+    request: ModelRequest,
+    *,
+    idle_timeout_seconds: float | None = None,
+) -> AsyncIterator[StreamEvent]:
     """Raise before forwarding the delta that reveals a repeating output tail."""
     tails: dict[_Channel, _Tail] = {}
+    timeout = idle_timeout_seconds if request.overrides.transient_retries == "pipeline" else None
     events = inner.stream(request)
     async with closing_async_stream(events):
-        async for event in events:
+        # Once an event arrives, its processing and any resulting stream close are outside the read deadline.
+        while (
+            event := await _next_event(events, idle_timeout_seconds=timeout, provider=inner.identity.provider)
+        ) is not None:
             channel: _Channel | None = None
             chunk = ""
             match event:

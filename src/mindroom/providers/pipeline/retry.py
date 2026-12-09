@@ -1,4 +1,4 @@
-"""Bounded retries for transient provider failures, and the stream idle limit.
+"""Bounded retries for transient provider failures.
 
 This stage retries a failed model request; MindRoom turns off the SDK clients' configurable retries, though google-genai
 still resends on its own in a few places it hardcodes, such as a Gemini file upload's transfer and a dropped connection.
@@ -6,16 +6,10 @@ A failed request is reissued here until the attempt committed: produced output t
 hosted tool that acts or costs, which a retry would run again. A stall is decided the same way. Earlier tool calls and
 their results stay in the conversation; only the
 failed request repeats.
-
-The idle limit ends attempts with no provider activity for too long. Adapters report semantic provider data
-without output as ``StreamProgress``, so long tool-call arguments or hosted-tool work keep an attempt alive.
-HTTP read timeouts cannot catch a stall when a proxy sends keepalives while an upstream hangs. SDKs may drop
-SSE comments but decode named heartbeat frames (such as ``event: keepalive``), which the wire adapters filter.
 """
 
 from __future__ import annotations
 
-import asyncio
 import random
 from dataclasses import dataclass
 from functools import partial
@@ -25,7 +19,6 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     STREAM_STALLED,
     ProviderError,
-    ProviderUnavailable,
     incomplete_turn_error,
 )
 from mindroom.llm.provider import TurnCompleted
@@ -59,26 +52,6 @@ _MAX_STALL_RETRIES = 1
 def _retry_delay_seconds(attempt: int) -> float:
     # Jitter spreads retries from agents that failed on the same incident instead of re-hitting it together.
     return _RETRY_BASE_DELAY_SECONDS * (2**attempt) * (1.0 + random.uniform(0.0, 0.25))  # noqa: S311
-
-
-async def _next_event(
-    stream: AsyncIterator[StreamEvent],
-    *,
-    idle_timeout_seconds: float | None,
-    provider: str,
-) -> StreamEvent:
-    """Return the next event, raising once the provider stays silent past the idle limit."""
-    if idle_timeout_seconds is None:
-        return await anext(stream)
-    deadline = asyncio.timeout(idle_timeout_seconds)
-    try:
-        async with deadline:
-            return await anext(stream)
-    except TimeoutError:
-        if not deadline.expired():
-            raise
-        msg = f"Model stream stalled: no provider event for {idle_timeout_seconds:g}s"
-        raise ProviderUnavailable(msg, provider=provider, status_code=504, code=STREAM_STALLED) from None
 
 
 @dataclass(slots=True)
@@ -166,12 +139,10 @@ async def _fail_empty_incomplete(inner: ModelProvider, request: ModelRequest) ->
 def retrying_stream(
     inner: ModelProvider,
     request: ModelRequest,
-    *,
-    idle_timeout_seconds: float | None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it after a retryable failure that came before the attempt committed.
 
-    A request with ``transient_retries != "pipeline"`` passes through unchanged, without the idle limit. On a route with
+    A request with ``transient_retries != "pipeline"`` passes through unchanged. On a route with
     ``sticky_replay_recovery``, a failure the transient retries did not resolve is resent without provider-encrypted
     replay state, once: a failure of that resend, which ``attempts`` marks and keeps without that state, gets only
     the transient retries the request has left. So a rate limit that used them all up gets the one resend, and a
@@ -201,5 +172,4 @@ def retrying_stream(
         )
         return Retry(recovered)
 
-    next_event = partial(_next_event, idle_timeout_seconds=idle_timeout_seconds, provider=identity.provider)
-    return attempts(WrappedProvider(inner, _fail_empty_incomplete), request, reissue, next_event=next_event)
+    return attempts(WrappedProvider(inner, _fail_empty_incomplete), request, reissue)
