@@ -368,15 +368,8 @@ async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(
         assert nested.state not in LIVE_RUN_STATES
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("finish_root_first", [True, False], ids=["root-finishes-first", "root-paused"])
-async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_reply(
-    stack: WorkflowStack,
-    monkeypatch: pytest.MonkeyPatch,
-    finish_root_first: bool,
-) -> None:
-    """The root stops the resumed child by owner in one pass, despite the original group already being complete."""
-    root = await stack.start(_SOURCE, owner="turn:reply:delivery", created_at="2100-01-01T00:00:00Z")
+async def _resume_nested_child(stack: WorkflowStack, root: WorkflowRun) -> WorkflowRun:
+    """Start, finish, and resume a child inline so its original group is already complete."""
     start = tool_args("workflow", "workflow_write", action="start", source=_SOURCE)
     started = await stack.submit("@0", "tool", start)
     child = await _nested(stack, root.run_id)
@@ -390,6 +383,19 @@ async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_
     resumed = stack.store.get_run(child.run_id)
     assert resumed.attempt == 2
     assert (resumed.owner or "").startswith(f"nested-caller:{root.run_id}:")
+    return resumed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_root_first", [True, False], ids=["root-finishes-first", "root-paused"])
+async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_reply(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    finish_root_first: bool,
+) -> None:
+    """The root stops the resumed child by owner in one pass, despite the original group already being complete."""
+    root = await stack.start(_SOURCE, owner="turn:reply:delivery", created_at="2100-01-01T00:00:00Z")
+    child = await _resume_nested_child(stack, root)
 
     # Recovery visits newest first, so this unrelated reply runs either between root and child or last.
     probe_date = "2099-01-01T00:00:00Z" if finish_root_first else "2000-01-01T00:00:00Z"
@@ -441,6 +447,31 @@ async def test_one_recovery_pass_stops_an_explicitly_resumed_child_of_an_orphan_
     assert (saved.state, saved.error) == (WorkflowRunState.CANCELLED, RUN_ENDED)
     child_stops = [stop for stop in stops if stop[0] == child.run_id]
     assert child_stops == [(child.run_id, WorkflowRunState.CANCELLED, RUN_ENDED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_terminal", [False, True], ids=["orphan-reply", "terminal-owner"])
+async def test_recovery_stops_nested_child_whose_attempt_was_pruned(stack: WorkflowStack, root_terminal: bool) -> None:
+    """A pruned attempt must not strand a resumed child or block its owner's cleanup."""
+    root = await stack.start(_SOURCE, owner="turn:reply:delivery")
+    child = await _resume_nested_child(stack, root)
+    await stack.restart()
+    assert child.script_run_id is not None
+    attempt = stack.script_store.get_run(child.script_run_id)
+    assert attempt.finished_at is not None
+    assert stack.script_store.prune_terminal_run(attempt.run_id, finished_before=attempt.finished_at)
+    if root_terminal:
+        set_run(stack.store, root.run_id, state=WorkflowRunState.COMPLETED)
+
+    async def reply_closed(_entity: str, _reply_id: str, _delivery_id: str) -> bool:
+        return False
+
+    assert await stack.maintain(reply_open=reply_closed) == []
+    expected_root = WorkflowRunState.COMPLETED if root_terminal else WorkflowRunState.INTERRUPTED
+    assert stack.store.get_run(root.run_id).state is expected_root
+    saved = stack.store.get_run(child.run_id)
+    assert (saved.state, saved.error) == (WorkflowRunState.INTERRUPTED, "The record of the run's attempt is gone.")
+    assert stack.store.list_runs(include_finished=False) == []
 
 
 @pytest.mark.asyncio

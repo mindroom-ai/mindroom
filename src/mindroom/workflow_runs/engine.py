@@ -1001,9 +1001,12 @@ class WorkflowEngine:
                 run_state.places = None
             # A run that waits for its next attempt has no process: how its last one ended says nothing about this stop.
             if run.script_run_id is not None and run.state is not WorkflowRunState.STARTING:
-                await self.scripts.revoke(run.script_run_id, reason=reason)
-                attempt = await self.scripts.reconcile_durable(run_id=run.script_run_id)
-                if attempt.state in TERMINAL_SCRIPT_RUN_STATES:
+                try:
+                    await self.scripts.revoke(run.script_run_id, reason=reason)
+                    attempt = await self.scripts.reconcile_durable(run_id=run.script_run_id)
+                except ScriptRunNotFoundError:
+                    attempt = None
+                if attempt is None or attempt.state in TERMINAL_SCRIPT_RUN_STATES:
                     # The same rule as the maintenance pass: an attempt that ended before the stop ends as it did.
                     current = await run_blocking_until_complete(self.store.get_run, run_id)
                     outcome = _run_outcome(current, attempt, stopped=state)
