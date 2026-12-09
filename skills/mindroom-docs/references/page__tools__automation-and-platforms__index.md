@@ -1,6 +1,6 @@
 # Automation & Platforms
 
-Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
+Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes or on boxd cloud machines, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
 
 ## Tools On This Page
 
@@ -11,6 +11,7 @@ Use these tools to invoke AWS Lambda functions, send email through Amazon SES, e
 | [`airflow`] | Nothing | Reading and writing Airflow DAG source files. |
 | [`e2b`] | E2B API key | A hosted code interpreter with file transfer, commands, and temporary public URLs. |
 | [`daytona`] | Daytona API key | A remote sandbox that keeps state and a working directory across calls. |
+| [`boxd`] | boxd API key | A persistent cloud machine per worker scope that keeps files and installed packages between replies. |
 | [`composio`] | Composio API key and connected accounts | Calling selected actions from many apps through one Composio account. |
 | [`custom_api`] | Nothing, or the target API's credentials | HTTP requests to public APIs. |
 
@@ -25,9 +26,10 @@ The sandbox and platform tools read their key from the environment when none is 
 | --- | --- |
 | `e2b` | `E2B_API_KEY` |
 | `daytona` | `DAYTONA_API_KEY` (and `DAYTONA_API_URL` for `api_url`) |
+| `boxd` | `BOXD_API_KEY` (and `BOXD_ORG` for `org`) |
 | `composio` | `COMPOSIO_API_KEY` |
 
-All these tools run in the primary runtime by default; `e2b`, `daytona`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routed-execution)).
+All these tools run in the primary runtime by default; `e2b`, `daytona`, `boxd`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routed-execution)).
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation).
 Toolkits with an `all` option enable every function when `all: true`, regardless of the individual `enable_*` flags.
 
@@ -172,6 +174,57 @@ agents:
       - daytona:
           api_url: https://api.daytona.io
           auto_stop_interval: 30
+```
+
+## [`boxd`]
+
+`boxd` runs code and shell commands on a [boxd](https://boxd.sh) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
+It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
+Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
+Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
+Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
+`created-by` and `mindroom-worker` are reserved by MindRoom and cannot be set in `machine_labels`.
+If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
+Machines created from scratch are isolated from other machines in the boxd organization: they do not join organization networks or receive boot-time credentials.
+In exec and SSH sessions, boxd still injects [organization environment variables and secrets](https://docs.boxd.sh/guides/env-secrets) whose scope matches the machine (`all`, `private` on private machines, or `shared` on shared machines).
+Machines created with `from_snapshot` receive the same matching variables and secrets and can also inherit named networks, files, and credentials from the snapshot itself.
+An explicit `machine_id` uses that existing machine's networking and credentials.
+The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set, otherwise in `fra`.
+The API key stays in MindRoom and is never sent to the machine.
+A machine in standby wakes on the next call; a stopped machine is started.
+The tool never deletes machines, so delete the ones you no longer need in the boxd console.
+The working directory starts at `/home/boxd` and lasts for the current toolkit build: one text reply, or across turns of a voice call until the agent build is rebuilt.
+If an auto-managed machine is deleted, the next call resets the working directory to `/home/boxd` and returns an error, so a retry starts there on a fresh machine.
+Change it with `boxd_files(action="change_directory", ...)` or a standalone `boxd_run(action="shell", command="cd <directory>")` call with a literal directory path.
+Expansions such as `cd ~` and compound commands run in Bash without changing the saved working directory.
+Use `action="shell"` to run TypeScript or other runtimes installed on the machine.
+After `timeout` seconds, MindRoom cancels the exec stream so boxd terminates the command's remote process group; detached background processes outside that group may keep running.
+A command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+It fails to load when no API key is available, reporting `boxd API key is required.`
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | boxd API key. |
+| `org` | `text` | `null` | boxd organization; `null` uses the API key's organization. |
+| `region` | `text` | `null` | `fra` or `nyc`; `null` uses `BOXD_REGION` if set, otherwise boxd's home region (`fra`). |
+| `machine_id` | `text` | `null` | Existing machine to use for every reply instead of finding or creating one. |
+| `from_snapshot` | `text` | `null` | Snapshot to create new machines from, such as one with your tools preinstalled. |
+| `size` | `select` | `null` | `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB of memory) for new machines; `null` uses the organization's default. |
+| `auto_suspend_timeout` | `number` | `null` | Seconds without network traffic before a new machine goes to standby; `0` disables standby. |
+| `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for code and commands run in Bash. |
+| `machine_labels` | `text` | `{}` | JSON object of string label names and values used to find machines and label new ones. |
+| `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names that also separates machine lookups. |
+| `language` | `text` | `python` | `python` or `javascript` for the `code` action. |
+| `timeout` | `number` | `300` | Timeout in seconds for each tool call, including preparing the machine. |
+| `instructions` | `text` | `null` | Custom toolkit instructions replacing the default ones. |
+
+```yaml
+agents:
+  remote_dev:
+    tools:
+      - boxd:
+          region: fra
+          size: 4x16
 ```
 
 ## [`composio`]

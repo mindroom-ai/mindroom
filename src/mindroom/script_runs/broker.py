@@ -20,6 +20,7 @@ from mindroom.approval.tool_approval import (
     toolkit_approval_alias,
 )
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
+from mindroom.cancellation import request_task_cancel
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.script_runs.faults import hold
@@ -34,6 +35,7 @@ from mindroom.script_runs.models import (
     utc_timestamp,
 )
 from mindroom.script_runs.policy import resolve_current_script_tool
+from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
     ScriptCallNotFoundError,
@@ -467,9 +469,16 @@ class ScriptToolBroker:
         while any(key[0] == run_id for key in self._preparing):
             self._preparation_changed.clear()
             await self._preparation_changed.wait()
+        try:
+            run = await asyncio.to_thread(self.store.get_run, run_id)
+        except ScriptRunNotFoundError:
+            run = None
+        handoff = (
+            run is not None and run.run_kind == "workflow" and run.cancellation_reason in WORKFLOW_AUTO_RESUME_REASONS
+        )
         active = [task for key, task in self._tasks.items() if key[0] == run_id and not task.done()]
         for task in active:
-            task.cancel()
+            request_task_cancel(task, process_shutdown=handoff)
         if active:
             await asyncio.gather(*active, return_exceptions=True)
         pending = await asyncio.to_thread(self.store.pending_calls, run_id)
@@ -481,12 +490,7 @@ class ScriptToolBroker:
                 state=ScriptCallState.INDETERMINATE,
                 error=_INDETERMINATE_ERROR,
             )
-        is_script_check = False
-        try:
-            is_script_check = (await asyncio.to_thread(self.store.get_run, run_id)).run_kind == "script_check"
-        except ScriptRunNotFoundError:
-            is_script_check = False
-        if not is_script_check:
+        if run is None or run.run_kind != "script_check":
             await self.runtime_resolver.settle_run_approvals(
                 run_id,
                 reason="Background script ownership was cancelled.",
@@ -663,7 +667,7 @@ class ScriptToolBroker:
         finally:
             for task in tasks:
                 if not task.done():
-                    task.cancel()
+                    request_task_cancel(task, process_shutdown=True)
             cleanup = asyncio.create_task(self._settle_detached_runs(run_ids), name="script-detached-call-cleanup")
             self._cleanups.retain(cleanup)
         await asyncio.wait({cleanup}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
