@@ -86,10 +86,8 @@ class TeamMember:
             self._toolkit_state = self._toolkit_state.merge(state) if self._toolkit_state is not None else state
 
     def set_restored_state(self, state: InitialToolkitState) -> None:
-        """Restore saved state now if already built, or defer to the member's next delegation."""
+        """Stage saved state for the member's next build or run."""
         self._toolkit_state = state
-        if self.built is not None and self._active_runs == 0:
-            state.restore(self.built.spec.toolkit_checkpoints)
 
     def capture_continuation_state(self) -> InitialToolkitState | None:
         """Carry the member's state or refusal to the next attempt."""

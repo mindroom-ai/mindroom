@@ -321,16 +321,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                     if previous.child_agent_name != child.child_agent_name:
                         msg = "Delegation child target no longer matches its retained session"
                         raise RuntimeError(msg)
-                    # LEGACY_COMPAT: retained subagent handles without a parent binding.
-                    # Legacy format: subagent_sessions/<handle>.json omitted parent_run_id.
-                    # Last legacy release: v2026.12.301 at this branch's base; the new writer always includes the field.
-                    # Handling: accept the absent binding; explicit null is a parentless turn, not a legacy handle.
-                    # Coverage: tests/test_legacy_delegation_snapshots.py.
-                    if (
-                        parent_run_id is not None
-                        and "parent_run_id" in payload
-                        and payload["parent_run_id"] != parent_run_id
-                    ):
+                    if parent_run_id is not None and payload.get("parent_run_id") != parent_run_id:
                         msg = "Delegation child no longer matches its parent run"
                         raise RuntimeError(msg)
                     # The retained attempt supplies the run ID; the parent's snapshot may be stale.

@@ -308,7 +308,8 @@ class LoopHooks:
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
     - ``on_toolkit_state``: hands off state before the toolkits close on completion, pause, or failure.
-    - ``persist_toolkit_state``: own the durable checkpoint for this run; team members use the team's checkpoint.
+    - ``persist_toolkit_state``: own this run's durable checkpoint. If False, the caller must persist the state from
+      ``on_toolkit_state`` (teams do this via ``team:members``).
     - ``preserve_cancelled_toolkit_state``: after tool dispatch drains, keep the persisted checkpoint if the cancelled
       run hands an unsettled approval to recovery. Ordinary cancellations leave no toolkit state.
     """

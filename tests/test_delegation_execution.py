@@ -303,7 +303,8 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
     ("tamper", "reason"),
     [
         ("absent", "no retained turn to resume"),
-        ("other-parent", "no longer matches its parent run"),
+        ("other-parent", "Delegation child no longer matches its parent run"),
+        ("legacy-handle", "Delegation child no longer matches its parent run"),
         ("wrong-session", "session no longer matches its retained session"),
         ("wrong-target", "target no longer matches its retained session"),
         ("terminal-session", "session no longer matches its retained session"),
@@ -352,7 +353,7 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         expected = await aload_toolkit_run_state(paths, **checkpoint)
         assert expected is not None
         assert expected["daytona"]["working_directory"] == "/home/daytona/project"
-        if tamper == "other-parent":
+        if tamper in {"other-parent", "legacy-handle"}:
             forged = replace(victim, parent_requirement_id=child.parent_requirement_id)
         elif tamper == "wrong-target":
             forged = replace(child, child_agent_name="leader")
@@ -371,6 +372,10 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
                 forged.subagent_id = "0" * 32
         handles = paths.storage_root / "subagent_sessions"
         handle = handles / f"{forged.subagent_id}.json"
+        if tamper == "legacy-handle":
+            payload = json.loads(handle.read_bytes())
+            assert payload.pop("parent_run_id") == "victim-parent-run"
+            handle.write_text(json.dumps(payload))
         saved_handle = handle.read_bytes() if handle.exists() else None
         victim_handle = handles / f"{victim.subagent_id}.json"
         saved_victim_handle = victim_handle.read_bytes()

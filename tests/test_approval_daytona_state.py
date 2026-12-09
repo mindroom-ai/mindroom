@@ -47,7 +47,7 @@ _IDENTITY = ToolExecutionIdentity(
 )
 
 
-def _config(sandbox_id: str | None, *, gate_files: bool) -> Config:
+def _config(sandbox_id: str | None, *, gate_files: bool, sandbox_os_user: str | None = None) -> Config:
     required = ["calculate", *(["daytona_files"] if gate_files else [])]
     return Config.model_validate(
         {
@@ -56,7 +56,10 @@ def _config(sandbox_id: str | None, *, gate_files: bool) -> Config:
             "agents": {
                 "general": {
                     "display_name": "General",
-                    "tools": [{"daytona": {"sandbox_id": sandbox_id}}, "calculator"],
+                    "tools": [
+                        {"daytona": {"sandbox_id": sandbox_id, "sandbox_os_user": sandbox_os_user}},
+                        "calculator",
+                    ],
                 },
             },
             "models": {"default": {"provider": "synthetic", "id": "synthetic"}},
@@ -274,13 +277,26 @@ async def test_native_approval_preserves_daytona_state(  # noqa: PLR0915
 
 
 @pytest.mark.asyncio
-async def test_first_daytona_approval_refuses_changed_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reloading the config before approval cannot redirect the first Daytona call to a different sandbox."""
+@pytest.mark.parametrize(
+    ("sandbox_id", "reloaded_id", "reloaded_user"),
+    [
+        pytest.param("sandbox-a", "sandbox-b", "daytona", id="sandbox-id"),
+        pytest.param(None, None, "root", id="sandbox-os-user"),
+    ],
+)
+async def test_first_daytona_approval_refuses_changed_sandbox_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_id: str | None,
+    reloaded_id: str | None,
+    reloaded_user: str,
+) -> None:
+    """The first Daytona call cannot switch sandboxes or change the sandbox's OS user after a config reload."""
     sdk = FakeDaytona(monkeypatch)
     original = sdk.add_sandbox("sandbox-a")
     replacement = sdk.add_sandbox("sandbox-b")
     paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(_config(original.id, gate_files=True), paths)
+    config = bind_runtime_paths(_config(sandbox_id, gate_files=True, sandbox_os_user="daytona"), paths)
     get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "fixture-key"})
     write = tool_call("daytona_files", "write", action="create_file", path="state.txt", content="approved")
     install_model_providers(monkeypatch, {"default": ScriptedModel([calls(write), answer("Done")])})
@@ -288,9 +304,10 @@ async def test_first_daytona_approval_refuses_changed_sandbox(tmp_path: Path, mo
     prompt = "Write the file."
     attempt = await respond("general", prompt, config=config, runtime_paths=paths, identity=_IDENTITY)
     assert isinstance(attempt, PausedAttempt)
-    assert sdk.lookups == []
+    assert not sdk.lookups
+    assert not sdk.created
     approvals = approval_calls_for(attempt, default_agent="general", toolkit_names={"daytona_files": "daytona"})
-    reloaded = bind_runtime_paths(_config(replacement.id, gate_files=True), paths)
+    reloaded = bind_runtime_paths(_config(reloaded_id, gate_files=True, sandbox_os_user=reloaded_user), paths)
     resumed = await resume(
         approval_executor(reloaded, paths),
         attempt,
@@ -304,6 +321,10 @@ async def test_first_daytona_approval_refuses_changed_sandbox(tmp_path: Path, mo
     )
 
     assert isinstance(resumed, CompletedApprovalRun)
+    assert not sdk.lookups
+    assert not sdk.created
+    assert not original.files
+    assert not replacement.files
     store = create_session_storage("general", reloaded, paths, _IDENTITY)
     terminal = store.get_run(attempt.run_id)
     assert isinstance(terminal, RunRecord)
@@ -311,7 +332,3 @@ async def test_first_daytona_approval_refuses_changed_sandbox(tmp_path: Path, mo
     failure = json.loads(str(tool.result))
     assert failure["status"] == "error"
     assert "sandbox configuration changed" in failure["message"]
-    assert not sdk.lookups
-    assert not sdk.created
-    assert not original.files
-    assert not replacement.files
