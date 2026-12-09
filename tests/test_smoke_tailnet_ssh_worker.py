@@ -1,4 +1,4 @@
-"""Tests for the tailnet SSH worker smoke's choice of cluster and namespace, and what it takes from the runtime chart."""
+"""Tests for the tailnet SSH worker smoke and its gateway stand-in."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -83,11 +84,17 @@ _GATEWAY = {
 class _Tools:
     """Stands in for kubectl and helm: records every command, and answers those the smoke reads."""
 
-    def __init__(self, *, provider_ids: tuple[str | None, ...] = ("kind://docker/test/node",)) -> None:
+    def __init__(
+        self,
+        *,
+        provider_ids: tuple[str | None, ...] = ("kind://docker/test/node",),
+        probe_phases: tuple[str | None, ...] = ("Succeeded",),
+    ) -> None:
         self.commands: list[list[str]] = []
         self.namespace_exists = False
         self.applied: list[dict[str, Any]] = []
         self._provider_ids = provider_ids
+        self._probe_phases = iter(probe_phases)
 
     def run(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         self.commands.append(command)
@@ -96,6 +103,11 @@ class _Tools:
         return subprocess.CompletedProcess(command, 0, stdout=self._answer(command), stderr="")
 
     def _answer(self, command: list[str]) -> str:
+        if command[5:8] == ["get", "pod", "tailnet-ssh-worker-probe"]:
+            phase = next(self._probe_phases)
+            if phase is None:
+                raise subprocess.CalledProcessError(1, command, stderr="NotFound")
+            return f"{phase}\n"
         match command[3:5]:
             case ["get", "nodes"]:
                 nodes = [
@@ -117,6 +129,21 @@ def _run_smoke(monkeypatch: pytest.MonkeyPatch, tools: _Tools) -> int:
     monkeypatch.setattr(smoke, "run_command", tools.run)
     monkeypatch.setattr(smoke.subprocess, "run", tools.run)
     return smoke.main()
+
+
+class _Clock:
+    """Replace only the module's clock so polling and retries need no real sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 _NOT_KIND = [("aws:///eu-west-1a/i-0abc",), (None,), (), ("kind://docker/test/node", None)]
@@ -178,6 +205,49 @@ def test_the_charts_gateway_is_never_applied(monkeypatch: pytest.MonkeyPatch) ->
         "tailnet-ssh-worker-probe",
         "tailnet-ssh-gateway-stand-in",
     }
+
+
+@pytest.mark.parametrize(
+    ("phases", "timeout", "sleeps", "error"),
+    [
+        pytest.param(("Pending", "Running", "Succeeded"), 30, [2.0, 2.0], None, id="succeeded"),
+        pytest.param(("Running", "Failed"), 30, [2.0], "entered phase Failed", id="failed"),
+        pytest.param(("Running", "Running"), 1, [1.0], "after 1s (last phase: Running)", id="timeout"),
+        pytest.param((None,), 30, [], "returned non-zero exit status 1", id="missing"),
+    ],
+)
+def test_smoke_polls_until_the_probe_finishes_or_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    phases: tuple[str | None, ...],
+    timeout: int,
+    sleeps: list[float],
+    error: str | None,
+) -> None:
+    """Poll through pending phases and capture diagnostics before cleaning up a failed run."""
+    tools = _Tools(probe_phases=phases)
+    clock = _Clock()
+    monkeypatch.setattr(smoke, "time", clock)
+    monkeypatch.setenv("TAILNET_SSH_SMOKE_TIMEOUT_SECONDS", str(timeout))
+
+    assert _run_smoke(monkeypatch, tools) == (0 if error is None else 1)
+    assert clock.sleeps == sleeps
+    [created] = tools.namespaces("create")
+    ns = [*_KUBECTL, "-n", created]
+    poll = [*ns, "get", "pod", "tailnet-ssh-worker-probe", "-o", "jsonpath={.status.phase}"]
+    assert tools.commands.count(poll) == len(phases)
+    if error is None:
+        assert [*ns, "describe", "pods"] not in tools.commands
+        return
+    stderr = capsys.readouterr().err
+    assert stderr.startswith("[error] tailnet SSH smoke failed: ")
+    assert error in stderr
+    assert tools.commands[-4:] == [
+        [*ns, "describe", "pods"],
+        [*ns, "logs", "tailnet-ssh-worker-probe"],
+        [*ns, "logs", "tailnet-ssh-gateway-stand-in"],
+        [*_KUBECTL, "delete", "namespace", created, "--timeout=300s"],
+    ]
 
 
 def test_the_probe_runs_in_the_charts_primary_pod_with_only_its_command_replaced() -> None:
@@ -269,11 +339,29 @@ def _refusing_port() -> Iterator[int]:
         yield sock.getsockname()[1]
 
 
-def test_the_stand_in_sends_the_primary_what_the_worker_sent_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    """It dials the primary where the chart says, is told where sshd is, and answers with sshd's first eight bytes."""
+@pytest.mark.parametrize(
+    "failure",
+    [None, socket.gaierror(socket.EAI_AGAIN, "temporary DNS failure"), ConnectionRefusedError()],
+    ids=["immediate", "dns", "connection-refused"],
+)
+def test_the_stand_in_sends_the_workers_banner_even_after_a_transient_error(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: OSError | None,
+) -> None:
+    """Relay the SSH banner to the primary, retrying a failed initial worker dial."""
     sshd_port, _ = _serve_once(b"SSH-2.0-OpenSSH_10.0\r\n")
     primary_port, told = _serve_once(f"127.0.0.1 {sshd_port}\n".encode())
     monkeypatch.setenv("TAILNET_SSH_PRIMARY_URL", f"http://127.0.0.1:{primary_port}")
+
+    errors = iter((failure, None))
+
+    def dial(address: tuple[str, int], timeout: float) -> socket.socket:
+        if address[1] == sshd_port and (error := next(errors)) is not None:
+            raise error
+        return socket.create_connection(address, timeout)
+
+    monkeypatch.setattr(stand_in, "socket", SimpleNamespace(create_connection=dial))
+    monkeypatch.setattr(stand_in, "time", _Clock())
 
     stand_in.main()
 
@@ -282,6 +370,7 @@ def test_the_stand_in_sends_the_primary_what_the_worker_sent_first(monkeypatch: 
 
 def test_the_stand_in_raises_when_it_cannot_reach_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     """A worker port that never answers fails the stand-in rather than returning a banner."""
+    monkeypatch.setattr(stand_in, "_WORKER_TIMEOUT_SECONDS", 0.0)
     with _refusing_port() as worker_port:
         primary_port, told = _serve_once(f"127.0.0.1 {worker_port}\n".encode())
         monkeypatch.setenv("TAILNET_SSH_PRIMARY_URL", f"http://127.0.0.1:{primary_port}")
@@ -290,6 +379,34 @@ def test_the_stand_in_raises_when_it_cannot_reach_the_worker(monkeypatch: pytest
             stand_in.main()
 
     assert told() == b""
+
+
+def test_the_stand_in_reraises_dns_errors_at_the_worker_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clamp the retry to the remaining budget and preserve the DNS error instead of sending a banner."""
+    primary_port, told = _serve_once(b"worker.smoke.svc.cluster.local 2222\n")
+    clock = _Clock()
+    timeouts: list[float] = []
+    failure = socket.gaierror(socket.EAI_AGAIN, "temporary DNS failure")
+
+    def dial(address: tuple[str, int], timeout: float) -> socket.socket:
+        if address[0] == "127.0.0.1":
+            return socket.create_connection(address, timeout)
+        timeouts.append(timeout)
+        if len(timeouts) == 2:
+            clock.now += timeout
+        raise failure
+
+    monkeypatch.setenv("TAILNET_SSH_PRIMARY_URL", f"http://127.0.0.1:{primary_port}")
+    monkeypatch.setattr(stand_in, "socket", SimpleNamespace(create_connection=dial))
+    monkeypatch.setattr(stand_in, "time", clock)
+    monkeypatch.setattr(stand_in, "_WORKER_TIMEOUT_SECONDS", 0.75)
+
+    with pytest.raises(socket.gaierror) as exc:
+        stand_in.main()
+
+    assert exc.value is failure
+    assert told() == b""
+    assert timeouts == [0.75, 0.25]
 
 
 def test_the_runtime_chart_renders_a_kubernetes_primary_from_the_smokes_values() -> None:
