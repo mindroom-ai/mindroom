@@ -7,6 +7,8 @@ ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 CLUSTER_NAME="mindroom"
 BUILD_PLATFORM_IMAGES="${BUILD_PLATFORM_IMAGES:-1}"
 BUILD_MINDROOM_IMAGES="${BUILD_MINDROOM_IMAGES:-1}"
+# Ignore the selected Buildx builder unless the caller explicitly opts in.
+USE_DOCKER_BUILDX="${USE_DOCKER_BUILDX:-0}"
 
 # Image coordinates used by the Helm chart defaults
 REGISTRY="ghcr.io/mindroom-ai"
@@ -19,20 +21,28 @@ TUWUNEL_IMAGE="${TUWUNEL_IMAGE:-ghcr.io/mindroom-ai/mindroom-tuwunel:latest}"
 cd "${ROOT_DIR}"
 work_dir="$(mktemp -d)"
 
-# Give each job its own process group so cancellation also stops the Buildx plugin.
+# Give each job its own process group so cancellation also stops its subprocesses.
 set -m
 cleanup() {
   local pid
   while IFS= read -r pid; do
     kill -TERM -- "-${pid}" 2>/dev/null || true
   done < <(jobs -p)
-  wait
+  wait 2>/dev/null || true
   rm -rf -- "${work_dir}"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+DOCKER_PLATFORM="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
+
+# Bash handles signal traps during wait, but defers them during foreground commands.
+run_interruptible() {
+  "$@" &
+  wait "$!"
+}
 
 pids=()
 names=()
@@ -41,7 +51,12 @@ start_image_job() {
   local -a command
   if [[ "${build}" == 1 ]]; then
     echo "[images] Building ${image}..."
-    command=(docker buildx build --load -t "${image}" -f "${dockerfile}" .)
+    if [[ "${USE_DOCKER_BUILDX}" == 1 ]]; then
+      command=(docker buildx build --load --platform "${DOCKER_PLATFORM}")
+    else
+      command=(docker build)
+    fi
+    command+=(-t "${image}" -f "${dockerfile}" .)
   else
     echo "[images] Pulling ${image}..."
     command=(docker pull "${image}")
@@ -75,12 +90,11 @@ fi
 # Docker's containerd image store keeps a pulled image's multi-platform index without the other platforms' layers.
 # `kind load docker-image` imports every platform in that index and fails with "content digest ... not found" (kubernetes-sigs/kind#3795).
 # Exporting only the Docker host's platform gives kind a complete archive with either image store.
-DOCKER_PLATFORM="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
 archive="${work_dir}/images.tar"
 
 echo "[images] Loading ${DOCKER_PLATFORM} images into kind cluster '${CLUSTER_NAME}'..."
-docker image save --platform "${DOCKER_PLATFORM}" --output "${archive}" \
+run_interruptible docker image save --platform "${DOCKER_PLATFORM}" --output "${archive}" \
   "${PLATFORM_FRONTEND_IMAGE}" "${PLATFORM_BACKEND_IMAGE}" "${MINDROOM_IMAGE}" "${TUWUNEL_IMAGE}"
-kind load image-archive "${archive}" --name "${CLUSTER_NAME}"
+run_interruptible kind load image-archive "${archive}" --name "${CLUSTER_NAME}"
 
 echo "[images] Done. Helm will use these images with imagePullPolicy=IfNotPresent."
