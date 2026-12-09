@@ -69,16 +69,17 @@ def graph_embedder_signature(config: Config) -> tuple[str, str, str, str]:
 
 def graph_name_for_state_root(state_root: Path, config: Config, runtime_paths: RuntimePaths) -> str:
     """Name a graph from its state root, without resolving or trusting its owner."""
-    return _scoped_graph_name(state_root, config, runtime_paths, graph_embedder_signature(config))
+    scope = state_root.relative_to(runtime_paths.storage_root)
+    if scope.parts[:1] == ("agent_state",):
+        scope = scope.relative_to("agent_state")
+    return _scoped_graph_name(scope.as_posix(), config, graph_embedder_signature(config))
 
 
 def _scoped_graph_name(
-    state_root: Path,
+    scope_key: str,
     config: Config,
-    runtime_paths: RuntimePaths,
     embedder_signature: Sequence[str],
 ) -> str:
-    scope_key = state_root.relative_to(runtime_paths.storage_root).as_posix()
     # Rebuild both the graph and its ingestion progress on a backend or incompatible format change.
     signature = (_GRAPH_BACKEND, *embedder_signature)
     if generation := config.knowledge_graph.generation:
@@ -93,13 +94,12 @@ def graph_scope(
     execution_identity: ToolExecutionIdentity | None,
 ) -> GraphScope:
     """Return the graph of one agent, or of the private instance the identity resolves to."""
-    state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
-    is_private = config.get_agent(agent_name).private is not None
+    resolved = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity)
     embedder_signature = graph_embedder_signature(config)
     return GraphScope(
         agent_name=agent_name,
-        execution_identity=execution_identity if is_private else None,
-        graph_name=_scoped_graph_name(state_root, config, runtime_paths, embedder_signature),
+        execution_identity=execution_identity if resolved.execution.is_private else None,
+        graph_name=_scoped_graph_name(resolved.scope_path.as_posix(), config, embedder_signature),
         embedder_signature=embedder_signature,
     )
 

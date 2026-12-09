@@ -132,7 +132,7 @@ from mindroom.prompt_templates import render_prompt_template, validate_prompt_te
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
 from mindroom.room_settings import REPLY_MODE, THREAD_MODE, resolve_room_setting
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
-from mindroom.workspaces import control_plane_owns_private_templates, validate_workspace_template_dir
+from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -1064,7 +1064,7 @@ class Config(BaseModel):
     def validate_private_template_dirs(self, info: ValidationInfo) -> Config:
         """Ensure private template directories exist when runtime path resolution is available."""
         runtime_paths = _context_runtime_paths(info)
-        if runtime_paths is None or control_plane_owns_private_templates(runtime_paths):
+        if runtime_paths is None or runs_in_sandbox_runner(runtime_paths):
             return self
         for agent_name, agent_config in self.agents.items():
             private_config = agent_config.private

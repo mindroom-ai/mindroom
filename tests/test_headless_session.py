@@ -7,12 +7,15 @@ import json
 import re
 import threading
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 
 from mindroom import ai, headless, logging_config
 from mindroom.agent_cli.lifetime import CliTurnLifetime
+from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS
+from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.messages import Message
@@ -21,6 +24,7 @@ from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.storage_format import StorageFormatError
 from mindroom.timing import timing_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolOutcome
@@ -111,6 +115,82 @@ async def test_headless_session_reopens_the_stopped_conversation_from_disk(
     assert "Remember this request" in _sent(model.requests[-1], "user")
     if not interrupt:
         assert "note.txt" in _sent(model.requests[-1], "tool")
+
+
+@pytest.mark.asyncio
+async def test_headless_session_relocates_v1_history_under_runtime_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reopen a real SQLite conversation from its v1 location without holding the runtime lock for the session."""
+    model = ScriptedModel([answer("Persisted answer"), answer("Continued")])
+    install_model_providers(monkeypatch, {"default": model})
+    config = _config(tools=[])
+    session_id = f"headless:{uuid4().hex}"
+    seed = tmp_path / "seed"
+    async with headless.HeadlessSession(config, agent="coder", storage=seed, session_id=session_id) as original:
+        assert (await original.send("Remember this v1 request")).text == "Persisted answer"
+
+    storage = tmp_path / "storage"
+    v2 = storage / "agent_state/agents/coder/sessions"
+    v1 = storage / "agents/coder/sessions"
+    v1.parent.mkdir(parents=True)
+    (seed / "agent_state/agents/coder/sessions").rename(v1)
+    assert (v1 / "coder.db").is_file()
+    lock_path = storage / "tracking/runtime.lock"
+    lock = try_exclusive_file_lock(lock_path)
+    assert lock is not None
+    (lock_path.parent / "storage_format.json").write_text('{"format_version": 1}', encoding="utf-8")
+    try:
+        with pytest.raises(StorageFormatError, match="another MindRoom process holds"):
+            async with headless.HeadlessSession(config, agent="coder", storage=storage, session_id=session_id):
+                pytest.fail("opened the conversation while the runtime lock was held")
+        assert (v1 / "coder.db").exists()
+        assert not v2.exists()
+    finally:
+        release_file_lock(lock)
+
+    async with headless.HeadlessSession(config, agent="coder", storage=storage, session_id=session_id) as reopened:
+        assert not v1.exists()
+        assert (v2 / "coder.db").is_file()
+        assert not file_lock_is_held(lock_path)
+        assert (await reopened.send("Continue")).text == "Continued"
+    assert "Remember this v1 request" in _sent(model.requests[-1], "user")
+    assert "Persisted answer" in _sent(model.requests[-1], "assistant")
+
+
+@pytest.mark.asyncio
+async def test_headless_rejects_a_dangling_storage_symlink(tmp_path: Path) -> None:
+    """The format gate sees the dangling link, not a supposedly fresh target."""
+    storage = tmp_path / "storage"
+    target = tmp_path / "missing"
+    storage.symlink_to(target, target_is_directory=True)
+    with pytest.raises(StorageFormatError, match="failed storage format validation"):
+        async with headless.HeadlessSession(_config(tools=[]), agent="coder", storage=storage):
+            pytest.fail("opened a session on a dangling storage link")
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_fresh_persistent_headless_session_seals_before_first_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second session must never import state planted after the first one starts writing."""
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("First"), answer("Second")])})
+    config = _config(tools=[])
+    storage = tmp_path / "storage"
+    async with headless.HeadlessSession(config, agent="coder", storage=storage) as session:
+        assert (storage / AGENT_STATE_MIGRATION_RECEIPT).is_file()
+        assert (await session.send("Start")).text == "First"
+
+    planted = storage / "agents/coder/sessions/planted.db"
+    planted.parent.mkdir(parents=True)
+    planted.write_bytes(b"untrusted state from a legacy workspace mount")
+    async with headless.HeadlessSession(config, agent="coder", storage=storage) as session:
+        assert (await session.send("Start another")).text == "Second"
+    assert planted.is_file()
+    assert not (storage / "agent_state" / planted.relative_to(storage)).exists()
 
 
 @pytest.mark.asyncio

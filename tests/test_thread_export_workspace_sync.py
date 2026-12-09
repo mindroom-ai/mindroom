@@ -157,7 +157,7 @@ def _materialize_private_instance(config: Config, runtime_paths: RuntimePaths, r
             session_id="session",
         ),
         create=True,
-    ).state_root
+    ).workspace.root.parent
 
 
 async def test_activity_marks_coalesce_into_one_exact_room_pass(tmp_path: Path) -> None:

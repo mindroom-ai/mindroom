@@ -36,7 +36,7 @@ from mindroom.logging_config import get_logger
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, open_directory_within_root, read_regular_file_within_root
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 
 from ._policy import TEAM_SCOPE_PREFIX, team_memory_root, team_scope
 from .config import (
@@ -152,8 +152,8 @@ def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> l
 def _merge_file_copies(runtime_paths: RuntimePaths, pending: list[str]) -> None:
     storage_root = runtime_paths.storage_root
     copies: dict[str, list[tuple[Path, str]]] = {}
-    for member in _subdirectories(storage_root, Path("agents"), pending):
-        member_files = Path("agents", member, "memory_files")
+    for member in _subdirectories(storage_root, Path("agent_state", "agents"), pending):
+        member_files = Path("agent_state", "agents", member, "memory_files")
         for name in _subdirectories(storage_root, member_files, pending):
             if not _names_member(storage_root, name, member):
                 continue
@@ -288,14 +288,16 @@ class _MemberCopy:
 
 
 def _mem0_member_stores(config: Config, runtime_paths: RuntimePaths) -> list[Path]:
-    """Return the Mem0 stores the runtime itself opens below `agents/`: those of configured shared agents on Mem0.
+    """Return the Mem0 stores the runtime itself opens below `agent_state/agents/`: those of configured shared agents on Mem0.
 
     Earlier releases read team copies only from these, so a copy anywhere else was already unread, and the merge opens
     no store the runtime would not open anyway.
     """
     storage_root = runtime_paths.storage_root.resolve()
     return [
-        mem0_chroma_path(agent_state_root_path(storage_root, agent_name).relative_to(storage_root))
+        mem0_chroma_path(
+            Path("agent_state") / agent_scope_root_path(storage_root, agent_name).relative_to(storage_root),
+        )
         for agent_name, agent in sorted(config.agents.items())
         if memory_backend(config, agent_name) == "mem0" and agent.private is None
     ]
@@ -310,7 +312,7 @@ def _names_member(storage_root: Path, scope_user_id: object, agent_dir: str) -> 
     if not isinstance(scope_user_id, str) or not scope_user_id.startswith(TEAM_SCOPE_PREFIX):
         return False
     members = scope_user_id.removeprefix(TEAM_SCOPE_PREFIX).split("+")
-    return agent_dir in {agent_state_root_path(storage_root, member).name for member in members}
+    return agent_dir in {agent_scope_root_path(storage_root, member).name for member in members}
 
 
 async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -> int | None:

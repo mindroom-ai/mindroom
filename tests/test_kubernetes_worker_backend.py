@@ -2374,6 +2374,25 @@ def test_kubernetes_worker_config_rejects_tailnet_secrets_in_extra_env(tmp_path:
     assert "test-only" not in str(error.value)
 
 
+@pytest.mark.parametrize("prefix", ["agent_state", "agent_state/private_instances", "tracking", "../workers", "", "  "])
+def test_kubernetes_worker_scratch_prefix_stays_out_of_reserved_trees(tmp_path: Path, prefix: str) -> None:
+    """The backend and storage-format gate agree on invalid prefixes and empty overrides."""
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "test-image",
+            "MINDROOM_KUBERNETES_WORKER_STORAGE_PVC_NAME": "test-pvc",
+            "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": prefix,
+        },
+    )
+    if prefix.strip():
+        with pytest.raises(WorkerBackendError, match="MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX"):
+            KubernetesWorkerBackendConfig.from_runtime(paths)
+    else:
+        assert KubernetesWorkerBackendConfig.from_runtime(paths).storage_subpath_prefix == "workers"
+
+
 def test_kubernetes_backend_config_resource_envs_override_defaults(tmp_path: Path) -> None:
     """Resource request/limit env vars override the built-in defaults."""
     config_dir = tmp_path / "cfg"

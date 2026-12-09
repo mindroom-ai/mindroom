@@ -427,7 +427,7 @@ def test_legacy_dynamic_workflow_usage_row_is_preserved(tmp_path: Path) -> None:
         },
     )
     persist_entity_accounts(config, paths)
-    storage = create_agent_state_storage("planner", paths.storage_root / "agents" / "planner")
+    storage = create_agent_state_storage("planner", paths.storage_root / "agent_state" / "agents" / "planner")
     live_run = RunRecord(
         run_id="live-run-1",
         agent_id="planner",

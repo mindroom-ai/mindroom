@@ -10,7 +10,6 @@ from threading import Barrier, Thread
 
 import pytest
 
-from mindroom.durable_write import create_directory_durable
 from mindroom.private_storage import private_instance_identity_store
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstance,
@@ -18,6 +17,7 @@ from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
     ensure_private_instance_identity,
     load_private_instance_identity,
+    private_instance_record_path,
     private_instances_for_agent,
     scan_private_instances_for_agent,
 )
@@ -40,7 +40,7 @@ def test_ensure_persists_and_loads_the_exact_identity_schema(tmp_path: Path) -> 
     )
 
     assert identity == PrivateInstanceIdentity(worker_key=worker_key, requester_id="requester-a")
-    assert json.loads((scope_root / ".mindroom-private-instance.json").read_text(encoding="utf-8")) == {
+    assert json.loads(private_instance_record_path(tmp_path, scope_root).read_text(encoding="utf-8")) == {
         "format": "mindroom-private-instance",
         "version": 1,
         "worker_key": "v1:tenant-a:user_agent:~requester-a:assistant",
@@ -59,7 +59,7 @@ def test_ensure_is_idempotent_for_the_same_identity(tmp_path: Path) -> None:
         worker_key=worker_key,
         requester_id="requester-a",
     )
-    record_path = scope_root / ".mindroom-private-instance.json"
+    record_path = private_instance_record_path(tmp_path, scope_root)
     original_contents = record_path.read_text(encoding="utf-8")
     second = ensure_private_instance_identity(
         tmp_path,
@@ -79,7 +79,14 @@ def test_ensure_initializes_a_new_empty_private_scope(tmp_path: Path) -> None:
 
     identity = ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="requester-a")
 
-    assert load_private_instance_identity(tmp_path, scope_root) == identity
+    assert (
+        identity
+        == load_private_instance_identity(tmp_path, scope_root)
+        == PrivateInstanceIdentity(
+            worker_key=worker_key,
+            requester_id="requester-a",
+        )
+    )
 
 
 @pytest.mark.parametrize("requester_id", ["requester/a", "requester_a"])
@@ -128,62 +135,21 @@ def test_ensure_rejects_whitespace_requester_before_creating_private_directories
     assert not (tmp_path / "private_instances").exists()
 
 
-def test_ensure_uses_durable_directory_creation_for_namespace_and_scope(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """First materialization must durably publish both directory entries before writing metadata."""
+def test_concurrent_first_materialization_uses_one_primary_record(tmp_path: Path) -> None:
+    """Two first materializations serialize creation of the same owner without creating a worker directory."""
     worker_key = "v1:tenant-a:user:~requester-a"
     scope_root = _scope_root(tmp_path, worker_key)
-    original_create_directory = create_directory_durable
-    created_directories: list[tuple[Path, int]] = []
+    start = Barrier(2)
 
-    def record_durable_directory(path: Path, *, mode: int) -> None:
-        created_directories.append((path, mode))
-        original_create_directory(path, mode=mode)
+    def create() -> PrivateInstanceIdentity | None:
+        start.wait(timeout=5)
+        return ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="requester-a")
 
-    monkeypatch.setattr(private_instance_identity_store, "create_directory_durable", record_durable_directory)
-
-    ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="requester-a")
-
-    assert created_directories == [
-        (tmp_path / "private_instances", 0o700),
-        (scope_root, 0o700),
-    ]
-
-
-def test_ensure_concurrently_creates_the_same_private_scope_idempotently(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Concurrent first materialization of one owner must return the same persisted identity."""
-    worker_key = "v1:tenant-a:user:~requester-a"
-    scope_root = _scope_root(tmp_path, worker_key)
-    original_create_directory = create_directory_durable
-    scope_creation_barrier = Barrier(2)
-
-    def synchronize_scope_creation(path: Path, *, mode: int) -> None:
-        if path == scope_root:
-            scope_creation_barrier.wait(timeout=5)
-        original_create_directory(path, mode=mode)
-
-    monkeypatch.setattr(private_instance_identity_store, "create_directory_durable", synchronize_scope_creation)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = [
-            executor.submit(
-                ensure_private_instance_identity,
-                tmp_path,
-                worker_key=worker_key,
-                requester_id="requester-a",
-            )
-            for _ in range(2)
-        ]
-
-    assert [result.result() for result in results] == [
-        PrivateInstanceIdentity(worker_key=worker_key, requester_id="requester-a"),
-        PrivateInstanceIdentity(worker_key=worker_key, requester_id="requester-a"),
-    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(create) for _ in range(2)]
+        assert [result.result() for result in results] == [PrivateInstanceIdentity(worker_key, "requester-a")] * 2
+    assert private_instance_record_path(tmp_path, scope_root).is_file()
+    assert not scope_root.exists()
 
 
 def test_ensure_records_an_exact_scope_then_rejects_a_different_requester(tmp_path: Path) -> None:
@@ -241,8 +207,8 @@ def test_load_rejects_malformed_or_forged_records(tmp_path: Path, payload: objec
     """Schema and worker-key validation must fail closed for invalid record content."""
     worker_key = "v1:tenant-a:user:~requester-a"
     scope_root = _scope_root(tmp_path, worker_key)
-    scope_root.mkdir(parents=True)
-    (scope_root / ".mindroom-private-instance.json").write_text(json.dumps(payload), encoding="utf-8")
+    private_instance_record_path(tmp_path, scope_root).parent.mkdir(parents=True)
+    private_instance_record_path(tmp_path, scope_root).write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(PrivateInstanceIdentityError):
         load_private_instance_identity(tmp_path, scope_root)
@@ -258,9 +224,9 @@ def test_load_rejects_a_record_copied_to_a_different_scope_root(tmp_path: Path) 
         requester_id="requester-a",
     )
     copied_scope_root = _scope_root(tmp_path, "v1:tenant-a:user:~requester-b")
-    copied_scope_root.mkdir(parents=True)
-    (copied_scope_root / ".mindroom-private-instance.json").write_text(
-        (source_scope_root / ".mindroom-private-instance.json").read_text(encoding="utf-8"),
+    private_instance_record_path(tmp_path, copied_scope_root).parent.mkdir(parents=True)
+    private_instance_record_path(tmp_path, copied_scope_root).write_text(
+        private_instance_record_path(tmp_path, source_scope_root).read_text(encoding="utf-8"),
         encoding="utf-8",
     )
 
@@ -296,7 +262,14 @@ def test_round_trips_colon_bearing_requester_ids(
         requester_id=requester_id,
     )
 
-    assert load_private_instance_identity(tmp_path, scope_root) == identity
+    assert (
+        identity
+        == load_private_instance_identity(tmp_path, scope_root)
+        == PrivateInstanceIdentity(
+            worker_key=worker_key,
+            requester_id=requester_id,
+        )
+    )
 
 
 def test_ensure_rejects_a_symlinked_private_instance_namespace(tmp_path: Path) -> None:
@@ -331,7 +304,7 @@ def test_load_rejects_a_symlinked_identity_record(tmp_path: Path, dangling: bool
     """A record symlink is invalid whether or not its target is present."""
     worker_key = "v1:tenant-a:user:~requester-a"
     scope_root = _scope_root(tmp_path, worker_key)
-    scope_root.mkdir(parents=True)
+    private_instance_record_path(tmp_path, scope_root).parent.mkdir(parents=True)
     target = tmp_path / "record-target.json"
     if not dangling:
         target.write_text(
@@ -345,7 +318,7 @@ def test_load_rejects_a_symlinked_identity_record(tmp_path: Path, dangling: bool
             ),
             encoding="utf-8",
         )
-    (scope_root / ".mindroom-private-instance.json").symlink_to(target)
+    private_instance_record_path(tmp_path, scope_root).symlink_to(target)
 
     with pytest.raises(PrivateInstanceIdentityError):
         load_private_instance_identity(tmp_path, scope_root)
@@ -354,7 +327,7 @@ def test_load_rejects_a_symlinked_identity_record(tmp_path: Path, dangling: bool
 def test_load_rejects_a_non_regular_identity_record(tmp_path: Path) -> None:
     """Only a regular file may represent the identity record."""
     scope_root = _scope_root(tmp_path, "v1:tenant-a:user:~requester-a")
-    (scope_root / ".mindroom-private-instance.json").mkdir(parents=True)
+    private_instance_record_path(tmp_path, scope_root).mkdir(parents=True)
 
     with pytest.raises(PrivateInstanceIdentityError):
         load_private_instance_identity(tmp_path, scope_root)
@@ -368,17 +341,16 @@ def test_load_never_blocks_on_a_fifo_swapped_in_after_the_type_check(
     worker_key = "v1:tenant-a:user:~requester-a"
     ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="requester-a")
     scope_root = _scope_root(tmp_path, worker_key)
-    record = scope_root / ".mindroom-private-instance.json"
-    checked_lstat = Path.lstat
+    record = private_instance_record_path(tmp_path, scope_root)
+    checked_open = os.open
 
-    def swap_after_check(path: Path) -> os.stat_result:
-        status = checked_lstat(path)
-        if path == record:
+    def swap_before_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == record.name:
             record.unlink()
             os.mkfifo(record)
-        return status
+        return checked_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(Path, "lstat", swap_after_check)
+    monkeypatch.setattr(os, "open", swap_before_open)
     outcomes: list[BaseException | None] = []
 
     def load() -> None:
@@ -395,7 +367,7 @@ def test_load_never_blocks_on_a_fifo_swapped_in_after_the_type_check(
     blocked = loader.is_alive()
     if blocked:
         # Give the stuck open its writer so the thread can finish.
-        os.close(os.open(record, os.O_WRONLY | os.O_NONBLOCK))
+        os.close(checked_open(record, os.O_WRONLY | os.O_NONBLOCK))
         loader.join(timeout=5)
 
     assert not blocked
@@ -407,8 +379,8 @@ def test_load_rejects_duplicate_json_record_fields(tmp_path: Path) -> None:
     """Repeated JSON object fields must not be collapsed into an accepted schema."""
     worker_key = "v1:tenant-a:user:~requester-a"
     scope_root = _scope_root(tmp_path, worker_key)
-    scope_root.mkdir(parents=True)
-    (scope_root / ".mindroom-private-instance.json").write_text(
+    private_instance_record_path(tmp_path, scope_root).parent.mkdir(parents=True)
+    private_instance_record_path(tmp_path, scope_root).write_text(
         (
             '{"format":"mindroom-private-instance","format":"mindroom-private-instance",'
             '"version":1,"worker_key":"v1:tenant-a:user:~requester-a",'
@@ -426,11 +398,11 @@ def test_scan_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(t
     owned_key = "v1:tenant-a:user:~requester-a"
     ensure_private_instance_identity(tmp_path, worker_key=owned_key, requester_id="requester-a")
     owned_root = _scope_root(tmp_path, owned_key) / "secret"
-    owned_root.mkdir()
+    owned_root.mkdir(parents=True)
     other_scope_key = "v1:tenant-a:user_agent:~requester-b:secret"
     ensure_private_instance_identity(tmp_path, worker_key=other_scope_key, requester_id="requester-b")
     other_scope_root = _scope_root(tmp_path, other_scope_key) / "secret"
-    other_scope_root.mkdir()
+    other_scope_root.mkdir(parents=True)
     recordless_root = tmp_path / "private_instances" / "ghost-0000000000000000" / "secret"
     recordless_root.mkdir(parents=True)
     (tmp_path / "private_instances" / "ghost-0000000000000000" / "other_agent").mkdir()
@@ -454,13 +426,13 @@ def test_scan_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(t
                 PrivateInstance(recordless_root, None),
                 PrivateInstance(malformed_scope / "secret", None),
             ),
-            key=lambda instance: instance.state_root,
+            key=lambda instance: instance.scope_root,
         ),
     )
 
 
 def test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote(tmp_path: Path) -> None:
-    """A self-consistent owner record that sandbox runner code plants in a scope names no owner until the primary materializes it."""
+    """Only the matching authenticated requester can make a legacy owner record authoritative."""
     requester_id = "@secret:example.test"
     worker_key = f"v1:tenant-a:user:~{requester_id}"
     scope_root = _scope_root(tmp_path, worker_key)
@@ -476,12 +448,15 @@ def test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote(tm
         ),
         encoding="utf-8",
     )
-    assert load_private_instance_identity(tmp_path, scope_root) == PrivateInstanceIdentity(worker_key, requester_id)
+    assert load_private_instance_identity(tmp_path, scope_root) is None
 
     assert private_instances_for_agent(tmp_path, "secret", "user") == (PrivateInstance(scope_root / "secret", None),)
 
-    # A scope from an earlier release gains its owner at the requester's next turn.
-    ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id=requester_id)
+    assert not private_instance_record_path(tmp_path, scope_root).exists()
+    identity = ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id=requester_id)
+    assert identity == PrivateInstanceIdentity(worker_key, requester_id)
+    assert private_instance_record_path(tmp_path, scope_root).is_file()
+    assert load_private_instance_identity(tmp_path, scope_root) == identity
     assert private_instances_for_agent(tmp_path, "secret", "user") == (
         PrivateInstance(scope_root / "secret", requester_id),
     )

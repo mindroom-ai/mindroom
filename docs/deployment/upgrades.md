@@ -29,13 +29,21 @@ The bridge moves legacy Spotify tokens out of the `spotify` credential document 
 MindRoom records each storage volume's format in `tracking/storage_format.json`. The stamp records the format, the MindRoom release that wrote it, and the time it was written. A separate `MINDROOM_SESSION_STORAGE_PATH` has its own stamp; mount both volumes before starting and back up and restore them together.
 
 - **Fresh storage** has no MindRoom runtime state. Logs, configuration and agent workspaces alone do not make a primary volume an existing install. MindRoom stamps fresh storage after startup migrations and the journal import finish without blockers.
-- **Existing storage without a stamp** is pre-v1 (v0). The v1 bridge still accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
+- **Existing storage without a stamp** is pre-v1 (v0). This release accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
 - **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Follow the [bridge steps below](#running-a-bridge-release) for both upgrades and restored backups.
 - **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
 
-The format gate protects `mindroom run`; offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
+The format gate protects `mindroom run` and headless sessions and workflows that use persistent storage. Offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
 
 Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
+
+### Moving primary agent state (storage format v2)
+
+Back up storage and stop the old primary and runners before upgrading. The v2 bridge copies sessions, memory databases, primary browser state, and other known primary-owned agent data into `agent_state/` before removing the legacy copies. Workspaces, including former private workspace roots, stay in place. Separate session volumes and workspace mounts do not move. Allow space for copies of the files being migrated and any pending database conversions. Files with hardlinks into workspaces can continue to use space at their old locations.
+
+An operator-linked `agents/` directory must point to a disjoint directory outside the primary storage root. The migration stops before moving files if the link points into the root, to the root itself, or to an ancestor. For a supported link, workspaces stay in place while legacy primary state is copied into `agent_state/`. The migration refuses links at other workspace namespace boundaries, such as individual agent directories, and refuses nested mounts and special files in state being moved or its destination. Symlinks within workspace contents stay in place. The primary waits for prerequisite record migrations and relocation to finish before opening v2 stores. If startup reports a blocker, inspect the named legacy entry with the old writers stopped and repair it or restore from a known-good backup before retrying. An interrupted copy resumes on restart. Once the migration completes, MindRoom does not import data later added to the workspace trees.
+
+Rollback is unsafe as soon as relocation starts, even if the v1 stamp is still present. Do not use `helm upgrade --atomic` for this transition: an automatic rollback can start an older primary against partially relocated storage. To roll back, stop all writers and restore a coordinated pre-upgrade backup of the affected volumes and databases. Swapping individual `.pre-storage-v2` files cannot undo relocation.
 
 ### Running a bridge release
 
@@ -321,6 +329,8 @@ Files, databases, credentials, workspaces, and histories keep their contents.
 Each old directory name stays behind as a relative symlink to its new directory, so absolute workspace paths and script shebangs keep working.
 Keep these links when backing up and restoring the volumes; they are not recreated if lost.
 Worker credential directories are not moved.
+
+If a private scope has only a legacy in-scope owner record, the move preserves its paths but does not grant primary ownership. Discovery and thread exports resume when the matching requester next materializes that scope on an authenticated turn.
 
 Private scopes without an owner record, which older releases could create, are left in place with the warning `Preserving private scope without an owner record; not migrating`.
 They are not attached to the requester's new private scope.

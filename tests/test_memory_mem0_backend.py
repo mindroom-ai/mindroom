@@ -51,7 +51,7 @@ from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     private_instance_scope_root_path,
     resolve_worker_key,
 )
@@ -127,7 +127,7 @@ async def test_store_conversation_memory_uses_explicit_execution_identity_for_de
             execution_identity=execution_identity,
         )
 
-    general_root = agent_state_root_path(storage_path, "general")
+    general_root = agent_scope_root_path(storage_path / "agent_state", "general")
     assert list(stores) == [general_root]
     assert [(entry["user_id"], entry["metadata"]) for entry in (await stores[general_root].get_all())["results"]] == [
         ("agent_general", {"type": "conversation", "session_id": "session-alice", "agent": "general"}),
@@ -467,9 +467,9 @@ async def test_private_agent_explicit_mem0_uses_private_instance_storage(
         )
         assert deleted is None
 
-    expected_private_path = private_instance_scope_root_path(storage_path, worker_key) / "general"
+    expected_private_path = private_instance_scope_root_path(storage_path / "agent_state", worker_key) / "general"
     assert set(memories_by_path) == {expected_private_path}
-    assert agent_state_root_path(storage_path, "general") not in memories_by_path
+    assert agent_scope_root_path(storage_path / "agent_state", "general") not in memories_by_path
     assert any(result.get("memory") == "Private note" for result in search_results)
 
 
@@ -575,7 +575,7 @@ async def test_mixed_private_team_mem0_member_crud_is_rejected(storage_path: Pat
         with pytest.raises(ValueError, match=rejection):
             await delete_agent_memory(calculator_memory_id, "calculator", config, runtime_paths_for(config))
 
-    assert list(stores) == [agent_state_root_path(storage_path, "calculator")]
+    assert list(stores) == [agent_scope_root_path(storage_path / "agent_state", "calculator")]
 
 
 @pytest.mark.asyncio
@@ -596,7 +596,7 @@ async def test_reads_never_create_a_team_store_no_turn_has_written(storage_path:
             await delete_agent_memory("unknown-id", "general", config, runtime_paths)
 
     assert hit["memory"] == "General note"
-    assert list(stores) == [agent_state_root_path(storage_path, "general")]
+    assert list(stores) == [agent_scope_root_path(storage_path / "agent_state", "general")]
     assert not (storage_path / "team_memory").exists()
 
 
@@ -649,8 +649,8 @@ async def test_a_team_memory_is_one_record_every_member_edits_alone(storage_path
 
     assert set(stores) == {
         team_root,
-        agent_state_root_path(storage_path, "general"),
-        agent_state_root_path(storage_path, "calculator"),
+        agent_scope_root_path(storage_path / "agent_state", "general"),
+        agent_scope_root_path(storage_path / "agent_state", "calculator"),
     }
 
 
@@ -1187,14 +1187,16 @@ async def test_a_record_of_another_scope_in_an_agents_store_is_not_that_agents_m
     """A store answers for its own scope only: a team record an unmerged store still holds is not editable as the agent's."""
     stores, create_memory = fake_mem0_stores()
     backend = Mem0MemoryBackend(runtime_paths=runtime_paths_for(config), create_memory=create_memory)
-    agent_store = await create_memory(agent_state_root_path(storage_path, "general"), config)
+    agent_store = await create_memory(agent_scope_root_path(storage_path / "agent_state", "general"), config)
     await agent_store.add([{"role": "user", "content": "Left team copy"}], user_id=_TEAM_ID, metadata={})
     (left,) = (await agent_store.get_all(filters={"user_id": _TEAM_ID}))["results"]
 
     assert await backend.get(left["id"], "general", config) is None
     with pytest.raises(MemoryNotFoundError):
         await backend.update(left["id"], "Edited", "general", config)
-    assert await _scope_entries(stores[agent_state_root_path(storage_path, "general")], _TEAM_ID) == ["Left team copy"]
+    assert await _scope_entries(stores[agent_scope_root_path(storage_path / "agent_state", "general")], _TEAM_ID) == [
+        "Left team copy",
+    ]
 
 
 @pytest.mark.asyncio

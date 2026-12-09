@@ -6,16 +6,16 @@ This page covers where MindRoom keeps its data, what to back up, how to configur
 
 MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `MINDROOM_STORAGE_PATH` to use another directory.
 
-- `agents/*/sessions/` and `teams/*/sessions/` - Conversation history (SQLite)
-- `agents/*/chroma/` - Per-agent Mem0 ChromaDB storage
-- `agents/*/mem0/` - Per-agent Mem0 history, which keeps the text of changed and deleted memories and the recent conversation messages Mem0 reads when it extracts memories
+- `agent_state/agents/*/sessions/`, `agent_state/private_instances/*/*/sessions/`, and `teams/*/sessions/` - Conversation history (SQLite)
+- `agent_state/agents/*/chroma/` - Per-agent Mem0 ChromaDB storage
+- `agent_state/agents/*/mem0/` - Per-agent Mem0 history, which keeps the text of changed and deleted memories and the recent conversation messages Mem0 reads when it extracts memories
 - `agents/*/workspace/` - Per-agent workspace files, including file-backed memory
 - `team_memory/` - Team memory shared by each team's members: one Mem0 store all teams share (`chroma/`, `mem0/`), each team's records kept apart, and each team's `MEMORY.md` under `team_memory/team_<sorted_members>/`
-- `private_instances/` - The same per-agent directories for private agents, one tree per requester scope
+- `private_instances/` - Private workspaces, one tree per requester scope; their primary-owned state lives in `agent_state/private_instances/`
 - `shared_directories/` - [Shared directories](https://docs.mindroom.chat/tools/execution-and-coding/#shared_directories) at `shared_directories/<agent>/<name>/`; deleting one leaves an empty folder, and the directories of agents removed from the config stay until you delete them
 - `knowledge_db/` - Knowledge base vector stores
 - `knowledge_git/` - Git data of [Git-backed knowledge bases](https://docs.mindroom.chat/knowledge/#checkout-layout)
-- `tracking/` - Durable response and callback state, including the SQLite event journal, that prevents duplicate replies across restarts
+- `tracking/` - Primary authority records (including private-instance ownership) and durable response and callback state, including the SQLite event journal
 - `control_state/` - Primary-only control records, such as [external triggers](https://docs.mindroom.chat/external-triggers/), [background script](https://docs.mindroom.chat/tools/background-scripts/) runs, and [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/#safe-send-retries) send receipts, unless [`MINDROOM_CONTROL_STATE_PATH`](https://docs.mindroom.chat/configuration/#environment-variables) points elsewhere
 - `credentials/` - Credentials saved in the dashboard or by tools; keys from the environment are read at each start and not stored (see [Credentials from the Environment](https://docs.mindroom.chat/oauth-framework/#credentials-from-the-environment))
 - `private_oauth/` - Per-user and per-agent connection credentials, such as OAuth tokens
@@ -26,7 +26,8 @@ MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `
 - `encryption_keys/` - Matrix E2EE keys (if enabled)
 - `sync_continuity/` - Per-agent Matrix rooms still being joined and decrypted, kept across restarts
 
-Set `MINDROOM_SESSION_STORAGE_PATH` to move agent and team session databases to a separate root; memory stays under the storage directory.
+Set `MINDROOM_SESSION_STORAGE_PATH` to store sessions on a separate volume; memory stays under the storage directory. A separate session volume keeps its existing `agents/`, `private_instances/`, and `teams/` layout.
+The session volume cannot be the main storage root, contain a worker-writable tree, or be inside one. This applies to both the configured path and its resolved target. On the main storage volume, worker-writable trees include `agents/`, `private_instances/`, `shared_directories/`, the static runner's `sandbox-runner/` scratch directory, and dedicated-worker scratch under `workers/` and any Kubernetes prefix set by `MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX`.
 
 ### Backups
 

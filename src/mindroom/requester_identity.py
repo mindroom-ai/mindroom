@@ -380,7 +380,7 @@ def _verified_requesters(
                 requesters.add(requester)
         except (OSError, ValueError, RuntimeError, YAMLError) as exc:
             # Discovery enumerates each observed leaf directly under its scope, even for normalized aliases.
-            failures.append((record.state_root.parent, exc))
+            failures.append((record.scope_root.parent, exc))
             logger.warning("Could not verify private requester routing", agent=agent_name, error=str(exc))
     return sorted(requesters), failures
 

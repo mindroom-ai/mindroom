@@ -37,7 +37,7 @@ from mindroom.providers.openai.codex_auth import CodexAuthError, delete_codex_au
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
 from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
@@ -2161,7 +2161,7 @@ async def test_rich_7d_analytics_token_mix_normalization_cache_savings_and_recon
 
     # Long-lived "code" session updated today mixes an out-of-window Nov 10 run with in-window Anthropic & OpenAI runs.
     persist_runs(
-        create_agent_state_storage("code", paths.storage_root / "agents" / "code"),
+        create_session_storage("code", config, paths, None),
         ConversationSession(kind="agent", session_id="long-lived", owner_id="code"),
         # Anthropic parser records total_tokens = input + output (cache read/write sit outside input/total).
         _usage_run(
@@ -2200,7 +2200,7 @@ async def test_rich_7d_analytics_token_mix_normalization_cache_savings_and_recon
     )
     # "research" mixes ambiguous priced Codex, priced Anthropic, and unpriced Google (cache inside input, no savings).
     persist_runs(
-        create_agent_state_storage("research", paths.storage_root / "agents" / "research"),
+        create_session_storage("research", config, paths, None),
         ConversationSession(kind="agent", session_id="res-1", owner_id="research"),
         _usage_run(
             "run-cdx-1",
@@ -2619,7 +2619,7 @@ async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_age
 
     # agent_a reports cache_read > input_tokens (clamped uncached=0; cost = 0*5 + 150k*1 + 10k*15 = $0.30).
     persist_runs(
-        create_agent_state_storage("agent_a", paths.storage_root / "agents" / "agent_a"),
+        create_session_storage("agent_a", config, paths, None),
         ConversationSession(kind="agent", session_id="s-a", owner_id="agent_a"),
         _usage_run(
             "run-a",
@@ -2634,7 +2634,7 @@ async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_age
     )
     # agent_b reports cache_read=0 (uncached=100k; cost = 100k*5 + 0 + 10k*15 = $0.65).
     persist_runs(
-        create_agent_state_storage("agent_b", paths.storage_root / "agents" / "agent_b"),
+        create_session_storage("agent_b", config, paths, None),
         ConversationSession(kind="agent", session_id="s-b", owner_id="agent_b"),
         _usage_run(
             "run-b",

@@ -62,6 +62,16 @@ def test_personal_model_credentials_are_sensitive(tmp_path: Path) -> None:
     assert policy.storage_root / "primary_runtime_scoped_credentials" in local_sandbox._sensitive_paths(policy)
 
 
+@pytest.mark.parametrize("relative", ["agent_state/agents/other/sessions", "tracking/agents/other"])
+def test_sandbox_refuses_workdir_grants_in_primary_state(tmp_path: Path, relative: str) -> None:
+    """An explicit workdir grant cannot expose another agent's sessions or tracking records."""
+    policy = _policy(tmp_path)
+    workdir = policy.storage_root / relative
+    workdir.mkdir(parents=True)
+    with pytest.raises(LocalSandboxError, match="Unsafe local shell sandbox root"):
+        local_sandbox.prepare_local_sandbox(replace(policy, workdir_root=workdir), ["true"], {}, str(workdir))
+
+
 @pytest.mark.parametrize(
     ("authored", "error"),
     [

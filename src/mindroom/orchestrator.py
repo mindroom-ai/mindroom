@@ -124,6 +124,7 @@ from .database_runtime import clear_pinned_database_settings, pin_database_setti
 from .event_journal.opening import OpenEventJournal, bind_event_journal, open_event_journal
 from .logging_config import get_logger, setup_logging
 from .orchestration.accounts import prepare_managed_accounts, prepare_owner_account, validate_entity_accounts
+from .orchestration.agent_state_migration import agent_state_prerequisites_error
 from .orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from .orchestration.computer_runtime import ComputerRuntimeCoordinator
 from .orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
@@ -2382,21 +2383,21 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         startup_config: Config | None = None
 
-        # The first start after an upgrade converts every conversation database before the API binds, which can take
-        # minutes, so probes meanwhile see a live process that is not ready yet instead of a closed port.
+        # Relocation and database conversion can take minutes. Answer health probes without opening readiness.
         with ExitStack() as probes:
+
+            def start_probes() -> None:
+                probes.enter_context(
+                    serve_startup_probes(
+                        api_host,
+                        api_port,
+                        detail="Preparing runtime storage",
+                        socket_holder=api_socket_holder,
+                    ),
+                )
 
             async def before_conversion() -> None:
                 nonlocal startup_config
-                if api:
-                    probes.enter_context(
-                        serve_startup_probes(
-                            api_host,
-                            api_port,
-                            detail="Converting conversation storage",
-                            socket_holder=api_socket_holder,
-                        ),
-                    )
                 startup_config = await load_startup_config(runtime_paths, api_enabled=api)
                 try:
                     pin_database_settings(startup_config, runtime_paths)
@@ -2404,8 +2405,13 @@ async def _run_runtime(  # noqa: C901, PLR0915
                     raise PermanentStartupError(str(exc)) from exc
                 runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
 
-            pre_blockers = await prepare_runtime_storage(runtime_paths, before_conversion=before_conversion)
-            assert startup_config is not None
+            pre_blockers = await prepare_runtime_storage(
+                runtime_paths,
+                start_probes=start_probes if api else None,
+                before_conversion=before_conversion,
+            )
+            if startup_config is None:
+                raise agent_state_prerequisites_error(pre_blockers)  # noqa: TRY301 - keep the startup failure inside runtime cleanup.
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 
             logger.info("Starting orchestrator...")

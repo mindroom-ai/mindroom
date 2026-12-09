@@ -497,7 +497,7 @@ async def test_goal_model_budget_does_not_persist_an_unsent_notice(
     assert result.parsed is None
     assert result.error is None
     assert result.text == "Checking.\n\nStill checking."
-    store = ConversationStore(tmp_path / "agents/agent/sessions/agent.db", read_only=True)
+    store = ConversationStore(tmp_path / "agent_state/agents/agent/sessions/agent.db", read_only=True)
     [record] = store.list_runs(session_id)
     assert sum(map(is_continuation_notice, record.messages)) == 1
     assert record.messages[-1].content == "Still checking."

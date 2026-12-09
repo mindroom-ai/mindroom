@@ -334,7 +334,7 @@ async def test_the_startup_sweep_converts_agent_team_and_system_databases(tmp_pa
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
     databases = {
-        "agent_code": _restore("agent_code", root / "agents/code"),
+        "agent_code": _restore("agent_code", root / "agent_state/agents/code"),
         "team_crew": _restore("team_crew", root / "teams" / _storage_name("team_crew")),
         "system": _restore("system", root / SYSTEM_USAGE_STORAGE_NAME),
     }

@@ -741,8 +741,8 @@ class BrowserTools(Toolkit):
     ) -> None:
         super().__init__(name="browser")
         self._runtime_paths = runtime_paths
-        # Signed-in profiles and default artifacts are agent state: an agent's toolkit keeps them in its
-        # resolved state root, which is requester-scoped for private agents. Worker runtimes own their storage root.
+        # Local agents use primary-only state. Routed tools are constructed again in the runner without
+        # agent_state_root: their profiles stay in runner/worker storage and bound browser artifacts in the workspace.
         self._agent_state_root = agent_state_root
         self._credentials_manager = credentials_manager
         self._worker_target = worker_target

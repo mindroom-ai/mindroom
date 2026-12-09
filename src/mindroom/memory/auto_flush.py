@@ -163,8 +163,8 @@ def _flush_scope(
         or not is_recorded_private_instance(storage_root, worker_key, requester_id, strict=strict)
     ):
         return None
-    # The state root is unique per agent and per private instance, and stable across restarts.
-    return _FlushScope(agent_name, identity, resolved.state_root.relative_to(storage_root).as_posix())
+    # Keep the logical scope key stable across storage relocation.
+    return _FlushScope(agent_name, identity, resolved.scope_path.as_posix())
 
 
 def _new_conversation() -> FlushConversationState:

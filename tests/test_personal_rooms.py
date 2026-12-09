@@ -50,7 +50,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 from mindroom.turn_record import TurnRecord
 from tests.bot_helpers import make_test_agent_bot
 from tests.identity_helpers import persist_entity_accounts
@@ -2328,7 +2328,7 @@ def test_forged_record_in_a_worker_mounted_state_root_is_never_read(tmp_path: Pa
             ORIGINAL_SENDER_KEY: "@admin:localhost",
         },
     )
-    planted = agent_state_root_path(paths.storage_root, "helper") / "personal_rooms"
+    planted = agent_scope_root_path(paths.storage_root, "helper") / "personal_rooms"
     planted.mkdir(parents=True)
     (planted / f"{personal_room_digest('@alice:localhost')}.json").write_text(forged.model_dump_json())
 
@@ -2340,7 +2340,7 @@ def test_junk_in_a_worker_mounted_state_root_cannot_break_room_retention(tmp_pat
     """A malformed file a sandbox runner plants under any agent no longer aborts the router's room setup."""
     paths = test_runtime_paths(tmp_path)
     for agent_name in ("helper", "other"):
-        planted = agent_state_root_path(paths.storage_root, agent_name) / "personal_rooms"
+        planted = agent_scope_root_path(paths.storage_root, agent_name) / "personal_rooms"
         planted.mkdir(parents=True)
         (planted / "junk.json").write_text("{}")
     write_personal_room(

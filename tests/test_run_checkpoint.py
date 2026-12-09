@@ -1155,7 +1155,7 @@ async def test_a_kill_during_a_goal_s_second_request_recovers_accepted_prose_and
 
 def _usage_rows(storage: Path) -> list[dict[str, Any]]:
     """Return the usage ledger rows of the agent stored under ``storage``."""
-    with sqlite3.connect(storage / "agents/general/sessions/general.db") as connection:
+    with sqlite3.connect(storage / "agent_state/agents/general/sessions/general.db") as connection:
         rows = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
     return [json.loads(data) for (data,) in rows]
 

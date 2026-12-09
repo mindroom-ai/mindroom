@@ -400,7 +400,7 @@ async def test_workdir_is_shell_cwd_and_file_base(
     shell_result = next(message for message in provider.requests[1].messages if message.role == "tool")
     assert str(shell_result.content).splitlines()[-1] == str(workdir)
     assert _files(workdir) == ["a.txt"]
-    assert (storage / "agents" / "coder" / "sessions" / "coder.db").is_file()
+    assert (storage / "agent_state" / "agents" / "coder" / "sessions" / "coder.db").is_file()
     # The system prompt leaves out its notes on writing into the workspace, since the tools resolve relative paths in
     # the workdir; the shell's description is checked beside a profile it writes.
     system = _sent(provider.requests[0], "system")

@@ -256,10 +256,10 @@ async def test_startup_migrates_dormant_stores_and_skips_aliases(tmp_path: Path)
 async def test_unreadable_session_database_does_not_stop_startup(tmp_path: Path) -> None:
     """Worker code can corrupt one session database; startup still imports the rest and continues."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
-    corrupt = paths.storage_root / "agents/broken/sessions/broken.db"
+    corrupt = paths.storage_root / "agent_state/agents/broken/sessions/broken.db"
     corrupt.parent.mkdir(parents=True)
     corrupt.write_bytes(b"not a database")
-    healthy = create_agno_2_sessions_db(paths.storage_root / "agents/code/sessions/code.db")
+    healthy = create_agno_2_sessions_db(paths.storage_root / "agent_state/agents/code/sessions/code.db")
     with capture_logs() as logs:
         await storage_preparation.prepare_runtime_storage(paths)
 
@@ -273,17 +273,17 @@ async def test_unreadable_session_database_does_not_stop_startup(tmp_path: Path)
 @pytest.mark.parametrize(
     ("blocked", "skipped"),
     [
-        ("agents/broken", "agents/broken/sessions/broken.db"),
-        ("agents/broken/sessions", "agents/broken/sessions/broken.db"),
-        ("private_instances/scope", "private_instances/scope"),
+        ("agent_state/agents/broken", "agent_state/agents/broken/sessions/broken.db"),
+        ("agent_state/agents/broken/sessions", "agent_state/agents/broken/sessions/broken.db"),
+        ("agent_state/private_instances/scope", "agent_state/private_instances/scope"),
     ],
 )
 async def test_unsearchable_store_directory_does_not_stop_startup(tmp_path: Path, blocked: str, skipped: str) -> None:
     """Worker code can make a store directory unsearchable; startup skips the stores beneath it and imports the rest."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
-    for store in ("agents/broken", "private_instances/scope/broken"):
+    for store in ("agent_state/agents/broken", "agent_state/private_instances/scope/broken"):
         (paths.storage_root / store / "sessions").mkdir(parents=True)
-    healthy = create_agno_2_sessions_db(paths.storage_root / "agents/code/sessions/code.db")
+    healthy = create_agno_2_sessions_db(paths.storage_root / "agent_state/agents/code/sessions/code.db")
     blocked_dir = paths.storage_root / blocked
     blocked_dir.chmod(0)
     try:
@@ -300,7 +300,7 @@ async def test_unsearchable_store_directory_does_not_stop_startup(tmp_path: Path
 async def test_locked_store_is_skipped_quickly_and_imported_by_its_owner(tmp_path: Path) -> None:
     """Startup skips a store worker code keeps locked without waiting, and its owner still imports it later."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
-    locked = create_agno_2_sessions_db(paths.storage_root / "agents/code/sessions/code.db")
+    locked = create_agno_2_sessions_db(paths.storage_root / "agent_state/agents/code/sessions/code.db")
     holder = sqlite3.connect(locked, isolation_level=None)
     holder.execute("BEGIN EXCLUSIVE")
     try:

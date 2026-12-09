@@ -23,7 +23,6 @@ Managed workers must be absent before inspecting or moving any scope contents.
 from __future__ import annotations
 
 import os
-import re
 import stat
 import sys
 from contextlib import ExitStack
@@ -31,22 +30,23 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
 
-from mindroom.constants import tracking_dir
+from mindroom.constants import resolve_session_state_root, tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
-from mindroom.private_storage.legacy_private_storage_aliases import (
-    historical_private_instance_worker_key,
-    load_private_instance_legacy_alias,
-)
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, LinuxMount, linux_mounts
+from mindroom.private_storage.legacy_private_storage_aliases import historical_private_instance_worker_key
 from mindroom.private_storage.private_instance_identity_store import (
+    PRIVATE_INSTANCE_RECORD_FILENAME,
     PrivateInstanceIdentity,
-    load_private_instance_identity,
     load_private_instance_record_payload,
+    load_private_instance_tracking_payload,
     parse_private_instance_identity_payload,
+    private_instance_identity_payload,
+    private_instance_record_path,
     reconstruct_private_instance_worker_key,
 )
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.worker_routing import private_instance_scope_root_path
 
 if TYPE_CHECKING:
@@ -54,9 +54,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["migrate_private_storage"]
+__all__ = ["is_preserved_private_storage_alias", "migrate_private_storage"]
 
-_RECORD = ".mindroom-private-instance.json"
 _INTENT = ".mindroom-private-storage-migration.json"
 _LOCK = ".mindroom-storage-upgrade.lock"
 _RECEIPT = "private_storage_migrated.json"
@@ -90,11 +89,8 @@ def _directory(path: Path) -> os.stat_result | None:
     return info
 
 
-def _roots(runtime_paths: RuntimePaths) -> tuple[Path, Path]:
-    configured = runtime_paths.env_value("MINDROOM_SESSION_STORAGE_PATH")
-    sessions = runtime_paths.storage_root if configured is None else Path(configured).expanduser()
-    if not sessions.is_absolute():
-        sessions = runtime_paths.config_dir / sessions
+def _roots(runtime_paths: RuntimePaths, mounts: list[LinuxMount] | None) -> tuple[Path, Path]:
+    sessions = resolve_session_state_root(runtime_paths.storage_root, runtime_paths, mounts=mounts)
     roots = runtime_paths.storage_root.absolute(), sessions.absolute()
     for root in set(roots):
         for parent in (*reversed(root.parents), root):
@@ -126,7 +122,7 @@ def _recorded_location(root: Path, intent: _Intent, inode: int | None) -> Path |
         if locations or alias:
             _reject("unexpected session data for a scope recorded without a session mirror")
         return None
-    if len(locations) != 1 or locations[0].lstat().st_ino != inode or (alias and locations[0] != new):
+    if len(locations) != 1 or locations[0].lstat().st_ino != inode:
         _reject("recorded scope must exist at exactly one location with its original inode")
     return locations[0]
 
@@ -154,19 +150,21 @@ def _read_intent(payload: object, roots: tuple[Path, Path], scope: Path) -> _Int
         or (intent.primary_root, intent.session_root) != tuple(map(str, roots))
     ):
         _reject("invalid intent identity or configured storage roots changed")
-    owner = parse_private_instance_identity_payload(_owner_payload(intent.old_key, intent.requester_id))
+    owner = parse_private_instance_identity_payload(
+        private_instance_identity_payload(intent.old_key, intent.requester_id),
+    )
     if _keys(owner) != (intent.old_key, intent.new_key) or intent.old_key == intent.new_key:
         _reject("intent does not describe a historical owner")
     primary = _recorded_location(roots[0], intent, intent.primary_inode)
     if primary != scope:
         _reject("intent is outside its recorded scope")
     sessions = _recorded_location(roots[1], intent, intent.session_inode) if roots[0] != roots[1] else primary
-    new = _locations(roots[0], intent)[1]
-    payload = load_private_instance_record_payload(scope / _RECORD)
+    old, new = _locations(roots[0], intent)
+    payload = _legacy_owner_payload(roots[0], scope, old_scope=old)
     parse_private_instance_identity_payload(payload)
-    allowed = [_owner_payload(intent.old_key, intent.requester_id)]
+    allowed = [private_instance_identity_payload(intent.old_key, intent.requester_id)]
     if primary == new:
-        allowed.append(_owner_payload(intent.new_key, intent.requester_id))
+        allowed.append(private_instance_identity_payload(intent.new_key, intent.requester_id))
         if sessions is not None and sessions.name != new.name:
             _reject("primary moved before its session mirror")
     if payload not in allowed or (roots[0] == roots[1] and intent.session_inode is not None):
@@ -174,7 +172,7 @@ def _read_intent(payload: object, roots: tuple[Path, Path], scope: Path) -> _Int
     _validate_recorded_aliases(
         roots,
         intent,
-        primary == new and payload == _owner_payload(intent.new_key, intent.requester_id),
+        primary == new and payload == private_instance_identity_payload(intent.new_key, intent.requester_id),
     )
     return intent
 
@@ -187,10 +185,6 @@ def _validate_recorded_aliases(roots: tuple[Path, Path], intent: _Intent, curren
             _reject("alias publication requires both moves and the current owner")
         if primary_alias and roots[0] != roots[1] and intent.session_inode is not None and not session_alias:
             _reject("primary alias appeared before the recorded session alias")
-
-
-def _owner_payload(key: str, requester: str) -> dict[str, object]:
-    return {"format": "mindroom-private-instance", "version": 1, "worker_key": key, "requester_id": requester}
 
 
 def _scopes(root: Path) -> list[Path]:
@@ -262,15 +256,29 @@ def _leave_invalid_entry(entry: Path, error: ValueError) -> None:
     )
 
 
+def _legacy_owner_payload(primary: Path, scope: Path, *, old_scope: Path | None = None) -> object | None:
+    """Prefer primary authority, even if the workspace moved before its tracking record did."""
+    protected = load_private_instance_tracking_payload(primary, scope)
+    if protected is not None:
+        return protected
+    if old_scope is not None and old_scope != scope:
+        protected = load_private_instance_tracking_payload(primary, old_scope)
+        if protected is not None:
+            return protected
+    return load_private_instance_record_payload(
+        scope.relative_to(primary) / PRIVATE_INSTANCE_RECORD_FILENAME,
+        dir_fd_root=primary,
+    )
+
+
 def _discover_scope(roots: tuple[Path, Path], scope: Path) -> _Intent | None:
     """Return the move one primary scope still needs, raising ``ValueError`` when its evidence is invalid."""
     _directory(scope)
     payload = load_private_instance_record_payload(scope / _INTENT)
     if payload is not None or (scope / _INTENT).exists():
         return _read_intent(payload, roots, scope)
-    record = scope / _RECORD
-    payload = load_private_instance_record_payload(record)
-    if payload is None and not record.exists():
+    payload = _legacy_owner_payload(roots[0], scope)
+    if payload is None:
         logger.warning("Preserving private scope without an owner record; not migrating", scope=str(scope))
         return None
     owner = parse_private_instance_identity_payload(payload)
@@ -284,9 +292,26 @@ def _validate_completed_alias(primary: Path, alias: Path) -> None:
     target_name = os.readlink(alias)  # noqa: PTH115 - Preserve the literal target text.
     if target_name in {"", ".", ".."} or "/" in target_name:
         _reject("alias must name its canonical sibling")
-    owner = load_private_instance_identity(primary, alias.parent / target_name)
-    if owner is None or load_private_instance_legacy_alias(primary, owner.worker_key) != alias:
+    target = alias.parent / target_name
+    if _directory(target) is None:
+        _reject("alias target is missing")
+    owner = parse_private_instance_identity_payload(_legacy_owner_payload(primary, target))
+    old, new = _keys(owner)
+    if (
+        owner.worker_key != new
+        or private_instance_scope_root_path(primary, old) != alias
+        or private_instance_scope_root_path(primary, new) != target
+    ):
         _reject("alias has no matching current owner")
+
+
+def is_preserved_private_storage_alias(primary: Path, alias: Path) -> bool:
+    """Recognize a v1 alias to skip without traversing it or granting runtime access to it."""
+    try:
+        _validate_completed_alias(primary, alias)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _validate_batch(roots: tuple[Path, Path], pending: list[_Intent], known_names: set[str]) -> None:
@@ -332,37 +357,6 @@ def _raise_scan_error(error: OSError) -> NoReturn:
     raise error
 
 
-def _linux_mountpoints() -> list[Path]:
-    """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
-    try:
-        lines = Path("/proc/self/mountinfo").read_text().splitlines()
-    except (OSError, UnicodeError) as error:
-        message = "Private storage migration: mount table is unreadable"
-        raise ValueError(message) from error
-    if not lines:
-        _reject("mount table is empty")
-    mountpoints = []
-    for line in lines:
-        fields = line.split()
-        if (
-            len(fields) < 10
-            or not fields[0].isdigit()
-            or not fields[1].isdigit()
-            or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
-            or not fields[4].startswith("/")
-            or fields.count("-") != 1
-            or fields.index("-") < 6
-            or len(fields) - fields.index("-") != 4
-            or re.search(r"\\(?![0-7]{3})", fields[4])
-        ):
-            _reject("mount table is malformed")
-        mountpoint = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
-        if ".." in mountpoint.parts:
-            _reject("mount table contains an unnormalized path")
-        mountpoints.append(mountpoint)
-    return mountpoints
-
-
 def _check_tree(scope: Path) -> None:
     """On non-Linux systems inspect mounts without following workspace symlinks."""
     device = scope.lstat().st_dev
@@ -378,12 +372,12 @@ def _check_tree(scope: Path) -> None:
                 _reject("nested mounts cannot be renamed safely")
 
 
-def _check_mounts(roots: tuple[Path, Path], pending: list[_Intent]) -> None:
+def _check_mounts(roots: tuple[Path, Path], pending: list[_Intent], mounts: list[LinuxMount] | None) -> None:
     """Validate each rename on its own device and reject mounts at either name."""
     locations = tuple(path for root in set(roots) for intent in pending for path in _locations(root, intent))
     if sys.platform == "linux":
-        for mountpoint in _linux_mountpoints():
-            if any(mountpoint == scope.parent or mountpoint.is_relative_to(scope) for scope in locations):
+        for mount in linux_mounts() if mounts is None else mounts:
+            if any(mount.mountpoint == scope.parent or mount.mountpoint.is_relative_to(scope) for scope in locations):
                 _reject("nested mounts cannot be renamed safely")
     for intent in pending:
         for root, inode in ((roots[0], intent.primary_inode), (roots[1], intent.session_inode)):
@@ -425,7 +419,7 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
         write_json_file_durable(record, asdict(intent), strict_atomic_replace=True)
     # A failed earlier publication may have left a visible but unsynced intent.
     fsync_directory_durable(source)
-    destination = _locations(primary, intent)[1]
+    old, destination = _locations(primary, intent)
     if primary != sessions:
         mirror = _recorded_location(sessions, intent, intent.session_inode)
         if mirror is not None:
@@ -436,11 +430,19 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
     if source != destination:
         _move(source, destination)
     fsync_directory_durable(destination.parent)
-    write_json_file_durable(
-        destination / _RECORD,
-        _owner_payload(intent.new_key, intent.requester_id),
-        strict_atomic_replace=True,
-    )
+    payload = private_instance_identity_payload(intent.new_key, intent.requester_id)
+    if (
+        load_private_instance_tracking_payload(primary, destination) is not None
+        or load_private_instance_tracking_payload(primary, old) is not None
+    ):
+        write_json_file_durable(private_instance_record_path(primary, destination), payload, strict_atomic_replace=True)
+        old_record = private_instance_record_path(primary, old)
+        if old_record.parent.is_dir():
+            old_record.unlink(missing_ok=True)
+            fsync_directory_durable(old_record.parent)
+    else:
+        # Preserve filesystem paths without granting authority to the worker-writable record.
+        write_json_file_durable(destination / PRIVATE_INSTANCE_RECORD_FILENAME, payload, strict_atomic_replace=True)
     if primary != sessions and intent.session_inode is not None:
         _publish_alias(sessions, intent)
     _publish_alias(primary, intent)
@@ -457,7 +459,13 @@ def _migrate(runtime_paths: RuntimePaths) -> None:
 
 
 def _migrate_pending(runtime_paths: RuntimePaths) -> None:
-    roots = _roots(runtime_paths)
+    # Separate session volumes need mount information during discovery; use that same snapshot for the rename checks.
+    mounts = (
+        linux_mounts()
+        if sys.platform == "linux" and runtime_paths.env_value(SESSION_STORAGE_PATH_ENV) is not None
+        else None
+    )
+    roots = _roots(runtime_paths, mounts)
     if not _discover(roots):
         return
     with ExitStack() as locks:
@@ -466,15 +474,15 @@ def _migrate_pending(runtime_paths: RuntimePaths) -> None:
             if lock.is_symlink() or (lock.exists() and not lock.is_file()):
                 _reject("volume lock must be a regular file")
             locks.enter_context(advisory_file_lock(lock))
-        pending = _discover(_roots(runtime_paths))
+        pending = _discover(_roots(runtime_paths, mounts))
         if not pending:
             return
         # Keep Docker and Kubernetes dependencies off primary module import paths.
         from mindroom.workers.storage_preflight import check_workers_absent_for_storage_upgrade  # noqa: PLC0415
 
         check_workers_absent_for_storage_upgrade(runtime_paths, timeout_seconds=120.0)
-        pending = _discover(_roots(runtime_paths))
-        _check_mounts(roots, pending)
+        pending = _discover(_roots(runtime_paths, mounts))
+        _check_mounts(roots, pending, mounts)
         for intent in pending:
             _apply(roots, intent)
 

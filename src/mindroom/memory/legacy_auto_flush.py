@@ -124,7 +124,7 @@ def _retired_database_path(key: str, runtime_paths: RuntimePaths, config: Config
         and name not in config.agents
         and runtime_paths.env_value(SESSION_STORAGE_PATH_ENV) is None
     ):
-        agents = runtime_paths.storage_root / "agents"
+        agents = runtime_paths.storage_root / "agent_state" / "agents"
         root = agents / name
         try:
             if stat.S_ISDIR(agents.lstat().st_mode) and stat.S_ISDIR(root.lstat().st_mode):

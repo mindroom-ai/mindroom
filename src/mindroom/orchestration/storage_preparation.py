@@ -24,11 +24,11 @@ from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
+from mindroom.orchestration.agent_state_migration import migrate_agent_state, needs_agent_state_migration
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage, session_database_settings
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
-from mindroom.storage_format import check_storage_format
 from mindroom.workers.backends.docker import migrate_docker_worker_metadata
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
 
@@ -59,23 +59,32 @@ def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
 async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
+    start_probes: Callable[[], None] | None = None,
     before_conversion: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, ...]:
     """Run pre-config startup migrations in the order they depend on.
 
-    Old worker mounts of whole state roots retire before conversation storage converts, so no old worker can swap a
-    sessions directory as it converts. ``before_conversion`` runs right before the conversion, which can take minutes.
+    Retire the old worker mounts before starting probes or relocating state. If a relocation prerequisite needs a
+    retry, return its blockers without opening v2 stores or calling ``before_conversion`` to load config.
     """
-    await run_blocking_until_complete(check_storage_format, runtime_paths)
+    relocate_agents = await run_blocking_until_complete(needs_agent_state_migration, runtime_paths)
+    relocation_blockers: list[str] = []
     blockers: list[str] = []
-    await migrate_private_storage(runtime_paths)
-    await migrate_state_root_records(runtime_paths, blockers=blockers)
+    if relocate_agents:
+        await migrate_private_storage(runtime_paths)
+        await migrate_state_root_records(runtime_paths, blockers=relocation_blockers)
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
-    if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
-        blockers.append("legacy_env_credentials: unreadable stored credential documents")
     await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
+    if relocation_blockers:
+        return tuple(relocation_blockers)
+    if start_probes is not None:
+        start_probes()
+    if relocate_agents:
+        await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root)
+    if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
+        blockers.append("legacy_env_credentials: unreadable stored credential documents")
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
         try:

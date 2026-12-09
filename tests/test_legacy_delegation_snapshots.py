@@ -85,7 +85,7 @@ def _paths(root: Path) -> RuntimePaths:
 
 
 def _database(paths: RuntimePaths) -> Path:
-    return TableNames("leader").database_path(paths.storage_root / "agents" / "leader")
+    return TableNames("leader").database_path(paths.storage_root / "agent_state" / "agents" / "leader")
 
 
 def _query(database: Path, sql: str, *parameters: object) -> list[tuple[Any, ...]]:
@@ -94,7 +94,7 @@ def _query(database: Path, sql: str, *parameters: object) -> list[tuple[Any, ...
 
 
 def _restore(release: str, root: Path) -> RuntimePaths:
-    """Put ``release``'s session files and conversation database where that release left them."""
+    """Restore ``release``'s session files and database at their post-relocation paths."""
     fixture = _fixture(release)
     paths = _paths(root)
     sessions = subagent_sessions_dir(paths)

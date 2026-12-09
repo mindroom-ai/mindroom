@@ -133,6 +133,8 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
             *(
                 policy.storage_root / name
                 for name in (
+                    "agent_state",
+                    "tracking",
                     "credentials",
                     "egress_broker",
                     "control_state",
