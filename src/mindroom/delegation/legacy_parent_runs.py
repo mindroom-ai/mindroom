@@ -69,6 +69,9 @@ def _read_session(path: Path) -> _Session:
     if child.subagent_id != path.stem or not isinstance(child.delegation_id, str) or not child.delegation_id:
         msg = "Invalid subagent or delegation ID"
         raise ValueError(msg)
+    if not isinstance(child.status, str) or not isinstance(child.parent_requirement_id, str):
+        msg = "Invalid subagent status or parent requirement ID"
+        raise TypeError(msg)
     try:
         child_identity = child_execution_identity(child)
     except RuntimeError as error:
@@ -231,13 +234,14 @@ def _write_backfills(
 
 # LEGACY_COMPAT: Legacy inline subagent turns without a parent run binding.
 # Legacy format: `subagent_sessions/<id>.json` stores the owner and child, but no top-level `parent_run_id`.
-# Last legacy release: v2026.12.306; the replacement writes `parent_run_id` at reservation (null for unbound turns).
+# Last legacy release: v2026.12.307; the replacement writes `parent_run_id` at reservation (null for unbound turns).
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
 # primary audit snapshots corroborated by the live parent handle. Never read workspace exports or conversation DBs.
 # Malformed or conflicting records withhold the receipt; operational read errors or failed binding writes abort startup
 # for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_without_a_record_does_not_block_the_receipt,
+# tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_with_unhashable_status_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
 # tests/test_background_subagent_behavior.py::test_recovery_settles_a_legacy_nested_job_wait.
 async def backfill_legacy_subagent_parent_runs(

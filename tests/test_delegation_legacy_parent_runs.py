@@ -464,6 +464,25 @@ async def test_a_legacy_pause_without_a_record_does_not_block_the_receipt(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_a_legacy_pause_with_unhashable_status_withholds_the_receipt(tmp_path: Path) -> None:
+    """A malformed child snapshot is left alone without stopping startup."""
+    paths = _runtime_paths(tmp_path)
+    child = replace(_child(), parent_requirement_id="wait")
+    path = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    path.parent.mkdir(parents=True)
+    legacy = json.dumps({"owner": subagent_owner(_leader_identity()), "child": {**asdict(child), "status": []}})
+    path.write_text(legacy)
+
+    blockers: list[str] = []
+    async with _open_journal(tmp_path / "journal.db") as store:
+        await backfill_legacy_subagent_parent_runs(store, _config(paths), paths, blockers=blockers)
+
+    assert blockers == ["subagent_parent_runs: could not verify every legacy binding"]
+    assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+    assert path.read_text() == legacy
+
+
+@pytest.mark.asyncio
 async def test_an_empty_install_records_the_receipt_without_reading_approvals(tmp_path: Path) -> None:
     """Startup without session handles never needs to page the journal."""
     paths = _runtime_paths(tmp_path)

@@ -1389,7 +1389,7 @@ async def test_failed_nested_resume_settles_descendants_and_visible_tools(  # no
             child_run = _child_record(child, config, paths)
             state = DelegationState.from_metadata(child_run.metadata)
             state.children.append(foreign_grandchild)
-            create_session_storage("code", config, paths, _child_identity(child)).patch_run_metadata(
+            assert create_session_storage("code", config, paths, _child_identity(child)).patch_run_metadata(
                 child.session_id,
                 child.run_id,
                 {DELEGATION_STATE_KEY: state.to_dict()},
@@ -1415,8 +1415,9 @@ async def test_failed_nested_resume_settles_descendants_and_visible_tools(  # no
     stored = _child_record(child, config, paths)
     assert stored.status is RunStatus.error
     assert not stored.requirements
-    grandchild = DelegationState.from_metadata(stored.metadata).children[0]
-    nested = _child_record(grandchild, config, paths)
+    grandchildren = DelegationState.from_metadata(stored.metadata).children
+    assert len(grandchildren) == (2 if foreign_wait else 1)
+    nested = _child_record(grandchildren[0], config, paths)
     assert nested.status is RunStatus.cancelled
     assert not nested.requirements
     if foreign_wait:

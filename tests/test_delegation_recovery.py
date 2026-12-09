@@ -20,7 +20,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.history.request_messages import scope_history_messages
@@ -246,6 +246,39 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     original_run = await read_child_run(original, config, paths)
     assert original_run is not None
     assert original_run.status == RunStatus.completed
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audit(tmp_path: Path) -> None:
+    """The child completed before a crash left its audit record unfinished and its parent paused."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    owner = _identity("leader", "parent-session")
+    child = replace(_child(), parent_requirement_id="parent-pause", status="paused")
+    await _start(child, config, paths)
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
+    parent = RunRecord(
+        run_id="parent-run",
+        metadata={DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict()},
+    )
+    retained = replace(child, status="completed", result="Child finished")
+    await update_subagent_turn(retained, paths)
+    records = DelegationRecordOwner(config, paths)
+    locator = DelegationRecordLocator.from_dict(child.record_locator)
+    assert records.read_primary_run(locator)["status"] == "running"
+
+    await _cancel_delegations(
+        parent,
+        parent_run_id=parent.run_id,
+        parent_owners=(owner,),
+        config=config,
+        runtime_paths=paths,
+        reason="Stopped after restart",
+    )
+
+    run = records.read_primary_run(locator)
+    assert (run["status"], run["output"]) == ("completed", "Child finished")
+    [settled] = DelegationState.from_metadata(parent.metadata).children
+    assert (settled.status, settled.result) == ("completed", "Child finished")
 
 
 @pytest.mark.asyncio
