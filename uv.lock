@@ -4546,7 +4546,7 @@ requires-dist = [
     { name = "redshift-connector", marker = "extra == 'redshift'" },
     { name = "referencing", specifier = ">=0.37" },
     { name = "regex", specifier = ">=2024.11.6" },
-    { name = "relate-db", marker = "extra == 'knowledge-graph'" },
+    { name = "relate-db", marker = "extra == 'knowledge-graph'", specifier = "==1.0.1" },
     { name = "replicate", marker = "extra == 'replicate'", specifier = ">=1.0.7" },
     { name = "reportlab", marker = "extra == 'file-generation'" },
     { name = "requests", marker = "extra == 'bitbucket'" },

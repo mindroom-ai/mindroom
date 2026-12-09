@@ -22,6 +22,10 @@ from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndet
 from graphiti_core.driver.relate._session._store import StoreState
 from graphiti_core.edges import EntityEdge
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
+from graphiti_core.prompts.dedupe_nodes import NodeResolutions
+from graphiti_core.prompts.extract_edges import ExtractedEdges
+from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
@@ -33,7 +37,7 @@ from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import KnownEntity
-from mindroom.knowledge_graph.scope import GraphScope
+from mindroom.knowledge_graph.scope import GraphScope, graph_scope
 from mindroom.knowledge_graph.store import EpisodeInput, GraphitiStore, _EntityRef, _FactSource, _MergedEntities
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
@@ -230,6 +234,61 @@ async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: Gra
     with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]):
         hits = await store.search_facts(ALPHA, "Atlas", limit=5)
     assert [fact.uuid for fact in hits] == [fact_id]
+
+
+@pytest.mark.asyncio
+async def test_ingestion_invalidates_a_fact_found_only_by_bm25(store: GraphitiStore) -> None:
+    """The resolver sees the old fact even when the new fact's vector is dissimilar."""
+    scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
+    old_fact, new_fact = "Alice leads Project Atlas", "Bob now leads Project Atlas"
+    fact_id = await _seed_fact(store, scope, fact=old_fact, source_description="conversation: a", valid_at=JAN)
+    embed = _HashEmbedder.aembed
+
+    async def embed_dissimilar(self: _HashEmbedder, texts: list[str], *, purpose: str) -> list[list[float]]:
+        if texts == [new_fact]:
+            return [[-1.0] * 32]
+        return await embed(self, texts, purpose=purpose)
+
+    async def extract(self: MindRoomLLMClient, messages: list[Message], response_model: type[BaseModel] | None) -> dict:
+        del self
+        if response_model is ExtractedEntities:
+            return {
+                "extracted_entities": [
+                    {"name": name, "entity_type_id": list(ENTITY_TYPES).index(kind) + 1}
+                    for name, kind in (("Bob", "Person"), ("Project Atlas", "Project"))
+                ],
+            }
+        if response_model is ExtractedEdges:
+            return {
+                "edges": [
+                    {
+                        "source_entity_name": "Bob",
+                        "target_entity_name": "Project Atlas",
+                        "relation_type": "LEADS",
+                        "fact": new_fact,
+                        "valid_at": MAR.isoformat(),
+                    },
+                ],
+            }
+        if response_model is EdgeDuplicate:
+            assert any(old_fact in message.content for message in messages)
+            return {"duplicate_facts": [], "contradicted_facts": [0]}
+        if response_model is NodeResolutions:
+            return {"entity_resolutions": []}
+        assert response_model is SummarizedEntities
+        return {"summaries": []}
+
+    episode = EpisodeInput("conversation", "successor", new_fact, "conversation: a", MAR, ())
+    with (
+        patch.object(_HashEmbedder, "aembed", embed_dissimilar),
+        patch.object(MindRoomLLMClient, "_extract", extract),
+    ):
+        await store.add_episode(scope, episode, UsageTarget("mind", "!r:$t", None))
+
+    async def read(graphiti: Graphiti) -> EntityEdge:
+        return await EntityEdge.get_by_uuid(graphiti.driver, fact_id)
+
+    assert (await store._run_scoped(scope, read)).invalid_at == MAR
 
 
 @pytest.mark.asyncio
@@ -866,6 +925,23 @@ assert "graphiti_core" not in sys.modules, "Graphiti was imported before its cli
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+async def test_lazy_loading_rejects_an_incompatible_relate_version(
+    store: GraphitiStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Importable packages must still satisfy the extra's pin before we open a graph."""
+    dist_info = tmp_path / "site" / "relate_db-1.6.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: relate-db\nVersion: 1.6.0\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(dist_info.parent))
+    store._runtime_paths = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
+
+    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.0\.1\)"):
+        await store.delete_fact(ALPHA, "missing")
 
 
 @pytest.mark.asyncio

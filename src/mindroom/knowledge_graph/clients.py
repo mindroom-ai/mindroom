@@ -257,7 +257,7 @@ class _GuardedRelateStore(RelateStore):
 
 
 class MindRoomRelateDriver(RelateDriver):
-    """Graphiti's Relate driver with guarded commits and lightweight lookup projections."""
+    """Graphiti's Relate driver adapted to one physical store per scope."""
 
     @classmethod
     async def open(cls, database: str | PathLike[str] = ":memory:", *, namespace: str = "neo4j") -> Self:
@@ -275,8 +275,18 @@ class MindRoomRelateDriver(RelateDriver):
         cypher_query_: str | list[Any],
         **kwargs: object,
     ) -> tuple[list[dict[str, Any]], list[str], None]:
-        """Run Graphiti's query without reading entity and fact embeddings back."""
+        """Adapt Graphiti's generated queries before handing them to Relate."""
         if isinstance(cypher_query_, str):
             for selected, projected in _WITHOUT_EMBEDDINGS:
                 cypher_query_ = cypher_query_.replace(selected, projected)
+            # Graphiti 0.32.1 adds a `group_id:"…" AND (…)` BM25 clause even during ingestion's
+            # duplicate/contradiction searches. RelateDB 1.0.1 can miss matches with that clause.
+            # The store already isolates the scope; keep any Cypher predicates and drop only the BM25 prefix.
+            query = kwargs.get("query")
+            if (
+                cypher_query_.startswith("CALL db.index.fulltext.query")
+                and isinstance(query, str)
+                and query.startswith('group_id:"')
+            ):
+                kwargs["query"] = query.split(" AND ", 1)[-1]
         return await super().execute_query(cypher_query_, **kwargs)
