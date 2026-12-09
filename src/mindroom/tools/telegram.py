@@ -33,6 +33,7 @@ __all__ = ["telegram_tools"]
 
 _TELEGRAM_HOST = "api.telegram.org"
 _TELEGRAM_TIMEOUT = 30.0
+_INVALID_RESPONSE = "Invalid Telegram API response."
 _TelegramReadAction = Literal["get_chat", "get_file"]
 _TelegramSendAction = Literal["message", "photo", "document", "video", "audio", "animation", "sticker"]
 _TelegramManageAction = Literal["edit", "delete", "react", "pin"]
@@ -91,10 +92,8 @@ def _decode_media(media_base64: str | None, *, action: str) -> bytes | str:
         return "Invalid base64 media content."
 
 
-def _is_edit_result(result: object) -> bool:
-    """An edit returns a Message, or True for an inline message."""
-    if result is True:
-        return True
+def _is_message_result(result: object) -> bool:
+    """Check for the required fields of a Telegram Message."""
     if not isinstance(result, dict):
         return False
     chat = result.get("chat")
@@ -260,8 +259,7 @@ class _TelegramTools(Toolkit):
         response.raise_for_status()
         if isinstance(body, dict) and body.get("ok") is True and isinstance(result := body.get("result"), result_type):
             return result
-        msg = "Invalid Telegram API response."
-        raise ValueError(msg)
+        raise ValueError(_INVALID_RESPONSE)
 
     def _get_file(self, file_id: str) -> str:
         file_info = self._request("getFile", {"file_id": file_id})
@@ -363,6 +361,8 @@ class _TelegramTools(Toolkit):
                 if action == "audio" and title is not None:
                     data["title"] = title
                 result = self._request(f"send{action.title()}", data, files={action: (safe_name, media)})
+            if not _is_message_result(result):
+                return self._error_json(_INVALID_RESPONSE)
             return json.dumps({"status": "success", "message_id": result["message_id"]})
         except _MissingChatIDError:
             raise
@@ -396,8 +396,8 @@ class _TelegramTools(Toolkit):
             result: dict[str, Any] = {"status": "success"}
             if action == "edit":
                 edited = self._request("editMessageText", payload | {"text": text}, result_type=(dict, bool))
-                if not _is_edit_result(edited):
-                    return self._error_json("Invalid Telegram API response.")
+                if edited is not True and not _is_message_result(edited):
+                    return self._error_json(_INVALID_RESPONSE)
                 result["message_id"] = message_id
             elif action == "delete":
                 self._request("deleteMessage", payload, result_type=bool)

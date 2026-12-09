@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 _CREDENTIAL = "fixture-credential"
 _TELEGRAM_KEY = "0:fixture-credential"
+_TELEGRAM_CHAT = {"id": 42, "type": "private", "first_name": "Ada"}
+_TELEGRAM_MESSAGE = {"message_id": 8, "date": 1, "chat": _TELEGRAM_CHAT}
 type _TelegramHTTP = tuple[list[httpx.Request], list[httpx.Response]]
 
 
@@ -186,23 +188,15 @@ def test_telegram_opt_in_media_is_absent_from_default_schema(telegram_http: _Tel
 def test_telegram_posts_json_actions(telegram_http: _TelegramHTTP) -> None:
     """Each JSON action posts the exact Bot API payload and returns the public result."""
     requests, responses = telegram_http
-    chat = {"id": 42, "type": "private", "first_name": "Ada"}
     responses.extend(
         httpx.Response(200, json={"ok": True, "result": reply})
-        for reply in [
-            chat,
-            {"message_id": 8},
-            {"message_id": 8, "date": 1, "chat": chat},
-            True,
-            True,
-            True,
-        ]
+        for reply in [_TELEGRAM_CHAT, _TELEGRAM_MESSAGE, _TELEGRAM_MESSAGE, True, True, True]
     )
     tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
     success = {"status": "success"}
     assert json.loads(tools.telegram_read("get_chat")) == {
         **success,
-        **chat,
+        **_TELEGRAM_CHAT,
         "title": None,
         "username": None,
         "last_name": None,
@@ -255,7 +249,7 @@ def test_telegram_uploads_media_as_multipart(
 ) -> None:
     """Upload exactly one named file, preserving only the applicable optional fields."""
     requests, responses = telegram_http
-    responses.append(httpx.Response(200, json={"ok": True, "result": {"message_id": 8}}))
+    responses.append(httpx.Response(200, json={"ok": True, "result": _TELEGRAM_MESSAGE}))
     tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
     caption = None if action == "video" else ""
     result = tools.telegram_send(
@@ -298,11 +292,13 @@ def test_telegram_redacts_api_error_description(telegram_http: _TelegramHTTP, st
     [
         (200, f"not JSON {_TELEGRAM_KEY}"),
         (200, ["raw body"]),
-        (200, {"result": {"message_id": 8}}),
+        (200, {"result": _TELEGRAM_MESSAGE}),
         (200, {"ok": True, "result": True}),
         (200, {"ok": True, "result": {}}),
+        pytest.param(200, {"ok": True, "result": {"message_id": 8}}, id="incomplete-message"),
+        pytest.param(200, {"ok": True, "result": {**_TELEGRAM_MESSAGE, "message_id": None}}, id="null-message-id"),
         (502, f"raw body {_TELEGRAM_KEY}"),
-        (302, {"ok": True, "result": {"message_id": 8}}),
+        (302, {"ok": True, "result": _TELEGRAM_MESSAGE}),
     ],
 )
 def test_telegram_turns_invalid_json_into_an_error_result(
