@@ -15,11 +15,10 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
-from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import get_args, get_type_hints
+from typing import Any, cast, get_args, get_type_hints
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -49,6 +48,7 @@ from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
+    FunctionDisableRule,
     SetupType,
     ToolAuthoredOverrideValidator,
     ToolCategory,
@@ -129,14 +129,18 @@ def test_export_tools_metadata_json() -> None:
         assert "managed_init_args" not in first_tool
 
 
-def test_export_omits_disabled_functions_bound_to_a_lock() -> None:
-    """The export neither deep-copies nor publishes the constructor callback."""
-    callback = partial(lambda _lock, _values: (), threading.Lock())
-    metadata = replace(_BUILTINS.entries["slack"], disabled_functions=callback)
+def test_export_omits_constructor_exclusions() -> None:
+    """Constructor prediction metadata is internal rather than part of the dashboard export."""
+    metadata = replace(
+        _BUILTINS.entries["slack"],
+        function_action_toggles={"slack_read": ("enable_history",)},
+        disabled_function_rules=(FunctionDisableRule("write", ("slack_send", "slack_manage")),),
+    )
 
     (exported,) = export_tools_metadata({metadata.name: metadata})
 
-    assert "disabled_functions" not in exported
+    assert "disabled_function_rules" not in exported
+    assert "function_action_toggles" not in exported
 
 
 def _icon_generator(expression: str, *args: str) -> str:
@@ -1604,6 +1608,7 @@ def test_offered_functions_omit_dispatchers_with_no_enabled_actions(
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [
+        ({}, {"search"}),
         ({"enable_news": True}, {"search"}),
         ({"enable_news": False}, set()),
         ({"enable_news": False, "all": True}, {"search", "browse", "lookup"}),
@@ -1639,19 +1644,41 @@ def test_constructor_exclusions_follow_registration_not_tool_name() -> None:
         file_access=ToolFileAccess.NONE,
         function_names=("example_jira_write", "dispatch", "update"),
         function_action_toggles={"dispatch": ("enable_action",)},
-        disabled_functions=lambda values: () if values.get("updates", True) else ("update",),
+        disabled_function_rules=[FunctionDisableRule("updates", ("update",))],
     )
     def _example() -> type[Toolkit]:
         return Toolkit
 
     metadata = _BUILTINS.entries["example_atlassian"]
     settings = {"enable_action": False, "updates": False, "write": False}
+    assert offered_functions(metadata, {})[0] == {"example_jira_write", "dispatch", "update"}
     assert offered_functions(metadata, settings)[0] == {"example_jira_write"}
     assert offered_functions(metadata, {**settings, "all": True})[0] == {"example_jira_write", "dispatch"}
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"function_action_toggles": {"dispatch": "enable_action"}}, "function_action_toggles values"),
+        ({"disabled_function_rules": [FunctionDisableRule("write", cast("tuple[str, ...]", "update"))]}, "functions"),
+        ({"disabled_function_rules": ["write"]}, "must contain FunctionDisableRule"),
+    ],
+)
+def test_registration_rejects_string_constructor_declarations(options: dict[str, Any], message: str) -> None:
+    """Reject malformed groups at registration instead of treating a string as a sequence of names."""
+    with pytest.raises(TypeError, match=message):
+        register_tool_with_metadata(
+            name="notes",
+            display_name="Notes",
+            description="Read and save notes.",
+            category=ToolCategory.PRODUCTIVITY,
+            file_access=ToolFileAccess.AGENT,
+            **options,
+        )
+
+
 @pytest.mark.parametrize("surface", ["declared", "unknown", "instance"])
-@pytest.mark.parametrize("exclusion", ["callback", "action_toggles"])
+@pytest.mark.parametrize("exclusion", ["rule", "action_toggles"])
 def test_constructor_exclusions_remove_workspace_writers(surface: str, exclusion: str) -> None:
     """Named writers count only while enabled, even when the full function surface is unknown or the tool runs code."""
     names = ("read_note", "save_note")
@@ -1667,9 +1694,7 @@ def test_constructor_exclusions_remove_workspace_writers(surface: str, exclusion
         function_names=names if surface == "declared" else (),
         workspace_writers=("save_note",),
         agent_override_fields=[allow_edits],
-        disabled_functions=(lambda values: () if values.get("allow_edits", True) else ("save_note",))
-        if exclusion == "callback"
-        else None,
+        disabled_function_rules=(FunctionDisableRule("allow_edits", ("save_note",)),) if exclusion == "rule" else (),
         function_action_toggles={"save_note": ("allow_edits",)} if exclusion == "action_toggles" else {},
     )
 

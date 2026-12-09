@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.custom_tools.atlassian_spaces import (
     CONFLUENCE_SPACE_KEY_PATTERN,
     JIRA_PROJECT_KEY_PATTERN,
-    atlassian_disabled_functions,
+    atlassian_disabled_function_rules,
 )
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -106,7 +106,7 @@ __all__ = ["atlassian_tools"]
     ),
     function_names=("jira_read", "jira_write", "confluence_read", "confluence_write"),
     action_scoped_grants=("jira_read", "jira_write", "confluence_read", "confluence_write"),
-    disabled_functions=atlassian_disabled_functions,
+    disabled_function_rules=atlassian_disabled_function_rules(),
 )
 def atlassian_tools() -> type[AtlassianTools]:
     """Return Jira and Confluence Cloud tools for the default Atlassian connection."""

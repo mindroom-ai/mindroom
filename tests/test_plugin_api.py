@@ -114,6 +114,7 @@ _EXPORTS = [
     "File",
     "FinalResponseDraft",
     "FinalResponseTransformContext",
+    "FunctionDisableRule",
     "GoogleWorkspaceConfig",
     "HelperResult",
     "HookBindings",
@@ -320,6 +321,7 @@ _SIGNATURES = {
     "File": "(*, id, url, filepath, content, mime_type, file_type, filename, size, format, name, metadata)",
     "FinalResponseDraft": "(response_text, response_kind, envelope)",
     "FinalResponseTransformContext": f"({_HOOK}, draft, *, {_HOOK_HELPERS})",
+    "FunctionDisableRule": "(setting, functions, when)",
     "GoogleWorkspaceConfig": "(*, name, display_name, client_config_service, allowed_hosted_domains, services)",
     "HelperResult": "(*, content, usage, stop_reason, fallback_model)",
     "HookBindings": (
@@ -497,7 +499,7 @@ _SIGNATURES = {
         "requires_room_context, "
         "requires_conversation, icon, icon_color, config_fields, agent_override_fields, authored_override_validator, "
         "dependencies, auth_provider, oauth_fallback_fields, docs_url, helper_text, function_names, workspace_writers, "
-        "approval_aliases, action_scoped_grants, retired_functions, function_action_toggles, disabled_functions, "
+        "approval_aliases, action_scoped_grants, retired_functions, function_action_toggles, disabled_function_rules, "
         "worker_inert_agent_functions, managed_init_args, supports_toolkit_filters)"
     ),
     "report_tool_progress": "(text)",
@@ -854,7 +856,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 62), "f104bb2179189f2b2cb0ddfd0d842c2b2c7a6f4b7fed2e7764a80e7f615ca39f")
+_PINNED_VERSION = ((1, 62), "e0f5316da45e8e980d977d13035d5a0c0d692094e627daf2aeffa5d685f88ce4")
 
 
 def _is_enum(obj: object) -> bool:

@@ -9,8 +9,10 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.tool_system.declarations import FunctionDisableRule
+
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.oauth.atlassian import AtlassianProduct
 
@@ -19,7 +21,7 @@ __all__ = [
     "JIRA_PROJECT_KEY_PATTERN",
     "AtlassianSpaces",
     "UnconfinableQueryError",
-    "atlassian_disabled_functions",
+    "atlassian_disabled_function_rules",
     "space_limit_sentence",
 ]
 
@@ -31,14 +33,17 @@ _EXAMPLE_KEYS = {"jira": "ENG", "confluence": "DOCS"}
 _ORDER_BY_PATTERN = re.compile(r"order\s+by\b", re.IGNORECASE)
 
 
-def atlassian_disabled_functions(values: Mapping[str, object], *, prefix: str = "") -> set[str]:
-    """Predict the functions omitted by an empty space list or read-only mode."""
-    return {
-        f"{prefix}{product}_{operation}"
-        for product in _KEY_PATTERNS
-        for operation in ("read", "write")
-        if values.get(f"{product}_spaces") == [] or (operation == "write" and not values.get("write", True))
-    }
+def atlassian_disabled_function_rules(*, prefix: str = "") -> tuple[FunctionDisableRule, ...]:
+    """Declare the functions omitted by an empty space list or read-only mode."""
+    return (
+        FunctionDisableRule("write", (f"{prefix}jira_write", f"{prefix}confluence_write")),
+        FunctionDisableRule("jira_spaces", (f"{prefix}jira_read", f"{prefix}jira_write"), when="empty_list"),
+        FunctionDisableRule(
+            "confluence_spaces",
+            (f"{prefix}confluence_read", f"{prefix}confluence_write"),
+            when="empty_list",
+        ),
+    )
 
 
 def _space_keys(product: AtlassianProduct, value: object) -> tuple[str, ...] | None:

@@ -641,8 +641,11 @@ def _constructor_disabled_functions(metadata: ToolMetadata, values: Mapping[str,
         for name, toggles in metadata.function_action_toggles.items()
         if not (values.get("all") or any(values.get(toggle, True) for toggle in toggles))
     }
-    if metadata.disabled_functions is not None:
-        disabled.update(metadata.disabled_functions(values))
+    for rule in metadata.disabled_function_rules:
+        if (rule.when == "falsy" and not values.get(rule.setting, True)) or (
+            rule.when == "empty_list" and values.get(rule.setting) == []
+        ):
+            disabled.update(rule.functions)
     return disabled
 
 
@@ -927,9 +930,7 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
 
     for metadata in tool_metadata.values():
         # asdict copies every value deeply, which code such as a judge bound to a lock cannot survive.
-        tool_dict = asdict(
-            replace(metadata, factory=None, approval_aliases={}, function_action_toggles={}, disabled_functions=None),
-        )
+        tool_dict = asdict(replace(metadata, factory=None, approval_aliases={}))
         tool_dict.pop("ai_service_tool")
         tool_dict["category"] = metadata.category.value
         tool_dict["status"] = metadata.status.value
@@ -946,8 +947,8 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
         tool_dict.pop("approval_aliases", None)
         tool_dict.pop("action_scoped_grants", None)
         tool_dict.pop("retired_functions", None)
-        tool_dict.pop("function_action_toggles", None)
-        tool_dict.pop("disabled_functions", None)
+        tool_dict.pop("function_action_toggles")
+        tool_dict.pop("disabled_function_rules")
         tool_dict.pop("authored_override_validator", None)
         tool_dict.pop("managed_init_args", None)
         tool_dict.pop("workspace_writers", None)

@@ -225,8 +225,8 @@ def test_connection_toolkit_exposes_only_its_prefixed_functions(tmp_path: Path) 
 @pytest.mark.parametrize(
     ("name", "settings", "expected"),
     [
-        ("atlassian", {"write": False, "jira_spaces": []}, {"confluence_read"}),
-        ("atlassian", {"confluence_spaces": []}, {"jira_read", "jira_write"}),
+        ("atlassian", {"write": False, "jira_spaces": [], "confluence_spaces": ["DOCS"]}, {"confluence_read"}),
+        ("atlassian", {"jira_spaces": None, "confluence_spaces": []}, {"jira_read", "jira_write"}),
         ("partner_atlassian", {"write": False}, {"partner_confluence_read"}),
         ("partner_atlassian", {"confluence_spaces": []}, set()),
         ("archive_atlassian", {"jira_spaces": []}, {"archive_confluence_read"}),
