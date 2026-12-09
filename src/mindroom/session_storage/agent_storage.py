@@ -238,7 +238,9 @@ def probe_agent_storage(
         except TypeError:
             # A malformed layout marker can be missing its singleton row.
             return None
-    return ConversationStore(path, read_only=True, sqlite_rollback_only=True) if version == LOG_VERSION else None
+    if version != LOG_VERSION:
+        return None
+    return ConversationStore(path, read_only=True, sqlite_rollback_only=True, read_timeout=BUSY_TIMEOUT_SECONDS)
 
 
 def postgres_state_storage(

@@ -219,6 +219,7 @@ class ConversationStore:
 
     path: Path
     read_only: bool = field(default=False, kw_only=True)
+    read_timeout: float = field(default=_PREPARED_READ_TIMEOUT_SECONDS, kw_only=True, repr=False)
     sqlite_rollback_only: bool = field(default=False, kw_only=True, repr=False)
     activity_scope: SessionActivityScope | None = field(default=None, kw_only=True, compare=False, repr=False)
 
@@ -290,7 +291,7 @@ class ConversationStore:
                 raise ValueError(msg)
             connection = connect_read_only_by_name(
                 self.path,
-                timeout=_PREPARED_READ_TIMEOUT_SECONDS,
+                timeout=self.read_timeout,
                 rollback_only=self.sqlite_rollback_only,
             )
             if connection is None:
