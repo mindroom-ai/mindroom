@@ -62,6 +62,7 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
 _ACTIVE_PROBE: _Probe | None = None
 _AUDIT_INSTALLED = False
 _HARNESS_SPAWNS = threading.local()
+_IGNORE_FIXTURE_REPLAY = threading.local()
 
 
 @contextmanager
@@ -73,6 +74,17 @@ def ignore_harness_spawns() -> Iterator[None]:
         yield
     finally:
         _HARNESS_SPAWNS.depth = depth
+
+
+@contextmanager
+def ignore_fixture_replay() -> Iterator[None]:
+    """Keep harness-only fixture setup on this test without replaying it onto cache hits."""
+    depth = getattr(_IGNORE_FIXTURE_REPLAY, "depth", 0)
+    _IGNORE_FIXTURE_REPLAY.depth = depth + 1
+    try:
+        yield
+    finally:
+        _IGNORE_FIXTURE_REPLAY.depth = depth
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
@@ -156,8 +168,9 @@ class _Probe:
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
             key = self._conftest_key(code) if path == _CONFTEST else path
             row["executed"].add(key)
-            for dependencies in self.fixture_stack:
-                dependencies.add(key)
+            if self.fixture_stack and not getattr(_IGNORE_FIXTURE_REPLAY, "depth", 0):
+                for dependencies in self.fixture_stack:
+                    dependencies.add(key)
         return None if self.fixture_stack else sys.monitoring.DISABLE
 
     def _conftest_key(self, code: CodeType) -> str:

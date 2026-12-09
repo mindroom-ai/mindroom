@@ -116,6 +116,32 @@ def test_o200k_loads_only_when_tests_run(tmp_path: Path) -> None:
     _run_python(probe + '\nget_encoding.assert_called_once_with("o200k_base")\n', str(test_file))
 
 
+def test_o200k_stays_cold_when_all_selected_tests_skip(tmp_path: Path) -> None:
+    """Collecting the tokenizer does not trigger an offline vocabulary load for a skipped test."""
+    test_file = tmp_path / "test_skipped_encoder.py"
+    test_file.write_text(
+        dedent("""
+            import pytest
+            from mindroom.token_counting import families
+
+            assert "o200k_base" not in families._encoders
+
+            @pytest.mark.skip(reason="No live credentials")
+            def test_requires_credentials():
+                pytest.fail("Skipped test ran")
+        """),
+        encoding="utf-8",
+    )
+    offline = dedent("""
+        from unittest.mock import Mock
+
+        import tiktoken
+
+        tiktoken.get_encoding = Mock(side_effect=OSError("offline"))
+    """)
+    _run_python(offline + _CHILD_PYTEST + "\ntiktoken.get_encoding.assert_not_called()\n", str(test_file))
+
+
 def test_stock_avatar_default_starts_after_collection(tmp_path: Path) -> None:
     """Suites can capture the real downloader at collection, even though tests run offline."""
     test_file = tmp_path / "test_collection_capture.py"

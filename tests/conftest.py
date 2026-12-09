@@ -24,7 +24,7 @@ from collections.abc import (
     Iterator,
     MutableMapping,
 )
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -43,6 +43,7 @@ from structlog.testing import ReturnLoggerFactory
 from structlog.typing import BindableLogger, Context, Processor, WrappedLogger
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
     from importlib.abc import Loader
     from importlib.machinery import ModuleSpec
     from types import ModuleType
@@ -182,22 +183,19 @@ class _ImportWatch:
 _IMPORT_WATCH = pytest.StashKey[_ImportWatch]()
 
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtestloop(session: pytest.Session) -> Iterator[None]:
-    """Warm the tokenizer for real runs without attaching the warmup to cached fixture values."""
-    config = session.config
-    # A cold vocabulary load may download data; leave collection and setup planning offline.
-    if (
-        not session.items
-        or config.option.collectonly
-        or config.getoption("setupplan", default=False)
-        or (session.testsfailed and not config.option.continue_on_collection_errors)
-    ):
-        yield
-        return
+def _ignore_tia_fixture_replay() -> "AbstractContextManager[None]":
+    probe = sys.modules.get("scripts.testing.pytest_probe")
+    return nullcontext() if probe is None else probe.ignore_fixture_replay()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _loaded_o200k(pytestconfig: pytest.Config) -> Iterator[None]:
+    """Warm the tokenizer only in real test runs, including on lazy import and reload."""
+    # A cold vocabulary load may download data; never do this during collection or a setup plan.
     with ExitStack() as subscriptions:
-        watch = config.stash[_IMPORT_WATCH]
-        watch.when_loaded(subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
+        watch = pytestconfig.stash[_IMPORT_WATCH]
+        with _ignore_tia_fixture_replay():
+            watch.when_loaded(subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
         yield
 
 
