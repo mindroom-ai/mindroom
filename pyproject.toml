@@ -300,7 +300,7 @@ jina = [
 knowledge_graph = [
   # Our RelateDB adapter subclasses the driver and rewrites its generated queries.
   "graphiti-core[relate]==0.32.1",
-  "relate-db==1.0.1",  # The lazy loader checks direct requirements, not Graphiti's transitive pin.
+  "relate-db==1.0.1",              # The lazy loader checks direct requirements, not Graphiti's transitive pin.
 ]
 kubernetes = [
   "kubernetes>=37",

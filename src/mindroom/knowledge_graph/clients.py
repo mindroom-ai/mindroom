@@ -320,6 +320,7 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         group_ids: list[str] | None = None,
         limit: int = 10,
     ) -> list[EntityNode]:
+        del group_ids
         return await super().node_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
 
     @override
@@ -331,6 +332,7 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         group_ids: list[str] | None = None,
         limit: int = 10,
     ) -> list[EntityEdge]:
+        del group_ids
         return await super().edge_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
 
 

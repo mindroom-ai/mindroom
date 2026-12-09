@@ -52,6 +52,7 @@ _.validate_identity_mapping  # Pydantic model validator (src/mindroom/config/sla
 _._refuse_unknown_identity_fields  # Pydantic field validator (src/mindroom/workers/protocol.py)
 _.fetch_response  # Trafilatura spider download binding replaced by the server-fetch guard (src/mindroom/tools/trafilatura.py)
 _.fetch_images  # Newspaper4k Article.parse step overridden to skip image downloads (src/mindroom/tools/newspaper4k.py)
+_._search_ops  # Search operations read by Graphiti's RelateDriver (src/mindroom/knowledge_graph/clients.py)
 dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py)
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
