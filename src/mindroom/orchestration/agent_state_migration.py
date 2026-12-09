@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 from contextlib import suppress
@@ -36,6 +37,8 @@ _RECEIPT = Path("tracking/agent_state_migrated.json")
 _RECEIPT_PAYLOAD = b'{"version": 2}\n'
 _STAGING = Path("agent_state/.migration-v2")
 _CHUNK_BYTES = 1 << 20
+# preflight._archive_sessions renames the sessions directory using uuid4().hex.
+_SESSION_ARCHIVE_NAME = re.compile(r"sessions\.incompatible-[0-9a-f]{32}")
 # These paths belong to migrate_state_root_records, including its intentionally retained inputs.
 # The old mode lock is also tracking bookkeeping, not agent state.
 _LEGACY_AUTHORITY_ENTRIES = frozenset(
@@ -137,12 +140,17 @@ def _migrate_scope(root: int, staging: int, scope: int, relative: Path) -> None:
         if name in OS_NOISE_ENTRY_NAMES or (relative.parts[0] == "private_instances" and _is_private_bookkeeping(name)):
             continue
         with open_directory_within_root(scope, name) as source:
-            entries = {
-                entry
-                for entry in _entries(source)
-                if is_reserved_private_root_part(entry) and entry not in _LEGACY_AUTHORITY_ENTRIES
-            }
+            entries = {entry for entry in _entries(source) if _is_legacy_agent_state(source, entry)}
             _move_entries(root, staging, source, relative / name, entries)
+
+
+def _is_legacy_agent_state(source: int, name: str) -> bool:
+    if is_reserved_private_root_part(name):
+        return name not in _LEGACY_AUTHORITY_ENTRIES
+    if not _SESSION_ARCHIVE_NAME.fullmatch(name):
+        return False
+    info = _entry(source, name)
+    return info is not None and stat.S_ISDIR(info.st_mode)
 
 
 def _is_private_bookkeeping(name: str) -> bool:

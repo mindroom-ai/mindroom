@@ -74,16 +74,17 @@ async def prepare_runtime_storage(
     retry, return its blockers without opening v2 stores or calling ``before_conversion`` to load config.
     """
     relocate_agents = await run_blocking_until_complete(_needs_agent_state_migration, runtime_paths)
+    relocation_blockers: list[str] = []
     blockers: list[str] = []
     if relocate_agents:
         await migrate_private_storage(runtime_paths)
-        await migrate_state_root_records(runtime_paths, blockers=blockers)
+        await migrate_state_root_records(runtime_paths, blockers=relocation_blockers)
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
     await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
-    if relocate_agents and blockers:
-        return tuple(blockers)
+    if relocate_agents and relocation_blockers:
+        return tuple(relocation_blockers)
     if start_probes is not None:
         start_probes()
     if relocate_agents:

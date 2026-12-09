@@ -30,7 +30,8 @@ MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `
 - `encryption_keys/` - Matrix E2EE keys (if enabled)
 - `sync_continuity/` - Per-agent Matrix rooms still being joined and decrypted, kept across restarts
 
-Set `MINDROOM_SESSION_STORAGE_PATH` to store sessions on a separate volume; memory stays under the storage directory. A separate session volume keeps its existing `agents/`, `private_instances/`, and `teams/` layout. It cannot be the main storage root or be inside `agents/`, `private_instances/`, or `shared_directories/` on that root.
+Set `MINDROOM_SESSION_STORAGE_PATH` to store sessions on a separate volume; memory stays under the storage directory. A separate session volume keeps its existing `agents/`, `private_instances/`, and `teams/` layout.
+The session volume cannot be the main storage root, contain a worker-writable tree, or be inside one. This applies to both the configured path and its resolved target. On the main storage volume, worker-writable trees include `agents/`, `private_instances/`, `shared_directories/`, the static runner's `sandbox-runner/` scratch directory, and dedicated-worker scratch under `workers/` and any Kubernetes prefix set by `MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX`.
 
 ### Backups
 

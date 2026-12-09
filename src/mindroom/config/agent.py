@@ -105,8 +105,8 @@ _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
 
 
 def is_reserved_private_root_part(name: str) -> bool:
-    """Distinguish legacy primary state from the first component of a private workspace."""
-    return name in _RESERVED_PRIVATE_ROOT_FIRST_PARTS or name.startswith("sessions.incompatible-")
+    """Check if the first component of a private workspace is a reserved name."""
+    return name in _RESERVED_PRIVATE_ROOT_FIRST_PARTS
 
 
 def _validate_safe_relative_path(

@@ -17,6 +17,7 @@ from mindroom.custom_tools.browser import BrowserTools, _profile_dir
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.memory.config import _get_memory_config
 from mindroom.orchestration import agent_state_migration
+from mindroom.orchestration.config_lifecycle import load_startup_config
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.private_storage.private_instance_identity_store import (
     PRIVATE_INSTANCE_RECORD_FILENAME,
@@ -25,7 +26,7 @@ from mindroom.private_storage.private_instance_identity_store import (
     scan_private_instances_for_agent,
 )
 from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
-from mindroom.session_storage import legacy_agno3_conversion
+from mindroom.session_storage import legacy_agno3_conversion, preflight
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.storage_format import StorageFormatError, check_storage_format, finalize_storage_format
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -106,7 +107,10 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     unconfigured = private_legacy.parent / "no_longer_configured"
     retained = _write(unconfigured / "home/file", b"unknown workspace")
     unconfigured_state = _write(unconfigured / "chroma/retained", b"old state")
-    old_archive = _write(private_legacy / "sessions.incompatible-old/backup", b"old bytes")
+    _write(private_legacy / "sessions/backup", b"old bytes")
+    preflight._archive_sessions(private_legacy / "sessions", frozenset())
+    [archive_dir] = private_legacy.glob("sessions.incompatible-*")
+    old_archive = archive_dir / "backup"
     hardlink = workspace_note.with_name("archive-link")
     hardlink.hardlink_to(old_archive)
     old_inode = old_archive.stat().st_ino
@@ -142,7 +146,7 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     blockers += await prepare_configured_storage(paths, config)
     assert not blockers
     assert finalize_storage_format(paths, blockers=blockers)[0].format_version == 2
-    archive = private.state_root / "sessions.incompatible-old/backup"
+    archive = private.state_root / old_archive.relative_to(private_legacy)
     assert archive.read_bytes() == b"old bytes"
     assert archive.stat().st_ino != old_inode
     assert archive.stat().st_nlink == 1
@@ -170,6 +174,34 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     assert not (private.state_root / "sessions/forged.db").exists()
     assert not (root / "tracking/agents/shared/invited_rooms.json").exists()
     assert scan_private_instances_for_agent(root, "private", "user").instances[0].requester_id == "@alice:example.org"
+
+
+@pytest.mark.asyncio
+async def test_upgrade_keeps_authored_workspace_with_session_archive_prefix(tmp_path: Path) -> None:
+    """A valid v1 workspace still exists and can be loaded by the startup config reader after migration."""
+    paths, previous_config = _setup(tmp_path)
+    root = paths.storage_root
+    _write(root / "tracking/storage_format.json", b'{"format_version": 1}')
+    private = resolve_agent_storage("private", previous_config, paths, _identity(paths))
+    legacy_agent = root / private.scope_path
+    workspace = legacy_agent / "sessions.incompatible-project"
+    note = _write(workspace / "note.md", b"kept on the workspace mount")
+    archive_lookalike = _write(legacy_agent / f"sessions.incompatible-{'0' * 32}", b"not a directory")
+    paths.config_path.write_text(
+        "models:\n  default:\n    provider: openai\n    id: test-model\n"
+        "agents:\n  private:\n    display_name: Private\n"
+        "    private:\n      per: user\n      root: sessions.incompatible-project\n",
+        encoding="utf-8",
+    )
+
+    async def load_config() -> None:
+        config = await load_startup_config(paths, api_enabled=False)
+        assert resolve_agent_runtime("private", config, paths, _identity(paths)).workspace.root == workspace
+        assert note.read_bytes() == b"kept on the workspace mount"
+
+    assert not await prepare_runtime_storage(paths, before_conversion=load_config)
+    assert archive_lookalike.read_bytes() == b"not a directory"
+    assert not (private.state_root / workspace.name).exists()
 
 
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "socket"])

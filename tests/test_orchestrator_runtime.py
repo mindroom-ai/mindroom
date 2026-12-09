@@ -70,7 +70,7 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.orchestration import config_lifecycle as config_lifecycle_module
-from mindroom.orchestration.agent_state_migration import migrate_agent_state
+from mindroom.orchestration.agent_state_migration import agent_state_migration_complete, migrate_agent_state
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.plugin_watch import _collect_plugin_root_changes
 from mindroom.orchestration.runtime import (
@@ -100,6 +100,7 @@ from mindroom.runtime_state import (
     set_runtime_ready,
 )
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
+from mindroom.storage_format import check_storage_format
 from mindroom.tailnet_ssh.links import GatewayStatus
 from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
 from mindroom.tool_system import plugins as plugins_module
@@ -601,6 +602,57 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
     assert startup_config.source_files
     assert watched_at_start == [startup_config.source_files]
     assert get_execution_authorizer(runtime_paths) is None
+
+
+@pytest.mark.asyncio
+async def test_v2_upgrade_serves_with_a_retryable_index_cleanup_blocker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrelated cleanup can withhold the stamp without stopping relocation or the dashboard API."""
+    reset_runtime_state()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("router:\n  model: default\n", encoding="utf-8")
+    root = tmp_path / "data"
+    paths = resolve_runtime_paths(config_path=config_path, storage_path=root, process_env={})
+    stamp = root / "tracking/storage_format.json"
+    old_state = root / "agents/helper/chroma/index"
+    legacy_index = root / "knowledge_db/base/indexing_settings.json"
+    for path, payload in ((stamp, b'{"format_version": 1}'), (old_state, b"old agent state"), (legacy_index, b"{}")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(payload)
+    unlink = type(legacy_index).unlink
+
+    def deny_index_cleanup(path: Path, *, missing_ok: bool = False) -> None:
+        if path == legacy_index:
+            msg = "cannot remove legacy index metadata"
+            raise PermissionError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    async def stop_after_api_serves(**_kwargs: object) -> None:
+        await _await_until(lambda: get_api_server_address() is not None)
+        address = get_api_server_address()
+        assert address is not None
+        async with httpx.AsyncClient(trust_env=False) as client:
+            health = await client.get(f"http://{address.host}:{address.port}/api/health")
+        assert health.status_code == 200
+        msg = "stop after serving the dashboard"
+        raise PermanentStartupError(msg)
+
+    monkeypatch.setattr(type(legacy_index), "unlink", deny_index_cleanup)
+    with (
+        patch("mindroom.orchestrator.setup_logging"),
+        patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=stop_after_api_serves),
+        pytest.raises(PermanentStartupError, match="stop after serving the dashboard"),
+    ):
+        await main("INFO", paths, api=True, api_host="127.0.0.1", api_port=0)
+
+    assert agent_state_migration_complete(root)
+    assert not old_state.exists()
+    assert (root / "agent_state/agents/helper/chroma/index").read_bytes() == b"old agent state"
+    assert legacy_index.exists()
+    assert check_storage_format(paths)[0].format_version == 1
 
 
 @pytest.mark.asyncio
