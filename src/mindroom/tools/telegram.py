@@ -91,6 +91,22 @@ def _decode_media(media_base64: str | None, *, action: str) -> bytes | str:
         return "Invalid base64 media content."
 
 
+def _is_edit_result(result: object) -> bool:
+    """An edit returns a Message, or True for an inline message."""
+    if result is True:
+        return True
+    if not isinstance(result, dict):
+        return False
+    chat = result.get("chat")
+    return (
+        type(result.get("message_id")) is int
+        and type(result.get("date")) is int
+        and isinstance(chat, dict)
+        and type(chat.get("id")) is int
+        and isinstance(chat.get("type"), str)
+    )
+
+
 class _MissingChatIDError(ValueError):
     """A chat operation is missing the configured destination."""
 
@@ -379,7 +395,9 @@ class _TelegramTools(Toolkit):
             payload: dict[str, Any] = {"chat_id": self._chat_id, "message_id": message_id}
             result: dict[str, Any] = {"status": "success"}
             if action == "edit":
-                self._request("editMessageText", payload | {"text": text}, result_type=(dict, bool))
+                edited = self._request("editMessageText", payload | {"text": text}, result_type=(dict, bool))
+                if not _is_edit_result(edited):
+                    return self._error_json("Invalid Telegram API response.")
                 result["message_id"] = message_id
             elif action == "delete":
                 self._request("deleteMessage", payload, result_type=bool)

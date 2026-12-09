@@ -192,7 +192,7 @@ def test_telegram_posts_json_actions(telegram_http: _TelegramHTTP) -> None:
         for reply in [
             chat,
             {"message_id": 8},
-            {"message_id": 8},
+            {"message_id": 8, "date": 1, "chat": chat},
             True,
             True,
             True,
@@ -229,6 +229,23 @@ def test_telegram_posts_json_actions(telegram_http: _TelegramHTTP) -> None:
         assert (request.method, request.url.path) == ("POST", f"/bot{_TELEGRAM_KEY}/{method}")
         assert request.headers["content-type"] == "application/json"
         assert json.loads(request.content) == {"chat_id": "1234", **payload}
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected_status"),
+    [
+        (True, "success"),
+        (False, "error"),
+        ({}, "error"),
+        ({"message_id": 8}, "error"),
+        ({"message_id": 8, "date": 1, "chat": {}}, "error"),
+    ],
+)
+def test_telegram_validates_edit_result(telegram_http: _TelegramHTTP, reply: object, expected_status: str) -> None:
+    """An edit cannot succeed with False or an incomplete Message object."""
+    telegram_http[1].append(httpx.Response(200, json={"ok": True, "result": reply}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", enable_edit_message=True)
+    assert json.loads(tools.telegram_manage("edit", 8, text="Hi"))["status"] == expected_status
 
 
 @pytest.mark.parametrize("action", ["photo", "document", "video", "audio", "animation", "sticker"])
