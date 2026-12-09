@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -67,9 +67,9 @@ class TeamMember:
 
     ``id`` is the member id the leader delegates to and the stored ``agent_id``, ``name`` the roster name and stored
     ``agent_name``, and ``role`` the member's authored role, which the leader's roster shows; all three come from
-    config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking; the
-    first delegation builds it and later delegations reuse it. Resuming a paused run isolates its checkpoint restore
-    on a separate build when needed. An unused member is never built.
+    config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking.
+    Every run and resume shares ``built``. Checkpointed toolkits restore each paused run's checkpoint on resume,
+    and the pre-close state before the next ordinary delegation when the member is idle. An unused member is never built.
     """
 
     id: str
@@ -127,19 +127,6 @@ class TeamMember:
         """Release one ordinary delegation after its toolkits have closed."""
         self._active_runs -= 1
         assert self._active_runs >= 0
-
-    def adopt_resumed_build(self, build: MemberBuild) -> None:
-        """Keep the resumed toolkit instances for later ordinary delegations."""
-        self.built = build
-
-    async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
-        """Isolate each checkpoint restore from other runs without resetting the resumed run's hooks."""
-        if not built.spec.toolkit_checkpoints:
-            return built
-        async with self._building:
-            resumed = await run_blocking_until_complete(self.build)
-        # The per-run hooks hold no toolkit references.
-        return replace(resumed, _hooks_by_run=built._hooks_by_run)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

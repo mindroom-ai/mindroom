@@ -29,6 +29,7 @@ from mindroom.tool_system.toolkit_run_state import (
 )
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.daytona import _DaytonaTools
+from mindroom.tools.pandas import pandas_tools
 from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -65,13 +66,16 @@ def _checker(
     gated_action: str | None = None,
     project: Literal["in_memory", "checkpointed"] | None = None,
     gate_project_write: bool = False,
+    pandas: bool = False,
 ) -> TeamMember:
     async def plan_batch(_state: LoopState, batch: ToolBatch) -> ToolBatch:
         for call in batch.planned:
             execution = call.execution
             args = execution.tool_args or {}
-            if (execution.tool_name == "daytona_files" and args.get("action") == gated_action) or (
-                execution.tool_name == "project_directory" and gate_project_write and "path" in args
+            if (
+                (execution.tool_name == "daytona_files" and args.get("action") == gated_action)
+                or (execution.tool_name == "project_directory" and gate_project_write and "path" in args)
+                or execution.tool_name == "pandas_create_dataframe"
             ):
                 gated = replace(call.function, gate=ToolGate.POLICY)
                 call.execution = gated.planned_execution(execution.tool_call_id, execution.tool_args)
@@ -98,11 +102,13 @@ def _checker(
             toolkit = ProjectToolkit()
             checkpoint = run_state_checkpoint(toolkit, registered_name="project") if project == "checkpointed" else None
             toolkits += (replace(adapt_toolkit(toolkit, key="project"), run_state=checkpoint),)
+        if pandas:
+            toolkits += (adapt_toolkit(pandas_tools()(), key="pandas"),)
         return MemberBuild(
             spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=toolkits),
             new_hooks=lambda: (
                 replace(NO_HOOKS, plan_tool_batch=plan_batch)
-                if gated_action is not None or gate_project_write
+                if gated_action is not None or gate_project_write or pandas
                 else NO_HOOKS
             ),
             request_template=EMPTY_REQUEST,
@@ -452,6 +458,81 @@ async def test_approved_member_calls_share_sandbox_and_in_memory_state_with_next
     assert sdk.lookups == [sandbox_id]
     _, fresh = completed.ended_member_runs
     assert [tool.result for tool in fresh.tools or ()] == ["from-approved", "/workspace/draft"]
+
+
+@pytest.mark.asyncio
+async def test_two_resumed_delegations_keep_both_dataframes_and_the_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The third delegation sees state from both resumes, even when Daytona also restores a checkpoint."""
+    sdk = FakeDaytona(monkeypatch)
+    frames = {
+        name: {"dataframe_name": name, "create_using_function": "DataFrame", "function_parameters": {"data": data}}
+        for name, data in (("sales", {"amount": [10, 20]}), ("costs", {"amount": [5]}))
+    }
+    leader = scripted(
+        "leader",
+        calls(
+            *(
+                tool_call("delegate_task_to_member", f"delegate-{name}", member_id="checker", task=name)
+                for name in frames
+            ),
+        ),
+        calls(tool_call("delegate_task_to_member", "read", member_id="checker", task="Read both frames and the file.")),
+        answer("Done."),
+    )
+    checker = scripted(
+        "checker",
+        *(calls(tool_call("pandas_create_dataframe", name, **args)) for name, args in frames.items()),
+        answer("Created the first frame."),
+        calls(tool_call("daytona_files", "write", action="create_file", path="state.txt", content="from-resume")),
+        answer("Created the second frame and wrote the file."),
+        calls(
+            tool_call("daytona_inspect", "read-file", action="read_file", path="state.txt"),
+            *(
+                tool_call("pandas_run_operation", f"read-{name}", dataframe_name=name, operation="shape")
+                for name in frames
+            ),
+        ),
+        answer("Read."),
+    )
+    checker_member = _checker(checker, pandas=True)
+    team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
+    session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
+    paths = test_runtime_paths(tmp_path)
+
+    def context(run_id: str) -> RunContext:
+        return RunContext(run_id=run_id, session=session, user_id=REQUESTER, runtime_paths=paths)
+
+    _, paused = await collect(start_team(team, prompt("Go"), ctx=context("team-run")))
+    assert paused.status is RunStatus.paused
+    assert len(paused.member_responses) == 2
+    assert not sdk.created
+    _, completed = await collect(
+        resume_team(
+            replace(team, members=(replace(checker_member),)),
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            context=context,
+            approved={
+                ("checker", name): replace(
+                    approval(name, "pandas_create_dataframe", args, agent="checker"),
+                    toolkit_name="pandas",
+                )
+                for name, args in frames.items()
+            },
+        ),
+    )
+    assert completed.status is RunStatus.completed
+    [sandbox_id] = sdk.created
+    assert sdk.lookups == [sandbox_id]
+    _, _, fresh = completed.ended_member_runs
+    assert {tool.tool_call_id: tool.result for tool in fresh.tools or ()} == {
+        "read-file": "from-resume",
+        "read-sales": "(2, 1)",
+        "read-costs": "(1, 1)",
+    }
 
 
 @pytest.mark.asyncio
