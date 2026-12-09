@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from email.message import Message
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.error import HTTPError, URLError
@@ -372,6 +373,7 @@ def test_unversioned_legacy_denied(name: str) -> None:
             True,
         ),
         ({"license": "MIT License\n\nExample mentions GPL as a separate project."}, True),
+        ({"license": "License: MIT\nLicense: BSD-3-Clause"}, True),
         ({"license": "License: MIT\n\n\u201cCommons Clause\u201d License Condition v1.0"}, False),
         (
             {
@@ -383,6 +385,21 @@ def test_unversioned_legacy_denied(name: str) -> None:
         ({"license": "MIT License\n\nThird-party software\nLicense: GPL-2.0-only WITH GCC-exception-3.1"}, False),
         ({"license": "MIT License\nBundled code:\nSPDX-License-Identifier: MIT\nAND AGPL-3.0-only"}, False),
         ({"license": "Bundled code follows:\nLicense: MIT\n\u00a0AND AGPL-3.0-only"}, False),
+        ({"license": "Licensed under AGPL-3.0-only. Icon license: MIT"}, False),
+        (
+            {
+                "license": "This package bundles several components:\n"
+                "foo is distributed under GPL-3.0-only\nbar is distributed under license: MIT",
+            },
+            False,
+        ),
+        (
+            {
+                "license": "Licensed under AGPL-3.0-only.\nCopyright (c) bundled component.\n"
+                "Redistribution and use in source and binary forms are permitted.\nLicense: MIT",
+            },
+            False,
+        ),
         ({"license": "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007"}, False),
         ({"license": "Server Side Public License\nVERSION 1, OCTOBER 16, 2018"}, False),
         ({"license": "Boost Software License - Version 1.0\nPermission is hereby granted, free of charge"}, True),
@@ -607,17 +624,22 @@ def test_cli_unversioned_allowlist_and_lookup_failure(
     assert "registry lookup failed" in errors[2]
 
 
+@pytest.mark.parametrize("fingerprint", [False, True], ids=["literal", "fingerprint"])
 @pytest.mark.parametrize("extra_classifier", [None, "License :: GNU Affero General Public License v3 (AGPLv3)"])
 def test_allowlist_matches_exact_non_spdx_declaration(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     extra_classifier: str | None,
+    fingerprint: bool,
 ) -> None:
     """Review a stable legacy declaration without waiving a newly reported license."""
     declaration = "GPLv2 with permission to distribute the tool's output"
+    if fingerprint:
+        declaration += " (© Example)"
+    reviewed = f"sha256:{sha256(declaration.encode()).hexdigest()}" if fingerprint else declaration
     lock = _lock(tmp_path, "uv.lock", _uv("build-tool"))
-    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "build-tool"): declaration})
+    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "build-tool"): reviewed})
     classifiers = ["License :: GNU General Public License v2 (GPLv2)"]
     if extra_classifier:
         classifiers.append(extra_classifier)

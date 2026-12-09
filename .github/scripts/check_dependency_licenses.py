@@ -16,6 +16,7 @@ import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.error import HTTPError
@@ -39,9 +40,11 @@ type RegistryMetadata = dict[str, object]
 type Cache = dict[str, RegistryMetadata]
 type References = dict[Package, set[Path]]
 
-# Exceptions are tied to reviewed declarations, not release numbers.
+# Exceptions are tied to reviewed declarations; sha256: pins a long declaration byte-for-byte.
 ALLOWLIST: dict[tuple[str, str], str] = {
     ("pypi", "docutils"): "(BSD) AND (GPL) AND (Public-Domain)",  # GPL covers the rst.el editor mode.
+    # PSF-derived license terms and bundled component notices as published on PyPI.
+    ("pypi", "matplotlib"): "sha256:f5b9d39c398a485c2386192b6b549a35146cd59140608a27699ff0e093563571",
     ("pypi", "pyinstaller"): "GPLv2-or-later with a special exception which allows to use PyInstaller "
     "to build and distribute non-free programs (including commercial ones)",
     # The runtime hooks shipped in executables are Apache-2.0; GPL covers the build-time collection.
@@ -340,26 +343,25 @@ def _legacy_declarations(text: str) -> list[str]:
     if not text or text.lower() in {"unknown", "dual license", "n/a"}:
         return []
     # Try the whole declaration first, including expressions wrapped across lines.
-    declaration = _normalize(re.sub(rf"(?i)^{HEADER_PREFIX}", "", text))
+    unlabelled = re.sub(rf"(?i)^{HEADER_PREFIX}", "", text)
+    declaration = _normalize(unlabelled)
     if _expression(declaration) is not None:
         return [declaration]
 
-    first, _, body = text.partition("\n")
+    first, _, body = unlabelled.partition("\n")
     heading = _normalize(first)
     if re.match(rf"(?i)(?:\(|\S+ {OPERATOR})", heading) or re.match(rf"(?i)\s*(?:\(|{OPERATOR})", body):
         return [declaration]  # Don't discard part of an apparent expression.
     headers = [_normalize(m[1]) for m in HEADER.finditer(text) if m[1].strip()]
     if re.search(r"""(?im)^[ \t]*["'\u201c\u201d\u2018\u2019]?(?:the )?commons clause\b""", text):
         headers.append("Commons-Clause")
-    # Read recognizable titles and boilerplate, not incidental GPL mentions in their prose.
+    # A later BSD notice in a bundle may describe a component rather than the primary license.
     if _restrictive_heading(heading) or (body and _expression(heading) is not None):
         declaration = heading
-    elif BSD_TEXT.search(text):
+    elif (bsd := BSD_TEXT.search(text)) and (not headers or bsd.start() == 0):
         declaration = "BSD"
     elif MIT_TEXT.match(text) or MIT_TEXT.match(heading):
         declaration = "MIT"
-    elif headers and (HEADER.match(text) or len(first.split()) >= 3):
-        return headers  # A prose preamble before a bundle's component license headers.
     return [declaration, *headers]
 
 
@@ -469,6 +471,12 @@ def _collect(paths: list[Path]) -> tuple[References, list[str]]:
     return references, errors
 
 
+def _matches_reviewed(expression: str, reviewed: str) -> bool:
+    if reviewed.startswith("sha256:"):
+        return reviewed.removeprefix("sha256:") == sha256(expression.encode(errors="surrogatepass")).hexdigest()
+    return expression.isascii() and reviewed.lower() == expression.lower()
+
+
 def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list[str], list[str], int, int]:
     entries, errors, exceptions, neutral, undeclared = {}, [], [], [], 0
     missing = (pkg for pkg in references if not pkg.source_issue and pkg.key not in cache)
@@ -492,7 +500,7 @@ def _check(references: References, cache: Cache) -> tuple[Cache, list[str], list
                             neutral.append(key)
                         continue
                     reviewed = ALLOWLIST.get((package.ecosystem, package.name), "")
-                    if expression.isascii() and reviewed.lower() == expression.lower():
+                    if _matches_reviewed(expression, reviewed):
                         exceptions.append(key)
                         continue
                     issue = "malformed license declaration" if result is None else "license not permitted by policy"
