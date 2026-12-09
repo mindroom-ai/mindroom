@@ -466,11 +466,9 @@ class DelegationState:
                 tool_call_id=source["tool_call_id"],
                 toolkit_name=source.get("toolkit_name"),
             )
+        children = _stored_object_list(snapshot.get("children", []), "children")
         return cls(
-            children=[
-                DelegationChild.from_dict(child)
-                for child in _stored_object_list(snapshot.get("children", []), "children")
-            ],
+            children=list(map(DelegationChild.from_dict, children)),
             gates=dict(_stored_object(snapshot.get("gates", {}), "gates")),
             hooks=hooks,
             pending_tools=_stored_object_list(snapshot.get("pending_tools", []), "pending_tools"),

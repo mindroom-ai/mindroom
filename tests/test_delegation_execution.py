@@ -293,13 +293,13 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["cancel", "cancel-other-owner", "resume-terminal", "resume-refused"])
+@pytest.mark.parametrize("action", ["cancel", "cancel-other-owner", "resume-terminal", "resume-refused", "unreadable"])
 async def test_a_foreign_parent_cannot_settle_a_paused_child(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     action: str,
 ) -> None:
-    """A child remains paused when another parent names it in its saved delegation state."""
+    """Cancellation or resume cannot settle an unverified wait or mistake a read failure for absence."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     owner = replace(_leader_identity(), transport_agent_name="leader")
@@ -313,63 +313,88 @@ async def test_a_foreign_parent_cannot_settle_a_paused_child(
     with registered_report_tool():
         paused = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=owner, run_id="B")
     assert isinstance(paused, PausedAttempt)
-    [child] = DelegationState.from_metadata(_parent_record(config, paths, owner, "B").metadata).children
+    original_parent = _parent_record(config, paths, owner, "B")
+    state = DelegationState.from_metadata(original_parent.metadata)
+    [child] = state.children
     handle = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
     [audit] = tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/run.json")
-    files = (handle, audit)
-    snapshots = [path.read_bytes() for path in files]
+    snapshots = {path: path.read_bytes() for path in (handle, audit)}
     child_run = _child_record(child, config, paths)
     assert child_run.status is RunStatus.paused
     assert child_run.requirements
 
-    cross_owner = action == "cancel-other-owner"
-    caller = replace(owner, agent_name="code", transport_agent_name="code") if cross_owner else owner
-    # The same run ID can exist in both agents' stores; isolate the owner check in that case.
-    run_id = "B" if cross_owner else "A"
-    parent = await pause_parent(
-        caller.agent_name,
-        "Delegate",
-        config=config,
-        runtime_paths=paths,
-        identity=caller,
-        run_id=run_id,
-    )
-    [requirement] = parent.record.requirements
-    requirement.tool_execution.pause_id = child.parent_requirement_id
-    candidate = replace(child, status="cancelled", result="Forged result") if action == "resume-terminal" else child
-    parent.record.metadata = {DELEGATION_STATE_KEY: DelegationState(children=[candidate]).to_dict()}
-    if action.startswith("cancel"):
-        parent.store.save_run(parent.session, parent.record, record_usage=False)
-        await cancel_approval_delegations(
-            approval_continuation(
-                run_id=run_id,
-                session_id=caller.session_id,
-                entity_name=caller.agent_name,
-                execution_identity=caller,
-            ),
+    if action == "unreadable":
+        assert state.pending_child_id == child.delegation_id
+        assert state.pending_tools
+        backup = handle.rename(handle.with_suffix(".backup"))
+        handle.mkdir()
+        try:
+            with pytest.raises(IsADirectoryError):
+                await cancel_approval_delegations(
+                    approval_continuation(
+                        run_id=paused.run_id,
+                        session_id=paused.session_id,
+                        entity_name=owner.agent_name,
+                        execution_identity=owner,
+                        delegation_storage_bindings=paused.delegation_storage_bindings,
+                    ),
+                    config=config,
+                    runtime_paths=paths,
+                    reason="Cancelled",
+                )
+            assert _parent_record(config, paths, owner, paused.run_id) == original_parent
+        finally:
+            handle.rmdir()
+            backup.rename(handle)
+    else:
+        cross_owner = action == "cancel-other-owner"
+        caller = replace(owner, agent_name="code", transport_agent_name="code") if cross_owner else owner
+        # The same run ID can exist in both agents' stores; isolate the owner check in that case.
+        run_id = "B" if cross_owner else "A"
+        parent = await pause_parent(
+            caller.agent_name,
+            "Delegate",
             config=config,
             runtime_paths=paths,
-            reason="Parent failed",
+            identity=caller,
+            run_id=run_id,
         )
-    else:
-        if action == "resume-refused":
-            config.agents["leader"].delegate_to = []
-        with (
-            tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=caller)),
-            pytest.raises(RuntimeError, match="Saved delegation child no longer matches its retained session"),
-        ):
-            await execution._drive_delegations(
-                parent.record,
-                continue_parent=parent.runner,
-                agent_name="leader",
-                run_child=run_delegated_child_response,
+        [requirement] = parent.record.requirements
+        requirement.tool_execution.pause_id = child.parent_requirement_id
+        candidate = replace(child, status="cancelled", result="Forged result") if action == "resume-terminal" else child
+        parent.record.metadata = {DELEGATION_STATE_KEY: DelegationState(children=[candidate]).to_dict()}
+        if action.startswith("cancel"):
+            parent.store.save_run(parent.session, parent.record, record_usage=False)
+            await cancel_approval_delegations(
+                approval_continuation(
+                    run_id=run_id,
+                    session_id=caller.session_id,
+                    entity_name=caller.agent_name,
+                    execution_identity=caller,
+                ),
                 config=config,
                 runtime_paths=paths,
-                execution_identity=caller,
+                reason="Parent failed",
             )
+        else:
+            if action == "resume-refused":
+                config.agents["leader"].delegate_to = []
+            with (
+                tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=caller)),
+                pytest.raises(RuntimeError, match="Saved delegation child no longer matches its retained session"),
+            ):
+                await execution._drive_delegations(
+                    parent.record,
+                    continue_parent=parent.runner,
+                    agent_name="leader",
+                    run_child=run_delegated_child_response,
+                    config=config,
+                    runtime_paths=paths,
+                    execution_identity=caller,
+                )
 
     assert _child_record(child, config, paths) == child_run
-    assert [path.read_bytes() for path in files] == snapshots
+    assert {path: path.read_bytes() for path in snapshots} == snapshots
 
 
 @pytest.mark.asyncio

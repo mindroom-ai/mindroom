@@ -677,9 +677,8 @@ async def _approved_child_tool(
     runtime_paths: RuntimePaths,
 ) -> DelegationPendingTool | None:
     """Resolve the card's owned path before any of its ancestors resume on a new attempt."""
-    seen: set[str] = set()
-    while child.delegation_id not in seen:
-        seen.add(child.delegation_id)
+    while True:
+        # A matching prefix always shortens the card ID, so the walk is bounded.
         call_id = child_call_id(child.delegation_id, card_id)
         if call_id == card_id:
             return None
@@ -711,7 +710,6 @@ async def _approved_child_tool(
             return None
         child, _ = match
         card_id = call_id
-    return None
 
 
 async def _complete_approved_child_tools(
@@ -1266,7 +1264,6 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         config=config,
         runtime_paths=runtime_paths,
         depth=delegation_depth,
-        settle=False,
     )
     if isinstance(target, str):
         return resolve_result(target, failed=True)

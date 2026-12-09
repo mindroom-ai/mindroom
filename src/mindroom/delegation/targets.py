@@ -115,14 +115,10 @@ async def resolve_delegation_target(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
-    settle: bool = True,
 ) -> DelegationTarget | str:
-    """Resolve a delegation call the native driver runs, as ``caller_identity`` makes it, or return a refusal.
+    """Resolve a native delegation as the caller, keeping retained calls' original targets.
 
-    ``retained`` is the child a resumed call already started, which keeps what it was started with. A fresh child's
-    profile and skills come from the caller's workspace, and the persona of the authored child making the call, which
-    its tool context carries, caps the copies it authors. ``settle=False`` keeps follow-up lookup read-only until
-    the caller has checked authorization and any approval.
+    Fresh targets use the caller's workspace and authored persona cap. Follow-up lookup is read-only before approval.
     """
     args = tool.tool_args or {}
     context = get_tool_runtime_context()
@@ -134,7 +130,7 @@ async def resolve_delegation_target(
             config=config,
             runtime_paths=runtime_paths,
             depth=depth,
-            settle=settle,
+            settle=False,
         )
     else:
 

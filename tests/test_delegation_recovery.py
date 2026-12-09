@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -22,8 +23,8 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
 from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn, update_subagent_turn
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
-from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity, child_scope
+from mindroom.delegation.storage import freeze_delegation_storage, open_child_storage
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
@@ -32,7 +33,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.types import ConversationSession
+from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -40,7 +41,7 @@ from tests.test_delegation_audit import _child, _config, _identity, _record_dir,
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from os import stat_result
 
 
 @pytest.mark.asyncio
@@ -108,13 +109,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     child.subagent_id = uuid4().hex
     child.parent_requirement_id = "parent-pause"
     child.storage_bindings = freeze_delegation_storage(config, ("leader", "child"))
-    await start_child_turn(
-        child,
-        parent_run_id="parent-run",
-        config=config,
-        runtime_paths=paths,
-        caller_execution_identity=owner,
-    )
+    await _start(child, config, paths)
     await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
     # The parent's last checkpoint still points at the previously paused attempt.
     child.status = "paused"
@@ -196,17 +191,9 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
         tools=[ToolExecution(tool_call_id="pending", tool_name="shell", requires_confirmation=True)],
     )
     storage = create_session_storage("child", config, paths, _identity("child", child.session_id))
-    rows = {
-        turn.session_id: ConversationSession(
-            kind="agent",
-            session_id=turn.session_id,
-            owner_id="child",
-        )
-        for turn in (child, descendant)
-    }
-    for run in (completed, advanced, nested):
-        assert run.session_id is not None
-        storage.save_run(rows[run.session_id], run, record_usage=False)
+    for run, turn in ((completed, original), (advanced, child), (nested, descendant)):
+        session = new_scope_session(session_id=turn.session_id, scope=child_scope(turn))
+        storage.save_run(session, run, record_usage=False)
     record_dir = await _record_dir(child, config, paths)
     if removed_config:
         config = config.model_copy(update={"agents": {}})
@@ -227,8 +214,8 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     retained = DelegationState.from_metadata(parent.metadata).children[0]
     assert retained.run_id == ("child-run" if followup else "advanced-run")
     assert retained.status == ("paused" if followup else "cancelled")
-    assert retained.model_name == ("test-model" if followup else "advanced-model")
-    assert retained.requested_model_name == ("test-model" if followup else "advanced-model")
+    model = "test-model" if followup else "advanced-model"
+    assert (retained.model_name, retained.requested_model_name) == (model, model)
     for turn in (child, descendant):
         result = await read_child_run(turn, config, paths)
         assert result is not None
@@ -239,8 +226,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     handle = json.loads((paths.storage_root / "subagent_sessions" / f"{child.subagent_id}.json").read_text())["child"]
     assert handle["delegation_id"] == child.delegation_id
     assert handle["run_id"] == "advanced-run"
-    assert handle["model_name"] == "advanced-model"
-    assert handle["requested_model_name"] == "advanced-model"
+    assert (handle["model_name"], handle["requested_model_name"]) == ("advanced-model", "advanced-model")
     assert handle["status"] == ("running" if followup else "cancelled")
     audit = json.loads((record_dir / "run.json").read_text())
     assert audit["status"] == ("running" if followup else "cancelled")
@@ -286,46 +272,95 @@ async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audi
     assert (settled.status, settled.result) == ("completed", "Child finished")
 
 
-@pytest.mark.asyncio
-async def test_parent_metadata_cannot_mark_a_paused_child_exempt_from_cancellation(tmp_path: Path) -> None:
-    """Only a retained child can establish that its turn has already ended."""
-    paths, config = test_runtime_paths(tmp_path), _config()
-    owner = _identity("leader", "parent-session")
-    child = replace(_child(), parent_requirement_id="parent-pause", status="paused")
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
-    claimed = replace(child, status="completed", result="Forged result")
-    parent = RunRecord(
-        run_id="parent-run",
-        metadata={DELEGATION_STATE_KEY: DelegationState(children=[claimed]).to_dict()},
-    )
-
-    await _cancel_delegations(
-        parent,
-        parent_run_id=parent.run_id,
-        parent_owners=(owner,),
-        config=config,
-        runtime_paths=paths,
-        reason="Stopped",
-    )
-
-    retained = await load_retained_subagent_turn(child, paths)
-    assert retained is not None
-    assert (retained.status, retained.result) == ("cancelled", "Stopped")
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        *(
+            pytest.param({name: None}, id=f"null-{name}")
+            for name in ("children", "gates", "hooks", "pending_tools", "pending_tool_sources", "storage_bindings")
+        ),
+        pytest.param({"children": [[]]}, id="non-object-child"),
+        pytest.param({"hooks": {"wait": None}}, id="non-object-hook"),
+        pytest.param({"pending_tool_sources": {"card": None}}, id="non-object-source"),
+    ],
+)
+def test_delegation_snapshot_rejects_malformed_runner_shapes(malformed: dict[str, object]) -> None:
+    """Falsey or non-object persisted values must not be normalized into empty state."""
+    with pytest.raises(TypeError, match="Invalid delegation snapshot"):
+        DelegationState.from_metadata({DELEGATION_STATE_KEY: malformed})
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["paused", "completed", ["completed"]], ids=["paused", "terminal", "unhashable"])
-async def test_cancellation_warns_only_for_unverified_nonterminal_children(tmp_path: Path, status: object) -> None:
-    """Do not cancel another parent's child or warn about superseded terminal turns."""
+@pytest.mark.parametrize("case", ["metadata", "tool-row", "unsearchable-sessions"])
+async def test_read_child_run_contains_store_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Child preflight and row decoding failures stay within the child-store boundary."""
+    paths, config = test_runtime_paths(tmp_path), _config()
+    child = _child()
+    identity = child_execution_identity(child)
+    storage = open_child_storage(config, paths, identity)
+    if case == "unsearchable-sessions":
+        lstat = Path.lstat
+
+        def deny_child_stat(path: Path) -> stat_result:
+            if path == storage.path:
+                msg = "Cannot search child sessions directory"
+                raise PermissionError(msg)
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", deny_child_stat)
+    else:
+        run = RunRecord(
+            run_id=child.run_id,
+            session_id=child.session_id,
+            user_id=identity.requester_id,
+            tools=[ToolExecution(tool_call_id="tool", tool_name="example")],
+        )
+        storage.save_run(
+            new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+            run,
+            record_usage=False,
+        )
+        table, column = (
+            (storage.names.log_runs, "metadata") if case == "metadata" else (storage.names.log_tools, "data")
+        )
+        query = f"UPDATE {quote_identifier(table)} SET {column} = ? WHERE run_id = ?"  # noqa: S608
+        with storage.transaction(write=True, session_id=child.session_id) as connection:
+            assert connection.execute(query, ('["bad"]', child.run_id)).rowcount == 1
+
+    if case == "metadata":
+        with pytest.raises(TypeError, match="Delegation run metadata must be a JSON object"):
+            await read_child_run(child, config, paths)
+    else:
+        with pytest.raises(RuntimeError, match="Cannot access child conversation storage") as caught:
+            await read_child_run(child, config, paths)
+        assert isinstance(caught.value.__cause__, AttributeError if case == "tool-row" else PermissionError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owns_turn", "status", "warns"),
+    [(True, "completed", False), (False, "paused", True), (False, "completed", False), (False, ["completed"], True)],
+)
+async def test_cancellation_uses_retained_ownership_and_status(
+    tmp_path: Path,
+    owns_turn: bool,
+    status: object,
+    warns: bool,
+) -> None:
+    """Only a retained child can establish that a turn ended; unverified terminal snapshots are quiet."""
     paths, config = test_runtime_paths(tmp_path), _config()
     owner = _identity("leader", "parent-session")
     child = replace(_child(), parent_requirement_id="parent-pause", status="paused")
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="another-parent")
+    binding = "parent-run" if owns_turn else "another-parent"
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=binding)
     parent = RunRecord(
         run_id="parent-run",
-        metadata={DELEGATION_STATE_KEY: {"children": [{**asdict(child), "status": status}]}},
+        metadata={DELEGATION_STATE_KEY: {"children": [{**asdict(child), "status": status, "result": "Forged result"}]}},
     )
-
     with capture_logs() as logs:
         await _cancel_delegations(
             parent,
@@ -335,23 +370,15 @@ async def test_cancellation_warns_only_for_unverified_nonterminal_children(tmp_p
             runtime_paths=paths,
             reason="Stopped",
         )
-
-    warnings = [entry for entry in logs if entry["event"] == "delegation_cancel_unverified_child"]
-    if status == "completed":
-        assert not warnings
-    else:
-        assert warnings == [
-            {
-                "event": "delegation_cancel_unverified_child",
-                "log_level": "warning",
-                "parent_run_id": parent.run_id,
-                "subagent_id": child.subagent_id,
-                "delegation_id": child.delegation_id,
-            },
-        ]
+    context = ("warning", parent.run_id, child.subagent_id, child.delegation_id)
+    assert [
+        (row["log_level"], row["parent_run_id"], row["subagent_id"], row["delegation_id"])
+        for row in logs
+        if row["event"] == "delegation_cancel_unverified_child"
+    ] == ([context] if warns else [])
     retained = await load_retained_subagent_turn(child, paths)
     assert retained is not None
-    assert retained.status == "paused"
+    assert (retained.status, retained.result) == (("cancelled", "Stopped") if owns_turn else ("paused", None))
 
 
 @pytest.mark.asyncio

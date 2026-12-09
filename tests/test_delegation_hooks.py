@@ -282,7 +282,11 @@ async def test_team_cancellation_only_calls_hooks_for_their_own_retained_child(t
         observed.append((context.agent_name, context.result))
 
     state = DelegationState()
-    for pause_id, parent_run_id in (("genuine", "team-run"), ("forged", "team-run"), ("copied", "other-run")):
+    for pause_id, parent_run_id, recipient in (
+        ("genuine", "team-run", owner),
+        ("forged", "team-run", peer),
+        ("copied", "other-run", owner),
+    ):
         child_id = uuid4().hex
         child = replace(
             _child(),
@@ -295,7 +299,7 @@ async def test_team_cancellation_only_calls_hooks_for_their_own_retained_child(t
         await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id=parent_run_id)
         state.children.append(child)
         state.hooks[pause_id] = DelegationHookState(
-            execution_identity=serialize_tool_execution_identity(peer if pause_id == "forged" else owner),
+            execution_identity=serialize_tool_execution_identity(recipient),
             arguments={"task": child.task},
             started_at=0.0,
         )
