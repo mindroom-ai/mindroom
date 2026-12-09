@@ -2967,7 +2967,11 @@ Before each retry it waits as long as the provider's `Retry-After` or Azure's `r
 SDK retry settings in `client_params`, such as `max_retries` or Gemini's `http_options.retry_options`, have no effect; the Gemini SDK still resends on its own after a dropped connection and during a file upload's transfer.
 A request that still fails ends the turn, if no eligible fallback answers, with "⏱️ Rate limit reached — <model> hit <provider>'s rate limit. Try again shortly." for a rate limit, "⏰ Network error or timeout — The model request failed with a network error or timeout. If this keeps happening, check the MindRoom host's internet connection." when a network error or timeout interrupts the request (a timeout, DNS failure, or refused or dropped connection), or "⚠️ <provider> unavailable — <model> could not complete the reply. Try again shortly." (with the HTTP 5xx status code when known) otherwise.
 A request larger than the account's tokens-per-minute limit, which OpenAI rejects as "Request too large", is not retried, since only a smaller request can pass; if no eligible fallback answers, it ends the turn with "⚠️ Request too large for rate limit — This request exceeded the account's tokens-per-minute limit. Compact the thread or start a new one."
-A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the account has no credit left or reached its monthly spend or usage limit, that Z.ai refuses because the account has no balance or its plan or package expired, that OpenRouter refuses because the key reached its credit limit, or that any provider answers with HTTP `402 Payment Required` is not retried either, and if no eligible fallback answers the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again." The provider's own message is in the `agent_error` log line, which carries `error_code` `quota_exhausted`.
+A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the account has no credit left or reached its monthly spend or usage limit, that Z.ai refuses because the account has no balance or its plan or package expired, or that OpenRouter refuses because the key reached its credit limit is not retried either.
+Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
+If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
+The reply may also include redacted provider details, such as which spending budget was exhausted.
+The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -18209,7 +18213,7 @@ Workflow agents use `workflow_peers` instead.
 
 # Automation & Platforms
 
-Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
+Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes or on boxd cloud machines, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
 
 ## Tools On This Page
 
@@ -18220,6 +18224,7 @@ Use these tools to invoke AWS Lambda functions, send email through Amazon SES, e
 | [`airflow`] | Nothing | Reading and writing Airflow DAG source files. |
 | [`e2b`] | E2B API key | A hosted code interpreter with file transfer, commands, and temporary public URLs. |
 | [`daytona`] | Daytona API key | A remote sandbox that keeps state and a working directory across calls. |
+| [`boxd`] | boxd API key | A persistent cloud machine per worker scope that keeps files and installed packages between replies. |
 | [`composio`] | Composio API key and connected accounts | Calling selected actions from many apps through one Composio account. |
 | [`custom_api`] | Nothing, or the target API's credentials | HTTP requests to public APIs. |
 
@@ -18234,9 +18239,10 @@ The sandbox and platform tools read their key from the environment when none is 
 | --- | --- |
 | `e2b` | `E2B_API_KEY` |
 | `daytona` | `DAYTONA_API_KEY` (and `DAYTONA_API_URL` for `api_url`) |
+| `boxd` | `BOXD_API_KEY` (and `BOXD_ORG` for `org`) |
 | `composio` | `COMPOSIO_API_KEY` |
 
-All these tools run in the primary runtime by default; `e2b`, `daytona`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routed-execution)).
+All these tools run in the primary runtime by default; `e2b`, `daytona`, `boxd`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routed-execution)).
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation).
 Toolkits with an `all` option enable every function when `all: true`, regardless of the individual `enable_*` flags.
 
@@ -18381,6 +18387,57 @@ agents:
       - daytona:
           api_url: https://api.daytona.io
           auto_stop_interval: 30
+```
+
+## [`boxd`]
+
+`boxd` runs code and shell commands on a [boxd](https://boxd.sh) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
+It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
+Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
+Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
+Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
+`created-by` and `mindroom-worker` are reserved by MindRoom and cannot be set in `machine_labels`.
+If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
+Machines created from scratch are isolated from other machines in the boxd organization: they do not join organization networks or receive boot-time credentials.
+In exec and SSH sessions, boxd still injects [organization environment variables and secrets](https://docs.boxd.sh/guides/env-secrets) whose scope matches the machine (`all`, `private` on private machines, or `shared` on shared machines).
+Machines created with `from_snapshot` receive the same matching variables and secrets and can also inherit named networks, files, and credentials from the snapshot itself.
+An explicit `machine_id` uses that existing machine's networking and credentials.
+The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set, otherwise in `fra`.
+The API key stays in MindRoom and is never sent to the machine.
+A machine in standby wakes on the next call; a stopped machine is started.
+The tool never deletes machines, so delete the ones you no longer need in the boxd console.
+The working directory starts at `/home/boxd` and lasts for the current toolkit build: one text reply, or across turns of a voice call until the agent build is rebuilt.
+If an auto-managed machine is deleted, the next call resets the working directory to `/home/boxd` and returns an error, so a retry starts there on a fresh machine.
+Change it with `boxd_files(action="change_directory", ...)` or a standalone `boxd_run(action="shell", command="cd <directory>")` call with a literal directory path.
+Expansions such as `cd ~` and compound commands run in Bash without changing the saved working directory.
+Use `action="shell"` to run TypeScript or other runtimes installed on the machine.
+After `timeout` seconds, MindRoom cancels the exec stream so boxd terminates the command's remote process group; detached background processes outside that group may keep running.
+A command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+It fails to load when no API key is available, reporting `boxd API key is required.`
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | boxd API key. |
+| `org` | `text` | `null` | boxd organization; `null` uses the API key's organization. |
+| `region` | `text` | `null` | `fra` or `nyc`; `null` uses `BOXD_REGION` if set, otherwise boxd's home region (`fra`). |
+| `machine_id` | `text` | `null` | Existing machine to use for every reply instead of finding or creating one. |
+| `from_snapshot` | `text` | `null` | Snapshot to create new machines from, such as one with your tools preinstalled. |
+| `size` | `select` | `null` | `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB of memory) for new machines; `null` uses the organization's default. |
+| `auto_suspend_timeout` | `number` | `null` | Seconds without network traffic before a new machine goes to standby; `0` disables standby. |
+| `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for code and commands run in Bash. |
+| `machine_labels` | `text` | `{}` | JSON object of string label names and values used to find machines and label new ones. |
+| `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names that also separates machine lookups. |
+| `language` | `text` | `python` | `python` or `javascript` for the `code` action. |
+| `timeout` | `number` | `300` | Timeout in seconds for each tool call, including preparing the machine. |
+| `instructions` | `text` | `null` | Custom toolkit instructions replacing the default ones. |
+
+```yaml
+agents:
+  remote_dev:
+    tools:
+      - boxd:
+          region: fra
+          size: 4x16
 ```
 
 ## [`composio`]
@@ -20192,6 +20249,7 @@ Reads of worker-controlled files are capped per surface.
 | Vectors one search loads from a base whose path lies in, or holds, storage that workers write: private knowledge, semantic file memory, and shared bases inside a workspace or shared directory | 256 MiB per base | The search fails before loading them, so memory search falls back to keyword matching and `search_knowledge_base` leaves that base out of its results, or reports the error when no other base answers |
 | Scheduled-run receipts, `filesystem` reads, `airflow` DAG reads | 64 MiB | Refused with a logged error |
 | `e2b` uploads, sandbox files that `e2b` downloads or reads, and `e2b` command and code output | 64 MiB | Refused with a tool error; `stream_command()` returns its first 64 MiB |
+| `boxd` file reads and `boxd` command and code output | 64 MiB | Refused with a tool error |
 | `microsoft_files` uploads | 250 MB, Microsoft Graph's single-request limit | Refused with a tool error before any request |
 | `outlook_mail` attachments | 3 MB per file, Microsoft Graph's inline attachment limit | Refused with a tool error before any request |
 | `slack` uploads | 50 MB, the same as Slack downloads | Refused with a tool error before any request |
@@ -26890,7 +26948,7 @@ agents:
 
 The tools that default to workers when no list is set are `browser_mcp`, `docker`, `filesystem`, and `shell`.
 Any other registered tool can be listed in `worker_tools`, except tools that need the primary runtime or room context, which stay in the primary runtime even when listed.
-These include the Matrix, scheduling, todo, attachment, and thread tools, `gmail` and the other Google tools, `github`, `atlassian`, `slack`, `spotify`, `homeassistant`, `reasoning`, `daytona`, `e2b`, `mem0`, `claude_agent`, `config_manager`, and `oauth_connections`, plus `browserbase`, `composio`, `duckdb`, `pandas`, `sql`, and `zep`, which keep a session, connection, or other state between calls.
+These include the Matrix, scheduling, todo, attachment, and thread tools, `gmail` and the other Google tools, `github`, `atlassian`, `slack`, `spotify`, `homeassistant`, `reasoning`, `daytona`, `e2b`, `boxd`, `mem0`, `claude_agent`, `config_manager`, and `oauth_connections`, plus `browserbase`, `composio`, `duckdb`, `pandas`, `sql`, and `zep`, which keep a session, connection, or other state between calls.
 The built-in `memory`, `delegate`, `self_config`, `agent_manager`, and `contacts` tools and configured MCP `mcp_<server_id>` tools also always run in the primary runtime.
 The `browser` tool chooses per call: `target: desktop` stays in the primary runtime, while `target: host` follows the worker routing.
 

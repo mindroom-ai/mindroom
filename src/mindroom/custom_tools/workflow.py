@@ -534,11 +534,8 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         engine, context = _runtime()
         run = await asyncio.to_thread(_owned, engine.store, context, run_id)
         # The end of a run waits until its calls have stopped, so a call inside it would wait for itself.
-        inside = (_outer_call() or (None,))[0]
-        while inside is not None:
-            if inside == run.run_id:
-                raise WorkflowRunStoreError(_OWN_RUN)
-            inside = (await asyncio.to_thread(engine.store.get_run, inside)).parent_run_id
+        if (outer := _outer_call()) and await asyncio.to_thread(_in_owner_chain, engine.store, outer[0], run.run_id):
+            raise WorkflowRunStoreError(_OWN_RUN)
         ended = await engine.cancel(run.run_id, reason="Cancelled by the agent.")
         return json.dumps({"run_id": ended.run_id, "status": ended.state.value})
 
@@ -548,6 +545,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         nested = False
         if (outer := _outer_call()) is not None:
             target = await asyncio.to_thread(_owned, engine.store, context, str(arguments.get("run_id")))
+            if await asyncio.to_thread(_in_owner_chain, engine.store, outer[0], target.run_id):
+                msg = "A call of a run cannot resume that run or one it is inside."
+                raise WorkflowRunStoreError(msg)
             is_script_call = running_child_run() is None and calling_node() is not None
             nested = is_script_call or await asyncio.to_thread(_inside_workflow_tree, engine.store, target, outer[0])
             if nested and origin not in (target.owner, *target.claims):
@@ -695,6 +695,17 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         )
         await engine.nest(reopened)
         return reopened
+
+
+def _in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str) -> bool:
+    seen: set[str] = set()
+    while inside is not None and inside not in seen:
+        if inside == target:
+            return True
+        seen.add(inside)
+        enclosing = store.get_run(inside)
+        inside = nested_owner_parent(enclosing.owner, enclosing.parent_run_id)
+    return False
 
 
 def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str) -> bool:
