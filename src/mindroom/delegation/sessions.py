@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "SUBAGENT_PREFIX_PATTERN",
     "PausedChildTools",
     "SubagentSessionError",
+    "continuation_owners",
     "load_owned_subagent_turn",
     "load_paused_child_tools",
     "load_retained_subagent_turn",
@@ -99,19 +101,28 @@ def subagent_owner(identity: ToolExecutionIdentity) -> dict[str, object]:
     return serialize_tool_execution_identity(replace(identity, thread_id=identity.resolved_thread_id))
 
 
-def matches_subagent_owner(payload: object, owners: Collection[ToolExecutionIdentity]) -> bool:
+def continuation_owners(continuation: ApprovalContinuation) -> tuple[ToolExecutionIdentity, ...]:
+    """Return the caller identities a reply continuation can own, including its frozen team members."""
+    owner = continuation.execution_identity
+    if continuation.entity_kind != "team":
+        return (owner,)
+    return tuple(
+        replace(owner, agent_name=name)
+        for name in dict.fromkeys((continuation.entity_name, *continuation.team_member_names))
+    )
+
+
+def matches_subagent_owner(payload: object, owner: ToolExecutionIdentity) -> bool:
     """Check a saved hook's identity against its caller's canonical ownership scope."""
     try:
         identity = parse_tool_execution_identity_payload(payload)
     except TypeError:
         return False
-    canonical = subagent_owner(identity)
-    return any(
-        owner.session_id
-        and canonical == subagent_owner(owner)
+    return (
+        bool(owner.session_id)
+        and subagent_owner(identity) == subagent_owner(owner)
         # Hook delivery falls back to the raw thread if no resolved thread was available.
         and (identity.resolved_thread_id or identity.thread_id) == (owner.resolved_thread_id or owner.thread_id)
-        for owner in owners
     )
 
 
@@ -258,7 +269,6 @@ async def load_owned_subagent_turn(
     owners: Collection[ToolExecutionIdentity],
     parent_run_id: str,
     runtime_paths: RuntimePaths,
-    parent_requirement_id: str | None = None,
 ) -> tuple[DelegationChild, ToolExecutionIdentity] | None:
     """Resolve a worker-stored reference through its primary-owned parent and requirement, returning its matched owner."""
     expected_owners = [(subagent_owner(owner), owner) for owner in owners if owner.session_id]
@@ -284,7 +294,6 @@ async def load_owned_subagent_turn(
             and retained.delegation_id == child.delegation_id
             and retained.parent_requirement_id
             and retained.parent_requirement_id == child.parent_requirement_id
-            and (parent_requirement_id is None or retained.parent_requirement_id == parent_requirement_id)
         ):
             return retained, matched_owner
         return None

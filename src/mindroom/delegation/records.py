@@ -584,7 +584,7 @@ def _utc_timestamp() -> str:
 
 
 def _receipt_relative_path(locator: DelegationRecordLocator) -> Path:
-    return _RECEIPT_DIRECTORY / _validated_date(locator.started_date) / f"{_validated_id(locator.delegation_id)}.json"
+    return (_RECEIPT_DIRECTORY / _record_path(locator)).with_suffix(".json")
 
 
 @contextmanager

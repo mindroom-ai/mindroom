@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import stat
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
-from mindroom.delegation.sessions import subagent_owner
+from mindroom.delegation.sessions import continuation_owners, subagent_owner
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, child_execution_identity
 from mindroom.delegation.storage import delegation_storage_config
 from mindroom.durable_write import write_json_file_durable
@@ -18,7 +18,7 @@ from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping
+    from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -40,6 +40,10 @@ class _Session:
     payload: dict[str, object]
     child: DelegationChild
     child_owner: dict[str, object]
+
+    @property
+    def has_live_wait(self) -> bool:
+        return bool(self.child.parent_requirement_id) and self.child.status not in TERMINAL_CHILD_STATUSES
 
 
 def _read_json_object(path: Path) -> dict[str, object]:
@@ -72,11 +76,7 @@ def _read_session(path: Path) -> _Session:
     if not isinstance(child.status, str) or not isinstance(child.parent_requirement_id, str):
         msg = "Invalid subagent status or parent requirement ID"
         raise TypeError(msg)
-    try:
-        child_identity = child_execution_identity(child)
-    except RuntimeError as error:
-        raise ValueError(str(error)) from error
-    return _Session(path, payload, child, subagent_owner(child_identity))
+    return _Session(path, payload, child, subagent_owner(child_execution_identity(child)))
 
 
 def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
@@ -89,50 +89,37 @@ def _scan_sessions(root: Path) -> tuple[dict[str, _Session], bool]:
         return {}, False
     paths = [path for path in root.iterdir() if path.suffix == ".json"]
 
-    sessions: dict[str, _Session] = {}
-    duplicates: set[str] = set()
+    sessions: dict[str, _Session | None] = {}
     clean = True
     for path in paths:
         try:
             entry = _read_session(path)
-        except (ValueError, TypeError, KeyError, RecursionError) as error:
+        except (ValueError, TypeError, KeyError, RuntimeError) as error:
             logger.warning("subagent_parent_run_backfill_skipped", path=str(path), error=str(error))
             clean = False
             continue
         delegation_id = entry.child.delegation_id
         if delegation_id in sessions:
             logger.warning("subagent_parent_run_backfill_duplicate", path=str(path))
-            duplicates.add(delegation_id)
-        sessions[delegation_id] = entry
-    for delegation_id in duplicates:
-        del sessions[delegation_id]
-    return sessions, clean and not duplicates
+            sessions[delegation_id] = None
+            clean = False
+        else:
+            sessions[delegation_id] = entry
+    return {key: entry for key, entry in sessions.items() if entry is not None}, clean
 
 
 def _claims(
     continuation: ApprovalContinuation,
     sessions: Mapping[str, _Session],
 ) -> Iterator[tuple[_Session, str]]:
-    identity = continuation.execution_identity
-    root_owners = (
-        tuple(
-            subagent_owner(replace(identity, agent_name=name))
-            for name in (continuation.entity_name, *continuation.team_member_names)
-        )
-        if continuation.entity_kind == "team"
-        else (subagent_owner(identity),)
-    )
-    # Earlier cards can describe descendants of an attempt the current handle has already left behind.
+    root_owners = tuple(subagent_owner(owner) for owner in continuation_owners(continuation))
+    # Only the current generation's calls: earlier_calls can describe descendants of an attempt
+    # the current handle has already left behind.
     for call in continuation.calls:
         parent_run_id, owners = continuation.run_id, root_owners
         for delegation_id in call.tool_call_id.split(":")[:-1]:
             entry = sessions.get(delegation_id)
-            if (
-                entry is None
-                or entry.payload.get("owner") not in owners
-                or not entry.child.parent_requirement_id
-                or entry.child.status in TERMINAL_CHILD_STATUSES
-            ):
+            if entry is None or entry.payload.get("owner") not in owners or not entry.has_live_wait:
                 break
             if "parent_run_id" not in entry.payload:
                 yield entry, parent_run_id
@@ -167,12 +154,7 @@ def _audit_claims(
     clean = True
     for entry in sessions.values():
         child = entry.child
-        if (
-            "parent_run_id" in entry.payload
-            or not child.parent_requirement_id
-            or child.status in TERMINAL_CHILD_STATUSES
-            or not child.record_locator
-        ):
+        if "parent_run_id" in entry.payload or not entry.has_live_wait or not child.record_locator:
             continue
         try:
             locator = DelegationRecordLocator.from_dict(child.record_locator)
@@ -181,7 +163,7 @@ def _audit_claims(
         except FileNotFoundError:
             # Pre-record waits may still have a journal claim.
             continue
-        except (TypeError, ValueError, KeyError, RuntimeError, RecursionError) as error:
+        except (TypeError, ValueError, KeyError, RuntimeError) as error:
             logger.warning("subagent_parent_run_backfill_audit_unreadable", path=str(entry.path), error=str(error))
             clean = False
             continue
@@ -190,7 +172,6 @@ def _audit_claims(
             run.get("delegation_id") == child.delegation_id
             and run.get("subagent_id") == child.subagent_id
             and isinstance(parent_id, str)
-            and parent_id
             and isinstance(parent_run_id, str)
             and parent_run_id
             and (parent := sessions.get(parent_id)) is not None
@@ -218,12 +199,8 @@ def _write_backfill(entry: _Session, parent_run_id: str) -> None:
         write_json_file_durable(path, {**payload, "parent_run_id": parent_run_id}, strict_atomic_replace=True)
 
 
-def _write_backfills(
-    backfills: Mapping[Path, tuple[_Session, str]],
-    receipt: Path,
-    clean: bool,
-) -> None:
-    for entry, parent_run_id in backfills.values():
+def _write_backfills(backfills: Iterable[tuple[_Session, str]], receipt: Path, clean: bool) -> None:
+    for entry, parent_run_id in backfills:
         _write_backfill(entry, parent_run_id)
     if clean:
         try:
@@ -256,19 +233,17 @@ async def backfill_legacy_subagent_parent_runs(
     if await run_blocking_until_complete(_receipt_current, receipt):
         return
     sessions, clean = await run_blocking_until_complete(_scan_sessions, subagent_sessions_dir(runtime_paths))
-    backfills: dict[Path, tuple[_Session, str]] = {}
-    conflicts: set[Path] = set()
+    backfills: dict[Path, tuple[_Session, str] | None] = {}
 
     def claim(entry: _Session, parent_run_id: str) -> None:
+        nonlocal clean
         path = entry.path
-        if path in conflicts:
-            return
-        if path in backfills and backfills[path][1] != parent_run_id:
-            logger.warning("subagent_parent_run_backfill_conflict", path=str(path))
-            del backfills[path]
-            conflicts.add(path)
-        else:
+        if path not in backfills:
             backfills[path] = (entry, parent_run_id)
+        elif (existing := backfills[path]) is not None and existing[1] != parent_run_id:
+            logger.warning("subagent_parent_run_backfill_conflict", path=str(path))
+            backfills[path] = None
+            clean = False
 
     if any("parent_run_id" not in entry.payload for entry in sessions.values()):
         async for entry, parent_run_id in _journal_claims(store, sessions):
@@ -276,7 +251,8 @@ async def backfill_legacy_subagent_parent_runs(
         audit_claims, audit_clean = await run_blocking_until_complete(_audit_claims, sessions, config, runtime_paths)
         for entry, parent_run_id in audit_claims:
             claim(entry, parent_run_id)
-        clean = clean and audit_clean and not conflicts
-    await run_blocking_until_complete(_write_backfills, backfills, receipt, clean)
+        clean = clean and audit_clean
+    bindings = (binding for binding in backfills.values() if binding is not None)
+    await run_blocking_until_complete(_write_backfills, bindings, receipt, clean)
     if blockers is not None and not clean:
         blockers.append("subagent_parent_runs: could not verify every legacy binding")

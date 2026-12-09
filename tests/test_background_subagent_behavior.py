@@ -22,7 +22,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.constants import primary_records_dir, subagent_sessions_dir, tracking_dir
+from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
@@ -33,7 +33,7 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
 from mindroom.delegation.legacy_parent_runs import backfill_legacy_subagent_parent_runs
 from mindroom.delegation.lifecycle import reserve_child_turn
-from mindroom.delegation.records import DelegationRecordOwner
+from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
@@ -62,7 +62,13 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
+from tests.delegation_helpers import (
+    ScriptedAgents,
+    _delegate_runtime_context,
+    _runtime_paths,
+    registered_report_tool,
+    strip_parent_run_binding,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
@@ -1470,14 +1476,12 @@ async def test_recovery_settles_a_legacy_nested_job_wait(tmp_path: Path, monkeyp
                 path for path in handles.glob("*.json") if json.loads(path.read_text())["child"]["depth"] == 2
             ]
             for path in handles.glob("*.json"):
-                payload = json.loads(path.read_text())
-                del payload["parent_run_id"]
-                path.write_text(json.dumps(payload))
+                strip_parent_run_binding(path)
             grandchild = json.loads(grandchild_path.read_text())["child"]
             assert grandchild["status"] == "paused"
-            locator = grandchild["record_locator"]
-            audit_root = primary_records_dir(tmp_path / "agents" / "helper", conversation.paths)
-            audit_file = audit_root / "delegations" / locator["started_date"] / locator["delegation_id"] / "state.json"
+            locator = DelegationRecordLocator.from_dict(grandchild["record_locator"])
+            handle = await DelegationRecordOwner(conversation.config, conversation.paths).reopen(locator)
+            audit_file = handle.state_dir / "state.json"
             audit = json.loads(audit_file.read_text())["run"]
             assert audit["status"] == "paused"
 

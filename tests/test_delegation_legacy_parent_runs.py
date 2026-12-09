@@ -39,6 +39,7 @@ from tests.delegation_helpers import (
     respond_team,
     resume,
     resume_team,
+    strip_parent_run_binding,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -50,7 +51,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @asynccontextmanager
@@ -80,6 +83,27 @@ async def _save_pause(store: EventJournalStore, continuation: ApprovalContinuati
     stored = await paused_for_approval(principal, continuation)
     assert stored is not None
     return stored
+
+
+async def _save_leader_pause(
+    store: EventJournalStore,
+    paused: PausedAttempt,
+    identity: ToolExecutionIdentity,
+    calls: tuple[ApprovalCall, ...],
+) -> ApprovalContinuation:
+    return await _save_pause(
+        store,
+        approval_continuation(
+            run_id=paused.run_id,
+            session_id=paused.session_id,
+            entity_name="leader",
+            room_id=identity.room_id,
+            thread_id=identity.thread_id,
+            requester_id=identity.requester_id,
+            execution_identity=identity,
+            calls=calls,
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -148,11 +172,9 @@ async def test_startup_backfills_only_legacy_waits_named_by_the_journal(  # noqa
             calls=cards,
             state="waiting",
         )
-        handles = {path: json.loads(path.read_text()) for path in subagent_sessions_dir(paths).glob("*.json")}
-        assert len(handles) == (2 if kind == "nested" else 1)
-        for path, payload in handles.items():
-            legacy = {key: value for key, value in payload.items() if key != "parent_run_id"}
-            path.write_text(json.dumps(legacy))
+        handle_paths = list(subagent_sessions_dir(paths).glob("*.json"))
+        assert len(handle_paths) == (2 if kind == "nested" else 1)
+        handles = {path: strip_parent_run_binding(path) for path in handle_paths}
         before = {path: path.read_bytes() for path in handles}
 
         journal_path = tmp_path / "journal.db"
@@ -197,28 +219,28 @@ async def test_startup_backfills_only_legacy_waits_named_by_the_journal(  # noqa
                 await backfill_legacy_subagent_parent_runs(store, config, paths)
             assert {path: path.read_bytes() for path in handles} == after
 
+        decisions = {call.tool_call_id: True for call in cards}
+        if action == "unreferenced":
+            assert after == before
+            with pytest.raises(RuntimeError, match="Saved delegation child no longer matches its retained session"):
+                await resume(
+                    approval_executor(config, paths),
+                    paused,
+                    cards,
+                    agent_name=entity,
+                    decisions=decisions,
+                    **options,
+                )
+            assert {path: path.read_bytes() for path in handles} == before
+            assert report.written == []
+            return
         if action == "cancel":
             await cancel_approval_delegations(continuation, config=config, runtime_paths=paths, reason="Stopped")
             assert {json.loads(path.read_text())["child"]["status"] for path in handles} == {"cancelled"}
             assert report.written == []
         else:
-            decisions = {call.tool_call_id: True for call in cards}
             if is_team:
                 result = await resume_team(entity, paused, continuation.calls, decisions=decisions, **options)
-            elif action == "unreferenced":
-                assert after == before
-                with pytest.raises(RuntimeError, match="Saved delegation child no longer matches its retained session"):
-                    await resume(
-                        approval_executor(config, paths),
-                        paused,
-                        cards,
-                        agent_name=entity,
-                        decisions=decisions,
-                        **options,
-                    )
-                assert {path: path.read_bytes() for path in handles} == before
-                assert report.written == []
-                return
             else:
                 result = await resume(
                     approval_executor(config, paths),
@@ -278,18 +300,11 @@ async def test_backfill_does_not_bind_a_completed_grandchild_to_its_parents_new_
             child_path, grandchild_path = root / f"{child_id}.json", root / f"{grandchild_id}.json"
             first_attempt = json.loads(child_path.read_text())["child"]["run_id"]
             decisions = {first_card.tool_call_id: True}
-            first_generation = await _save_pause(
+            first_generation = await _save_leader_pause(
                 store,
-                approval_continuation(
-                    run_id=first.run_id,
-                    session_id=first.session_id,
-                    entity_name="leader",
-                    room_id=identity.room_id,
-                    thread_id=identity.thread_id,
-                    requester_id=identity.requester_id,
-                    execution_identity=identity,
-                    calls=decided_calls((first_card,), decisions),
-                ),
+                first,
+                identity,
+                decided_calls((first_card,), decisions),
             )
             principal = store.principal(first_generation.approval_id)
             claimed = await claim_continuation(
@@ -321,22 +336,20 @@ async def test_backfill_does_not_bind_a_completed_grandchild_to_its_parents_new_
         assert generation.earlier_calls == claimed.calls
         assert [card.tool_call_id for card in generation.calls] == [f"{child_id}:second-report"]
 
-    child, grandchild = (json.loads(path.read_text()) for path in (child_path, grandchild_path))
+    child, grandchild = (strip_parent_run_binding(path) for path in (child_path, grandchild_path))
     assert child["child"]["status"] == "paused"
     assert child["child"]["run_id"] != first_attempt
     assert child["child"]["model_name"] == "alternate"
     assert grandchild["child"]["status"] == "completed"
-    assert grandchild.pop("parent_run_id") == first_attempt
-    assert child.pop("parent_run_id") == generation.run_id
-    child_path.write_text(json.dumps(child))
-    grandchild_path.write_text(json.dumps(grandchild))
+    assert grandchild["parent_run_id"] == first_attempt
+    assert child["parent_run_id"] == generation.run_id
     before = grandchild_path.read_bytes()
 
     async with _open_journal(journal_path) as store:
         assert await store.hold_exclusively("install")
         await backfill_legacy_subagent_parent_runs(store, config, paths)
 
-    assert json.loads(child_path.read_text()) == {**child, "parent_run_id": generation.run_id}
+    assert json.loads(child_path.read_text()) == child
     assert grandchild_path.read_bytes() == before
 
 
@@ -368,24 +381,10 @@ async def test_failed_binding_write_aborts_startup_with_ready_approval_intact(
             subagent_sessions_dir(paths) / f"{sid}.json" for sid in (child_id, grandchild_id)
         )
         for path in (child_path, grandchild_path):
-            payload = json.loads(path.read_text())
-            del payload["parent_run_id"]
-            path.write_text(json.dumps(payload))
+            strip_parent_run_binding(path)
         decisions = {card.tool_call_id: True}
         async with _open_journal(journal_path) as store:
-            ready = await _save_pause(
-                store,
-                approval_continuation(
-                    run_id=paused.run_id,
-                    session_id=paused.session_id,
-                    entity_name="leader",
-                    room_id=identity.room_id,
-                    thread_id=identity.thread_id,
-                    requester_id=identity.requester_id,
-                    execution_identity=identity,
-                    calls=decided_calls((card,), decisions),
-                ),
-            )
+            ready = await _save_leader_pause(store, paused, identity, decided_calls((card,), decisions))
             assert ready.state == "ready"
 
         durable_write = legacy_parent_runs.write_json_file_durable
@@ -447,8 +446,7 @@ async def test_a_legacy_pause_without_a_record_does_not_block_the_receipt(tmp_pa
     """A pre-record wait has no audit claim and is left alone, not treated as malformed."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
-    child = replace(_child(), parent_requirement_id="wait", status="paused")
-    assert child.record_locator == {}
+    child = replace(_child(), parent_requirement_id="wait", status="paused", record_locator={})
     path = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
     path.parent.mkdir(parents=True)
     legacy = json.dumps({"owner": subagent_owner(_leader_identity()), "child": asdict(child)})

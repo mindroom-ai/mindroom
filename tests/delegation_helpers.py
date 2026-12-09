@@ -74,6 +74,7 @@ from tests.turn_model_helpers import team_member_models, turn_model
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
     from pathlib import Path
+    from typing import Any
 
     import pytest
 
@@ -117,6 +118,15 @@ def _runtime_paths(storage_path: Path) -> RuntimePaths:
         storage_path=storage_path,
         process_env={},
     )
+
+
+def strip_parent_run_binding(path: Path) -> dict[str, Any]:
+    """Rewrite a session handle in its legacy format and return the original snapshot."""
+    payload = json.loads(path.read_text())
+    legacy = payload.copy()
+    del legacy["parent_run_id"]
+    path.write_text(json.dumps(legacy))
+    return payload
 
 
 def replay_run_metadata(turn: InterruptedTurn, jobs: Mapping[str, str | None]) -> dict[str, object]:

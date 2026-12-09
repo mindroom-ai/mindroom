@@ -16,6 +16,7 @@ from mindroom.delegation.lifecycle import finish_child_turn, price_child, settle
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
     SubagentSessionError,
+    continuation_owners,
     load_owned_subagent_turn,
     load_retained_subagent_turn,
     load_subagent,
@@ -329,7 +330,7 @@ async def _cancel_delegations(
         if (match := verified.get(pause_id)) is None:
             continue
         retained, owner = match
-        if matches_subagent_owner(hook_state.execution_identity, (owner,)):
+        if matches_subagent_owner(hook_state.execution_identity, owner):
             await after_delegation(
                 hook_state,
                 config=config,
@@ -377,15 +378,7 @@ async def cancel_approval_delegations(
         or not (response.metadata or {}).get(DELEGATION_STATE_KEY)
     ):
         return
-    owner = continuation.execution_identity
-    parent_owners = (
-        tuple(
-            replace(owner, agent_name=name)
-            for name in dict.fromkeys((continuation.entity_name, *continuation.team_member_names))
-        )
-        if continuation.entity_kind == "team"
-        else (owner,)
-    )
+    parent_owners = continuation_owners(continuation)
     await _cancel_delegations(
         response,
         parent_run_id=continuation.run_id,
