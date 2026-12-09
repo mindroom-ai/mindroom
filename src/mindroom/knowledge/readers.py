@@ -142,7 +142,7 @@ def _read_csv(file: Path, name: str | None, encoding: str) -> list[KnowledgeChun
 
 
 def _read_xlsx(file: Path, name: str | None) -> list[KnowledgeChunk]:
-    import openpyxl  # noqa: PLC0415  # ty: ignore[import-not-found]
+    import openpyxl  # noqa: PLC0415
 
     workbook = openpyxl.load_workbook(filename=str(file), read_only=True, data_only=True)
     try:
@@ -156,7 +156,7 @@ def _read_xlsx(file: Path, name: str | None) -> list[KnowledgeChunk]:
 
 
 def _read_xls(file: Path, name: str | None) -> list[KnowledgeChunk]:
-    import xlrd  # noqa: PLC0415  # ty: ignore[import-not-found]
+    import xlrd  # noqa: PLC0415
 
     workbook = xlrd.open_workbook(filename=str(file))
 

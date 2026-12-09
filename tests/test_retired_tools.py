@@ -3,19 +3,23 @@
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from mindroom.api.credentials import router as credentials_router
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
-from mindroom.tool_system.settings import resolve_tool_settings
+from mindroom.tool_system.settings import ToolConfigOverrideError, resolve_tool_settings
+from tests.api.conftest import make_api_app
 
 _DYNAMIC_WORKFLOW_GUIDANCE = (
     r"`workflow` executes arbitrary Python.*`allowed_tools` no longer applies.*inherits its caller's tools"
 )
+_OPENBB_GUIDANCE = r"Tool 'openbb' was removed; .*`yfinance`.*`financial_datasets_api`"
 _LEGACY_TOOL_ENTRY = {"dynamic_workflow": {"allowed_tools": ["calculator"]}}
 
 
@@ -85,6 +89,11 @@ def test_retired_tool_points_to_explicit_replacement(tmp_path: Path, name: str, 
             ValidationError,
         ),
         (
+            {"ai_policy": {"default": "any", "tool_tags": {"openbb": ["internal"]}}},
+            r"ai_policy\.tool_tags",
+            ValidationError,
+        ),
+        (
             {"tools": ["yfinance", {"script": {"allowed_tools": ["openbb.openbb_get"]}}]},
             r"script\.allowed_tools",
             ConfigRuntimeValidationError,
@@ -107,9 +116,41 @@ def test_retired_openbb_is_rejected_in_tool_restrictions_and_templates(
     for key, value in overrides.items():
         (agent if key in {"listen", "contacts", "tools"} else data)[key] = value
 
-    guidance = r"Tool 'openbb' was removed; .*`yfinance`.*`financial_datasets_api`"
-    with pytest.raises(error, match=rf"(?s){location}.*{guidance}"):
+    with pytest.raises(error, match=rf"(?s){location}.*{_OPENBB_GUIDANCE}"):
         validate_config_with_runtime(data, paths)
+
+
+@pytest.mark.parametrize("allowlist", [["yfinance", "openbb"], ["openbb.openbb_get"], " openbb.openbb_get "])
+def test_dashboard_script_allowlist_requires_explicit_retirement_migration(
+    tmp_path: Path,
+    allowlist: list[str] | str,
+) -> None:
+    """Stored restrictions are rejected without rewriting them and can still be edited in the dashboard."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={},
+    )
+    api_app = make_api_app(paths)
+    api_app.include_router(credentials_router)
+    client = TestClient(api_app)
+    endpoint = "/api/credentials/script"
+    stored = {"allowed_tools": allowlist}
+
+    response = client.post(endpoint, json={"credentials": stored})
+    assert response.status_code == 400
+    assert "script.allowed_tools: Tool 'openbb' was removed;" in response.json()["detail"]
+
+    get_runtime_credentials_manager(paths).save_credentials("script", stored)
+    tools = builtin_tool_registry()
+    with pytest.raises(ToolConfigOverrideError, match=rf"script\.allowed_tools: {_OPENBB_GUIDANCE}"):
+        resolve_tool_settings("script", paths, tools=tools, worker_target=None)
+    assert client.get(endpoint).json()["credentials"] == stored
+
+    response = client.post(endpoint, json={"credentials": {"allowed_tools": ["yfinance"]}})
+    assert response.status_code == 200
+    settings = resolve_tool_settings("script", paths, tools=tools, worker_target=None)
+    assert settings.values["allowed_tools"] == ["yfinance"]
 
 
 @pytest.mark.parametrize("scope", ["listen", "template", "alongside-workflow"])

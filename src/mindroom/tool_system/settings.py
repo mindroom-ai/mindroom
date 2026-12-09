@@ -42,6 +42,7 @@ __all__ = [
     "deserialize_tool_validation_snapshot",
     "export_tools_metadata",
     "load_toolkit_class",
+    "normalize_script_allowed_tools",
     "offered_function_names",
     "offered_functions",
     "pop_implicit_toolkit_filters",
@@ -172,6 +173,8 @@ def _validate_text_authored_override_value(
     agent_override_field = _agent_override_field(metadata, field.name)
     try:
         if field.type == "string[]":
+            if metadata.name == "script" and field.name == "allowed_tools":
+                return normalize_script_allowed_tools(value)
             values = _normalize_string_array_override(value, preserve_empty_list=True)
             pattern = (field.validation or {}).get("pattern")
             if pattern:
@@ -361,11 +364,6 @@ def _run_authored_override_validator(
     """Run one tool-specific authored-override validator against normalized overrides."""
     if tool_name == "shell":
         _validate_shell_sandbox_options(overrides)
-    if tool_name == "script" and isinstance(names := overrides.get("allowed_tools"), list):
-        for name in names:
-            if guidance := retired_tool_message(name):
-                msg = f"script.allowed_tools: {guidance}"
-                raise ValueError(msg)
     if overrides and validator == ToolAuthoredOverrideValidator.MCP:
         validate_mcp_agent_overrides(tool_name, overrides)
 
@@ -559,6 +557,8 @@ def _build_tool_config_init_kwargs(
     )
     if tool_name == "shell":
         _validate_shell_sandbox_options({"local_sandbox": "off", **init_kwargs})
+    if tool_name == "script" and "allowed_tools" in init_kwargs:
+        init_kwargs["allowed_tools"] = normalize_script_allowed_tools(init_kwargs["allowed_tools"])
     if "base_dir" in init_kwargs and isinstance(init_kwargs["base_dir"], str):
         init_kwargs["base_dir"] = Path(init_kwargs["base_dir"])
     return init_kwargs
@@ -959,6 +959,20 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
 
     tools.sort(key=lambda tool: (tool["category"], tool["name"]))
     return tools
+
+
+def normalize_script_allowed_tools(value: object) -> list[str] | None:
+    """Normalize an explicit script allowlist without dropping retired toolkit names."""
+    try:
+        names = _normalize_string_array_override(value, preserve_empty_list=True)
+    except TypeError as exc:
+        msg = f"script.allowed_tools: {exc}."
+        raise ToolConfigOverrideError(msg) from exc
+    for name in names or ():
+        if guidance := retired_tool_message(name):
+            msg = f"script.allowed_tools: {guidance}"
+            raise ToolConfigOverrideError(msg)
+    return names
 
 
 def _normalize_string_array_override(
