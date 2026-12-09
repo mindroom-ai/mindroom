@@ -4535,9 +4535,13 @@ depends_on = [
     "mindroom.config.main",
     "mindroom.constants",
     "mindroom.custom_tools._model_catalog",
+    "mindroom.delegation.background",
     "mindroom.delegation.lifecycle",
+    "mindroom.delegation.steering",
+    "mindroom.delegation.storage",
     "mindroom.matrix.event_types",
     "mindroom.matrix.state",
+    "mindroom.redaction",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.results",
     "mindroom.tool_jobs.runtime",
@@ -13757,6 +13761,7 @@ path = "mindroom.delegation.storage"
 depends_on = ["mindroom.config.agent", "mindroom.history.session_context", "mindroom.history.types"]
 visibility = [
     "mindroom.custom_tools.delegate",
+    "mindroom.custom_tools.workflow",
     "mindroom.delegation.execution",
     "mindroom.delegation.sessions",
     "mindroom.delegation.lifecycle",
@@ -15083,6 +15088,7 @@ depends_on = [
     "mindroom.event_journal",
 ]
 visibility = [
+    "mindroom.custom_tools.workflow",
     "mindroom.delegation.execution",
     "mindroom.delegation.recovery",
     "mindroom.orchestration.tool_job_runtime",

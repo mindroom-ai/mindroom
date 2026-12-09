@@ -58,7 +58,7 @@ from mindroom.delegation.state import (
     delegation_card_id,
     member_call_id,
 )
-from mindroom.delegation.steering import steering_channel
+from mindroom.delegation.steering import steering_channel, workflow_steering_channel
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
@@ -862,9 +862,20 @@ async def _run_job_child(  # noqa: C901
                 await runtime.save_adapter(job_id, child=child_snapshot(child))
             # Publish only after reserving the turn, so a competing follow-up cannot replace its mailbox.
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
-            if child.workflow_run_id is None:
+            branch = child.workflow_branch
+            if child.workflow_run_id is None or branch is not None:
+                register = (
+                    steering_channel
+                    if branch is None
+                    else partial(
+                        workflow_steering_channel,
+                        job_id=job_id,
+                        branch=branch,
+                        delegation_id=child.delegation_id,
+                    )
+                )
                 steering = stack.enter_context(
-                    steering_channel(
+                    register(
                         storage_root=runtime_paths.storage_root,
                         subagent_id=child.subagent_id,
                         child_agent_name=child.child_agent_name,

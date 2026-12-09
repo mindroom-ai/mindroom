@@ -29,8 +29,10 @@ __all__ = [
     "SteeringNote",
     "SteeringReceipt",
     "find_owned_steering_channel",
+    "find_workflow_steering_channel",
     "format_steering_message",
     "steering_channel",
+    "workflow_steering_channel",
 ]
 
 MAX_STEERING_CHARS = 4_000
@@ -167,7 +169,14 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
         return self.status_provider() if self.status_provider is not None else "running"
 
 
+@dataclass(frozen=True, slots=True)
+class _WorkflowChannel:
+    turn: tuple[str, str, int, str]  # workflow run, node key, generation, delegation turn
+    channel: SteeringChannel
+
+
 _channels: dict[tuple[Path, str], SteeringChannel] = {}
+_workflow_channels: dict[tuple[Path, str], _WorkflowChannel] = {}
 _registry_lock = Lock()
 
 
@@ -227,6 +236,60 @@ def find_owned_steering_channel(
     if len(matches) > 1:
         return tuple(sorted(channel.subagent_id for channel in matches))
     return matches[0] if matches else None
+
+
+@contextmanager
+def workflow_steering_channel(
+    *,
+    storage_root: Path,
+    job_id: str,
+    branch: tuple[str, str, int],
+    delegation_id: str,
+    subagent_id: str,
+    child_agent_name: str,
+    caller_agent_name: str,
+    owner: ToolExecutionIdentity,
+    caller_depth: int,
+    storage_bindings: dict[str, dict[str, object]],
+    status_provider: Callable[[], _ChildStatus] | None = None,
+) -> Iterator[SteeringChannel]:
+    """Publish to the workflow only, for the lifetime of this exact job and turn."""
+    key = (storage_root.resolve(), job_id)
+    channel = SteeringChannel(
+        subagent_id,
+        child_agent_name,
+        caller_agent_name,
+        _canonical_steering_owner(owner),
+        caller_depth,
+        storage_bindings,
+        status_provider,
+    )
+    entry = _WorkflowChannel((*branch, delegation_id), channel)
+    with _registry_lock:
+        _workflow_channels[key] = entry
+    try:
+        yield channel
+    finally:
+        channel.close()
+        with _registry_lock:
+            if _workflow_channels.get(key) is entry:
+                del _workflow_channels[key]
+
+
+def find_workflow_steering_channel(
+    storage_root: Path,
+    job_id: str,
+    *,
+    branch: tuple[str, str, int],
+    delegation_id: str,
+) -> SteeringChannel | None:
+    """Find the open mailbox of a turn already authorized against the primary's workflow records."""
+    key = (storage_root.resolve(), job_id)
+    with _registry_lock:
+        entry = _workflow_channels.get(key)
+    if entry is not None and entry.turn == (*branch, delegation_id) and not entry.channel.closed:
+        return entry.channel
+    return None
 
 
 def format_steering_message(notes: Sequence[SteeringNote]) -> str:

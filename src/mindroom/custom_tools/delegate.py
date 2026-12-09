@@ -306,6 +306,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         """Queue context or redirection for a running subagent's next model step without cancelling or losing progress.
 
         Non-blocking. Requires an active subagent from this caller and conversation.
+        For workflow-owned subagents, use workflow_write(action="steer") instead.
 
         Args:
             subagent_id: Subagent ID or a unique prefix of at least 8 lowercase hex characters.

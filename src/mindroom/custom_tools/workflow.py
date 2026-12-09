@@ -1,4 +1,4 @@
-"""The `workflow` toolkit: start a workflow run as a background job, read it, cancel it, and resume it."""
+"""The `workflow` toolkit: run, inspect, and control durable Python workflows."""
 
 from __future__ import annotations
 
@@ -25,10 +25,25 @@ from mindroom.constants import (
     RuntimePaths,  # resolved by tool contract introspection
 )
 from mindroom.custom_tools._model_catalog import format_model_catalog
-from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
+    authorize_delegation,
+    budget_for_child_admission,
+    running_child_id,
+    running_child_run,
+)
 from mindroom.delegation.state import child_execution_identity
+from mindroom.delegation.steering import (
+    MAX_PENDING_STEERS,
+    MAX_STEERING_CHARS,
+    MAX_TOTAL_STEERS_PER_TURN,
+    find_workflow_steering_channel,
+)
+from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
+from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
@@ -38,6 +53,7 @@ from mindroom.tool_jobs.runtime import (
     JobSpec,
     ManagedJobToolkit,
     call_job_id,
+    is_workflow_node_job,
     workflow_job_standing,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -55,7 +71,7 @@ from mindroom.tool_system.runtime_context import (
     with_derived_turn_restrictions,
 )
 from mindroom.tool_system.tool_schema import closed_parameters
-from mindroom.tool_system.worker_routing import durable_conversation_scope
+from mindroom.tool_system.worker_routing import durable_conversation_scope, parse_tool_execution_identity_payload
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
@@ -70,6 +86,7 @@ from mindroom.workflow_runs.limits import (
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
+    LIVE_RUN_STATES,
     NESTED_CALLER_OWNER_PREFIX,
     TERMINAL_RUN_STATES,
     WorkflowNodeState,
@@ -91,12 +108,14 @@ from mindroom.workflow_runs.start import (
     workflow_resource_profiles_available,
 )
 from mindroom.workflow_runs.store import (
+    SupersededAttemptError,
     WorkflowRunNotFoundError,
     WorkflowRunStore,
     WorkflowRunStoreError,
     matches_detached_owner,
     open_workflow_run_store,
     owned_run,
+    workflow_store_read_errors,
 )
 
 if TYPE_CHECKING:
@@ -104,9 +123,11 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.delegation.steering import SteeringChannel, SteeringReceipt
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -116,6 +137,7 @@ _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
 Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `description`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
+`steer` queues an update for a live child turn in this conversation (`run_id`, `node_id` such as `n4`, `message`).
 
     from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure
     def main(args):
@@ -147,6 +169,7 @@ Advanced workflow reference
 _OWN_RUN = "A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script."
 _AT_MOST_ONE_SOURCE = "Give at most one of source or path."
 _NEEDS_JOBS = "Workflows need background tool jobs. Set background_tool_jobs.enabled: true and do not exclude workflow."
+_TURN_NOT_LIVE = "The workflow child turn is not live; nothing was queued."
 
 _LOG_LINES = 20
 _LOG_LINE_CHARS = 500
@@ -178,6 +201,7 @@ _WRITE_ALLOWED: dict[str, frozenset[str]] = {
     "cancel": frozenset({"run_id"}),
     "resume": frozenset({"run_id", "source", "path", "rerun", "max_cost_usd"}),
     "save": frozenset({"run_id", "name", "description"}),
+    "steer": frozenset({"run_id", "node_id", "message"}),
 }
 _ALLOWED_BY_FUNCTION: dict[str, dict[str, frozenset[str]]] = {
     _WORKFLOW_READ: _READ_ALLOWED,
@@ -193,6 +217,7 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "cancel": ("run_id",),
     "resume": ("run_id",),
     "save": ("run_id", "name"),
+    "steer": ("run_id", "node_id", "message"),
 }
 
 
@@ -316,7 +341,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     @tool(description=_WORKFLOW_WRITE_DESCRIPTION, offer_background_after=True, offer_output_path=False)
     async def workflow_write(
         self,
-        action: Literal["start", "cancel", "resume", "save"],
+        action: Literal["start", "cancel", "resume", "save", "steer"],
         run_id: str | None = None,
         source: str | None = None,
         path: str | None = None,
@@ -328,17 +353,22 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         max_cost_usd: float | None = None,
         rerun: list[str] | None = None,
         description: str | None = None,
+        node_id: str | None = None,
+        message: str | None = None,
     ) -> str:
-        """Start, cancel, resume, or save durable background Python workflows."""
+        """Start, cancel, resume, save, or steer durable background Python workflows."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
         if validated in ("start", "resume"):
             with workflow_budget_reporting():
                 return await self._run_write(validated, arguments)
-        if validated == "cancel":
-            assert run_id is not None
-            return await self._cancel(run_id)
         assert run_id is not None
+        if validated == "cancel":
+            return await self._cancel(run_id)
+        if validated == "steer":
+            assert node_id is not None
+            assert message is not None
+            return await self._steer(run_id, node_id, message.strip())
         assert name is not None
         async with _storage() as (store, owner):
             run = await run_blocking_until_complete(_owned, store, owner, run_id)
@@ -539,6 +569,63 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         ended = await engine.cancel(run.run_id, reason="Cancelled by the agent.")
         return json.dumps({"run_id": ended.run_id, "status": ended.state.value})
 
+    async def _steer(self, run_id: str, node_id: str, message: str) -> str:
+        if len(message) > MAX_STEERING_CHARS:
+            msg = f"Cannot steer: message exceeds {MAX_STEERING_CHARS} characters."
+            raise WorkflowRunStoreError(msg)
+        engine, context = _runtime()
+        jobs = get_background_runtime(context.runtime_paths)
+        if jobs is None:
+            raise WorkflowRunStoreError(_NEEDS_JOBS)
+        identity = context.execution_identity
+        owner = replace(identity, thread_id=identity.resolved_thread_id)
+        outer, child = _outer_call(), running_child_run()
+        run = await asyncio.to_thread(
+            _owned_steering_run,
+            engine.store,
+            context,
+            run_id,
+            owner,
+            inside=outer[0] if outer else None,
+            child_depth=child.child.depth if child else None,
+        )
+        node = await asyncio.to_thread(engine.store.node_by_id, run.run_id, node_id)
+        if run.state not in LIVE_RUN_STATES or engine.closed or engine.is_stopping(run.run_id):
+            raise WorkflowRunStoreError(_TURN_NOT_LIVE)
+        authorized = engine.authorize(run)
+        if authorized is None or isinstance(authorized, str):
+            raise WorkflowRunStoreError(authorized or "The workflow grant is not available; nothing was queued.")
+        channel = _live_steering_channel(jobs, run, node, owner, context.runtime_paths)
+        assert node is not None
+        receipt = _queue_workflow_steer(channel, run, message, owner, authorized)
+        # A queued update is not undone if the attempt ends or the log is unavailable.
+        preview = _clip(" ".join(redact_sensitive_text(message).splitlines()), 160)
+        with suppress(SupersededAttemptError, *workflow_store_read_errors()):
+            await asyncio.to_thread(
+                engine.store.append_log,
+                run.run_id,
+                run.epoch,
+                f"Steering queued for {node_id}: {preview}",
+            )
+        note = (
+            "Delivery is at the next model request. This cannot retract an in-flight tool call or answer an open "
+            "ask_user prompt. If the turn ends first, non-delivery is audited."
+        )
+        if receipt.child_status == "awaiting_approval":
+            note += ' The child is waiting for a human decision. Use workflow_write(action="cancel") to stop the run instead.'
+        return json.dumps(
+            {
+                "status": "queued",
+                "run_id": run.run_id,
+                "node_id": node_id,
+                "generation": node.generation,
+                "seq": receipt.seq,
+                "pending_count": receipt.pending_count,
+                "child_status": receipt.child_status,
+                "note": note,
+            },
+        )
+
     async def _resume(self, arguments: dict[str, Any]) -> str:
         engine, context = _waiting_runtime()
         origin = _inline_origin(context)
@@ -706,6 +793,101 @@ def _in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str) ->
         enclosing = store.get_run(inside)
         inside = nested_owner_parent(enclosing.owner, enclosing.parent_run_id)
     return False
+
+
+def _owned_steering_run(
+    store: WorkflowRunStore,
+    context: ToolRuntimeContext,
+    run_id: str,
+    owner: ToolExecutionIdentity,
+    *,
+    inside: str | None,
+    child_depth: int | None,
+) -> WorkflowRun:
+    run = _owned(store, context, run_id)
+    saved = parse_tool_execution_identity_payload(run.execution_identity)
+    if owner != replace(saved, thread_id=saved.resolved_thread_id) or _in_owner_chain(store, inside, run.run_id):
+        raise WorkflowRunNotFoundError(run_id)
+    depth = child_depth if child_depth is not None else store.get_run(inside).depth if inside is not None else 0
+    if depth != run.depth:
+        raise WorkflowRunNotFoundError(run_id)
+    return run
+
+
+def _live_steering_channel(
+    jobs: ToolJobRuntime,
+    run: WorkflowRun,
+    node: WorkflowNode | None,
+    owner: ToolExecutionIdentity,
+    paths: RuntimePaths,
+) -> SteeringChannel:
+    if node is not None and not node.stale and node.kind == "session":
+        msg = "Steer the session's active turn node, not the spawn session node."
+        raise WorkflowRunStoreError(msg)
+    if (
+        node is None
+        or node.stale
+        or node.kind not in ("agent", "turn")
+        or node.state not in (WorkflowNodeState.RUNNING, WorkflowNodeState.WAITING)
+        or (handle := node.handle) is None
+        or handle.kind != "job"
+        or not (delegation_id := node.links.get("delegation_id"))
+    ):
+        raise WorkflowRunStoreError(_TURN_NOT_LIVE)
+    job = jobs.retained_job(handle.ref)
+    if (
+        job is None
+        or not is_workflow_node_job(job)
+        or job.status not in ("running", "awaiting_approval")
+        or (job.owner, job.depth) != (owner, run.depth)
+    ):
+        raise WorkflowRunStoreError(_TURN_NOT_LIVE)
+    child = delegation_child(job)
+    branch = (run.run_id, node.key, node.generation)
+    if (child.workflow_branch, child.delegation_id) != (branch, delegation_id):
+        raise WorkflowRunStoreError(_TURN_NOT_LIVE)
+    channel = find_workflow_steering_channel(paths.storage_root, job.job_id, branch=branch, delegation_id=delegation_id)
+    if channel is None or channel.child_agent_name != child.child_agent_name:
+        raise WorkflowRunStoreError(_TURN_NOT_LIVE)
+    return channel
+
+
+def _queue_workflow_steer(
+    channel: SteeringChannel,
+    run: WorkflowRun,
+    message: str,
+    owner: ToolExecutionIdentity,
+    context: ToolExecutionContext,
+) -> SteeringReceipt:
+    try:
+        config = authorize_delegation(
+            run.agent_name,
+            channel.child_agent_name,
+            message,
+            config=context.current_config,
+            runtime_paths=context.runtime_paths,
+            execution_identity=owner,
+            depth=run.depth,
+            grant="workflow",
+        )
+    except DelegationPendingError as exc:
+        raise WorkflowRunStoreError(str(exc)) from exc
+    if isinstance(config, str):
+        raise WorkflowRunStoreError(config)
+    bindings = channel.storage_bindings
+    if any(name not in config.agents for name in bindings) or bindings != freeze_delegation_storage(config, bindings):
+        msg = "Subagent storage scope changed; nothing was queued."
+        raise WorkflowRunStoreError(msg)
+    result = channel.enqueue(message)
+    if result == "closed":
+        raise WorkflowRunStoreError(_TURN_NOT_LIVE)
+    if result == "full":
+        msg = f"Cannot steer: this turn already has {MAX_PENDING_STEERS} pending steering messages."
+        raise WorkflowRunStoreError(msg)
+    if result == "limit":
+        msg = f"Cannot steer: this turn reached the limit of {MAX_TOTAL_STEERS_PER_TURN} steering messages."
+        raise WorkflowRunStoreError(msg)
+    return result
 
 
 def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str) -> bool:

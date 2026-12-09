@@ -29,7 +29,12 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import unsupported_level_message
-from mindroom.constants import LEGACY_COST_ID, MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
+from mindroom.constants import (
+    LEGACY_COST_ID,
+    MAX_DELEGATION_DEPTH,
+    WORKFLOW_STEERING_CONTINUED_ANSWER,
+    runtime_matrix_homeserver,
+)
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -403,7 +408,7 @@ async def settle_child_response(
     elif response.status == RunStatus.completed:
         child.status = "completed"
         child.result = content or "Agent completed the task but returned no content."
-        if undelivered_steers:
+        if undelivered_steers and child.workflow_run_id is None:
             child.result += (
                 f"\n\nNote: {undelivered_steers} parent steering message(s) arrived too late to be processed "
                 "before this turn ended."
@@ -660,14 +665,21 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
 def child_steering_continue_hook() -> ContinueAfterTextHook:
     """Continue for pending steering, or atomically stop accepting it when the child is done."""
 
-    async def continue_after_text(state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+    async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         observation = _CHILD_RUN.get()
         if observation is None or not observation.owns(state.record) or observation.steering is None:
             return PassText()
         if not state.can_request:
             observation.steering.seal()
             return StopText()
-        return StopText() if observation.steering.try_close_if_empty() else ContinueText()
+        if observation.steering.try_close_if_empty():
+            return StopText()
+        if observation.child.workflow_run_id is not None:
+            state.record.metadata = {
+                **(state.record.metadata or {}),
+                WORKFLOW_STEERING_CONTINUED_ANSWER: turn.message.get_content_string(),
+            }
+        return ContinueText()
 
     return continue_after_text
 

@@ -15,7 +15,12 @@ from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_a
 from mindroom.approval.tool_owners import agent_rooms_preserved, check_prepared_catalog_authority
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.constants import WORKFLOW_PEER_ACK_SEQS, WORKFLOW_PEER_CONTINUED, WORKFLOW_PEER_CONTINUED_ANSWER
+from mindroom.constants import (
+    WORKFLOW_PEER_ACK_SEQS,
+    WORKFLOW_PEER_CONTINUED,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
+    WORKFLOW_STEERING_CONTINUED_ANSWER,
+)
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -350,9 +355,9 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
 def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:
     """Hand over only the final answer for a schema, not a draft and its revision concatenated."""
     metadata = record.metadata or {}
-    if structured and metadata.get(WORKFLOW_PEER_CONTINUED):
+    if structured and (metadata.get(WORKFLOW_PEER_CONTINUED) or WORKFLOW_STEERING_CONTINUED_ANSWER in metadata):
         # A mid-turn fold may have replaced the last accepted answer with a summary.
-        fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER)
+        fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER) or metadata.get(WORKFLOW_STEERING_CONTINUED_ANSWER)
         return next(
             (
                 text

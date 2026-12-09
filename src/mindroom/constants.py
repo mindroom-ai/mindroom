@@ -169,6 +169,7 @@ __all__ = [
     "WORKFLOW_PEER_CONTINUED_ANSWER",
     "WORKFLOW_RECEIPT_PREFIX",
     "WORKFLOW_SCOPE_RECEIPT_PREFIX",
+    "WORKFLOW_STEERING_CONTINUED_ANSWER",
     "WORKSPACE_ENV_OVERLAY_TRANSIENT_NAMES",
     "WORKSPACE_HOME_CONTRACT_ENV_NAMES",
     "EnvValueSource",
@@ -1474,6 +1475,7 @@ JOB_ACKNOWLEDGED_BY_KEY = "acknowledged_by_run"
 WORKFLOW_PEER_ACK_SEQS = "workflow_peer_ack_seqs"
 WORKFLOW_PEER_CONTINUED = "workflow_peer_continued"
 WORKFLOW_PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
+WORKFLOW_STEERING_CONTINUED_ANSWER = "workflow_steering_continued_answer"
 # The id a turn's carried cost is kept under when it was stored as one sum, without the ids above.
 LEGACY_COST_ID = "legacy"
 ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"

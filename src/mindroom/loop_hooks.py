@@ -172,7 +172,7 @@ def agent_loop_hooks(
     ):
         optional_input, acknowledge, continue_for_mail = mail_hooks
         after_turn = (acknowledge,)
-        continue_after_text = (*continue_after_text, continue_for_mail)
+        continue_after_text = (continue_for_mail, *continue_after_text)
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,

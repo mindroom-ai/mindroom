@@ -1,0 +1,332 @@
+"""Steering is a primary-owned, request-boundary update to one live workflow turn."""
+
+# ruff: noqa: F811 - Imported pytest fixtures are injected by name.
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.custom_tools.workflow import WorkflowTools
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS, STEERING_UNAVAILABLE
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.redaction import REDACTED
+from mindroom.tool_system.runtime_context import detached_tool_scope, tool_runtime_context
+from mindroom.workflow_runs import agent_nodes
+from mindroom.workflow_runs.replay import CALLING_NODE
+from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStoreError
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
+from tests.test_k8s_sandbox_subagents_and_workflows import (
+    _enable_sandbox_on_stack,
+    _idle_cleanup,  # noqa: F401 - pytest fixture
+)
+from tests.test_workflow_agent_restart import gated, stack  # noqa: F401 - pytest fixtures
+from tests.test_workflow_child_questions import _answer_open, _open_ask_nodes
+from tests.test_workflow_peers import _delivered_mail
+
+if TYPE_CHECKING:
+    from mindroom.llm.provider import ModelRequest
+    from tests.fakes.scripted_model import ScriptStep
+    from tests.workflow_helpers import WorkflowStack
+
+_PROMPT = {"prompt": "Review the draft"}
+_SCHEMA = {"type": "object", "required": ["color"]}
+_DRAFT = '{"color": "blue"}'
+_REVISION = '{"color": "green"}'
+
+
+async def _steer(stack: WorkflowStack, node_id: str = "n1", message: str = "Use green") -> dict[str, Any]:
+    with tool_runtime_context(stack.context):
+        return json.loads(
+            await WorkflowTools().workflow_write(action="steer", run_id=stack.run_id, node_id=node_id, message=message),
+        )
+
+
+def _held(release: asyncio.Event, text: str = _DRAFT) -> list[ScriptStep]:
+    first, *rest = answer(text)
+    return [first, Await(release.wait), *rest]
+
+
+def _notes(request: ModelRequest) -> list[str]:
+    return [message.get_content_string() for message in request.messages if message.meta.parent_steering]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["unnamed", "named", "spawn", "minimal", "narrowed", "sandbox"])
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_live_workflow_turn_revises_structured_answer(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    """The model sees the redacted update after its draft, regardless of its offered tools."""
+    release = asyncio.Event()
+    model = stack.child_script(_held(release), answer(_REVISION))
+    args: dict[str, object] = {**_PROMPT, "schema": _SCHEMA}
+    meta = {}
+    key, kind = "@0", "agent"
+    if variant == "spawn":
+        session = {"name": "editor"}
+        meta = {"name": "editor"}
+        await stack.result("@0", "session", session, meta)
+        key, kind, args = "@1", "turn", {"session": "@0", "turn": 1, "message": "Review", "schema": _SCHEMA}
+    elif variant == "named":
+        meta = {"name": "editor"}
+        args["name"] = "editor"
+    elif variant == "minimal":
+        args["minimal"] = True
+    elif variant == "narrowed":
+        args.update(system="Edit the report", tools=[])
+    elif variant == "sandbox":
+        _enable_sandbox_on_stack(stack)
+        monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
+        args["sandbox"] = True
+
+    node = await stack.submit(key, kind, args, meta)
+    await stack.until(lambda: len(model.requests) == 1)
+    sample = "mrcli_" + "x" * 32
+    try:
+        if variant == "spawn":
+            with pytest.raises(WorkflowRunStoreError, match="active turn node"):
+                await _steer(stack, "n1")
+        receipt = await _steer(stack, node.id, f"Use green\n{sample}")
+        assert receipt.pop("note").startswith("Delivery is at the next model request.")
+        assert receipt == {
+            "status": "queued",
+            "run_id": stack.run_id,
+            "node_id": node.id,
+            "generation": 1,
+            "seq": 1,
+            "pending_count": 1,
+            "child_status": "running",
+        }
+        assert stack.store.log(stack.run_id)[-1] == f"Steering queued for {node.id}: Use green {REDACTED}"
+        if variant == "unnamed":
+            context = stack.context
+            toolkit = WorkflowTools()
+            assert (
+                await toolkit.managed_job("workflow_write", {"action": "steer"}, job_id="unused", runtime=stack.jobs)
+                is None
+            )
+            direct = DelegateTools(
+                context.agent_name,
+                context.runtime_paths,
+                context.config,
+                stack.tmp_path,
+                context.execution_identity,
+                calls_as_jobs=True,
+            )
+            with tool_runtime_context(context):
+                assert (
+                    await direct.steer_subagent(delegation_child(stack.node_job(key)).subagent_id, "No")
+                    == STEERING_UNAVAILABLE
+                )
+    finally:
+        release.set()
+    assert await stack.result(key, kind, args, meta) == {"color": "green"}
+    first, revised = model.requests
+    assert not _notes(first)
+    assert _notes(revised) == [f"[PARENT STEERING UPDATE from watcher]\nUse green\n{REDACTED}"]
+    with pytest.raises(WorkflowRunStoreError, match="not live; nothing was queued"):
+        await _steer(stack, node.id)
+
+
+@pytest.mark.asyncio
+async def test_peer_mail_still_continues_with_an_empty_steering_mailbox(stack: WorkflowStack) -> None:
+    """Peer mail can extend an otherwise finished workflow turn, which the parent can then steer."""
+    first, second = asyncio.Event(), asyncio.Event()
+    model = stack.child_script(_held(first), _held(second, '{"color": "yellow"}'), answer(_REVISION))
+    args, meta = _PROMPT | {"name": "editor", "schema": _SCHEMA}, {"name": "editor"}
+    await stack.submit("@0", "agent", args, meta)
+    await stack.until(lambda: len(model.requests) == 1)
+    try:
+        await stack.result("@1", "send", {"to": "editor", "text": "Try yellow"})
+        first.set()
+        await stack.until(lambda: len(model.requests) == 2)
+        assert _delivered_mail(model.requests[1]) == ["Try yellow"]
+        assert not _notes(model.requests[1])
+        assert (await _steer(stack))["status"] == "queued"
+    finally:
+        first.set()
+        second.set()
+    assert await stack.result("@0", "agent", args, meta) == {"color": "green"}
+    assert len(model.requests) == 3
+    assert "Use green" in _notes(model.requests[2])[0]
+
+
+@pytest.mark.asyncio
+async def test_undelivered_steering_is_audited_without_editing_raw_result(stack: WorkflowStack) -> None:
+    """A cap leaves admitted notes unread without adding plain-text commentary to JSON."""
+    stack.context.config.agents["watcher"].max_model_calls_per_turn = 1
+    release = asyncio.Event()
+    model = stack.child_script(_held(release))
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: len(model.requests) == 1)
+    try:
+        for seq in range(1, MAX_PENDING_STEERS + 1):
+            receipt = await _steer(stack)
+            assert receipt["seq"] == receipt["pending_count"] == seq
+        with pytest.raises(WorkflowRunStoreError, match="pending steering messages"):
+            await _steer(stack)
+    finally:
+        release.set()
+    assert await stack.result("@0", "agent", _PROMPT) == _DRAFT
+    (audit,) = stack.context.runtime_paths.storage_root.glob(
+        "agents/watcher/workspace/.mindroom/delegations/*/*/events.jsonl",
+    )
+    events = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    deliveries = [event["data"]["delivered"] for event in events if event["kind"] == "parent_steering"]
+    assert deliveries == [False] * MAX_PENDING_STEERS
+
+
+@pytest.mark.asyncio
+async def test_workflow_steering_waits_for_approval(gated: WorkflowStack) -> None:
+    """Queuing does not approve a pending tool, and the note arrives once the tool returns."""
+    cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(calls(tool_call("append", "c1", line="a")), answer("done"))
+    await gated.submit("@0", "agent", _PROMPT)
+    await asyncio.wait_for(cards.posted.wait(), 10)
+    receipt = await _steer(gated)
+    assert (receipt["status"], receipt["child_status"]) == ("queued", "awaiting_approval")
+    assert 'workflow_write(action="cancel")' in receipt["note"]
+    assert 'job(action="cancel")' not in receipt["note"]
+    assert not gated.counting_tool.lines
+    assert len(model.requests) == 1
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+    assert await gated.result("@0", "agent", _PROMPT) == "done"
+    assert gated.counting_tool.lines == ["a"]
+    assert "Use green" in _notes(model.requests[1])[0]
+
+
+@pytest.mark.asyncio
+async def test_workflow_steering_does_not_answer_ask_user(stack: WorkflowStack) -> None:
+    """The human's answer stays the tool result even if a steering note looks like an option."""
+    stack.show()
+    model = stack.child_script(
+        calls(tool_call("ask_user", "q1", question="Which branch?", options=["main", "dev"])),
+        answer("done"),
+    )
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: bool(_open_ask_nodes(stack)))
+    receipt = await _steer(stack, message="dev")
+    assert receipt["status"] == "queued"
+    assert "answer an open ask_user prompt" in receipt["note"]
+    assert _open_ask_nodes(stack)
+    assert len(model.requests) == 1
+    assert await _answer_open(stack, option="main") == "accepted"
+    assert await stack.result("@0", "agent", _PROMPT) == "done"
+    request = model.requests[1]
+    assert "dev" in _notes(request)[0]
+    assert [message.get_content_string() for message in request.messages if message.role == "tool"] == ["main"]
+
+
+@pytest.mark.asyncio
+async def test_steering_requires_exact_owner_and_live_grant(stack: WorkflowStack) -> None:
+    """None of the refused calls may use even one position in the mailbox."""
+    release = asyncio.Event()
+    model = stack.child_script(_held(release), answer("done"))
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: len(model.requests) == 1)
+    context = stack.context
+    steer = partial(WorkflowTools().workflow_write, action="steer", run_id=stack.run_id, node_id="n1")
+    try:
+        for mismatch in (
+            replace(context, requester_id="@someone:example.test"),
+            replace(context, agent_name="other"),
+            replace(context, transport_agent_name="team"),
+            *(
+                replace(context, target=replace(context.target, **change))
+                for change in (
+                    {"room_id": "!other:example.test"},
+                    {"resolved_thread_id": "$other"},
+                    {"session_id": "other"},
+                )
+            ),
+        ):
+            with tool_runtime_context(mismatch), pytest.raises(WorkflowRunNotFoundError):
+                await steer(message="No")
+        with (
+            detached_tool_scope(replace(context.execution_identity, channel="headless")),
+            pytest.raises(WorkflowRunStoreError, match="room context"),
+        ):
+            await steer(message="No")
+        token = CALLING_NODE.set((stack.run_id, "@1", 1))
+        try:
+            with pytest.raises(WorkflowRunNotFoundError):
+                await _steer(stack, message="In run")
+        finally:
+            CALLING_NODE.reset(token)
+        stack.access = "revoked"
+        with pytest.raises(WorkflowRunStoreError, match="access"):
+            await _steer(stack)
+        stack.access = None
+        live = context.config.model_copy(deep=True)
+        with tool_runtime_context(replace(context, config_provider=lambda: live)):
+            tools, live.agents["watcher"].tools = live.agents["watcher"].tools, []
+            with pytest.raises(WorkflowRunStoreError, match="allowed target"):
+                await steer(message="Revoked")
+            live.agents["watcher"].tools = tools
+            live.agents["watcher"].worker_scope = "user_agent"
+            with pytest.raises(WorkflowRunStoreError, match="storage scope changed"):
+                await steer(message="Moved")
+        for message, error in ((" ", "required"), ("x" * (MAX_STEERING_CHARS + 1), "exceeds")):
+            with pytest.raises(WorkflowRunStoreError, match=error):
+                await _steer(stack, message=message)
+        with tool_runtime_context(replace(context, target=replace(context.target, source_thread_id=None))):
+            receipt = json.loads(await steer(message="Valid update"))
+        assert receipt["seq"] == 1
+    finally:
+        release.set()
+    assert (await stack.result("@0", "agent", _PROMPT)).endswith("done")
+    assert _notes(model.requests[1]) == ["[PARENT STEERING UPDATE from watcher]\nValid update"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_unread_steering_does_not_survive_retry_or_restart(stack: WorkflowStack, restart: bool) -> None:
+    """A retry gets a fresh mailbox; even the same job ID cannot steer a replacement delegation turn."""
+    old_model = stack.child_script(_held(asyncio.Event()))
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: len(old_model.requests) == 1)
+    before = stack.node_job("@0")
+    old = await _steer(stack, message="Stale update")
+    if restart:
+        await stack.restart()
+    else:
+        await stack.engine.cancel(stack.run_id, reason="Retry the child")
+    with pytest.raises(WorkflowRunStoreError, match="nothing was queued"):
+        await _steer(stack)
+    release = asyncio.Event()
+    model = stack.child_script(_held(release, "recovered"), answer("new"))
+    try:
+        if restart:
+            await stack.continue_agents()
+            assert await stack.recover() == [stack.run_id]
+        else:
+            await stack.resume(stack.run_id)
+            await stack.submit("@0", "agent", _PROMPT)
+        await stack.until(lambda: len(model.requests) == 1)
+        after = stack.node_job("@0")
+        assert (after.job_id == before.job_id) is restart
+        assert delegation_child(after).delegation_id != delegation_child(before).delegation_id
+        if restart:
+            with pytest.raises(WorkflowRunStoreError, match="nothing was queued"):
+                await _steer(stack)
+        else:
+            new = await _steer(stack, message="Fresh update")
+            assert new["seq"] == old["seq"] == 1
+            assert new["generation"] == old["generation"] + 1
+    finally:
+        release.set()
+    assert (await stack.result("@0", "agent", _PROMPT)).endswith("recovered" if restart else "new")
+    assert not _notes(model.requests[0])
+    if not restart:
+        assert _notes(model.requests[-1]) == ["[PARENT STEERING UPDATE from watcher]\nFresh update"]
