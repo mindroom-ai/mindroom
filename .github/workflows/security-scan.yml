@@ -85,8 +85,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/dependency-licenses-cache.json
-          key: dependency-licenses-v1-${{ hashFiles('uv.lock', 'saas-platform/platform-backend/uv.lock', 'frontend/bun.lock', 'saas-platform/platform-frontend/bun.lock') }}
-          restore-keys: dependency-licenses-v1-
+          # Version the raw metadata schema; policy and extraction always run on a cache hit.
+          key: dependency-licenses-v2-${{ hashFiles('uv.lock', 'saas-platform/platform-backend/uv.lock', 'frontend/bun.lock', 'saas-platform/platform-frontend/bun.lock') }}
+          restore-keys: dependency-licenses-v2-
       - name: Check locked dependency licenses
         if: steps.changes.outputs.run == 'true'
         run: python .github/scripts/check_dependency_licenses.py --cache-file "$RUNNER_TEMP/dependency-licenses-cache.json"

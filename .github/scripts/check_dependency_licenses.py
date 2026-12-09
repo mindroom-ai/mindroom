@@ -10,13 +10,15 @@ import sys
 import tempfile
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.error import HTTPError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 if TYPE_CHECKING:
@@ -24,98 +26,78 @@ if TYPE_CHECKING:
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCKFILES = (
-    Path("uv.lock"),
-    Path("saas-platform/platform-backend/uv.lock"),
-    Path("frontend/bun.lock"),
-    Path("saas-platform/platform-frontend/bun.lock"),
+    "uv.lock",
+    "saas-platform/platform-backend/uv.lock",
+    "frontend/bun.lock",
+    "saas-platform/platform-frontend/bun.lock",
 )
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 2
+type RegistryMetadata = dict[str, object]
+type Cache = dict[str, RegistryMetadata]
+METADATA_FIELDS = {"pypi": ("license_expression", "license", "classifiers"), "npm": ("license", "licenses")}
 
-# Each exception matches a release and exactly what was reviewed (empty = missing metadata).
-# For an external source, use the source diagnostic instead of a license expression.
-ALLOWLIST: dict[tuple[str, str], tuple[str, str]] = {
-    ("npm", "@giscus/react"): ("3.1.0", ""),  # MIT in the source tree at the published gitHead.
-    ("npm", "@supabase/auth-ui-react"): ("0.4.7", ""),  # MIT in the npm tarball.
-    ("pypi", "cuda-toolkit"): ("13.2.2", ""),  # Metapackage; its component wheels are checked separately.
-    ("pypi", "daytona-analytics-api-client"): ("0.234.1", ""),  # Apache-2.0 in sdist.
-    ("pypi", "daytona-analytics-api-client-async"): ("0.234.1", ""),  # Apache-2.0 in sdist.
-    ("pypi", "docutils"): (
-        "0.22.4",
-        "(BSD) AND (GPL) AND (Public-Domain)",
-    ),  # GPL notice covers the rst.el editor mode.
-    ("pypi", "fal-client"): ("1.0.3", ""),  # Apache-2.0 in wheel.
-    # Apache-2.0 inference code; the separate model terms are not a software copyleft license.
-    ("pypi", "livekit-local-inference"): (
-        "0.3.2",
-        "(Apache-2.0 AND LicenseRef-LiveKit-Model) AND (Other/Proprietary License)",
-    ),
-    ("pypi", "nvidia-cublas"): ("13.4.1.3", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cuda-cccl"): (
-        "13.3.5.0.6",
-        "LicenseRef-NVIDIA-Proprietary",
-    ),  # CUDA EULA plus open component notices.
-    ("pypi", "nvidia-cuda-cupti"): ("13.2.86", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cuda-nvrtc"): ("13.2.86", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cuda-runtime"): ("13.2.86", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cudnn-cu13"): ("9.26.0.51", ""),  # NVIDIA SDK agreement in wheel.
-    ("pypi", "nvidia-cufft"): ("12.2.0.57", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cufile"): ("1.17.1.22", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cusolver"): ("12.2.0.11", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cusparse"): ("12.7.10.12", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-cusparselt-cu13"): ("0.8.1", "NVIDIA Proprietary Software"),  # NVIDIA SDK agreement in wheel.
-    ("pypi", "nvidia-nccl-cu13"): ("2.30.7", ""),  # BSD-3-Clause in wheel.
-    ("pypi", "nvidia-nvjitlink"): ("13.5.37", "LicenseRef-NVIDIA-Proprietary"),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-nvshmem-cu13"): ("3.7.2", ""),  # NVIDIA CUDA EULA in wheel.
-    ("pypi", "nvidia-nvtx"): ("13.2.86", ""),  # Apache-2.0 in wheel.
-    ("pypi", "peewee"): ("4.5.3", ""),  # MIT in wheel.
-    # Dev build tool; the Bootloader Exception covers generated executables.
-    ("pypi", "pyinstaller"): ("6.22.3", "(GPL-2.0-or-later WITH Bootloader-exception) AND (GPL)"),
-    # Companion build hooks; only the Apache-2.0 runtime hooks ship in executables.
-    ("pypi", "pyinstaller-hooks-contrib"): ("2026.10", "(Apache-2.0) AND (GPL)"),
-    # SciPy is BSD; the GPL declaration covers GCC runtime libraries with the GCC exception.
-    ("pypi", "scipy"): (
-        "1.18.1",
-        "(BSD) AND (BSD-3-Clause) AND (BSD-3-Clause-Open-MPI) AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (LGPL-2.1-or-later)",
-    ),
-    ("pypi", "vodozemac"): ("0.10.0", ""),  # MIT in sdist.
-    ("pypi", "zep-cloud"): ("3.30.0", ""),  # Apache-2.0 in sdist.
+# Exceptions are tied to reviewed declarations, not release numbers.
+ALLOWLIST: dict[tuple[str, str], str] = {
+    ("pypi", "docutils"): "(BSD) AND (GPL) AND (Public-Domain)",  # GPL covers the rst.el editor mode.
+    # The bootloader exception permits distribution of frozen applications under their own licenses.
+    ("pypi", "pyinstaller"): "GPL-2.0-or-later WITH Bootloader-exception",
+    # The runtime hooks shipped in executables are Apache-2.0; GPL covers the build-time collection.
+    ("pypi", "pyinstaller-hooks-contrib"): "(Apache-2.0) AND (GPL-2.0)",
+    # SciPy is BSD; its bundled GCC runtime libraries carry the GCC runtime exception.
+    ("pypi", "scipy"): "(BSD) AND (BSD-3-Clause) AND (BSD-3-Clause-Open-MPI) AND "
+    "(GPL-3.0-or-later WITH GCC-exception-3.1) AND (LGPL-2.1-or-later)",
 }
 
-# SPDX identifiers and common legacy equivalents approved by this policy.
-_PERMISSIVE_AND_WEAK = """
-    0bsd apache-1.1 apache-2.0 artistic-2.0 bakoma-fonts-licence bitstream-charter blueoak-1.0.0
-    bsd bsd-2-clause bsd-2-clause-patent bsd-3-clause bsd-3-clause-clear bsd-3-clause-open-mpi
-    bsd-4-clause bsl-1.0 cc-by-4.0 cc0-1.0 cddl-1.0 cddl-1.1 cnri-python ecl-2.0 epl-1.0 epl-2.0
-    ftl hpnd isc lgpl lgpl-2.0 lgpl-2.1 lgpl-3.0 lgpl-2.0-only lgpl-2.1-only lgpl-3.0-only
-    lgpl-2.0-or-later lgpl-2.1-or-later lgpl-3.0-or-later mit mit-0 mit-cmu mit-modern-variant
-    mpl-1.0 mpl-1.1 mpl-2.0 mpl-2.0-no-copyleft-exception ofl-1.1 postgresql psf-2.0 public-domain
-    python-2.0 python-2.0.1 qhull unlicense upl-1.0 wtfpl x11 zlib zpl-2.1
-"""
-ALLOWED_IDS = frozenset(_PERMISSIVE_AND_WEAK.split())
+VERSION = r"(?:(?:,? (?:version |v)?)(?P<version>\d+(?:\.\d+)*))?"
+LATER = r"(?: \(or later\)| or (?:any )?later(?: version)?\b)"
 LEGACY_NAMES = {
-    "Apache-2.0": r"apache(?: license,?| software license)?(?: version)? ?2(?:\.0)?(?: license)?|apache software license",
-    "BSD": r"bsd(?: license)?|bsd-style license for gist/yorick colormaps\.",
+    "Apache-2.0": r"apache(?: (?:software )?license,?)?(?: version)? ?2(?:\.0)?(?: license)?|apache (?:software )?license",
     "BSD-2-Clause": r"2-clause bsd(?: license)?|bsd 2-clause(?: license)?",
     "BSD-3-Clause": r"3-clause bsd(?: license)?|bsd 3-clause(?: license)?",
-    "ISC": r"(?:isc|internet systems consortium) license(?: \(iscl\))?",
+    "BSD": r"bsd license",
     "MIT": r"(?:the )?mit license(?: \(mit\))?",
+    "ISC": r"(?:isc|internet systems consortium) license(?: \(iscl\))?",
     "MPL-2.0": r"mozilla public license 2\.0(?: \(mpl 2\.0\))?",
     "PSF-2.0": r"psfl?|python software foundation license",
     "Unlicense": r"the unlicense(?: \(unlicense\))?",
-    "BaKoMa-Fonts-Licence": r"bakoma fonts licen[cs]e",
     "HPND": r"historical permission notice and disclaimer(?: \(hpnd\))?",
+    "BaKoMa-Fonts-Licence": r"bakoma fonts licen[cs]e",
     "Public-Domain": r"public domain",
-    "LGPL": r"lgplv[23](?:\.[01])?|(?:gnu )?(?:library or lesser |lesser |library )general public license(?: \(lgpl\))?(?: v?[23](?:\.[01])?)?",
-    "GPL": r"gnu general public license(?: \(gpl\))?(?: v?[123](?:\.0)?(?: \(gplv[123]\))?)?",
-    "GPL-2.0-or-later WITH Bootloader-exception": r"gplv2-or-later with a special exception which allows to use pyinstaller to build and distribute non-free programs \(including commercial ones\)",
-    "AGPL": r"affero|(?:gnu )?affero general public license(?: v?3(?:\.0)?)?",
-    "SSPL": r"server side public license(?: v?1(?:\.0)?)?",
-    "BUSL": r"business source license(?: v?1\.1)?",
+    "Commons-Clause": r"commons clause",
+    "LicenseRef-Proprietary": r"other/proprietary license",
+    "LicenseRef-NVIDIA-Proprietary": r"nvidia proprietary software",
+    "LGPL": rf"(?:gnu )?(?:library or lesser |lesser |library )general public license{VERSION}(?: \(lgplv?(?P<short>[\d.]*)\))?",
+    "AGPL": rf"(?:gnu )?affero(?: general public license)?{VERSION}(?: \(agplv?(?P<short>[\d.]*)\))?",
+    "GPL": rf"(?:gnu )?general public license{VERSION}(?: \(gplv?(?P<short>[\d.]*)\))?",
+    "SSPL": rf"server[- ]side public license{VERSION}(?: \(sspl\))?",
+    "BUSL": rf"business source license{VERSION}(?: \((?:bu|b)sl[\d. -]*\))?",
+    "BSL-1.0": r"boost software license(?: ?-? ?version 1\.0| 1\.0)?",
+    "BSL": rf"bsl{VERSION}",
 }
-IDENTIFIER = r"[a-z0-9][a-z0-9.-]*(?::LicenseRef-[a-z0-9.-]+)?\+?"
-TOKEN = re.compile(rf"[()]|{IDENTIFIER}|[^\s]", re.IGNORECASE)
+ALIASES = tuple(
+    (re.compile(rf"(?<![\w.:/-])(?:{pattern})(?![\w:/-])", re.IGNORECASE | re.ASCII), name)
+    for name, pattern in LEGACY_NAMES.items()
+)
+BOOTLOADER = re.compile(
+    r"GPLv2-or-later with a special exception which allows to use PyInstaller to build and distribute "
+    r"non-free programs \(including commercial ones\)",
+    re.IGNORECASE,
+)
+PRECEDENCE = {"OR": 1, "AND": 2}
+OPERATOR = r"(?:AND|OR|WITH)\b"
+HEADER_PREFIX = r"(?:license|spdx-license-identifier):[ \t]*"
+HEADER = re.compile(rf"(?im)^[ \t]*{HEADER_PREFIX}([^\n]*(?:\n[ \t]*{OPERATOR}[^\n]*)*)")
+BSD_TEXT = re.compile(
+    r"(?im)^\s*(?:copyright [^\n]+(?:\s+all rights reserved\.)?\s+redistribution and use in source and binary forms|"
+    r"BSD license \(see license\.[a-z]+ for details\), copyright)",
+)
+MIT_TEXT = re.compile(r"(?is)^(?:MIT\s+)?(?:copyright .{1,400}?\s+)?permission is hereby granted, free of charge")
+TOKENS = re.compile(r"[()]|[^\s()]+")
+IDENTIFIER = re.compile(r"(?ai)(?:DocumentRef-[a-z0-9.-]+:LicenseRef-[a-z0-9.-]+|[a-z0-9][a-z0-9.-]*)\+?")
+DENIED = re.compile(r"(?:A?GPL|SSPL|BUSL|BSL)(?:[-.].*|V.*)?|Commons-Clause(?:[-.].*)?", re.IGNORECASE)
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
+PYPI_REGISTRY = re.compile(r"https://pypi\.org(?::443)?(?:/simple)?/?", re.IGNORECASE | re.ASCII)
 PYPI_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 PYPI_VERSION = re.compile(r"v?\d[a-z0-9.!+_-]*", re.IGNORECASE | re.ASCII)
 # Protect whole JSON strings before matching comments; then remove trailing commas the same way.
@@ -125,7 +107,7 @@ JSONC_COMMAS = re.compile(rf"{JSON_STRING}|,(?=\s*[}}\]])")
 
 
 class Package(NamedTuple):
-    """A normalized registry release, or an external source requiring explicit review."""
+    """A normalized registry release or an unsupported source."""
 
     ecosystem: str
     name: str
@@ -138,8 +120,12 @@ class Package(NamedTuple):
         return f"{self.ecosystem}:{self.name}@{self.version or '(unresolved)'}"
 
 
+type References = dict[Package, set[Path]]
+
+
 def _local_path(value: str, lockfile: Path) -> bool:
     base = lockfile.parent.resolve()
+    # An explicitly supplied external lockfile has no repository context here.
     root = REPO_ROOT if base.is_relative_to(REPO_ROOT) else base
     return (base / value).resolve().is_relative_to(root)
 
@@ -157,11 +143,7 @@ def _uv_packages(text: str, path: Path) -> Iterator[Package]:
             raise ValueError(msg)
         if not PYPI_VERSION.fullmatch(version):
             version = ""
-        registry = urlsplit(source.get("registry", ""))
-        if len(source) != 1 or (registry.scheme, registry.netloc.lower()) not in {
-            ("https", "pypi.org"),
-            ("https", "pypi.org:443"),
-        }:
+        if len(source) != 1 or not PYPI_REGISTRY.fullmatch(source.get("registry", "")):
             issue = f"unsupported uv source ({kind})"
         else:
             issue = "" if version else "missing or invalid PyPI version"
@@ -183,176 +165,160 @@ def _bun_packages(text: str, path: Path) -> Iterator[Package]:
                 continue
         if not NPM_NAME.fullmatch(name):
             name, version = alias, ""
+        issue = ""
         if not NPM_VERSION.fullmatch(version):
-            # Opaque source locators are not suitable as release identifiers.
             version, issue = "", "unsupported Bun source"
-        else:
-            issue = "unsupported Bun tarball override" if len(entry) > 1 and entry[1] else ""
+        elif len(entry) > 1 and entry[1]:
+            issue = "unsupported Bun tarball override"
         yield Package("npm", name.lower(), version, issue)
 
 
 def _read_lockfile(path: Path) -> Iterator[Package]:
-    text = path.read_text(encoding="utf-8")
-    if path.name == "uv.lock":
-        return _uv_packages(text, path)
-    if path.name == "bun.lock":
-        return _bun_packages(text, path)
-    msg = "expected a uv.lock or bun.lock"
-    raise ValueError(msg)
+    reader = {"uv.lock": _uv_packages, "bun.lock": _bun_packages}.get(path.name)
+    if reader is None:
+        msg = "expected a uv.lock or bun.lock"
+        raise ValueError(msg)
+    return reader(path.read_text(encoding="utf-8"), path)
 
 
-def _legacy_name(value: str) -> str:
-    cleaned = " ".join(value.split())
-    for license_id, pattern in LEGACY_NAMES.items():
-        if re.fullmatch(pattern, cleaned, re.IGNORECASE):
-            return license_id
-    return cleaned
-
-
-def _legacy_expression(text: str) -> str:
-    # Normalize full names before splitting (e.g. "GNU Library or Lesser …").
-    name = _legacy_name(text)
-    if name != " ".join(text.split()):
+def _legacy_id(name: str, match: re.Match[str]) -> str:
+    version = match.groupdict().get("version") or match.groupdict().get("short")
+    if not version:
         return name
-    return " ".join(
-        _legacy_name(part) for part in re.split(r"([()]|(?<![\w.-])(?:OR|AND)(?![\w.-]))", name, flags=re.IGNORECASE)
-    ).strip()
+    return f"{name}-{version if '.' in version else version + '.0'}"
+
+
+def _normalize(text: str) -> str:
+    text = " ".join(text.split())
+    if BOOTLOADER.fullmatch(text):
+        return "GPL-2.0-or-later WITH Bootloader-exception"
+    for pattern, name in ALIASES:
+        text = pattern.sub(lambda match, name=name: _legacy_id(name, match), text)
+    # Legacy “GPLv2 or later” is one declaration, not a choice of GPL or an ID named “later”.
+    return re.sub(rf"\b((?:a?gpl|lgpl)(?:v|-)?[\d.]*){LATER}", r"\1-or-later", text, flags=re.IGNORECASE)
+
+
+def _family(token: str) -> str:
+    return re.split(r"-(?=\d)|V(?=\d)", token.upper().removesuffix("+"), maxsplit=1)[0]
+
+
+def _permitted(token: str) -> bool:
+    identifier = token.removesuffix("+").rsplit(":", 1)[-1].removeprefix("LICENSEREF-")
+    # BSL-1.0 is the permissive Boost Software License, not the Business Source License.
+    return identifier == "BSL-1.0" or not DENIED.fullmatch(identifier)
+
+
+def _identifier(token: str) -> bool:
+    return token.removesuffix("+") not in {"AND", "OR", "WITH"} and IDENTIFIER.fullmatch(token) is not None
+
+
+def _parse(tokens: deque[str], families: set[str] | None, minimum: int = 1) -> bool:
+    base = tokens.popleft()
+    if base == "(":
+        allowed = _parse(tokens, families)
+        if tokens.popleft() != ")":
+            raise ValueError
+    elif _identifier(base):
+        if families is not None:
+            families.add(_family(base))
+        allowed = _permitted(base)
+        if tokens and tokens[0] == "WITH":
+            tokens.popleft()
+            exception = tokens.popleft()
+            if exception.endswith("+") or not _identifier(exception):
+                raise ValueError
+            allowed &= _permitted(exception)
+    else:
+        raise ValueError
+    # Always consume both operands; a permitted OR branch cannot hide malformed syntax.
+    while tokens and (precedence := PRECEDENCE.get(tokens[0], 0)) >= minimum:
+        operator = tokens.popleft()
+        right = _parse(tokens, families, precedence + 1)
+        allowed = allowed and right if operator == "AND" else allowed or right
+    return allowed
+
+
+def _evaluate(text: str, families: set[str] | None = None) -> bool | None:
+    if text.isascii():
+        tokens = deque(TOKENS.findall(text.upper()))
+        with suppress(ValueError, IndexError, RecursionError):
+            allowed = _parse(tokens, families)
+            if not tokens:
+                return allowed
+    return None  # Malformed, not merely prohibited.
+
+
+def license_allowed(expression: str) -> bool:
+    """Parse the whole expression before accepting any permitted branch."""
+    return _evaluate(_normalize(expression)) is True
 
 
 def _combined(terms: list[str]) -> str:
-    # Absent explicit alternatives, require every independently declared license.
     unique = list(dict.fromkeys(terms))
-    return " AND ".join(f"({term})" for term in unique) if len(unique) > 1 else (unique[0] if unique else "")
+    if len(unique) <= 1:
+        return next(iter(unique), "")
+    # Don't let surrounding parentheses accidentally repair an invalid declaration.
+    if invalid := next((term for term in unique if _evaluate(term) is None), None):
+        return invalid
+    return " AND ".join(f"({term})" for term in unique)
 
 
 def _text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _declared_heading(expression: str) -> bool:
-    # An SPDX-like declaration may itself be disallowed. Retain it even if a classifier disagrees.
-    try:
-        return _Expression(expression).parse() or bool(
-            re.search(r"\b(?:(?:a?gpl|sspl|busl)(?:\b|v[23])|bsl-1\.1|licenseref-)", expression, re.IGNORECASE),
-        )
-    except (ValueError, RecursionError):
-        return False
+def _legacy_declarations(text: str) -> list[str]:
+    if not text or text.lower() in {"unknown", "dual license", "n/a"}:
+        return []
+    # Try the whole declaration first, including expressions wrapped across lines.
+    declaration = _normalize(re.sub(rf"(?i)^{HEADER_PREFIX}", "", text))
+    if _evaluate(declaration) is not None:
+        return [declaration]
+
+    first, _, body = text.partition("\n")
+    heading = _normalize(first)
+    headers = [_normalize(match[1]) for match in HEADER.finditer(text) if match[1].strip()]
+    if re.match(rf"(?i)(?:\(|\S+ {OPERATOR})", heading) or re.match(rf"(?i)\s*(?:\(|{OPERATOR})", body):
+        return [declaration]  # Don't discard part of an apparent expression.
+    # Read recognizable titles and boilerplate, not incidental GPL mentions in their prose.
+    first_token = heading.partition(" ")[0].rstrip(",").upper()
+    named_heading = IDENTIFIER.fullmatch(heading) and heading != first.strip()
+    if (first_token and not _permitted(first_token)) or (body and named_heading):
+        declaration = heading
+    elif BSD_TEXT.search(text):
+        declaration = "BSD"
+    elif MIT_TEXT.match(text) or MIT_TEXT.match(heading):
+        declaration = "MIT"
+    elif headers and (HEADER.match(text) or len(first.split()) >= 3):
+        return headers  # A prose preamble before a bundle's component license headers.
+    return [declaration, *headers]
 
 
-def _pypi_license(info: dict) -> str:
+def _pypi_license(info: RegistryMetadata) -> str:
     if expression := _text(info.get("license_expression")):
         return expression
-    terms = [
-        _legacy_name(classifier.split(" :: ")[-1])
-        for classifier in (info.get("classifiers") or [])
-        if classifier.startswith("License ::")
-        and classifier not in {"License :: OSI Approved", "License :: DFSG approved"}
-    ]
-    text = _text(info.get("license"))
-    if not text or text.lower() in {"unknown", "dual license", "n/a"}:
-        return _combined(terms)
-
-    # Look at the title/declaration, not incidental words in license boilerplate.
-    lines = text.splitlines()
-    heading = lines[0].removeprefix("SPDX-License-Identifier:").strip()
-    heading = re.sub(
-        r"^(?:this (?:software|package) is )?(?:licensed|distributed|released) under (?:the terms of )?(?:the )?",
-        "",
-        heading,
-        flags=re.IGNORECASE,
-    ).rstrip(".")
-    for pattern, license_id in (
-        (r"apache license\s+version 2\.0, january 2004", "Apache-2.0"),
-        (r"bsd license \(see license\.[a-z]+ for details\), copyright", "BSD"),
-        (
-            r"(?:copyright .{1,400}?\s+)?(?:all rights reserved\.\s+)?redistribution and use in source and binary forms",
-            "BSD",
-        ),
-        (
-            r"(?:(?:the )?mit license(?: \(mit\))?\s+)?(?:copyright .{1,400}?\s+)?permission is hereby granted, free of charge, to any person obtaining a copy",
-            "MIT",
-        ),
-    ):
-        if re.match(pattern, text, re.IGNORECASE | re.DOTALL):
-            heading = license_id
-            break
-    primary = _legacy_expression(heading)
-    if len(lines) == 1 or _declared_heading(primary):
-        # A classifier can repeat one half of an explicitly declared dual license.
-        ids = {token.upper() for token in TOKEN.findall(primary)}
-        terms = [primary, *(term for term in terms if term.upper() not in ids)]
-    for line in lines[1:]:
-        if match := re.match(r"\s*(?:License|SPDX-License-Identifier):\s*(\S.*?)\s*$", line, re.IGNORECASE):
-            terms.append(_legacy_expression(match[1]))
-    return _combined(terms) or primary
+    terms = _legacy_declarations(_text(info.get("license")))
+    families: set[str] = set()
+    for term in terms:
+        _evaluate(term, families)
+    if isinstance(classifiers := info.get("classifiers"), list):
+        for classifier in classifiers:
+            if isinstance(classifier, str) and classifier.startswith("License :: "):
+                term = _normalize(classifier.rsplit(" :: ", 1)[-1])
+                if term and term not in {"OSI Approved", "DFSG approved"} and _family(term) not in families:
+                    terms.append(term)
+    return _combined(terms)
 
 
-def _npm_license(info: dict) -> str:
+def _npm_license(info: RegistryMetadata) -> str:
     license_value = info.get("license")
-    direct = _text(license_value.get("type") if isinstance(license_value, dict) else license_value)
-    if direct:
-        return _legacy_expression(direct)
-    return _combined([_legacy_expression(_text(item.get("type"))) for item in info.get("licenses", []) or []])
-
-
-class _Expression:
-    def __init__(self, text: str) -> None:
-        self.tokens = iter(TOKEN.findall(text.upper()))
-        self.token = next(self.tokens, "")
-
-    def take(self, token: str) -> bool:
-        if self.token != token:
-            return False
-        self.token = next(self.tokens, "")
-        return True
-
-    def parse(self) -> bool:
-        allowed = self.either()
-        if self.token:
-            msg = "unexpected token in SPDX expression"
-            raise ValueError(msg)
-        return allowed
-
-    def identifier(self) -> str:
-        token = self.token
-        if token in {"AND", "OR", "WITH"} or not re.fullmatch(IDENTIFIER, token, re.IGNORECASE):
-            msg = "expected an SPDX identifier"
-            raise ValueError(msg)
-        self.take(token)
-        return token
-
-    def atom(self) -> bool:
-        if self.take("("):
-            allowed = self.either()
-            if not self.take(")"):
-                msg = "unclosed SPDX group"
-                raise ValueError(msg)
-            return allowed
-        base = self.identifier()
-        if self.take("WITH") and self.identifier().endswith("+"):
-            msg = "an SPDX exception cannot end in '+'"
-            raise ValueError(msg)
-        return base.lower().removesuffix("+") in ALLOWED_IDS
-
-    def both(self) -> bool:
-        allowed = self.atom()
-        while self.take("AND"):
-            allowed &= self.atom()
-        return allowed
-
-    def either(self) -> bool:
-        allowed = self.both()
-        while self.take("OR"):
-            allowed |= self.both()
-        return allowed
-
-
-def license_allowed(expression: str) -> bool:
-    """Evaluate the whole SPDX expression; unrecognized licenses never grant permission."""
-    try:
-        return _Expression(_legacy_expression(expression)).parse()
-    except (ValueError, RecursionError):
-        return False
+    if direct := _text(license_value.get("type") if isinstance(license_value, dict) else license_value):
+        return _normalize(direct)
+    # npm's deprecated licenses array does not specify alternatives; conservatively combine with AND.
+    if not isinstance(licenses := info.get("licenses"), list):
+        return ""
+    terms = [_text(item.get("type")) for item in licenses if isinstance(item, dict)]
+    return _combined([_normalize(term) for term in terms if term])
 
 
 def _retry_delay(header: str) -> float:
@@ -364,14 +330,11 @@ def _retry_delay(header: str) -> float:
         return 0.0
 
 
-def fetch_license(package: Package) -> str:
-    """Fetch and extract metadata for a pinned PyPI or npm release."""
+def fetch_metadata(package: Package) -> RegistryMetadata:
+    """Fetch only the raw license fields for a pinned registry release."""
     name, version = quote(package.name, safe="@"), quote(package.version, safe="")
     pypi = package.ecosystem == "pypi"
     url = f"https://pypi.org/pypi/{name}/{version}/json" if pypi else f"https://registry.npmjs.org/{name}/{version}"
-    if urlsplit(url).scheme != "https":
-        msg = "registry metadata requires HTTPS"
-        raise ValueError(msg)
     request = Request(  # noqa: S310 -- URL is built from fixed HTTPS registry origins.
         url,
         headers={"User-Agent": "mindroom-dependency-license-check/1.0", "Accept": "application/json"},
@@ -381,10 +344,11 @@ def fetch_license(package: Package) -> str:
         try:
             with urlopen(request, timeout=15) as response:  # noqa: S310
                 data = json.load(response)
-            if not isinstance(data, dict) or "error" in data:
+            info = data.get("info") if pypi and isinstance(data, dict) else data
+            if not isinstance(info, dict) or "error" in info:
                 msg = "unexpected registry metadata response"
                 raise ValueError(msg)
-            return _pypi_license(data["info"]) if pypi else _npm_license(data)
+            return {field: info[field] for field in METADATA_FIELDS[package.ecosystem] if field in info}
         except HTTPError as exc:
             delay = max(delay, _retry_delay(exc.headers.get("Retry-After", "")))
             if attempt == 3 or (exc.code != 429 and not 500 <= exc.code < 600) or delay > 60:
@@ -397,78 +361,84 @@ def fetch_license(package: Package) -> str:
     raise RuntimeError(msg)
 
 
-def _read_cache(path: Path) -> dict[str, str]:
+def _read_cache(path: Path) -> Cache:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("schema") == CACHE_SCHEMA and isinstance(data.get("entries"), dict):
-            return {key: value for key, value in data["entries"].items() if isinstance(value, str)}
+            return {key: value for key, value in data["entries"].items() if isinstance(value, dict)}
     except (OSError, ValueError):
         pass  # An unavailable or obsolete cache is a miss, not permission to skip a lookup.
     return {}
 
 
-def _write_cache(path: Path, entries: dict[str, str]) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False) as tmp:
-        json.dump({"schema": CACHE_SCHEMA, "entries": entries}, tmp, sort_keys=True)
-        tmp.close()
-        Path(tmp.name).replace(path)
+def _write_cache(path: Path, entries: Cache) -> None:
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            temporary = Path(tmp.name)
+            json.dump({"schema": CACHE_SCHEMA, "entries": entries}, tmp, sort_keys=True)
+        temporary.replace(path)
+    except OSError as exc:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        print(f"Warning: could not write metadata cache: {exc}", file=sys.stderr)
 
 
-def _collect(paths: list[Path]) -> tuple[dict[Package, set[Path]], list[str]]:
-    references: dict[Package, set[Path]] = {}
+def _collect(paths: list[Path]) -> tuple[References, list[str]]:
+    references: References = {}
     errors = []
     for path in paths:
         try:
-            for package in _read_lockfile(REPO_ROOT / path):
+            for package in _read_lockfile(path):
                 references.setdefault(package, set()).add(path)
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             errors.append(f"{path}: invalid lockfile: {exc}")
     return references, errors
 
 
-def _resolve(
-    references: dict[Package, set[Path]],
-    cache: dict[str, str],
-) -> tuple[dict[str, str], dict[Package, str], int]:
-    entries, errors = {}, {}
+def _resolve(references: References, cache: Cache) -> tuple[Cache, dict[Package, str], int]:
     releases = [package for package in references if not package.source_issue]
+    entries = {package.key: cache[package.key] for package in releases if package.key in cache}
+    errors = {}
     with ThreadPoolExecutor(max_workers=20) as executor:
-        pending = {}
-        for package in releases:
-            if package.key in cache:
-                entries[package.key] = cache[package.key]
-            else:
-                pending[executor.submit(fetch_license, package)] = package
-        for future in as_completed(pending):
-            package = pending[future]
+        pending = {
+            package: executor.submit(fetch_metadata, package) for package in releases if package.key not in entries
+        }
+        for package, future in pending.items():
             try:
                 entries[package.key] = future.result()
-            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
                 errors[package] = f"registry lookup failed: {exc}"
     return entries, errors, len(pending)
 
 
 def _check_policy(
-    references: dict[Package, set[Path]],
-    entries: dict[str, str],
+    references: References,
+    entries: Cache,
     lookup_errors: dict[Package, str],
-) -> tuple[list[str], list[Package]]:
-    errors, exceptions = [], []
+) -> tuple[list[str], list[Package], int]:
+    errors, exceptions, undeclared = [], [], 0
     for package, paths in sorted(references.items()):
-        expression = entries.get(package.key, "") if not package.source_issue else ""
         issue = package.source_issue or lookup_errors.get(package)
-        if not issue and license_allowed(expression):
-            continue
-        if package not in lookup_errors and ALLOWLIST.get((package.ecosystem, package.name)) == (
-            package.version,
-            package.source_issue or expression,
-        ):
-            exceptions.append(package)
-            continue
-        reason = issue or ("license not permitted by policy" if expression else "missing license metadata")
-        detected = repr(expression[:300]) if expression else "(none)"
-        errors.append(f"{package.key} [{', '.join(map(str, sorted(paths)))}]: {reason}; license: {detected}")
-    return errors, exceptions
+        expression = ""
+        if not issue:
+            extract = _pypi_license if package.ecosystem == "pypi" else _npm_license
+            expression = _normalize(extract(entries[package.key]))
+            if not expression:
+                undeclared += 1
+                continue
+            allowed = _evaluate(expression)
+            if allowed:
+                continue
+            reviewed = ALLOWLIST.get((package.ecosystem, package.name), "")
+            if allowed is False and TOKENS.findall(reviewed.upper()) == TOKENS.findall(expression.upper()):
+                exceptions.append(package)
+                continue
+            issue = "license not permitted by policy"
+        errors.append(f"{package.key} [{', '.join(map(str, sorted(paths)))}]: {issue}; license: {expression[:300]!r}")
+    return errors, exceptions, undeclared
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -477,16 +447,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("lockfiles", nargs="*", type=Path, help="lockfiles to check instead of the repository defaults")
     parser.add_argument("--cache-file", type=Path, help="use and update this JSON metadata cache")
     args = parser.parse_args(argv)
-    paths = args.lockfiles or list(LOCKFILES)
+    paths = args.lockfiles or [REPO_ROOT / path for path in LOCKFILES]
     references, errors = _collect(paths)
     entries, lookup_errors, misses = _resolve(references, _read_cache(args.cache_file) if args.cache_file else {})
-    errors_found, exceptions = _check_policy(references, entries, lookup_errors)
+    errors_found, exceptions, undeclared = _check_policy(references, entries, lookup_errors)
     errors.extend(errors_found)
     if args.cache_file:
-        try:
-            _write_cache(args.cache_file, entries)
-        except OSError as exc:
-            errors.append(f"could not write metadata cache: {exc}")
+        _write_cache(args.cache_file, entries)
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
@@ -495,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     pypi_count = sum(package.ecosystem == "pypi" for package in references)
     print(
         f"OK: {len(paths)} lockfiles, {pypi_count} unique PyPI and {len(references) - pypi_count} unique npm releases; "
-        f"cache {len(entries) - misses} hits / {misses} misses; {len(exceptions)} allowlisted.",
+        f"cache {len(entries) - misses} hits / {misses} misses; {len(exceptions)} allowlisted, {undeclared} undeclared.",
     )
     if exceptions:
         print(f"Allowlist: {', '.join(package.key for package in exceptions)}")

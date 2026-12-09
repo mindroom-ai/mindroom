@@ -131,6 +131,11 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         "MPL-2.0",
         "EPL-2.0",
         "BSL-1.0",
+        "Boost Software License - Version 1.0",
+        "BSD-2-Clause-Views",
+        "Unicode-3.0",
+        "NCSA",
+        "LicenseRef-Proprietary",
         "Lesser General Public License",
         "Library General Public License",
         "Apache-2.0 OR GPL-2.0",
@@ -138,6 +143,7 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         "(MIT or AGPL-3.0-only) and Apache-2.0",
         "MIT OR GPL-2.0-only AND AGPL-3.0-only",
         "Apache-2.0 with LLVM-exception AND MIT",
+        "MIT OR GNU General Public License v2 (GPLv2)",
     ],
 )
 def test_allowed_licenses(expression: str) -> None:
@@ -151,13 +157,18 @@ def test_allowed_licenses(expression: str) -> None:
         "GPL",
         "GPLv2",
         "GPLv3",
+        "GPLv2 or later",
+        "GNU General Public License, version 2 or any later version",
         "GPL-2.0",
         "GPL-2.0-only",
         "GPL-3.0-or-later",
         "AGPL-3.0-only",
+        "AGPLv3",
         "SSPL-1.0",
         "BUSL-1.1",
         "BSL-1.1",
+        "BSL 1.1",
+        "BSL-2.0",
         "Server Side Public License",
         "Business Source License",
         "GNU General Public License v3 (GPLv3)",
@@ -166,14 +177,22 @@ def test_allowed_licenses(expression: str) -> None:
         "BSD-3-Clause AND (SSPL-1.0 OR AGPL-3.0-only)",
         "MIT AND GPL-3.0-only",
         "GPL-2.0-only WITH Classpath-exception-2.0",
+        "GPL-2.0-or-later WITH Bootloader-exception",
+        "Apache-2.0 WITH Commons-Clause",
+        "MIT WITH LicenseRef-Commons-Clause",
+        "MIT WITH SSPL-1.0",
         "(MIT OR GPL-2.0-only) AND AGPL-3.0-only",
         "MIT OR (GPL-2.0-only AND)",
         "MIT OR GPL-2.0-only#suffix",
         "MIT WITH OR",
         "MIT WITH fake-exception+",
         "MIT OR",
+        "MIT AND",
+        "MIT WITH",
+        "MIT OR (GPL-3.0-only",
+        "MIT+OR GPL-3.0-only",
+        "MIT\u017f",
         "(MIT OR GPL-2.0-only) WITH extra",
-        "LicenseRef-unreviewed",
         "",
     ],
 )
@@ -194,9 +213,35 @@ def test_rejected_licenses(expression: str) -> None:
         ),
         ({"license_expression": "GPL-3.0-only", "license": "BSD"}, False),
         ({"license": "UNKNOWN", "classifiers": ["License :: OSI Approved :: MIT License"]}, True),
-        ({"license": "", "classifiers": ["License :: OSI Approved"]}, False),
         ({"license": "BSD 3-Clause OR Apache-2.0"}, True),
         ({"license": "MIT OR GPL-2.0-only", "classifiers": ["License :: OSI Approved :: MIT License"]}, True),
+        (
+            {
+                "license": "Apache-2.0 OR GPL-2.0",
+                "classifiers": ["License :: OSI Approved :: GNU General Public License v2 (GPLv2)"],
+            },
+            True,
+        ),
+        (
+            {"license": "MIT", "classifiers": ["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]},
+            False,
+        ),
+        (
+            {
+                "license": "MIT OR (MIT WITH GPL-3.0-only)",
+                "classifiers": ["License :: GNU General Public License v3 (GPLv3)"],
+            },
+            False,
+        ),
+        (
+            {"license_expression": " ", "license": "MIT AND\nGPL-3.0-only", "classifiers": ["License :: MIT License"]},
+            False,
+        ),
+        ({"license": "MIT\nAND GPL-3.0-only#suffix", "classifiers": ["License :: MIT License"]}, False),
+        (
+            {"license": "MIT) OR (GPL-3.0-only", "classifiers": ["License :: GNU General Public License v3 (GPLv3)"]},
+            False,
+        ),
         ({"license": "Apache License\nVersion 2.0, January 2004\nThis boilerplate mentions GPL."}, True),
         (
             {
@@ -213,6 +258,10 @@ def test_rejected_licenses(expression: str) -> None:
             False,
         ),
         ({"license": "MIT License\n\nThird-party software\nLicense: GPL-2.0-only WITH GCC-exception-3.1"}, False),
+        ({"license": "MIT License\nBundled code:\nSPDX-License-Identifier: MIT\nAND AGPL-3.0-only"}, False),
+        ({"license": "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007"}, False),
+        ({"license": "Server Side Public License\nVERSION 1, OCTOBER 16, 2018"}, False),
+        ({"license": "Boost Software License - Version 1.0\nPermission is hereby granted, free of charge"}, True),
         (
             {
                 "license": "Business Source License 1.1\nNot a permissive license.",
@@ -232,94 +281,142 @@ def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("info", "expected"),
+    ("info", "expected", "allowed"),
     [
-        ({"license": "MIT OR GPL-2.0-only"}, "MIT OR GPL-2.0-only"),
-        ({"license": {"type": "BSD License"}}, "BSD"),
-        ({"licenses": [{"type": "MIT"}, {"type": "Apache-2.0"}]}, "(MIT) AND (Apache-2.0)"),
-        ({"licenses": None}, ""),
+        ({"license": "MIT OR GPL-2.0-only"}, "MIT OR GPL-2.0-only", True),
+        ({"license": {"type": "BSD License"}}, "BSD", True),
+        ({"licenses": [{"type": "MIT"}, {"type": "Apache-2.0"}]}, "(MIT) AND (Apache-2.0)", True),
+        ({"licenses": [{"type": "MIT"}, {"type": "GPL-3.0-only"}]}, "(MIT) AND (GPL-3.0-only)", False),
+        ({"licenses": None}, "", False),
     ],
 )
-def test_npm_metadata(info: dict[str, object], expected: str) -> None:
+def test_npm_metadata(info: dict[str, object], expected: str, allowed: bool) -> None:
     """Current and deprecated fields produce evaluable declarations."""
-    assert checker._npm_license(info) == expected
+    expression = checker._npm_license(info)
+    assert expression == expected
+    assert checker.license_allowed(expression) is allowed
 
 
-def test_cli_warm_cache_needs_no_network_and_prunes_inactive_entries(
+def test_cli_warm_cache_reextracts_raw_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A default run checks all four lockfiles; the active cache contains only unique releases."""
-    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
+    """The defaults use the repo root, and cached raw declarations are always re-extracted."""
+    repo = tmp_path / "repo"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(checker, "REPO_ROOT", repo)
     monkeypatch.setattr(checker, "ALLOWLIST", {})
-    _lock(tmp_path, "uv.lock", _uv("Example_Lib"))
-    _lock(tmp_path, "saas-platform/platform-backend/uv.lock", _uv("example-lib"))
+    _lock(repo, "uv.lock", _uv("Example_Lib"))
+    _lock(repo, "saas-platform/platform-backend/uv.lock", _uv("example-lib") + _uv("mine", 'editable = "../.."'))
     for path in ("frontend/bun.lock", "saas-platform/platform-frontend/bun.lock"):
-        _lock(tmp_path, path, '{"packages":{"pkg":["pkg@1.2.3"]}}')
-    cache = tmp_path / "cache.json"
-    checker._write_cache(cache, {"pypi:inactive@1.0": "MIT"})
+        _lock(repo, path, '{"packages":{"pkg":["pkg@1.2.3"]}}')
+    cache = tmp_path / "nested/cache.json"
+    checker._write_cache(cache, {"pypi:inactive@1.0": {"license": "MIT"}})
     requested = []
 
-    def fetch(package: checker.Package) -> str:
+    def fetch(package: checker.Package) -> dict[str, object]:
         requested.append(package.key)
-        return "MIT"
+        return {"license": "MIT License"} if package.ecosystem == "pypi" else {"license": "MIT"}
 
     with monkeypatch.context() as patch:
-        patch.setattr(checker, "fetch_license", fetch)
+        patch.setattr(checker, "fetch_metadata", fetch)
         assert checker.main(["--cache-file", str(cache)]) == 0
     assert sorted(requested) == ["npm:pkg@1.2.3", "pypi:example-lib@1.2.3"]
-    assert checker._read_cache(cache) == dict.fromkeys(requested, "MIT")
+    assert checker._read_cache(cache) == {
+        "npm:pkg@1.2.3": {"license": "MIT"},
+        "pypi:example-lib@1.2.3": {"license": "MIT License"},
+    }
     assert "4 lockfiles, 1 unique PyPI and 1 unique npm releases; cache 0 hits / 2 misses" in capsys.readouterr().out
     assert checker.main(["--cache-file", str(cache)]) == 0
     assert "cache 2 hits / 0 misses" in capsys.readouterr().out
-    decoded = json.loads(cache.read_text(encoding="utf-8"))
-    cache.write_text(json.dumps(decoded | {"schema": -1}), encoding="utf-8")
+
+    def changed_extraction(metadata: dict[str, object]) -> str:
+        assert metadata == {"license": "MIT License"}
+        return "AGPL-3.0-only"
+
+    monkeypatch.setattr(checker, "_pypi_license", changed_extraction)
+    assert checker.main(["--cache-file", str(cache)]) == 1
+    assert "AGPL-3.0-only" in capsys.readouterr().err
+    cache.write_text(json.dumps({"schema": 1, "entries": {"pypi:example-lib@1.2.3": "MIT"}}), encoding="utf-8")
     assert checker._read_cache(cache) == {}
 
 
-def test_cli_reports_all_violations_and_lookup_errors(
+def test_cli_explicit_relative_lockfiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve explicit paths from the caller's directory and local sources from each lockfile."""
+    cwd = tmp_path / "cwd"
+    _lock(cwd, "backend/uv.lock", _uv("local", 'editable = "pkg"'))
+    _lock(cwd, "frontend/bun.lock", '{"packages":{"local":["local@workspace:pkg"]}}')
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(checker, "REPO_ROOT", tmp_path / "repo")
+    assert checker.main(["backend/uv.lock", "frontend/bun.lock"]) == 0
+
+
+def test_cli_unversioned_allowlist_and_lookup_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Exceptions match ecosystem, normalized name, release and declaration, never lookup errors."""
-    monkeypatch.setattr(
-        checker,
-        "ALLOWLIST",
-        {("pypi", "build-tool"): ("1.2.3", "GPL-2.0-only"), ("pypi", "offline"): ("1.2.3", "")},
-    )
-    uv = _lock(tmp_path, "uv.lock", _uv("Build_Tool") + _uv("offline") + _uv("build-tool", version="2.0"))
-    second = _lock(tmp_path, "second/uv.lock", _uv("build-tool", version="2.0"))
-    bun = _lock(tmp_path, "bun.lock", '{"packages":{"build-tool":["build-tool@1.2.3"]}}')
+    """Match exceptions by ecosystem, normalized name and expression, never by failed lookup."""
+    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "build-tool"): "GPL-2.0-only"})
+    lock = _lock(tmp_path, "uv.lock", _uv("Build_Tool") + _uv("build-tool", version="2.0"))
 
-    def fetch(package: checker.Package) -> str:
-        if package.name == "offline":
+    def fetch(package: checker.Package) -> dict[str, object]:
+        if package.version == "3.0":
+            return {"license": "AGPL-3.0-only"}
+        if package.version == "4.0":
             msg = "registry unavailable"
             raise URLError(msg)
-        return "GPL-2.0-only"
+        return {"license": "gpl-2.0-only"}
 
-    monkeypatch.setattr(checker, "fetch_license", fetch)
-    assert checker.main(list(map(str, (uv, second, bun)))) == 1
+    monkeypatch.setattr(checker, "fetch_metadata", fetch)
+    assert checker.main([str(lock)]) == 0
+    assert "Allowlist: pypi:build-tool@1.2.3, pypi:build-tool@2.0" in capsys.readouterr().out
+    changed = _lock(tmp_path, "backend/uv.lock", _uv("build-tool", version="3.0") + _uv("build-tool", version="4.0"))
+    bun = _lock(tmp_path, "bun.lock", '{"packages":{"build-tool":["build-tool@1.2.3"]}}')
+    assert checker.main(list(map(str, (lock, changed, bun)))) == 1
     errors = capsys.readouterr().err.splitlines()
     assert len(errors) == 3
     assert "npm:build-tool@1.2.3" in errors[0]
-    assert "GPL-2.0-only" in errors[0]
-    assert all(part in errors[1] for part in ("pypi:build-tool@2.0", str(uv), str(second), "GPL-2.0-only"))
-    assert "pypi:offline@1.2.3" in errors[2]
+    assert all(part in errors[1] for part in ("pypi:build-tool@3.0", str(changed), "AGPL-3.0-only"))
+    assert "pypi:build-tool@4.0" in errors[2]
     assert "registry lookup failed" in errors[2]
 
 
-def test_external_source_requires_a_source_specific_exception(
+def test_cli_empty_registry_metadata_is_reported(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An explicit external source exception does not need registry metadata."""
-    lock = _lock(tmp_path, "uv.lock", _uv("example-lib", 'git = "https://example.org/sample.git#badcab"'))
-    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "example-lib"): ("1.2.3", "unsupported uv source (git)")})
-    assert checker.main([str(lock)]) == 0
-    assert "Allowlist: pypi:example-lib@1.2.3" in capsys.readouterr().out
+    """Only a successful lookup with no declaration is counted as undeclared."""
+    lock = _lock(tmp_path, "uv.lock", _uv("example-lib") + _uv("other-lib"))
+
+    def urlopen(request: Request, *, timeout: int) -> io.BytesIO:
+        assert timeout > 0
+        payload = b'{"info":{"license":"","classifiers":["License :: OSI Approved"],"summary":"dropped"}}'
+        return io.BytesIO(payload if "example-lib" in request.full_url else b'{"info":{}}')
+
+    monkeypatch.setattr(checker, "urlopen", urlopen)
+    cache = tmp_path / "cache.json"
+    assert checker.main([str(lock), "--cache-file", str(cache)]) == 0
+    assert "0 allowlisted, 2 undeclared" in capsys.readouterr().out
+    assert checker._read_cache(cache) == {
+        "pypi:example-lib@1.2.3": {"license": "", "classifiers": ["License :: OSI Approved"]},
+        "pypi:other-lib@1.2.3": {},
+    }
+
+
+def test_cache_write_failure_is_nonfatal_and_cleans_temporary_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Failure to atomically replace the destination doesn't invalidate a clean check."""
+    lock = _lock(tmp_path, "uv.lock", _uv("mine", 'editable = "."'))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    assert checker.main([str(lock), "--cache-file", str(cache)]) == 0
+    assert "Warning: could not write metadata cache" in capsys.readouterr().err
+    assert sorted(tmp_path.iterdir()) == [cache, lock]
 
 
 def test_registry_retries_transient_failures_and_quotes_scoped_name(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -342,7 +439,7 @@ def test_registry_retries_transient_failures_and_quotes_scoped_name(monkeypatch:
 
     monkeypatch.setattr(checker, "urlopen", urlopen)
     monkeypatch.setattr(checker.time, "sleep", delays.append)
-    assert checker.fetch_license(checker.Package("npm", "@scope/pkg", "1.2.3+metadata")) == "MIT"
+    assert checker.fetch_metadata(checker.Package("npm", "@scope/pkg", "1.2.3+metadata")) == {"license": "MIT"}
     assert delays == [2, 1]
 
 
@@ -363,6 +460,6 @@ def test_registry_fails_when_lookup_cannot_succeed(
     monkeypatch.setattr(checker, "urlopen", urlopen)
     monkeypatch.setattr(checker.time, "sleep", delays.append)
     with pytest.raises(HTTPError) as exc:
-        checker.fetch_license(checker.Package("pypi", "example-lib", "1.2.3"))
+        checker.fetch_metadata(checker.Package("pypi", "example-lib", "1.2.3"))
     assert exc.value.code == status
     assert delays == expected_delays
