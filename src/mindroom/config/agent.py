@@ -61,14 +61,14 @@ __all__ = [
     "RoomConfig",
     "RoomReplyMode",
     "TeamConfig",
+    "is_reserved_private_root_part",
 ]
 
 _PrivateWorkerScope = Literal["user", "user_agent"]
 # `auto` lets the best-fitting or a room's only responder answer a message that mentions no one; `mentions` does not.
 RoomReplyMode = Literal["auto", "mentions"]
-# Everything the primary writes beside a private workspace in its private state root;
-# tests/test_private_root_reservations.py enumerates the writers. Workers mount only
-# the private workspace, so it must never be, or contain, one of these.
+# Names the primary used beside private workspaces before storage format v2. Keep reserving them so
+# the migration can distinguish state from workspaces, even for agents no longer in the config.
 # LEGACY_COMPAT: Agno Learning databases left in private state roots.
 # Legacy format: `learning/<agent>.db` holding requester profiles and memories, written while Learning was enabled.
 # Last legacy release: v2026.10.498; replacement: v2026.10.499 retired Learning and writes no learning databases.
@@ -100,12 +100,16 @@ _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
 )
 
 
+def is_reserved_private_root_part(name: str) -> bool:
+    """Distinguish legacy primary state from the first component of a private workspace."""
+    return name in _RESERVED_PRIVATE_ROOT_FIRST_PARTS or name.startswith("sessions.incompatible-")
+
+
 def _validate_safe_relative_path(
     value: str,
     *,
     field_name: str,
     allow_current_dir: bool = False,
-    reserved_first_parts: frozenset[str] = frozenset(),
 ) -> str:
     stripped = non_empty_stripped(value, field_name=field_name)
     path = Path(stripped)
@@ -117,11 +121,6 @@ def _validate_safe_relative_path(
         raise ValueError(msg)
     if not allow_current_dir and path == Path():
         msg = f"{field_name} must not be the workspace root"
-        raise ValueError(msg)
-
-    first_part = next(iter(path.parts), None)
-    if first_part in reserved_first_parts:
-        msg = f"{field_name} must not use reserved runtime directory '{first_part}'"
         raise ValueError(msg)
 
     return stripped
@@ -215,11 +214,12 @@ class AgentPrivateConfig(BaseModel):
         """Private roots must stay relative so requester scoping remains deterministic."""
         if value is None:
             return None
-        return _validate_safe_relative_path(
-            value,
-            field_name="private.root",
-            reserved_first_parts=_RESERVED_PRIVATE_ROOT_FIRST_PARTS,
-        )
+        root = _validate_safe_relative_path(value, field_name="private.root")
+        first = Path(root).parts[0]
+        if is_reserved_private_root_part(first):
+            msg = f"private.root must not use reserved runtime directory '{first}'"
+            raise ValueError(msg)
+        return root
 
     @field_validator("template_dir")
     @classmethod

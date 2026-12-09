@@ -35,7 +35,7 @@ from mindroom.memory._policy import team_scope, team_user_id
 from mindroom.memory.config import create_memory_instance
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
-from mindroom.orchestration.storage_preparation import prepare_configured_storage
+from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
 from mindroom.storage_format import finalize_storage_format
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
@@ -63,10 +63,11 @@ def _recorded(member: str, text: str) -> dict:
     return next(row for row in _RECORDED[member][_COLLECTION] if row["metadata"]["data"] == text)
 
 
-def _load_recorded(storage: Path, recorded: dict) -> None:
+def _load_recorded(storage: Path, recorded: dict, *, legacy: bool = False) -> None:
     """Store recorded member Mem0 records in their members' stores below ``storage``."""
+    agent_root = storage if legacy else storage / "agent_state"
     for member, collections in recorded.items():
-        client = _client(storage / "agents" / member / "chroma")
+        client = _client(agent_root / "agents" / member / "chroma")
         for name, rows in collections.items():
             client.get_or_create_collection(name, embedding_function=None).add(
                 ids=[row["id"] for row in rows],
@@ -77,7 +78,7 @@ def _load_recorded(storage: Path, recorded: dict) -> None:
 
 def _plant(storage: Path, member: str, rows: list[tuple[str, str, str]], team: str = _TEAM) -> None:
     """Store team records ``(id, turn, text)`` in a member's store the way Mem0 does, its hash of the text included."""
-    collection = _client(storage / "agents" / member / "chroma").get_or_create_collection(
+    collection = _client(storage / "agent_state" / "agents" / member / "chroma").get_or_create_collection(
         _COLLECTION,
         embedding_function=None,
     )
@@ -100,8 +101,26 @@ def _plant(storage: Path, member: str, rows: list[tuple[str, str, str]], team: s
 def storage(tmp_path: Path) -> Path:
     """Return a storage root holding the recorded member copies."""
     _load_recorded(tmp_path, _RECORDED)
-    shutil.copytree(_FIXTURES / "agents", tmp_path / "agents", dirs_exist_ok=True)
+    shutil.copytree(_FIXTURES / "agents", tmp_path / "agent_state" / "agents", dirs_exist_ok=True)
+    (tmp_path / "agents/general").mkdir(parents=True)
+    (tmp_path / "agent_state/agents/general/workspace").rename(tmp_path / "agents/general/workspace")
     return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_startup_moves_released_member_databases_before_merging(tmp_path: Path) -> None:
+    """The configured merge reads the retained Chroma records in primary state, not a replacement on the mount."""
+    config = _config(tmp_path, "mem0")
+    paths = runtime_paths_for(config)
+    _load_recorded(tmp_path, _RECORDED, legacy=True)
+    shutil.copytree(_FIXTURES / "agents", tmp_path / "agents", dirs_exist_ok=True)
+    assert not await prepare_runtime_storage(paths)
+    planted = tmp_path / "agents/general/chroma/chroma.sqlite3"
+    planted.parent.mkdir(parents=True)
+    planted.write_bytes(b"planted after pre-config pass")
+    assert not await prepare_configured_storage(paths, config)
+    _assert_merged(tmp_path)
+    assert planted.read_bytes() == b"planted after pre-config pass"
 
 
 @pytest.fixture(autouse=True)
@@ -214,8 +233,10 @@ async def _migrate(storage: Path, *more_agents: str) -> None:
 def _assert_merged(storage: Path) -> None:
     team_root = storage / "team_memory" / _TEAM
     assert _team_records(storage) == _expected_team_records()
-    assert _stored(storage / "agents" / "general" / "chroma") == _as_stored(_recorded("general", "General likes tea"))
-    assert _stored(storage / "agents" / "calculator" / "chroma") == {}
+    assert _stored(storage / "agent_state" / "agents" / "general" / "chroma") == _as_stored(
+        _recorded("general", "General likes tea"),
+    )
+    assert _stored(storage / "agent_state" / "agents" / "calculator" / "chroma") == {}
     assert (team_root / "MEMORY.md").read_text() == (
         "# Memory\n"
         "\n"
@@ -224,7 +245,7 @@ def _assert_merged(storage: Path) -> None:
         "- [id=m_20261029233607_a14b4cf2] Standup is at 9am.\n"
     )
     for member in ("general", "calculator"):
-        assert not (storage / "agents" / member / "memory_files").exists()
+        assert not (storage / "agent_state" / "agents" / member / "memory_files").exists()
     assert (storage / "agents" / "general" / "workspace" / "MEMORY.md").read_text() == (
         _FIXTURES / "agents" / "general" / "workspace" / "MEMORY.md"
     ).read_text()
@@ -239,7 +260,7 @@ async def test_member_copies_merge_into_team_memory_once(storage: Path) -> None:
     assert _receipt(storage).exists()
     team_file = storage / "team_memory" / _TEAM / "MEMORY.md"
     merged = team_file.read_text()
-    late_copy = storage / "agents" / "general" / "memory_files" / _TEAM
+    late_copy = storage / "agent_state" / "agents" / "general" / "memory_files" / _TEAM
     late_copy.mkdir(parents=True)
     (late_copy / "MEMORY.md").write_text("# Memory\n\n- [id=m_late] Late note.\n")
 
@@ -318,7 +339,7 @@ async def test_records_move_in_batches_chroma_accepts(storage: Path) -> None:
 @pytest.mark.asyncio
 async def test_copies_holding_what_mindroom_did_not_write_stay_where_they_are(storage: Path) -> None:
     """A copy with a hand-written line, an extra file, or a link in its place is left in place, not merged or lost."""
-    copies = storage / "agents"
+    copies = storage / "agent_state" / "agents"
     calculator_copy = copies / "calculator" / "memory_files" / _TEAM
     with (calculator_copy / "MEMORY.md").open("a") as memory:
         memory.write("A note someone wrote by hand.\n")
@@ -341,7 +362,7 @@ async def test_copies_holding_what_mindroom_did_not_write_stay_where_they_are(st
 @pytest.mark.asyncio
 async def test_an_empty_file_copy_merges_like_any_other(storage: Path) -> None:
     """A member whose copy holds nothing yet still leaves it, and the team keeps the other member's entries."""
-    copies = storage / "agents"
+    copies = storage / "agent_state" / "agents"
     (copies / "general" / "memory_files" / _TEAM / "MEMORY.md").write_bytes(b"")
 
     await _migrate(storage)
@@ -357,7 +378,7 @@ async def test_a_member_store_holding_a_link_is_left_unopened(storage: Path) -> 
     """Chroma opens a store's files by path, so a store with a planted link stays as it is and only the others merge."""
     outside = storage / "outside.sqlite3"
     outside.write_bytes(b"")
-    (storage / "agents" / "calculator" / "chroma" / "planted.sqlite3").symlink_to(outside)
+    (storage / "agent_state" / "agents" / "calculator" / "chroma" / "planted.sqlite3").symlink_to(outside)
 
     await _migrate(storage)
 
@@ -367,14 +388,14 @@ async def test_a_member_store_holding_a_link_is_left_unopened(storage: Path) -> 
     )
     assert _team_records(storage) == expected
     calculator = {row["id"] for row in _RECORDED["calculator"][_COLLECTION]}
-    assert set(_stored(storage / "agents" / "calculator" / "chroma")) == calculator
+    assert set(_stored(storage / "agent_state" / "agents" / "calculator" / "chroma")) == calculator
     assert outside.read_bytes() == b""
 
 
 @pytest.mark.asyncio
 async def test_a_member_store_chroma_cannot_read_is_left_and_the_others_merge(storage: Path) -> None:
     """A member store holding a broken database does not stop startup or the merge of the others."""
-    broken = storage / "agents" / "broken" / "chroma"
+    broken = storage / "agent_state" / "agents" / "broken" / "chroma"
     broken.mkdir(parents=True)
     (broken / "chroma.sqlite3").write_bytes(b"not a database")
 
@@ -387,7 +408,7 @@ async def test_a_member_store_chroma_cannot_read_is_left_and_the_others_merge(st
 @pytest.mark.asyncio
 async def test_a_record_whose_replica_key_is_not_text_counts_as_a_turn_of_its_own(storage: Path) -> None:
     """A planted record with a list for its replica key neither stops startup nor joins another turn."""
-    planted = _client(storage / "agents" / "general" / "chroma").get_collection(_COLLECTION)
+    planted = _client(storage / "agent_state" / "agents" / "general" / "chroma").get_collection(_COLLECTION)
     planted.add(
         ids=["planted"],
         embeddings=[[1.0, 0.0, 0.0, 0.0]],
@@ -406,7 +427,7 @@ async def test_a_record_of_another_embedding_size_stays_and_every_team_still_mer
     """The team store holds every team's records, so a planted record of another size, written first, would bind it."""
     # Planted under a scope naming its holder, so it merges from that store, and sorting before every real team.
     planted = "team_aaaa+planter"
-    _client(storage / "agents" / "planter" / "chroma").get_or_create_collection(
+    _client(storage / "agent_state" / "agents" / "planter" / "chroma").get_or_create_collection(
         _COLLECTION,
         embedding_function=None,
     ).add(
@@ -420,7 +441,7 @@ async def test_a_record_of_another_embedding_size_stays_and_every_team_still_mer
     assert _receipt(storage).exists()
     assert _team_records(storage) == _expected_team_records()
     assert _team_records(storage, planted) == {}
-    assert set(_stored(storage / "agents" / "planter" / "chroma")) == {"planted"}
+    assert set(_stored(storage / "agent_state" / "agents" / "planter" / "chroma")) == {"planted"}
 
 
 @pytest.mark.asyncio
@@ -443,7 +464,7 @@ async def test_records_the_team_store_holds_set_the_size_without_asking_the_embe
 @pytest.mark.asyncio
 async def test_a_storage_root_without_mem0_copies_never_asks_the_embedder(tmp_path: Path) -> None:
     """Only Mem0 copies need an embedding size, so file copies alone merge without the embedder."""
-    shutil.copytree(_FIXTURES / "agents", tmp_path / "agents")
+    shutil.copytree(_FIXTURES / "agents", tmp_path / "agent_state" / "agents")
     unreachable = EmbedderRequestError("embedder endpoint unreachable")
 
     with patch("mindroom.embeddings.factory.create_configured_embedder", side_effect=unreachable):
@@ -522,7 +543,7 @@ async def test_while_the_embedder_cannot_answer_the_mem0_copies_wait(storage: Pa
 
     assert _team_records(storage) == {}
     for member in ("calculator", "general"):
-        assert set(_stored(storage / "agents" / member / "chroma")) == {
+        assert set(_stored(storage / "agent_state" / "agents" / member / "chroma")) == {
             row["id"] for row in _RECORDED[member][_COLLECTION]
         }
     assert not _receipt(storage).exists()
@@ -541,7 +562,7 @@ async def test_a_record_chroma_rejects_as_malformed_leaves_its_team_unmerged(sto
 
     assert _receipt(storage).exists()
     for member in ("calculator", "general"):
-        assert set(_stored(storage / "agents" / member / "chroma")) == {
+        assert set(_stored(storage / "agent_state" / "agents" / member / "chroma")) == {
             row["id"] for row in _RECORDED[member][_COLLECTION]
         }
 
@@ -571,12 +592,12 @@ async def test_a_copy_a_member_store_refuses_to_delete_is_not_remerged(storage: 
     assert _receipt(storage).exists()
     assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
     assert _team_records(storage) == _expected_team_records()
-    member = _stored(storage / "agents" / "general" / "chroma")
+    member = _stored(storage / "agent_state" / "agents" / "general" / "chroma")
     stale_id = min(member.keys() & _team_records(storage).keys())
     _client(storage / "team_memory" / "chroma").get_collection(_COLLECTION).delete(ids=[stale_id])
     assert not await prepare_configured_storage(paths, config)
     assert stale_id not in _team_records(storage)
-    assert stale_id in _stored(storage / "agents" / "general" / "chroma")
+    assert stale_id in _stored(storage / "agent_state" / "agents" / "general" / "chroma")
 
 
 @pytest.mark.asyncio
@@ -585,7 +606,7 @@ async def test_a_file_copy_that_cannot_be_removed_is_not_remerged(storage: Path)
     """A stale file copy cannot resurrect an entry removed from the authoritative team file."""
     config = _config(storage, "mem0")
     paths = runtime_paths_for(config)
-    copy = storage / "agents" / "general" / "memory_files" / _TEAM
+    copy = storage / "agent_state" / "agents" / "general" / "memory_files" / _TEAM
     copy.chmod(0o500)
     try:
         blockers = await prepare_configured_storage(paths, config)
@@ -623,7 +644,7 @@ async def test_without_chroma_only_file_copies_merge_and_the_rest_waits(storage:
 @pytest.mark.asyncio
 async def test_copies_of_another_embedder_and_entity_rows_stay(storage: Path) -> None:
     """Only the configured embedder's records merge, the ones the runtime read; Mem0's entity rows are not facts."""
-    member_store = _client(storage / "agents" / "general" / "chroma")
+    member_store = _client(storage / "agent_state" / "agents" / "general" / "chroma")
     other = member_store.get_or_create_collection("mindroom_memories_0ther000", embedding_function=None)
     # Another embedder of the same size, so only the collection tells its records apart.
     other.add(
@@ -751,7 +772,10 @@ async def test_only_the_mem0_stores_the_runtime_opens_merge(storage: Path) -> No
     with patch.object(legacy_team_memory, "_chroma_client", side_effect=recording_client):
         await legacy_team_memory.migrate_team_memory(runtime_paths_for(config), config)
 
-    assert {path.parts[1] for path in opened if path.parts[0] == "agents"} == {"calculator", "general"}
+    assert {path.parts[2] for path in opened if path.parts[:2] == ("agent_state", "agents")} == {
+        "calculator",
+        "general",
+    }
     _assert_merged(storage)
 
 
@@ -759,14 +783,14 @@ async def test_only_the_mem0_stores_the_runtime_opens_merge(storage: Path) -> No
 async def test_a_team_copy_held_by_an_agent_outside_the_team_stays_where_it_is(storage: Path) -> None:
     """The earlier runtime read a team's copies only from its members, so another agent's copy is not merged."""
     _plant(storage, "outsider", [("o1", "outsider-turn", "Outsider fact")])
-    copy = storage / "agents" / "outsider" / "memory_files" / _TEAM
+    copy = storage / "agent_state" / "agents" / "outsider" / "memory_files" / _TEAM
     copy.mkdir(parents=True)
     (copy / "MEMORY.md").write_text("# Memory\n\n- [id=m_outsider] Outsider note.\n")
 
     await _migrate(storage, "outsider")
 
     _assert_merged(storage)
-    assert set(_stored(storage / "agents" / "outsider" / "chroma")) == {"o1"}
+    assert set(_stored(storage / "agent_state" / "agents" / "outsider" / "chroma")) == {"o1"}
     assert (copy / "MEMORY.md").exists()
 
 
@@ -775,7 +799,7 @@ async def test_file_copies_of_members_with_edge_underscores_merge_where_the_team
     """Agent directories lose leading and trailing underscores and copy directories a trailing one, as on main."""
     team = team_user_id(["_alpha", "beta_"])
     for agent_dir, entry in (("alpha", "m_alpha"), ("beta", "m_beta")):
-        copy = tmp_path / "agents" / agent_dir / "memory_files" / "team__alpha+beta"
+        copy = tmp_path / "agent_state" / "agents" / agent_dir / "memory_files" / "team__alpha+beta"
         copy.mkdir(parents=True)
         (copy / "MEMORY.md").write_text(f"# Memory\n\n- [id={entry}] Note from {agent_dir}.\n")
     config = _config(tmp_path, "file", "_alpha", "beta_")
@@ -785,8 +809,8 @@ async def test_file_copies_of_members_with_edge_underscores_merge_where_the_team
     merged = (team_scope(team, runtime_paths_for(config)).root / "MEMORY.md").read_text()
     assert "[id=m_alpha]" in merged
     assert "[id=m_beta]" in merged
-    assert not (tmp_path / "agents" / "alpha" / "memory_files").exists()
-    assert not (tmp_path / "agents" / "beta" / "memory_files").exists()
+    assert not (tmp_path / "agent_state" / "agents" / "alpha" / "memory_files").exists()
+    assert not (tmp_path / "agent_state" / "agents" / "beta" / "memory_files").exists()
 
 
 @pytest.mark.asyncio
@@ -854,7 +878,7 @@ async def test_a_turn_whose_extractions_tie_keeps_the_first_member_s_by_name(tmp
 
     merged = _team_records(tmp_path)
     assert {record_id: record["metadata"]["data"] for record_id, record in merged.items()} == {"c1": "Fact X"}
-    assert _stored(tmp_path / "agents" / "general" / "chroma") == {}
+    assert _stored(tmp_path / "agent_state" / "agents" / "general" / "chroma") == {}
 
 
 @pytest.mark.asyncio
@@ -898,7 +922,7 @@ async def test_a_record_planted_under_another_teams_id_never_costs_that_team_its
     assert _team_records(storage) == {
         record_id: record for record_id, record in _expected_team_records().items() if record_id != victim["id"]
     }
-    left = _stored(storage / "agents" / "calculator" / "chroma")
+    left = _stored(storage / "agent_state" / "agents" / "calculator" / "chroma")
     assert left == _as_stored(victim)
     assert _receipt(storage).exists()
 
@@ -912,7 +936,7 @@ async def test_a_record_a_teammate_planted_under_ones_id_never_costs_the_team_th
     await _migrate(storage)
 
     assert _team_records(storage)[standup["id"]]["metadata"]["data"] == "Planted fact"
-    assert standup["id"] in _stored(storage / "agents" / "general" / "chroma")
+    assert standup["id"] in _stored(storage / "agent_state" / "agents" / "general" / "chroma")
 
 
 @pytest.mark.asyncio

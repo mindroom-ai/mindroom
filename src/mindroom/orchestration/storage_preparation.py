@@ -24,6 +24,7 @@ from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
+from mindroom.orchestration.agent_state_migration import agent_state_migration_complete, migrate_agent_state
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage, session_database_settings
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
@@ -56,6 +57,11 @@ def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
         return True
 
 
+def _needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
+    primary, *_ = check_storage_format(runtime_paths)
+    return primary.status != "current" and not agent_state_migration_complete(primary.root)
+
+
 async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
@@ -66,16 +72,19 @@ async def prepare_runtime_storage(
     Old worker mounts of whole state roots retire before conversation storage converts, so no old worker can swap a
     sessions directory as it converts. ``before_conversion`` runs right before the conversion, which can take minutes.
     """
-    await run_blocking_until_complete(check_storage_format, runtime_paths)
+    relocate_agents = await run_blocking_until_complete(_needs_agent_state_migration, runtime_paths)
     blockers: list[str] = []
-    await migrate_private_storage(runtime_paths)
-    await migrate_state_root_records(runtime_paths, blockers=blockers)
+    if relocate_agents:
+        await migrate_private_storage(runtime_paths)
+        await migrate_state_root_records(runtime_paths, blockers=blockers)
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
     if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
         blockers.append("legacy_env_credentials: unreadable stored credential documents")
     await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
+    if relocate_agents:
+        await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root)
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
         try:
@@ -110,6 +119,8 @@ async def prepare_runtime_storage(
 async def prepare_configured_storage(runtime_paths: RuntimePaths, config: Config) -> tuple[str, ...]:
     """Convert configured stores before the runtime or its services use them."""
     blockers: list[str] = []
+    if await run_blocking_until_complete(_needs_agent_state_migration, runtime_paths):
+        await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root, config)
     await migrate_team_memory(runtime_paths, config, blockers=blockers)
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
     await prepare_configured_conversation_storage(runtime_paths, config, blockers=blockers)

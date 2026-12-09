@@ -600,7 +600,9 @@ async def test_workflow_reads_missing_child_telemetry_without_materializing_it(
             worker_key=resolved.execution.worker_key,
             requester_id=identity.requester_id,
         )
-        primary.unlink()  # Keep only the pre-tracking-format copy.
+        legacy = paths.storage_root / resolved.scope_path.parent / primary.name
+        legacy.parent.mkdir(parents=True)
+        primary.rename(legacy)
     before = set(paths.storage_root.rglob("*"))
     ref: DirectChildRun = {
         "run_id": child.run_id,

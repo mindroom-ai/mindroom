@@ -155,14 +155,14 @@ visibility = [
 [[modules]]
 path = "mindroom.private_storage.private_instance_identity_store"
 depends_on = [
+    "mindroom.atomic_file",
     "mindroom.json_utils",
     "mindroom.path_confinement",
-    "mindroom.session_storage.activity",
     "mindroom.tool_system.worker_routing",
-    "mindroom.durable_write",
     "mindroom.file_locks",
 ]
 visibility = [
+    "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.private_storage.alias_paths",
     "mindroom.private_storage.legacy_private_storage",
@@ -1293,7 +1293,6 @@ path = "mindroom.session_storage.activity"
 depends_on = ["mindroom.logging_config"]
 visibility = [
     "mindroom.memory.auto_flush",
-    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.store",
 ]
@@ -7017,6 +7016,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.memory.legacy_auto_flush"
 depends_on = [
+    "mindroom.constants",
     "mindroom.durable_write",
     "mindroom.history.session_runs",
     "mindroom.logging_config",
@@ -12508,7 +12508,7 @@ expose = [
     "ToolExecutionIdentity",
     "WorkerScope",
     "bind_detached_execution_identity",
-    "agent_state_root_path",
+    "agent_scope_root_path",
     "agent_workspace_relative_path",
     "agent_workspace_root_path",
     "build_agent_toolkit_worker_target",
@@ -12524,7 +12524,6 @@ expose = [
     "parse_tool_execution_identity_payload",
     "requires_explicit_private_agent_visibility",
     "resolve_agent_owned_path",
-    "resolve_agent_state_storage_path",
     "resolve_unscoped_worker_key",
     "resolve_worker_key",
     "resolve_worker_target",
@@ -13343,10 +13342,12 @@ visibility = ["mindroom.session_storage.agent_storage"]
 [[modules]]
 path = "mindroom.private_storage.legacy_private_storage_aliases"
 depends_on = [
+    "mindroom.path_confinement",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.tool_system.worker_routing",
 ]
 visibility = [
+    "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.private_storage.alias_paths",
     "mindroom.usage.stats_storage",
@@ -15350,7 +15351,7 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
+visibility = ["mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -15372,6 +15373,20 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.orchestration.agent_state_migration"
+depends_on = [
+    "mindroom.atomic_file",
+    "mindroom.config.agent",
+    "mindroom.logging_config",
+    "mindroom.path_confinement",
+    "mindroom.private_storage.legacy_private_storage_aliases",
+    "mindroom.private_storage.private_instance_identity_store",
+    "mindroom.storage_format",
+    "mindroom.tool_system.worker_routing",
+]
+visibility = ["mindroom.orchestration.storage_preparation"]
+
+[[modules]]
 path = "mindroom.orchestration.storage_preparation"
 depends_on = [
     "mindroom.attachments.storage",
@@ -15391,6 +15406,7 @@ depends_on = [
     "mindroom.memory.auto_flush",
     "mindroom.memory.legacy_team_memory",
     "mindroom.oauth.spotify",
+    "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.legacy_agno3_conversion",

@@ -20167,18 +20167,20 @@ A secret tool setting the primary reads from its `.env` configures only the tool
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.
 The config sent to runners with each request, and the config file projected into each Docker worker, hold only the fields runners resolve; models, MCP servers, plugin settings, and every other section stay in the primary, and a worker-routed call carries only the called tool's own inline overrides.
 
-Of the agents' data, dedicated Docker and Kubernetes workers mount only workspaces and shared directories, never the agent state roots around them, so sessions, memory, Mem0 data, and private-instance identity records stay out of every worker.
-The Kubernetes `static_runner` sidecar still mounts `agents`, `private_instances`, and `shared_directories` read-write, so records the primary treats as authority live below the primary-only `tracking/` directory instead: the invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, the shared-directory membership ledger, the contacts store, and the primary's copy of each private-instance owner record, together with their locks.
+Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, non-workspace call transcripts, and retained legacy state.
+The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
+Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
-Agent and private-instance conversation databases stay in those directories, so opening a conversation store refuses a `sessions` directory or database file that is a link; a writable store's later operations do not check again (see [Known gaps](#known-gaps)).
+Opening a conversation store still refuses linked session paths; a separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
 The runtime images link SQLite 3.53.3 or later instead of Debian's 3.46, which plays back a journal file planted beside a database and deletes whatever file the journal names as its super-journal; the newer library deletes only real super-journals, so a journal written beside a database the primary opens through Python's `sqlite3` cannot make the primary delete other files.
-Team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` reads file copies without following links, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
+Team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` runs after the files move into `agent_state/`, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
 It merges a team's copies only from its members, the stores each member read, so what any member's copy held, including anything that member's dedicated worker wrote there while releases mounted its state root, becomes the team's memory, which each member reads through its own backend.
-Every team's Mem0 records share one store, so the merge moves only records of the embedding size the team store's own records or the configured embedder give, never a size read from a worker-writable member store, and a planted record of another size cannot make that store refuse other teams' records.
-The one-time conversions of a database from an earlier release read its rows as untrusted input and write its `.pre-storage-v2` or `.pre-storage-v4` backup without following links, so worker code that tampers with a database can break only that agent's or team's history.
+Every team's Mem0 records share one store, so the merge moves only records of the embedding size the team store's own records or the configured embedder give, never a size inferred from the old member records, and a planted record of another size cannot make that store refuse other teams' records.
+The one-time conversions of a database from an earlier release read its rows as untrusted input and write its `.pre-storage-v2` or `.pre-storage-v4` backup without following links, after the databases are outside worker mounts.
 The thread exporter writes into a private instance only for the requester that the primary's owner record names, so an owner record planted in `private_instances` gets no export.
 Automations likewise run for a private instance only as the requester that record names, and post only in that requester's personal room, so their replies quoting private files never reach another room.
 The Claude Code model route keeps its executable shell wrapper, empty working directory, and temporary system-prompt files under primary-only `claude_code/` and refuses to use either directory if it is a symlink.
@@ -20534,15 +20536,6 @@ These are tracked gaps, not intentional behaviors; fix them rather than document
   By default these tools run in a worker, where they see only what the worker already mounts.
 - Knowledge Git commands refuse a worktree whose path goes through a link, but Git then reopens that worktree by path.
   For a Git-backed knowledge base inside a workspace a worker writes, swapping the knowledge folder for a link between that check and the Git command can make that one sync check out or update files at the link target with the primary's permissions; the next sync refuses the link.
-- Opening a conversation store checks for links only once, because Python's `sqlite3` cannot open a database without following links.
-  A `sessions` directory swapped for a link inside SQLite's own resolve-then-open window at that open opens the link's target under the expected name: a file there already in the current layout opens as the store, a file in an older layout stops at the conversion's backup, which follows no link, and a missing or empty one gets the storage v2 tables.
-  An open store then reconnects by path for each operation for the rest of the turn, so a swap made after the open is followed: that operation fails on the missing tables, and it can leave an empty `<name>.db` at the link's target.
-  Only code in the Kubernetes `static_runner` sidecar can write a `sessions` directory.
-- Mem0 opens an agent's Chroma store below `agents/` by path on every memory call, without a link check, so a link planted there can send that store's reads and writes to the link's target.
-  The one-time merge of the team memory copies earlier releases kept there refuses a member store holding a link when it starts, but not a link swapped in while Chroma opens it.
-  Chroma also bundles its own SQLite 3.46, so a journal planted beside that store makes the primary delete the file the journal names when Chroma next opens it.
-  Only code in the Kubernetes `static_runner` sidecar can write below `agents/`, and team memory itself lives in `team_memory/`, which no worker mounts.
-
 ## Intentional behaviors
 
 Do not report or "fix" these; they are deliberate.
@@ -20638,8 +20631,7 @@ Do not report or "fix" these; they are deliberate.
 - The egress broker's check for stray bytes on a reused tunnel upstream cannot see bytes that reach the socket just after the check polls it.
   Such bytes can only come from that tunnel's own upstream, and no other tunnel, host, or requester is affected.
 - A team approval continuation checks only that each approved call keeps the arguments its card showed, not whether the saved team run holds other calls ready to run, because team runs live below `teams/`, which no worker mounts.
-- The Kubernetes `static_runner` sidecar mounts `agents`, `private_instances`, and `shared_directories` read-write as the primary's user, so tool code it runs can read and change every agent's sessions, memory, learning data left on disk from before Learning was retired, shared directories, and private-instance contents; the shared sidecar is not an isolation boundary between agents or requesters, and dedicated Kubernetes workers are the option that is.
-  Agent session databases on those mounts remain runner-writable, including the run metadata used as workflow settlement telemetry.
+- The Kubernetes `static_runner` sidecar mounts `agents/`, `private_instances/`, and `shared_directories/` read-write as the primary's user. Its tool code can still read and change workspace files, including file-backed memory, and shared directories, but not the primary's databases, browser profiles, or authority records in `agent_state/` and `tracking/`. The shared sidecar is not an isolation boundary between agents or requesters; use dedicated workers for that.
 - A dedicated worker's runner relays the primary's requests to the servers the worker runs on its loopback, including one through which worker code serves a server of an operator's extra container in a Kubernetes worker pod, because worker code can already reach each of them; it refuses a port that any process outside the runner's process tree and cgroup holds a listening socket on, the runner's own port, and every port when `/proc` cannot say who holds it; a port found to be the worker's stays reachable while the same sockets listen on it, even if worker code hands them to another process, because that code could serve the other process's server itself; and the shared runner relays to none, because its loopback holds every agent's servers and, in the hosted `static_runner` sidecar, the primary's own.
 - The relay reaches a plugin's worker service by name only while the runner runs it for that plugin, and by port too, since worker code can already reach that port; only a request by name carries the service's secret, so the service refuses one by port.
 - The relay lists and reaches MindRoom's own loopback helpers in a dedicated worker, such as the browser tool's SOCKS relay and URL verifier, because the worker's processes hold them; each answers only its own protocol or a request carrying its token.
@@ -27058,17 +27050,18 @@ A `user`-scope tool call whose `base_dir` points at an agent on another scope fa
 
 ### Filesystem isolation and agent data
 
-Each non-private agent's data (context files, workspace, memory, sessions) lives in `agents/<name>/` whatever its `worker_scope`, and every runtime for that agent reads and writes the same directory.
-Private agents keep one state root per requester under `private_instances/<scope-key>/<agent>/`.
+A non-private agent's workspace, including its context files and file-backed memory, lives in `agents/<name>/workspace/` whatever its `worker_scope`.
+Private workspaces live under `private_instances/<scope-key>/<agent>/<private.root>/`.
+The primary keeps sessions, Mem0 data, primary browser profiles, and other non-workspace state in `agent_state/`, or on a separate primary-only session volume for sessions. Private-instance owner records live in `tracking/`.
 Worker runtimes also keep their own virtualenvs, caches, and scratch files, which are not agent data.
 
 What a worker can see depends on the backend:
 
 - **Local execution** shares the primary process filesystem.
-- **The Kubernetes chart's `static_runner` sidecar** sees every agent's state directory, including the whole `private_instances` directory, and every shared directory; a Compose or host-container runner sees only what you mount into it, so the examples above see only scratch storage.
-  Set `MINDROOM_STATIC_RUNNER_AGENT_STORAGE=true` on the primary when its `static_runner` mounts the agents' storage, as the Kubernetes chart does; only then may people in a room type in the [terminals](https://docs.mindroom.chat/tools/execution-and-coding/#terminal) of agents with `terminals: type` whose shell runs there, and change the [workspace files](https://docs.mindroom.chat/workspace-files/) of agents whose writing tools run there; otherwise they only watch and read them.
-- **Dedicated Docker and Kubernetes workers** mount only the workspaces listed in the [scope table](#worker-scopes), the shared directories of the agents they serve, their own scratch space, and read-only assigned knowledge, never the sessions or memory beside the workspaces.
-  For private agents they mount only the private root (`private.root`), never the state root around it.
+- **The Kubernetes chart's `static_runner` sidecar** mounts `agents/`, `private_instances/`, and `shared_directories/`, not primary state or tracking. A Compose or host-container runner sees only what you mount into it; keep primary state and any separate session volume out of those mounts.
+  Set `MINDROOM_STATIC_RUNNER_AGENT_STORAGE=true` on the primary when its `static_runner` mounts the agents' workspaces, as the Kubernetes chart does; only then may people in a room type in the [terminals](https://docs.mindroom.chat/tools/execution-and-coding/#terminal) of agents with `terminals: type` whose shell runs there, and change the [workspace files](https://docs.mindroom.chat/workspace-files/) of agents whose writing tools run there; otherwise they only watch and read them.
+- **Dedicated Docker and Kubernetes workers** mount only the workspaces listed in the [scope table](#worker-scopes), the shared directories of the agents they serve, their own scratch space, and read-only assigned knowledge, never the primary-owned sessions or memory databases.
+  For private agents they mount only the private root (`private.root`), never the parent directory.
 
 `shell` and `filesystem` use the agent's workspace as their default working directory (`base_dir`); this is a convenience, not a boundary.
 
@@ -27234,7 +27227,7 @@ Unsupported resources or oversized results produce a tool error.
 | `MINDROOM_SANDBOX_EXECUTION_MODE` | `selective`, `all`, or `off`; see [Execution modes](#execution-modes) | _(unset)_ |
 | `MINDROOM_SANDBOX_PROXY_TOOLS` | Comma-separated tools to route when no `worker_tools` list is set | `*` for `all` or an unset mode with a proxy URL, otherwise empty |
 | `MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS` | Let worker-default tools run locally when `static_runner` routing is requested without a proxy URL | `false` |
-| `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` | `true` when the `static_runner` mounts the agents' storage; see [Filesystem isolation and agent data](#filesystem-isolation-and-agent-data) | `false` |
+| `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` | `true` when the `static_runner` mounts the agents' workspaces; see [Filesystem isolation and agent data](#filesystem-isolation-and-agent-data) | `false` |
 | `MINDROOM_SANDBOX_PROXY_TIMEOUT_SECONDS` | Time limit for a proxy call that is not an unscoped background job, and for every `browser_mcp` call; an auto-backgrounding `run_shell_command` call waits at most 150 seconds (`min(kill_after, 120) + 30`), an unscoped `run_shell_command` call waits at least its `kill_after` plus 30 seconds, a `browser` call at least 150 seconds, and a `trafilatura` `trafilatura_crawl_website` or `trafilatura_extract(action="batch")` call at least 210 seconds | `120` |
 | `MINDROOM_ATTACHMENT_INLINE_SAVE_MAX_BYTES` | Largest attachment saved into a worker workspace with `attachment(action="get", ..., mindroom_output_path=...)`, and largest Atlassian `confluence_read(action="download_attachment")` download; values above the 64 MiB attachment limit have no effect | `67108864` (64 MiB) |
 | `MINDROOM_SANDBOX_CREDENTIAL_LEASE_TTL_SECONDS` | Credential lease lifetime | `60` |
@@ -29001,16 +28994,16 @@ This page covers where MindRoom keeps its data, what to back up, how to configur
 
 MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `MINDROOM_STORAGE_PATH` to use another directory.
 
-- `agents/*/sessions/` and `teams/*/sessions/` - Conversation history (SQLite)
-- `agents/*/chroma/` - Per-agent Mem0 ChromaDB storage
-- `agents/*/mem0/` - Per-agent Mem0 history, which keeps the text of changed and deleted memories and the recent conversation messages Mem0 reads when it extracts memories
+- `agent_state/agents/*/sessions/`, `agent_state/private_instances/*/*/sessions/`, and `teams/*/sessions/` - Conversation history (SQLite)
+- `agent_state/agents/*/chroma/` - Per-agent Mem0 ChromaDB storage
+- `agent_state/agents/*/mem0/` - Per-agent Mem0 history, which keeps the text of changed and deleted memories and the recent conversation messages Mem0 reads when it extracts memories
 - `agents/*/workspace/` - Per-agent workspace files, including file-backed memory
 - `team_memory/` - Team memory shared by each team's members: one Mem0 store all teams share (`chroma/`, `mem0/`), each team's records kept apart, and each team's `MEMORY.md` under `team_memory/team_<sorted_members>/`
-- `private_instances/` - The same per-agent directories for private agents, one tree per requester scope
+- `private_instances/` - Private workspaces, one tree per requester scope; their primary-owned state lives in `agent_state/private_instances/`
 - `shared_directories/` - [Shared directories](https://docs.mindroom.chat/tools/execution-and-coding/#shared_directories) at `shared_directories/<agent>/<name>/`; deleting one leaves an empty folder, and the directories of agents removed from the config stay until you delete them
 - `knowledge_db/` - Knowledge base vector stores
 - `knowledge_git/` - Git data of [Git-backed knowledge bases](https://docs.mindroom.chat/knowledge/#checkout-layout)
-- `tracking/` - Durable response and callback state, including the SQLite event journal, that prevents duplicate replies across restarts
+- `tracking/` - Primary authority records (including private-instance ownership) and durable response and callback state, including the SQLite event journal
 - `control_state/` - Primary-only control records, such as [external triggers](https://docs.mindroom.chat/external-triggers/), [background script](https://docs.mindroom.chat/tools/background-scripts/) runs, and [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/#safe-send-retries) send receipts, unless [`MINDROOM_CONTROL_STATE_PATH`](https://docs.mindroom.chat/configuration/#environment-variables) points elsewhere
 - `credentials/` - Credentials saved in the dashboard or by tools; keys from the environment are read at each start and not stored (see [Credentials from the Environment](https://docs.mindroom.chat/oauth-framework/#credentials-from-the-environment))
 - `private_oauth/` - Per-user and per-agent connection credentials, such as OAuth tokens
@@ -29021,7 +29014,7 @@ MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `
 - `encryption_keys/` - Matrix E2EE keys (if enabled)
 - `sync_continuity/` - Per-agent Matrix rooms still being joined and decrypted, kept across restarts
 
-Set `MINDROOM_SESSION_STORAGE_PATH` to move agent and team session databases to a separate root; memory stays under the storage directory.
+Set `MINDROOM_SESSION_STORAGE_PATH` to store sessions on a separate volume; memory stays under the storage directory. A separate session volume keeps its existing `agents/`, `private_instances/`, and `teams/` layout. It cannot be the main storage root or be inside `agents/`, `private_instances/`, or `shared_directories/` on that root.
 
 ### Backups
 
@@ -29798,13 +29791,19 @@ The bridge moves legacy Spotify tokens out of the `spotify` credential document 
 MindRoom records each storage volume's format in `tracking/storage_format.json`. The stamp records the format, the MindRoom release that wrote it, and the time it was written. A separate `MINDROOM_SESSION_STORAGE_PATH` has its own stamp; mount both volumes before starting and back up and restore them together.
 
 - **Fresh storage** has no MindRoom runtime state. Logs, configuration and agent workspaces alone do not make a primary volume an existing install. MindRoom stamps fresh storage after startup migrations and the journal import finish without blockers.
-- **Existing storage without a stamp** is pre-v1 (v0). The v1 bridge still accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
+- **Existing storage without a stamp** is pre-v1 (v0). This release accepts it and stamps it after the startup migrations converge. If a conversion is skipped or pending, `storage_format_stamp_withheld` lists the blockers. Resolve them and restart before proceeding with the upgrade. Background Chroma knowledge conversion is separate and does not delay the stamp.
 - **Storage older than the release supports** stops startup before migration. Stop all writers and back up the volumes. Follow the [bridge steps below](#running-a-bridge-release) for both upgrades and restored backups.
 - **Storage newer than the release supports** also stops startup. Install a release that supports the stored version or restore the coordinated backup from before the upgrade. Downgrading in place is unsupported, even if the older binary predates the format check.
 
 The format gate protects `mindroom run`; offline utilities such as `mindroom journal adopt` are not covered. A storage root configured as a broken symlink is reported as corrupt rather than silently recreated.
 
 Run `mindroom doctor` to see each volume's format and any needed upgrade hops. It does not write format stamps and skips checks that could modify storage when a volume is incompatible or corrupt. Do not delete or edit a stamp to bypass a refusal. Fix inaccessible paths or invalid symlinks, or restore a known-good backup.
+
+### Moving primary agent state (storage format v2)
+
+Back up storage and stop the old primary and runners before upgrading. The v2 bridge copies sessions, memory databases, primary browser state, and other primary-owned agent data into `agent_state/` before removing the legacy copies. Workspaces, separate session volumes, and workspace mounts do not move. Allow space for copies of the files being migrated and any pending database conversions. Files with hardlinks into workspaces can continue to use space at their old locations.
+
+The migration refuses symlinks and special files in state being moved. If startup reports a blocker, inspect the named legacy entry with the old writers stopped and repair it or restore from a known-good backup before retrying. An interrupted copy resumes on restart. Once the migration completes, MindRoom does not import data later added to the workspace trees.
 
 ### Running a bridge release
 

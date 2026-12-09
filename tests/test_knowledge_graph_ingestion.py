@@ -476,14 +476,13 @@ async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn
     config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
     config.agents = {
         "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=False),
-        "agent_b": AgentConfig(display_name="Agent B", knowledge_graph=True),
+        "agent_a_": AgentConfig(display_name="Agent B", knowledge_graph=True),
     }
     root = paths.storage_root / "agents" / "agent_a"
     root.mkdir(parents=True)
-    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
     session = "!room:x:$shared"
     owner = graph_scope("agent_a", config, paths, None)
-    assert owner.graph_name == graph_scope("agent_b", config, paths, None).graph_name
+    assert owner.graph_name == graph_scope("agent_a_", config, paths, None).graph_name
     worker = _worker(config, paths, store)
     _seed(config, paths, session, [f"old-{i}" for i in range(12)], agent="agent_a")
     _save_released_state(config, paths, session, {"conversation": [T0 + 11, "old-11", RUN_DONE]}, agent="agent_a")
@@ -492,7 +491,7 @@ async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn
     assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
     assert progress.read_bytes() == before
 
-    _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
+    _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_a_")
     assert await _pass(worker, config, now=T0 + 100)
 
     assert {episode.name.rsplit(" ", 1)[-1] for _, episode, _ in store.episodes} == {"new_b"}
@@ -1700,8 +1699,10 @@ async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable
     config.agents["unrelated"] = AgentConfig(display_name="Unrelated", knowledge_graph=False)
     session = "!room:x:$startup"
     _seed(config, paths, session, ["A", "B"])
-    (paths.storage_root / "agents" / "unrelated").symlink_to(tmp_path, target_is_directory=True)
-    with pytest.raises(ValueError, match="subpath"):
+    planted = paths.storage_root / "agent_state" / "agents" / "unrelated"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match=r"Agent state root.*without symlinks"):
         graph_scope("unrelated", config, paths, None)
     _save_released_state(config, paths, session, {"conversation": [T0, "A", RUN_DONE]})
     path = _state_path(config, paths)

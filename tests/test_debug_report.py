@@ -49,7 +49,7 @@ from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import tool_calls
 from mindroom.tool_system.worker_routing import (
-    agent_state_root_path,
+    agent_scope_root_path,
     agent_workspace_root_path,
     private_instance_scope_root_path,
 )
@@ -346,8 +346,12 @@ def _seed_runs(state_root: Path, session_id: str, runs: Sequence[tuple[str, int]
 
 
 def _seed_general_runs(storage_root: Path) -> None:
-    _seed_runs(storage_root / "agents" / "general", f"{ROOM}:$root", [("run-1", 1_723_837_600)])
-    _seed_runs(storage_root / "agents" / "general", "!other:example.com", [("run-other", 1_723_837_600)])
+    _seed_runs(storage_root / "agent_state" / "agents" / "general", f"{ROOM}:$root", [("run-1", 1_723_837_600)])
+    _seed_runs(
+        storage_root / "agent_state" / "agents" / "general",
+        "!other:example.com",
+        [("run-other", 1_723_837_600)],
+    )
 
 
 def test_read_runs_matches_session_and_decodes_its_rows(tmp_path: Path) -> None:
@@ -370,7 +374,7 @@ def test_read_runs_matches_session_and_decodes_its_rows(tmp_path: Path) -> None:
 def test_read_runs_names_the_fold_that_took_a_message(tmp_path: Path) -> None:
     """A message a mid-turn fold took follows the run's stored messages and names that fold's summary row."""
     _seed_general_runs(tmp_path)
-    storage = create_agent_state_storage("general", tmp_path / "agents" / "general")
+    storage = create_agent_state_storage("general", tmp_path / "agent_state" / "agents" / "general")
     scope = HistoryScope(kind="agent", scope_id="general")
     fold_id = store_fold(storage, f"{ROOM}:$root", scope, "run-1", tool_call_ids=["call-1"])
 
@@ -388,7 +392,7 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(
     conversation_database: ResolvedStoreDatabase,
 ) -> None:
     """A fold that takes messages the run already stored, beside ones it did not, lists them in the fold's order."""
-    state_root = tmp_path / "agents" / "general"
+    state_root = tmp_path / "agent_state" / "agents" / "general"
     scope = HistoryScope(kind="agent", scope_id="general")
     storage = (
         ConversationStore.from_database(
@@ -438,7 +442,7 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(
 
 def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_path: Path) -> None:
     """A database from before storage v2 is an error until it is converted; then its runs read, its backup never."""
-    goldens = [store for store in golden_stores() if store.db_path.startswith(("agents/", "teams/"))]
+    goldens = [store for store in golden_stores() if store.db_path.startswith(("agent_state/agents/", "teams/"))]
     databases = [store.restore(tmp_path) for store in goldens]
     ids = dataclasses.replace(
         collect_ids(None, event_ids=["$x"]),
@@ -486,7 +490,11 @@ def test_read_runs_keeps_the_newest_runs_across_databases(tmp_path: Path, monkey
     The kept runs come oldest first.
     """
     monkeypatch.setattr(debug_report_module, "_MAX_RUNS", 2)
-    _seed_runs(tmp_path / "agents" / "general", ROOM, [("run-300", 300), ("run-100", 100), ("run-200", 200)])
+    _seed_runs(
+        tmp_path / "agent_state" / "agents" / "general",
+        ROOM,
+        [("run-300", 300), ("run-100", 100), ("run-200", 200)],
+    )
     _seed_runs(tmp_path / "teams" / "crew", ROOM, [("run-250", 250)])
 
     result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM))
@@ -505,9 +513,9 @@ def test_read_runs_reads_only_the_runtime_session_database_layouts(tmp_path: Pat
     runtime_paths = test_runtime_paths(tmp_path)
     root = runtime_paths.storage_root
     state_roots = [
-        agent_state_root_path(root, "general"),
+        agent_scope_root_path(root / "agent_state", "general"),
         _team_scope_state_root(storage_name="crew", runtime_paths=runtime_paths),
-        private_instance_scope_root_path(root, "worker-1") / "helper",
+        private_instance_scope_root_path(root / "agent_state", "worker-1") / "helper",
         root / SYSTEM_USAGE_STORAGE_NAME,
     ]
     for state_root in [*state_roots, agent_workspace_root_path(root, "general")]:
@@ -789,7 +797,7 @@ def _write_corrupt_database(path: Path) -> None:
 def test_read_runs_keeps_healthy_databases_when_one_fails(tmp_path: Path) -> None:
     """A corrupt session database is named in `error` while the runs of a healthy one are still returned."""
     _seed_general_runs(tmp_path)
-    broken = tmp_path / "agents" / "x" / "sessions" / "x.db"
+    broken = tmp_path / "agent_state" / "agents" / "x" / "sessions" / "x.db"
     _write_corrupt_database(broken)
 
     result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
@@ -945,7 +953,7 @@ def test_cli_shows_the_error_of_a_source_that_could_not_be_read(tmp_path: Path) 
     _write_config(config)
     storage = tmp_path / "storage"
     _seed_journal(storage / "tracking" / "event_journal.db")
-    _write_corrupt_database(storage / "agents" / "x" / "sessions" / "x.db")
+    _write_corrupt_database(storage / "agent_state" / "agents" / "x" / "sessions" / "x.db")
     output = tmp_path / "backend.json"
 
     result = runner.invoke(
@@ -967,7 +975,7 @@ def test_cli_shows_the_error_of_a_source_that_is_ok_with_a_partial_failure(tmp_p
     _write_config(config)
     storage = tmp_path / "storage"
     _seed_general_runs(storage)
-    _write_corrupt_database(storage / "agents" / "x" / "sessions" / "x.db")
+    _write_corrupt_database(storage / "agent_state" / "agents" / "x" / "sessions" / "x.db")
     output = tmp_path / "backend.json"
 
     result = runner.invoke(

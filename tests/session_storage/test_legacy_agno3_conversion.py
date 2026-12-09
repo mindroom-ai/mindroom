@@ -1871,21 +1871,25 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     converted = [
         *(
             _store_at(root / relative)
-            for relative in ("agents/code", "private_instances/scope/code", SYSTEM_USAGE_STORAGE_NAME)
+            for relative in (
+                "agent_state/agents/code",
+                "agent_state/private_instances/scope/code",
+                SYSTEM_USAGE_STORAGE_NAME,
+            )
         ),
         _team_store_at(root / "teams"),
     ]
     # Linked in under the name of the database it holds, so following the link would reach it.
     outside = _store_at(tmp_path / "outside/alias")
-    (root / "agents/alias").symlink_to(outside.parent.parent, target_is_directory=True)
-    linked = root / "agents/linked/sessions/linked.db"
+    (root / "agent_state/agents/alias").symlink_to(outside.parent.parent, target_is_directory=True)
+    linked = root / "agent_state/agents/linked/sessions/linked.db"
     linked.parent.mkdir(parents=True)
     linked.symlink_to(outside)
-    garbage = root / "agents/garbage/sessions/garbage.db"
+    garbage = root / "agent_state/agents/garbage/sessions/garbage.db"
     garbage.parent.mkdir(parents=True)
     garbage.write_bytes(b"not a database")
-    (root / "agents/empty/sessions").mkdir(parents=True)
-    locked, full = _store_at(root / "agents/locked"), _store_at(root / "agents/full")
+    (root / "agent_state/agents/empty/sessions").mkdir(parents=True)
+    locked, full = _store_at(root / "agent_state/agents/locked"), _store_at(root / "agent_state/agents/full")
     write_backup = write_conversion_backup
 
     def backup_without_space(database: Path, descriptors: ExitStack, **sizes: Any) -> None:  # noqa: ANN401
@@ -1910,7 +1914,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     assert elapsed < 10
     assert all(_is_converted(database) for database in converted)
     assert outside.read_bytes() == before
-    assert not (root / "agents/empty/sessions/empty.db").exists()
+    assert not (root / "agent_state/agents/empty/sessions/empty.db").exists()
     assert sorted(_skipped(logs, "conversation_conversion_skipped_store")) == sorted(
         str(path) for path in (full, garbage, linked, locked)
     )
@@ -1939,8 +1943,8 @@ async def test_the_startup_sweep_skips_an_unlistable_private_instance(tmp_path: 
     """A private instance directory worker code made unlistable is logged and skipped, and startup goes on."""
     paths, root = _runtime(tmp_path)
     healthy = _team_store_at(root / "teams")
-    hidden = _store_at(root / "private_instances/scope/code")
-    scope = root / "private_instances/scope"
+    hidden = _store_at(root / "agent_state/private_instances/scope/code")
+    scope = root / "agent_state/private_instances/scope"
     scope.chmod(0)
     try:
         with capture_logs() as logs:
@@ -1958,8 +1962,8 @@ async def test_the_startup_sweep_skips_an_unlistable_private_instance(tmp_path: 
 async def test_the_startup_sweep_skips_a_store_it_cannot_read(tmp_path: Path) -> None:
     """A store worker code made unreadable is logged and skipped, and the others convert."""
     paths, root = _runtime(tmp_path)
-    healthy = _store_at(root / "agents/code")
-    unreadable = _store_at(root / "agents/blocked")
+    healthy = _store_at(root / "agent_state/agents/code")
+    unreadable = _store_at(root / "agent_state/agents/blocked")
     unreadable.parent.chmod(0)
     try:
         with capture_logs() as logs:

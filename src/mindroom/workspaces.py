@@ -7,7 +7,7 @@ import shutil
 import stat
 import threading
 from dataclasses import dataclass
-from errno import EACCES, EINVAL, ENODATA, ENOTSUP, EPERM
+from errno import EACCES, EINVAL, ELOOP, ENODATA, ENOTDIR, ENOTSUP, EPERM
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,15 +31,15 @@ __all__ = [
     "MIND_TEMPLATE_CONTEXT_FILES",
     "MIND_WORKSPACE_TEMPLATE",
     "ResolvedAgentWorkspace",
+    "confined_directory_path",
     "control_plane_owns_private_templates",
     "ensure_workspace_knowledge_links",
     "ensure_workspace_template",
     "iter_local_copy_source_entries",
-    "resolve_agent_workspace_from_state_path",
-    "resolve_relative_path_within_root",
+    "resolve_agent_workspace_from_scope",
     "resolve_relative_path_within_root_preserving_leaf",
     "resolve_workspace_relative_path",
-    "runs_in_dedicated_worker",
+    "runs_in_sandbox_runner",
     "validate_local_copy_source_dir",
     "validate_local_copy_source_path",
     "validate_workspace_template_dir",
@@ -148,7 +148,7 @@ def validate_local_copy_source_dir(
     return resolved_source_dir
 
 
-def resolve_relative_path_within_root(
+def _resolve_relative_path_within_root(
     root: Path,
     relative_path: str | Path,
     *,
@@ -187,7 +187,7 @@ def resolve_workspace_relative_path(
     field_name: str,
 ) -> Path:
     """Resolve one workspace-relative path and reject symlink escapes."""
-    return resolve_relative_path_within_root(
+    return _resolve_relative_path_within_root(
         root,
         relative_path,
         field_name=field_name,
@@ -219,7 +219,7 @@ def _copy_workspace_template(
         open_directory_within_root(resolved_template_dir) as template_fd,
     ):
         for source_path, relative_path in iter_local_copy_source_entries(resolved_template_dir):
-            resolve_relative_path_within_root(
+            _resolve_relative_path_within_root(
                 workspace_path,
                 relative_path,
                 field_name="workspace template destination",
@@ -383,12 +383,9 @@ def ensure_workspace_knowledge_links(
         _apply_workspace_knowledge_links(knowledge_fd, knowledge_root, desired_links)
 
 
-def runs_in_dedicated_worker(runtime_paths: RuntimePaths) -> bool:
-    """Return whether this process is a sandbox runner pinned to one dedicated worker."""
-    return (
-        runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
-        and runtime_paths.env_value(SANDBOX_RUNTIME_ENV_BY_KEY["dedicated_worker_key"]) is not None
-    )
+def runs_in_sandbox_runner(runtime_paths: RuntimePaths) -> bool:
+    """Return whether this process serves sandbox runner requests, dedicated or static."""
+    return runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
 
 
 def control_plane_owns_private_templates(runtime_paths: RuntimePaths) -> bool:
@@ -398,7 +395,7 @@ def control_plane_owns_private_templates(runtime_paths: RuntimePaths) -> bool:
     and seeds requester workspaces from them; a runner resolves the same paths
     against its own config location, where they need not exist.
     """
-    return runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+    return runs_in_sandbox_runner(runtime_paths)
 
 
 def _template_unavailable_in_sandbox_runner(template_dir: Path, runtime_paths: RuntimePaths) -> bool:
@@ -406,31 +403,49 @@ def _template_unavailable_in_sandbox_runner(template_dir: Path, runtime_paths: R
     return control_plane_owns_private_templates(runtime_paths) and not template_dir.expanduser().is_dir()
 
 
-def _resolve_workspace(
+def confined_directory_path(root: Path, relative: Path, *, field_name: str, create: bool = False) -> Path:
+    """Check (or create) a directory below an already canonical root without following descendant links."""
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    try:
+        with open_directory_within_root(root, relative, create=create):
+            pass
+    except FileNotFoundError:
+        if create:
+            raise
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) and exc.errno not in {ENOTDIR, ELOOP}:
+            raise
+        msg = f"{field_name} must stay within the workspace or state namespace without symlinks: {root / relative}"
+        raise ValueError(msg) from exc
+    return root / relative
+
+
+def resolve_agent_workspace_from_scope(
     agent_name: str,
     config: Config,
     *,
     runtime_paths: RuntimePaths,
-    state_storage_path: Path,
-    use_state_storage_path: bool,
-    create: bool,
+    scope_root: Path,
+    use_private_scope: bool,
+    create: bool = False,
 ) -> ResolvedAgentWorkspace:
+    """Resolve one agent's workspace from its logical scope root, without following links."""
     private_config = config.get_agent(agent_name).private
     file_memory = memory_backend(config, agent_name) == "file"
 
+    storage_root = runtime_paths.storage_root.expanduser().resolve()
+    relative_parent = scope_root.expanduser().relative_to(storage_root)
     if private_config is None:
-        # Every shared agent works in its own workspace; with file memory, its memory files live there too.
-        lexical_root = state_storage_path.expanduser() / "workspace"
-        root = resolve_workspace_relative_path(
-            state_storage_path,
-            "workspace",
+        root = confined_directory_path(
+            storage_root,
+            relative_parent / "workspace",
             field_name="agent workspace root",
+            create=create,
         )
-        if create:
-            root.mkdir(parents=True, exist_ok=True)
         return ResolvedAgentWorkspace(
             root=root,
-            lexical_root=lexical_root,
+            lexical_root=root,
             context_files=(),
             file_memory_path=root if file_memory else None,
         )
@@ -442,20 +457,13 @@ def _resolve_workspace(
         else None
     )
 
-    if not use_state_storage_path:
+    if not use_private_scope:
         msg = f"Private agent '{agent_name}' requires an active execution identity to resolve requester-local state"
         raise ValueError(msg)
 
-    lexical_root = state_storage_path.expanduser() / root_path
-    root = resolve_workspace_relative_path(
-        state_storage_path,
-        root_path,
-        field_name="private.root",
-    )
-    if create:
-        root.mkdir(parents=True, exist_ok=True)
-        if template_dir is not None and not _template_unavailable_in_sandbox_runner(template_dir, runtime_paths):
-            _copy_workspace_template(root, template_dir=template_dir)
+    root = confined_directory_path(storage_root, relative_parent / root_path, field_name="private.root", create=create)
+    if create and template_dir is not None and not _template_unavailable_in_sandbox_runner(template_dir, runtime_paths):
+        _copy_workspace_template(root, template_dir=template_dir)
 
     context_files = tuple(
         resolve_workspace_relative_path(
@@ -467,27 +475,7 @@ def _resolve_workspace(
     )
     return ResolvedAgentWorkspace(
         root=root,
-        lexical_root=lexical_root,
+        lexical_root=root,
         context_files=context_files,
         file_memory_path=root if file_memory else None,
-    )
-
-
-def resolve_agent_workspace_from_state_path(
-    agent_name: str,
-    config: Config,
-    *,
-    runtime_paths: RuntimePaths,
-    state_storage_path: Path,
-    use_state_storage_path: bool,
-    create: bool = False,
-) -> ResolvedAgentWorkspace:
-    """Resolve one agent's workspace when the caller already knows the state root."""
-    return _resolve_workspace(
-        agent_name,
-        config,
-        runtime_paths=runtime_paths,
-        state_storage_path=state_storage_path.expanduser(),
-        use_state_storage_path=use_state_storage_path,
-        create=create,
     )

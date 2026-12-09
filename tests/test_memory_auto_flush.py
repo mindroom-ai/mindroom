@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -41,7 +42,6 @@ from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushW
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import LoggedRun
@@ -67,7 +67,6 @@ from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     import httpx
 
@@ -261,6 +260,19 @@ def _deny_path_operation(
     operation: str = "lstat",
     message: str = "owner record could not be read",
 ) -> Iterator[None]:
+    if blocked.name == ".mindroom-private-instance.json":
+        from mindroom.private_storage import private_instance_identity_store  # noqa: PLC0415
+
+        load = private_instance_identity_store.load_private_instance_record_payload
+
+        def denied_owner(path: Path, *, dir_fd_root: Path | int | None = None) -> object:
+            if isinstance(dir_fd_root, Path) and dir_fd_root / path == blocked:
+                raise PermissionError(message)
+            return load(path, dir_fd_root=dir_fd_root)
+
+        with patch.object(private_instance_identity_store, "load_private_instance_record_payload", denied_owner):
+            yield
+        return
     original = getattr(type(blocked), operation)
 
     def denied(path: Path, **kwargs: object) -> object:
@@ -471,36 +483,6 @@ async def test_a_write_does_not_schedule_an_unverified_private_instance(tmp_path
         await worker._run_cycle()
     open_store.assert_not_called()
     assert not extractor.calls
-
-
-@pytest.mark.asyncio
-async def test_workspace_owner_backfill_flushes_existing_turns_for_all_agents_in_that_scope(
-    tmp_path: Path,
-    extractor: _Extractor,
-) -> None:
-    """A workspace-only access verifies the shared owner record without saving a turn."""
-    config, clock = _private_config(tmp_path), _Clock()
-    config.agents["peer"] = config.agents["mind"].model_copy(update={"display_name": "Peer"})
-    (await _started(config, clock))._unsubscribe()
-    paths = runtime_paths_for(config)
-    alice = _requester(config, ALICE)
-    worker_key = resolve_worker_key("user", alice, agent_name="mind")
-    assert worker_key is not None
-    scope_root = private_instance_scope_root_path(tmp_path, worker_key)
-    for agent in config.agents:
-        session = _thread(agent)
-        _seed(config, session, [_run(agent, session, T0 + 10)], agent=agent, identity=_requester(config, ALICE, agent))
-    (tmp_path / "tracking" / scope_root.relative_to(tmp_path) / ".mindroom-private-instance.json").unlink()
-
-    worker = _worker(config, clock)
-    await worker._run_cycle()
-    assert not extractor.calls
-
-    resolve_agent_runtime("mind", config, paths, alice, create=True)
-    await worker._run_cycle()
-    await worker._run_cycle()
-
-    assert extractor.lines() == [_lines("mind"), _lines("peer")]
 
 
 @pytest.mark.asyncio
@@ -987,13 +969,12 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
         tmp_path,
         agents={
             "agent_a": AgentConfig(display_name="Agent A", memory_backend="none"),
-            "agent_b": AgentConfig(display_name="Agent B", memory_backend="file"),
+            "agent_a_": AgentConfig(display_name="Agent B", memory_backend="file"),
         },
     )
     paths = runtime_paths_for(config)
     root = paths.storage_root / "agents" / "agent_a"
     root.mkdir(parents=True)
-    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
     worker = await _started(config)
     session = _thread("shared")
     _seed(config, session, [_run(f"old-{i}", session, T0 + i + 1) for i in range(12)], agent="agent_a")
@@ -1007,7 +988,7 @@ async def test_unresolved_shared_workspace_cursor_does_not_skip_the_peers_first_
     assert not volume.stamp_path.exists()
     assert progress.read_bytes() == before
 
-    _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
+    _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_a_")
     await worker._run_cycle()
 
     assert extractor.lines() == [_lines("new_b")]
@@ -1606,7 +1587,7 @@ async def test_private_discovery_retries_directory_errors(
     worker = _worker(config, clock)
     worker_key = resolve_worker_key("user", alice, agent_name="mind")
     assert worker_key is not None
-    scope_root = private_instance_scope_root_path(tmp_path, worker_key)
+    scope_root = private_instance_scope_root_path(tmp_path / "agent_state", worker_key)
     unreadable = {"namespace": scope_root.parent, "instance": scope_root, "agent": scope_root / "mind"}[level]
 
     healthy_instances = [] if level == "namespace" else [("mind", BOB)]
@@ -2231,7 +2212,7 @@ async def test_startup_migrates_flush_progress_for_all_locatable_agents(tmp_path
     _seed(config, session, [_run("first", session, T0), _run("next", session, T0 + 1)], agent="removed")
     _seed(config, session, [_run("earlier", session, T0), _run("later", session, T0 + 1)])
     del config.agents["removed"]
-    corrupt = tmp_path / "agents" / "broken" / "sessions" / "broken.db"
+    corrupt = tmp_path / "agent_state" / "agents" / "broken" / "sessions" / "broken.db"
     corrupt.parent.mkdir(parents=True)
     corrupt.write_bytes(b"not a database")
     legacy = {"marker": [T0, "first"], "updated_at": T0 + 10, "failures": 2, "recheck_at": 3}

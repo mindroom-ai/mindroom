@@ -27,7 +27,12 @@ from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part, resolve_session_state_root
+from mindroom.constants import (
+    AGENT_NAME_PATTERN,
+    agent_session_namespace,
+    normalize_worker_dir_part,
+    resolve_session_state_root,
+)
 from mindroom.history.legacy_stored_tool_calls import repair_legacy_tool_calls
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
@@ -252,12 +257,13 @@ def _migrate_configured_databases(
 
 def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, *, defer: bool) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
+    agent_root = agent_session_namespace(runtime_paths)
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
         (directory, names, HistoryScope(kind="agent", scope_id=names.storage_name))
-        for directory in _directories(root / "agents", blockers)
+        for directory in _directories(agent_root / "agents", blockers)
         for names in _shared_agent_databases(directory, blockers)
     ]
-    for scope in _directories(root / "private_instances", blockers):
+    for scope in _directories(agent_root / "private_instances", blockers):
         stores.extend(
             (directory, TableNames(directory.name), HistoryScope(kind="agent", scope_id=directory.name))
             for directory in _directories(scope, blockers)
@@ -280,8 +286,7 @@ def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, 
             if _path_mode(path):
                 _prepare_at_startup(path, names, owner, blockers, defer=defer)
         except Exception as error:
-            # Worker code can write session databases, so one that is linked, unreadable, locked, or malformed must not
-            # stop startup. Its owner converts it with the full lock timeout when it next opens it, or fails alone.
+            # An unreadable, locked, or malformed store should fail on its own, not stop all of startup.
             if blockers is not None:
                 blockers.append(f"conversation_storage: skipped {path}")
             logger.warning("conversation_conversion_skipped_store", path=str(path), error=str(error))
@@ -353,7 +358,7 @@ def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
             if child.name not in OS_NOISE_ENTRY_NAMES and stat.S_ISDIR(_path_mode(child))
         ]
     except OSError as error:
-        # Worker code can make a state directory unlistable; skip the stores beneath it instead of stopping startup.
+        # Skip stores beneath an unlistable directory instead of stopping startup.
         if blockers is not None:
             blockers.append(f"conversation_storage: cannot list {root}")
         logger.warning("conversation_conversion_skipped_store", path=str(root), error=str(error))

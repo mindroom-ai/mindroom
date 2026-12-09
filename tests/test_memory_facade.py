@@ -28,7 +28,7 @@ from mindroom.memory.functions import store_conversation_memory as public_store_
 from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
 from mindroom.memory.prompting import format_memories_as_context
 from mindroom.prompts import MEMORY_CONTEXT_PROMPT_TEMPLATE
-from mindroom.tool_system.worker_routing import agent_state_root_path, agent_workspace_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path, agent_workspace_root_path
 from tests.memory_test_support import MockTeamConfig
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.support.turn_mocks import make_visible_message
@@ -220,10 +220,10 @@ class TestMemoryFacade:
     async def test_memory_instance_creation(self, mock_memory: AsyncMock, storage_path: Path, config: Config) -> None:
         with patch("mindroom.memory._backend.create_memory_instance", return_value=mock_memory) as mock_create:
             await add_agent_memory("Test content", "test_agent", config)
-            assert mock_create.call_args[0][0] == agent_state_root_path(storage_path, "test_agent")
+            assert mock_create.call_args[0][0] == agent_scope_root_path(storage_path / "agent_state", "test_agent")
 
             await search_agent_memories("query", "test_agent", config)
-            assert mock_create.call_args[0][0] == agent_state_root_path(storage_path, "test_agent")
+            assert mock_create.call_args[0][0] == agent_scope_root_path(storage_path / "agent_state", "test_agent")
 
     @pytest.mark.asyncio
     async def test_add_agent_memory(self, mock_memory: AsyncMock, config: Config) -> None:
@@ -515,7 +515,7 @@ class TestMemoryFacade:
         assert result["id"] == "mem-team"
         # The agent's own store holds no such scope, so the team's one store answers.
         assert [call.args[0] for call in mock_create.call_args_list] == [
-            agent_state_root_path(storage_path, "test_agent"),
+            agent_scope_root_path(storage_path / "agent_state", "test_agent"),
             _mem0_team_store_root(config),
         ]
 
@@ -816,7 +816,7 @@ class TestMemoryFacade:
             await store_conversation_memory("What is 2+2?", "calculator", "session123", config)
 
         mock_create.assert_called_once_with(
-            agent_state_root_path(storage_path, "calculator"),
+            agent_scope_root_path(storage_path / "agent_state", "calculator"),
             config,
             runtime_paths=runtime_paths_for(config),
         )
@@ -939,7 +939,7 @@ class TestMemoryFacade:
             await add_agent_memory("Remember this", "general", config)
 
         mock_create.assert_called_once_with(
-            agent_state_root_path(storage_path, "general"),
+            agent_scope_root_path(storage_path / "agent_state", "general"),
             config,
             runtime_paths=runtime_paths_for(config),
         )

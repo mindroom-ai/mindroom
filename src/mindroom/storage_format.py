@@ -43,7 +43,7 @@ __all__ = [
     "validate_storage_format_config",
 ]
 
-CURRENT_STORAGE_FORMAT_VERSION: int = 1
+CURRENT_STORAGE_FORMAT_VERSION: int = 2
 MIN_SUPPORTED_STORAGE_FORMAT_VERSION: int = 0
 STORAGE_FORMAT_FILENAME = "storage_format.json"
 UPGRADE_GUIDE_URL = "https://docs.mindroom.chat/deployment/upgrades/#storage-format-and-upgrade-hops"
@@ -53,6 +53,7 @@ _PRIMARY_TRACKING_LOCKS = frozenset({"runtime.lock", "personal_agents.lock", "co
 _UPGRADE_SENTINEL = ".mindroom-storage-upgrade.json"
 _PRIMARY_SENTINELS = ("matrix_state.yaml", "memory_flush_state.json", "memory_flush_state.json.tmp", _UPGRADE_SENTINEL)
 _PRIMARY_DIRS = (
+    "agent_state",
     "private_instances",
     "teams",
     "system",

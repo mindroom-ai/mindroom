@@ -149,7 +149,7 @@ def test_an_instance_an_agent_account_owns_gets_no_graph(tmp_path: Path) -> None
     worker_key = resolve_worker_key("user", identity, agent_name="pal")
     assert worker_key is not None
     ensure_private_instance_identity(paths.storage_root, worker_key=worker_key, requester_id=agent_id)
-    (private_instance_scope_root_path(paths.storage_root, worker_key) / "pal").mkdir()
+    (private_instance_scope_root_path(paths.storage_root, worker_key) / "pal").mkdir(parents=True)
 
     scopes = graph_scopes(config, paths)
 

@@ -12,7 +12,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 
-from mindroom.constants import RuntimePaths, resolve_session_state_root
+from mindroom.constants import (
+    RuntimePaths,
+    agent_session_namespace,
+    normalize_worker_dir_part,
+    resolve_session_state_root,
+)
 from mindroom.llm.runs import provider_calls_from_dicts
 from mindroom.llm.usage import TOKEN_FIELDS
 from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
@@ -175,15 +180,8 @@ def discover_self_usage_sources(
     )
     names = TableNames(agent_name)
     database = names.database_path(resolved.session_state_root)
-    if resolved.execution.is_private:
-        worker_key = resolved.execution.worker_key
-        if worker_key is None:
-            return (_discovery_unavailable("self"),)
-        relative = names.database_path(Path("private_instances") / worker_dir_name(worker_key) / agent_name)
-        scope: _UsageStorageScope = "private_agent"
-    else:
-        relative = names.database_path(Path("agents") / agent_name)
-        scope = "shared_agent"
+    logical_relative = names.database_path(resolved.scope_path)
+    scope: _UsageStorageScope = "private_agent" if resolved.execution.is_private else "shared_agent"
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         from psycopg import Error  # noqa: PLC0415 - optional postgres extra
@@ -191,12 +189,13 @@ def discover_self_usage_sources(
         try:
             backend = get_postgres_backend(settings, initialize=False)
         except (Error, OSError):
-            return (_discovery_unavailable(relative.as_posix(), scope),)
+            return (_discovery_unavailable(logical_relative.as_posix(), scope),)
         if backend is None:
-            return (UsageStorageDiagnostic(relative.as_posix(), "absent", "database absent", scope),)
+            return (UsageStorageDiagnostic(logical_relative.as_posix(), "absent", "database absent", scope),)
         key = agent_store_key(agent_name, resolved.execution)
-        return (_postgres_source(backend, key, session_root, relative, config),)
-    candidate = _safe_candidate(session_root, relative)
+        return (_postgres_source(backend, key, session_root, logical_relative, config),)
+    namespace = agent_session_namespace(runtime_paths).relative_to(session_root)
+    candidate = _safe_candidate(session_root, namespace / logical_relative)
     if candidate is None or candidate != database.expanduser().resolve():
         return (_discovery_unavailable("self"),)
     return (
@@ -300,8 +299,9 @@ def discover_admin_usage_sources(
             )
         except (Error, OSError):
             return (_discovery_unavailable("admin"),)
-    sources = _shared_agent_sources(root, config)
-    sources.extend(_private_agent_sources(root, config, runtime_paths.storage_root))
+    namespace = agent_session_namespace(runtime_paths).relative_to(root)
+    sources = _shared_agent_sources(root, namespace, config)
+    sources.extend(_private_agent_sources(root, namespace, config, runtime_paths.storage_root))
     sources.extend(_team_sources(root, config))
     system_path = _safe_candidate(
         root,
@@ -381,13 +381,14 @@ def _session_root(runtime_paths: RuntimePaths) -> Path:
 
 def _shared_agent_sources(
     root: Path,
+    namespace: Path,
     config: Config,
 ) -> list[UsageStorageSource | UsageStorageDiagnostic]:
     sources: list[UsageStorageSource | UsageStorageDiagnostic] = []
     for agent_name, agent_config in config.agents.items():
         if agent_config.private is not None:
             continue
-        relative = TableNames(agent_name).database_path(Path("agents") / agent_name)
+        relative = TableNames(agent_name).database_path(namespace / "agents" / normalize_worker_dir_part(agent_name))
         candidate = _safe_candidate(root, relative)
         if candidate is None:
             sources.append(_discovery_unavailable(relative.as_posix(), "shared_agent"))
@@ -406,10 +407,11 @@ def _shared_agent_sources(
 
 def _private_agent_sources(
     root: Path,
+    namespace: Path,
     config: Config,
     state_root: Path,
 ) -> list[UsageStorageSource | UsageStorageDiagnostic]:
-    entries = _directory_entries(root / "private_instances")
+    entries = _directory_entries(root / namespace / "private_instances")
     if isinstance(entries, UsageStorageDiagnostic):
         return [replace(entries, scope="private_agent")]
     private_agents = tuple(name for name, agent in config.agents.items() if agent.private is not None)
@@ -422,7 +424,7 @@ def _private_agent_sources(
         if worker_directory.is_symlink() or not worker_directory.is_dir():
             sources.append(_discovery_unavailable(worker_directory.relative_to(root).as_posix(), "private_agent"))
             continue
-        # Ownership lives with runtime state, even when sessions use a separate root.
+        # Ownership lives in primary tracking, even when sessions use a separate volume.
         try:
             owner = load_private_instance_identity(
                 state_root,
@@ -432,7 +434,7 @@ def _private_agent_sources(
             owner = None
         for agent_name in private_agents:
             relative = TableNames(agent_name).database_path(
-                Path("private_instances") / worker_directory.name / agent_name,
+                namespace / "private_instances" / worker_directory.name / agent_name,
             )
             candidate = _safe_candidate(root, relative)
             if candidate is None:

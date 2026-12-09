@@ -160,8 +160,8 @@ async def test_the_startup_sweep_adopts_agent_rows_and_leaves_team_and_system_ro
     """Agents' databases, shared or private, adopt their rows; a team's and the system usage database keep theirs."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
-    shared = _v2_database(root / "agents/code", _session("old", _DISPLAY_NAME_ID))
-    private = _agno_database(root / "private_instances/scope/code", _session("old", _DISPLAY_NAME_ID))
+    shared = _v2_database(root / "agent_state/agents/code", _session("old", _DISPLAY_NAME_ID))
+    private = _agno_database(root / "agent_state/private_instances/scope/code", _session("old", _DISPLAY_NAME_ID))
     # A team bot's turn on an agent path saves an agent row its team scope owns.
     crew = HistoryScope(kind="team", scope_id="crew")
     team = _v2_database(

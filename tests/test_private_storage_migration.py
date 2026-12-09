@@ -54,7 +54,7 @@ def _paths(tmp_path: Path, *, separate: bool = True) -> RuntimePaths:
     return resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=root,
-        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(sessions)},
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(sessions)} if separate else {},
     )
 
 
@@ -217,7 +217,7 @@ async def test_startup_preserves_recordless_scopes_without_adopting_them(
     unclaimed = [
         instance
         for instance in private_instances_for_agent(paths.storage_root, "writer", worker_scope)
-        if instance.state_root == old / "writer"
+        if instance.scope_root == old / "writer"
     ]
     assert len(unclaimed) == 1
     assert unclaimed[0].requester_id is None
@@ -399,7 +399,7 @@ async def test_entries_planted_after_the_receipt_are_never_read(tmp_path: Path, 
         planted.write_text("not a scope")
     elif plant == "record":
         planted = current
-        (current / _RECORD).write_text("{")
+        (paths.storage_root / "tracking" / current.relative_to(paths.storage_root) / _RECORD).write_text("{")
     elif plant == "intent":
         planted = current
         (current / _INTENT).write_text('{"unrelated": true}')
@@ -821,14 +821,16 @@ async def test_abrupt_process_exit_leaves_harmless_partial_temporary(
         timeout=20,
     )
     assert result.returncode == 17, result.stderr
-    temporaries = list(paths.storage_root.glob(f"private_instances/*/{reserved}.*.tmp"))
+    temporary_root = paths.storage_root / ("tracking" if reserved == _RECORD else "")
+    temporaries = list(temporary_root.glob(f"private_instances/*/{reserved}.*.tmp"))
     assert len(temporaries) == 1
     temporary = temporaries[0]
     assert temporary.read_bytes() == b'{"partial":'
     await migration.migrate_private_storage(paths)
     target = private_instance_scope_root_path(paths.storage_root, _NEW)
     assert source.is_symlink()
-    assert (target / temporary.name).read_bytes() == b'{"partial":'
+    kept = temporary if reserved == _RECORD else target / temporary.name
+    assert kept.read_bytes() == b'{"partial":'
     assert load_private_instance_identity(paths.storage_root, target).worker_key == _NEW
 
 
@@ -855,11 +857,11 @@ async def test_current_runtime_export_and_mounts_find_migrated_contents(tmp_path
     )
     # The requester's first turn after the move records the scope the thread exporter trusts.
     runtime = resolve_agent_runtime("writer", config, paths, identity, create=True)
-    assert (runtime.state_root / "workspace/notes.txt").read_bytes() == b"private workspace\x00retained"
+    assert (runtime.workspace.root / "notes.txt").read_bytes() == b"private workspace\x00retained"
     assert (runtime.session_state_root / "sessions/credentials.bin").read_bytes() == b"opaque credentials"
     targets = _private_targets(config, paths, "writer", "@writer:example.org", AgentThreadExportConfig())
     assert len(targets) == 1
-    assert targets[0].output_dir == runtime.state_root / "workspace/thread_exports"
+    assert targets[0].output_dir == runtime.workspace.root / "thread_exports"
     assert _REQUESTER in targets[0].required_member_user_ids
     mounts = plan_scoped_workspace_mounts(
         worker_key=runtime.execution.worker_key,
@@ -902,6 +904,7 @@ def test_worker_mount_plan_never_infers_historical_access(tmp_path: Path, state:
         foreign_key = reconstruct_private_instance_worker_key(historical_key, "alice/bob")
         ensure_private_instance_identity(tmp_path, worker_key=foreign_key, requester_id="alice/bob")
         foreign = private_instance_scope_root_path(tmp_path, foreign_key)
+        foreign.mkdir(parents=True, exist_ok=True)
         private_instance_scope_root_path(tmp_path, historical_key).symlink_to(foreign.name)
 
     config = Config(
@@ -1185,9 +1188,10 @@ async def test_completed_aliases_reject_tampering(tmp_path: Path, damage: str) -
         old.unlink()
         old.symlink_to(new)
     elif damage == "owner":
-        payload = json.loads((new / _RECORD).read_text())
+        record = paths.storage_root / "tracking" / new.relative_to(paths.storage_root) / _RECORD
+        payload = json.loads(record.read_text())
         payload["requester_id"] = "@other:example.org"
-        (new / _RECORD).write_text(json.dumps(payload))
+        record.write_text(json.dumps(payload))
     elif damage == "mirror":
         old_mirror.unlink()
         old_mirror.symlink_to("different")
@@ -1288,9 +1292,10 @@ async def test_recovery_aliases_require_recorded_publication_state(
         if damage == "primary_before_session":
             old_mirror.unlink()
         else:
-            payload = json.loads((new / _RECORD).read_text())
+            record = paths.storage_root / "tracking" / new.relative_to(paths.storage_root) / _RECORD
+            payload = json.loads(record.read_text())
             payload["worker_key"] = _OLD
-            (new / _RECORD).write_text(json.dumps(payload))
+            record.write_text(json.dumps(payload))
     if damage == "primary_before_session":
         await _start_leaving_invalid(paths, new)
     elif damage == "changed_owner":

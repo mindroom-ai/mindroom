@@ -2167,6 +2167,7 @@ def _create_sandbox_agent(
         storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
         agent_runtime = ResolvedAgentRuntime(
             execution=storage.execution,
+            scope_path=storage.scope_path,
             state_root=storage.state_root,
             session_state_root=storage.session_state_root,
             workspace=storage.workspace(config, runtime_paths, create=False),

@@ -1,4 +1,4 @@
-"""Backend-independent notifications of committed conversation activity and newly verifiable stores."""
+"""Backend-independent notifications of committed conversation activity."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
 
 __all__ = [
-    "PrivateOwnerBackfill",
     "SessionActivity",
     "SessionActivityScope",
     "notify_session_activity",
@@ -45,14 +44,7 @@ class SessionActivity:
     session_id: str
 
 
-@dataclass(frozen=True)
-class PrivateOwnerBackfill:
-    """A recovered primary owner record can expose existing stores, potentially for several agents."""
-
-    storage_root: Path
-
-
-type _Listener = Callable[[SessionActivity | PrivateOwnerBackfill], None]
+type _Listener = Callable[[SessionActivity], None]
 _listeners: dict[object, ReferenceType[_Listener]] = {}
 _dead_tokens: deque[object] = deque()
 _lock = Lock()
@@ -82,7 +74,7 @@ def subscribe_session_activity(callback: _Listener) -> Callable[[], None]:
     return unsubscribe
 
 
-def notify_session_activity(event: SessionActivity | PrivateOwnerBackfill) -> None:
+def notify_session_activity(event: SessionActivity) -> None:
     """Publish a durable change without holding the subscriber lock or failing the writer."""
     with _lock:
         _discard_dead_listeners()

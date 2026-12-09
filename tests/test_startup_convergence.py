@@ -57,7 +57,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import (
-    agent_state_root_path,
+    agent_scope_root_path,
     build_requester_execution_identity,
     worker_dir_name,
     worker_root_path,
@@ -439,7 +439,7 @@ async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise
         {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
     )
     noise = paths.storage_root / "private_instances" / "lost+found"
-    noise.mkdir()
+    noise.mkdir(parents=True)
     if permission_error == "simulated":
         iterdir = Path.iterdir
 
@@ -462,14 +462,14 @@ async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise
             noise.chmod(0o700)
 
     assert (pre, post) == ((), ())
-    assert (cursor, volume.format_version) == ([covered.seq, RUN_DONE], 1)
-    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
+    assert (cursor, volume.format_version) == ([covered.seq, RUN_DONE], 2)
+    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 2
 
 
 def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:
     scope = graph_scope(agent, config, paths, None)
     root = paths.storage_root
-    scope_key = agent_state_root_path(root, agent).relative_to(root).as_posix()
+    scope_key = agent_scope_root_path(root, agent).relative_to(root).as_posix()
     flush = _write(
         root / "tracking" / "memory_auto_flush.json",
         {"scopes": {scope_key: {session: {"marker": [10, run_id]} for session, run_id in covered_runs.items()}}},
@@ -530,7 +530,7 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     config = Config(agents={"off_": AgentConfig(display_name="Off", knowledge_graph=False)})
     assert not config.memory.auto_flush.enabled
     store = create_session_storage("off_", config, paths, None)
-    directory = paths.storage_root / "agents" / "off"
+    directory = paths.storage_root / "agent_state" / "agents" / "off"
     assert store.path == directory / "sessions" / "off_.db"
     _seed_turns(store, "healthy", "covered", "later")
     [covered, _later] = matrix_turns(store, "healthy")
@@ -558,7 +558,7 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     assert json.loads(graph.read_bytes())["sessions"]["healthy"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
 
 
-@pytest.mark.parametrize("agent_order", [("agent_a", "agent_b"), ("agent_b", "agent_a")])
+@pytest.mark.parametrize("agent_order", [("agent_a", "agent_a_"), ("agent_a_", "agent_a")])
 async def test_startup_keeps_history_markers_when_configured_agents_share_a_workspace(
     tmp_path: Path,
     agent_order: tuple[str, str],
@@ -567,7 +567,7 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
     paths = _paths(tmp_path)
     agents = {
         "agent_a": AgentConfig(display_name="Agent A", memory_backend="none", knowledge_graph=False),
-        "agent_b": AgentConfig(display_name="Agent B", memory_backend="file", knowledge_graph=True),
+        "agent_a_": AgentConfig(display_name="Agent B", memory_backend="file", knowledge_graph=True),
     }
     config = Config(
         agents={name: agents[name] for name in agent_order},
@@ -577,15 +577,14 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
     config.memory.auto_flush.enabled = True
     workspace = paths.storage_root / "agents" / "agent_a"
     workspace.mkdir(parents=True)
-    workspace.with_name("agent_b").symlink_to(workspace, target_is_directory=True)
     owner = create_session_storage("agent_a", config, paths, None)
     _seed_turns(owner, "history", "covered", "later")
-    peer_db = agent_session_database_path("agent_b", config, paths, None)
+    peer_db = agent_session_database_path("agent_a_", config, paths, None)
     assert owner.path.parent == peer_db.parent
     assert not peer_db.exists()
 
     flush, graph = _legacy_progress_files(paths, config, "agent_a", history="covered", second="older")
-    assert graph.stem == graph_scope("agent_b", config, paths, None).graph_name
+    assert graph.stem == graph_scope("agent_a_", config, paths, None).graph_name
     flush_payload = json.loads(flush.read_bytes())
     graph_payload = json.loads(graph.read_bytes())
     flush_payload["scopes"]["agents/agent_a"]["empty"] = {"marker": []}
@@ -652,24 +651,21 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
         ("legacy_agno3/storage/agent_code.sql", None),
     ],
 )
-async def test_post_config_sweep_upgrades_a_released_sibling_database(
+async def test_post_config_sweep_upgrades_a_database_discovered_after_pre_config(
     tmp_path: Path,
     fixture_path: str,
     before: int | None,
 ) -> None:
-    """Only the config-aware sweep finds a released DB whose name does not match the shared directory."""
+    """The configured pass handles a known store that was absent at pre-config discovery."""
     paths = _paths(tmp_path)
     config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "alias_agent")})
-    workspace = paths.storage_root / "agents" / "agent_a"
-    workspace.mkdir(parents=True)
-    workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
+    await prepare_runtime_storage(paths)
     database = agent_session_database_path("alias_agent", config, paths, None)
-    database.parent.mkdir()
+    database.parent.mkdir(parents=True)
     fixture = Path(__file__).parent / "fixtures" / fixture_path
     names = TableNames("alias_agent")
     with closing(sqlite3.connect(database)) as db:
         db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", names.sessions))
-    await prepare_runtime_storage(paths)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == before
     await prepare_configured_conversation_storage(paths, config)

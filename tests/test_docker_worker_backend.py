@@ -54,7 +54,7 @@ from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     private_instance_scope_root_path,
     resolve_unscoped_worker_key,
     resolve_worker_key,
@@ -92,7 +92,7 @@ from mindroom.workers.compatibility import WorkerProtocolMismatch
 from mindroom.workers.models import WorkerLaunchConfig, WorkerReadyProgress, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
-from mindroom.workspaces import resolve_agent_workspace_from_state_path, validate_local_copy_source_dir
+from mindroom.workspaces import resolve_agent_workspace_from_scope, validate_local_copy_source_dir
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
@@ -5345,12 +5345,12 @@ models:
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
     projected_runtime_config = load_config(projected_runtime_paths)
-    workspace = resolve_agent_workspace_from_state_path(
+    workspace = resolve_agent_workspace_from_scope(
         "alpha",
         projected_runtime_config,
         runtime_paths=projected_runtime_paths,
-        state_storage_path=tmp_path / "private-root",
-        use_state_storage_path=True,
+        scope_root=projected_runtime_paths.storage_root / "private-root",
+        use_private_scope=True,
         create=True,
     )
 
@@ -5549,8 +5549,8 @@ def test_docker_backend_projects_shared_agent_for_narrower_user_agent_worker(
     volumes = _volumes_by_source(fake_client.containers.run_calls[0]["volumes"])
     projected_config = yaml.safe_load((_projection_root(volumes) / "config.yaml").read_text(encoding="utf-8"))
     assert list(projected_config["agents"]) == ["alpha"]
-    assert str(agent_state_root_path(tmp_path, "alpha") / "workspace") in volumes
-    assert str(agent_state_root_path(tmp_path, "alpha")) not in volumes
+    assert str(agent_scope_root_path(tmp_path, "alpha") / "workspace") in volumes
+    assert str(agent_scope_root_path(tmp_path, "alpha")) not in volumes
 
 
 def test_docker_backend_precreates_nested_storage_mount_targets(
@@ -5651,7 +5651,9 @@ def test_docker_backend_never_mounts_a_missing_or_linked_private_workspace(
         "@alice:localhost",
     )
     ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="@mallory:localhost")
-    (private_instance_scope_root_path(tmp_path, worker_key) / "alpha").symlink_to(
+    scope = private_instance_scope_root_path(tmp_path, worker_key)
+    scope.mkdir(parents=True, exist_ok=True)
+    (scope / "alpha").symlink_to(
         victim_workspace.parent,
         target_is_directory=True,
     )

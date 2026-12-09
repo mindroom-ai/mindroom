@@ -363,7 +363,12 @@ def validated_config(
         # Ambient session storage must not outlive the invocation-owned root.
         runtime_paths = replace(
             runtime_paths,
-            process_env={**runtime_paths.process_env, SESSION_STORAGE_PATH_ENV: str(storage)},
+            process_env={
+                name: value for name, value in runtime_paths.process_env.items() if name != SESSION_STORAGE_PATH_ENV
+            },
+            env_file_values={
+                name: value for name, value in runtime_paths.env_file_values.items() if name != SESSION_STORAGE_PATH_ENV
+            },
         )
     flat_team_grants = team and bool(toolkits) and not isinstance(toolkits, Mapping)
     local = _local_extensions(agent, toolkits, hooks)

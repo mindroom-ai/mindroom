@@ -31,7 +31,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast
 
-from mindroom.constants import tracking_dir
+from mindroom.constants import resolve_session_state_root, tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
@@ -41,10 +41,12 @@ from mindroom.private_storage.legacy_private_storage_aliases import (
     load_private_instance_legacy_alias,
 )
 from mindroom.private_storage.private_instance_identity_store import (
+    PRIVATE_INSTANCE_RECORD_FILENAME,
     PrivateInstanceIdentity,
     load_private_instance_identity,
     load_private_instance_record_payload,
     parse_private_instance_identity_payload,
+    private_instance_record_path,
     reconstruct_private_instance_worker_key,
 )
 from mindroom.tool_system.worker_routing import private_instance_scope_root_path
@@ -56,7 +58,6 @@ if TYPE_CHECKING:
 
 __all__ = ["migrate_private_storage"]
 
-_RECORD = ".mindroom-private-instance.json"
 _INTENT = ".mindroom-private-storage-migration.json"
 _LOCK = ".mindroom-storage-upgrade.lock"
 _RECEIPT = "private_storage_migrated.json"
@@ -91,10 +92,7 @@ def _directory(path: Path) -> os.stat_result | None:
 
 
 def _roots(runtime_paths: RuntimePaths) -> tuple[Path, Path]:
-    configured = runtime_paths.env_value("MINDROOM_SESSION_STORAGE_PATH")
-    sessions = runtime_paths.storage_root if configured is None else Path(configured).expanduser()
-    if not sessions.is_absolute():
-        sessions = runtime_paths.config_dir / sessions
+    sessions = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
     roots = runtime_paths.storage_root.absolute(), sessions.absolute()
     for root in set(roots):
         for parent in (*reversed(root.parents), root):
@@ -162,7 +160,7 @@ def _read_intent(payload: object, roots: tuple[Path, Path], scope: Path) -> _Int
         _reject("intent is outside its recorded scope")
     sessions = _recorded_location(roots[1], intent, intent.session_inode) if roots[0] != roots[1] else primary
     new = _locations(roots[0], intent)[1]
-    payload = load_private_instance_record_payload(scope / _RECORD)
+    payload = _legacy_owner_payload(roots[0], scope)
     parse_private_instance_identity_payload(payload)
     allowed = [_owner_payload(intent.old_key, intent.requester_id)]
     if primary == new:
@@ -262,15 +260,26 @@ def _leave_invalid_entry(entry: Path, error: ValueError) -> None:
     )
 
 
+def _legacy_owner_payload(primary: Path, scope: Path) -> object | None:
+    """Historical key moves precede the v2 promotion; prefer any existing tracking record."""
+    tracking = private_instance_record_path(primary, scope).relative_to(primary)
+    protected = load_private_instance_record_payload(tracking, dir_fd_root=primary)
+    if protected is not None:
+        return protected
+    return load_private_instance_record_payload(
+        scope.relative_to(primary) / PRIVATE_INSTANCE_RECORD_FILENAME,
+        dir_fd_root=primary,
+    )
+
+
 def _discover_scope(roots: tuple[Path, Path], scope: Path) -> _Intent | None:
     """Return the move one primary scope still needs, raising ``ValueError`` when its evidence is invalid."""
     _directory(scope)
     payload = load_private_instance_record_payload(scope / _INTENT)
     if payload is not None or (scope / _INTENT).exists():
         return _read_intent(payload, roots, scope)
-    record = scope / _RECORD
-    payload = load_private_instance_record_payload(record)
-    if payload is None and not record.exists():
+    payload = _legacy_owner_payload(roots[0], scope)
+    if payload is None:
         logger.warning("Preserving private scope without an owner record; not migrating", scope=str(scope))
         return None
     owner = parse_private_instance_identity_payload(payload)
@@ -437,7 +446,7 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
         _move(source, destination)
     fsync_directory_durable(destination.parent)
     write_json_file_durable(
-        destination / _RECORD,
+        private_instance_record_path(primary, destination),
         _owner_payload(intent.new_key, intent.requester_id),
         strict_atomic_replace=True,
     )

@@ -35,6 +35,7 @@ from mindroom.session_storage import agent_storage
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.storage_format import (
+    CURRENT_STORAGE_FORMAT_VERSION,
     STORAGE_FORMAT_FILENAME,
     UPGRADE_GUIDE_URL,
     FormatBridge,
@@ -267,17 +268,16 @@ def test_session_volume_has_its_own_indicators(tmp_path: Path, indicator: str) -
     assert (session / _STAMP).is_file()
 
 
-def test_real_and_symlinked_mount_roots_are_deduplicated(tmp_path: Path) -> None:
-    """Inspect and stamp one physical volume when configured paths alias it."""
+def test_symlinked_primary_mount_root_is_canonicalized(tmp_path: Path) -> None:
+    """Inspect and stamp through an operator-chosen symlink for the trusted primary root."""
     root = tmp_path / "data"
     root.mkdir()
     mount = tmp_path / "mount"
     mount.symlink_to(root, target_is_directory=True)
-    for path in (root, mount):
-        [volume] = finalize_storage_format(_paths(mount, path))
-        assert volume.root == root
-        assert volume.status == "current"
-        assert volume.stamp_path == root / _STAMP
+    [volume] = finalize_storage_format(_paths(mount))
+    assert volume.root == root
+    assert volume.status == "current"
+    assert volume.stamp_path == root / _STAMP
 
 
 @pytest.mark.parametrize("is_session", [False, True])
@@ -361,10 +361,10 @@ def test_split_volumes_report_all_failures_before_any_write(tmp_path: Path, monk
     """An incompatible or unreadable volume prevents initializing its peer."""
     root, session = tmp_path / "data", tmp_path / "sessions"
     paths = _paths(root, session)
-    stamp = _stamp(session, 2, mindroom_version=False, updated_at=[], future={"any": "value"})
+    stamp = _stamp(session, 3, mindroom_version=False, updated_at=[], future={"any": "value"})
     assert inspect_storage_format(paths)[1].status == "too_new"
     assert inspect_storage_format(paths)[1].mindroom_version is None
-    with pytest.raises(StorageFormatError, match="release supporting storage format v2"):
+    with pytest.raises(StorageFormatError, match="release supporting storage format v3"):
         finalize_storage_format(paths)
     assert not root.exists()
     _set_floor(monkeypatch)
@@ -424,7 +424,7 @@ def test_stamp_lifecycle_waits_for_blockers_and_never_rewrites_current(tmp_path:
     payload = json.loads(raw)
     assert raw.endswith(b"\n")
     assert stat.S_IMODE(converted.stamp_path.stat().st_mode) == 0o644
-    assert (payload["format_version"], payload["mindroom_version"]) == (1, __version__)
+    assert (payload["format_version"], payload["mindroom_version"]) == (CURRENT_STORAGE_FORMAT_VERSION, __version__)
     assert payload["updated_at"].endswith("Z")
     assert datetime.fromisoformat(payload["updated_at"]).tzinfo == UTC
     assert fresh.stamp_path.stat().st_mtime_ns == stat_before.st_mtime_ns
@@ -480,9 +480,9 @@ def test_cli_run_refuses_storage_before_setup_or_pairing(tmp_path: Path) -> None
 @pytest.mark.parametrize(
     ("kind", "description", "code"),
     [
-        ("fresh", "fresh (will initialize as v1", 0),
-        ("current", "v1 (current)", 0),
-        ("v0", "v0 (will be stamped to v1 once startup migrations converge", 0),
+        ("fresh", "fresh (will initialize as v2", 0),
+        ("current", "v2 (current)", 0),
+        ("v0", "v0 (will be stamped to v2 once startup migrations converge", 0),
         ("too_old", "unstamped pre-v1 (v0)", 1),
         ("too_new", "has storage format v99", 1),
         ("corrupt", "failed storage format validation", 1),
@@ -499,7 +499,7 @@ def test_doctor_reports_format_and_does_not_touch_incompatible_storage(
     root = tmp_path / "data"
     cfg = _write(tmp_path / "config.yaml", b"agents: {}\nmemory:\n  backend: none\n")
     if kind == "current":
-        _stamp(root, 1)
+        _stamp(root, CURRENT_STORAGE_FORMAT_VERSION)
     elif kind == "too_new":
         _stamp(root, 99)
     elif kind == "corrupt":
@@ -605,7 +605,7 @@ async def test_postgres_startup_stamps_storage_without_pending_sqlite_conversion
     [
         ("sqlite", "conversation_storage:"),
         ("split_sqlite", "conversation_storage:"),
-        ("aliased_sqlite", "conversation_storage:"),
+        ("normalized_sqlite", "conversation_storage:"),
         ("auto_flush_queue", "auto_flush:"),
         ("auto_flush_progress", "auto_flush:"),
         ("graph_progress", "knowledge_graph:"),
@@ -621,14 +621,13 @@ async def test_postgres_startup_withholds_stamp_for_unconverted_sqlite_storage(
     root = tmp_path / "data"
     sessions = tmp_path / "sessions" if legacy_input == "split_sqlite" else None
     paths = _paths(root, sessions)
-    if legacy_input in {"sqlite", "split_sqlite", "aliased_sqlite"}:
-        agent = "alias" if legacy_input == "aliased_sqlite" else "code"
+    if legacy_input in {"sqlite", "split_sqlite", "normalized_sqlite"}:
+        agent = "code_" if legacy_input == "normalized_sqlite" else "code"
         state_root = (sessions or root) / "agents" / "code"
         legacy = state_root / "sessions" / f"{agent}.db"
         legacy.parent.mkdir(parents=True)
-        if agent == "alias":
-            state_root.with_name(agent).symlink_to(state_root, target_is_directory=True)
-            postgres_storage_config.agents[agent] = AgentConfig(display_name="Alias")
+        if agent == "code_":
+            postgres_storage_config.agents[agent] = AgentConfig(display_name="Normalized")
         fixture = Path(__file__).parent / "fixtures" / "legacy_agno3" / "storage" / "agent_code.sql"
         with closing(sqlite3.connect(legacy)) as db:
             db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", f"{agent}_sessions"))
@@ -650,7 +649,9 @@ async def test_postgres_startup_withholds_stamp_for_unconverted_sqlite_storage(
     blockers = await _prepare_postgres_storage(paths, postgres_storage_config)
     volumes = finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
     assert all(not volume.stamp_path.exists() for volume in volumes)
-    assert any(reason.startswith(blocker) and str(legacy) in reason for reason in blockers)
+    assert any(reason.startswith(blocker) and legacy.name in reason for reason in blockers)
+    if legacy.is_relative_to(root / "agents"):
+        legacy = root / "agent_state" / legacy.relative_to(root)
     assert legacy.read_bytes() == before
 
 
@@ -704,7 +705,7 @@ async def test_startup_ignores_noise_in_knowledge_storage(
 
     stamp_events = [entry["event"] for entry in logs if entry["event"].startswith("storage_format_stamp")]
     assert (blockers, stamp_events, volume.stamp_path.exists()) == ((), ["storage_format_stamped"], True)
-    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
+    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == CURRENT_STORAGE_FORMAT_VERSION
     assert container_settings.read_bytes() == settings
     assert not (private / "refresh_status.json").exists()
     assert not base_settings.exists()
@@ -747,7 +748,10 @@ async def test_startup_ignores_noise_in_state_scanners(tmp_path: Path, layout: s
     )
     assert not [entry for entry in logs if entry["event"].startswith("Leaving an invalid private storage entry")]
     assert {volume.root for volume in volumes} == ({root, sessions} if layout == "session-private" else {root})
-    assert all(json.loads(volume.stamp_path.read_bytes())["format_version"] == 1 for volume in volumes)
+    assert all(
+        json.loads(volume.stamp_path.read_bytes())["format_version"] == CURRENT_STORAGE_FORMAT_VERSION
+        for volume in volumes
+    )
     for receipt in (
         "tracking/private_storage_migrated.json",
         "tracking/state_root_records_moved.json",

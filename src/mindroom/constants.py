@@ -175,6 +175,7 @@ __all__ = [
     "RuntimeEnvFileError",
     "RuntimePaths",
     "ToolTracePreviewLimits",
+    "agent_session_namespace",
     "build_execution_tool_env",
     "config_relative_path",
     "config_search_locations",
@@ -512,28 +513,51 @@ def _storage_volume_path(path: Path, *, base_dir: Path | None = None) -> Path:
         return path
 
 
+def _agent_scope_path(storage_relative_path: Path) -> Path:
+    """Recover the stable logical scope from a storage-relative physical state path."""
+    if storage_relative_path.parts[:2] in {("agent_state", "agents"), ("agent_state", "private_instances")}:
+        return storage_relative_path.relative_to("agent_state")
+    return storage_relative_path
+
+
+def _reject_worker_session_path(path: Path, storage_root: Path) -> None:
+    if path == storage_root or any(
+        path.is_relative_to(storage_root / mount) for mount in ("agents", "private_instances", "shared_directories")
+    ):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root or inside a worker-mounted directory"
+        raise ValueError(msg)
+
+
 def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
-    """Map a canonical state root into optional dedicated session storage."""
+    """Map primary state into optional dedicated session storage using its unchanged logical scope."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
     if configured_root is None:
         return state_root
 
-    session_storage_root = _storage_volume_path(Path(configured_root), base_dir=runtime_paths.config_dir)
-    if state_root == runtime_paths.storage_root:
+    storage_root = runtime_paths.storage_root.expanduser().resolve()
+    configured_path = runtime_paths.config_dir / Path(configured_root).expanduser()
+    _reject_worker_session_path(Path(os.path.normpath(configured_path)), storage_root)
+    session_storage_root = _storage_volume_path(configured_path)
+    _reject_worker_session_path(session_storage_root.resolve(), storage_root)
+    if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root
-    session_storage_root = session_storage_root.resolve()
-    canonical_storage_root = runtime_paths.storage_root.expanduser().resolve()
-    canonical_state_root = state_root.expanduser().resolve()
     try:
-        relative_state_root = canonical_state_root.relative_to(canonical_storage_root)
+        relative_state_root = state_root.expanduser().absolute().relative_to(storage_root)
     except ValueError as exc:
         msg = "Session state root must originate inside the canonical storage root"
         raise ValueError(msg) from exc
-    resolved_session_state_root = (session_storage_root / relative_state_root).resolve()
-    if not resolved_session_state_root.is_relative_to(session_storage_root):
+    resolved_session_state_root = (session_storage_root / _agent_scope_path(relative_state_root)).resolve()
+    if not resolved_session_state_root.is_relative_to(session_storage_root.resolve()):
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
+    _reject_worker_session_path(resolved_session_state_root, storage_root)
     return resolved_session_state_root
+
+
+def agent_session_namespace(runtime_paths: RuntimePaths) -> Path:
+    """Return the parent of the logical agent session namespaces, not the separate team/system stores."""
+    root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
+    return root / "agent_state" if root == runtime_paths.storage_root else root
 
 
 def llm_request_log_dir(configured: str | None, storage_root: Path) -> Path:
@@ -1231,13 +1255,9 @@ def tracking_dir(runtime_paths: RuntimePaths) -> Path:
 
 
 def primary_records_dir(state_root: Path, runtime_paths: RuntimePaths) -> Path:
-    """Map a canonical state root to the primary-only directory for the records the primary trusts about it.
-
-    The Kubernetes sandbox runner sidecar mounts `agents` and `private_instances` read-write,
-    so these records keep the state root's storage-relative path below the tracking directory, which no worker mounts.
-    """
-    # The configured path is fixed, but its canonical target can change when storage moves.
-    return tracking_dir(runtime_paths) / state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
+    """Keep primary authority records under tracking at the original logical scope path."""
+    relative = state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
+    return tracking_dir(runtime_paths) / _agent_scope_path(relative)
 
 
 def encryption_keys_dir(runtime_paths: RuntimePaths) -> Path:

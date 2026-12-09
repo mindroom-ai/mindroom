@@ -40,7 +40,8 @@ _TOOL_CALL_ROTATIONS = 5
 # Where the runtime keeps the state roots of its conversation databases under the session root: shared agents, teams,
 # private instances (`<worker>/<agent>`), and system usage. Agent workspaces are never walked, so a planted sessions/
 # folder is not read.
-_STATE_ROOT_GLOBS = ("agents/*", "teams/*", "private_instances/*/*", "system")
+_AGENT_STATE_ROOT_GLOBS = ("agents/*", "private_instances/*/*")
+_OTHER_STATE_ROOT_GLOBS = ("teams/*", "system")
 
 _Query = Callable[[str, Sequence[object]], list[dict[str, Any]]]
 
@@ -264,18 +265,25 @@ def _read_journal(query: _Query, ids: _DebugReportIds, location: str) -> dict[st
     return results
 
 
-def _session_databases(session_root: Path) -> list[Path]:
+def _session_databases(session_root: Path, *, agent_root: Path | None = None) -> list[Path]:
     """Return every conversation database in the state roots under `session_root`, whatever its storage name."""
     # The schema module loads the history package, which the CLI's import path keeps out (tests/test_cli_config.py).
     from mindroom.session_storage.schema import TableNames  # noqa: PLC0415
 
     # A wildcard storage name matches the database of every storage name.
     wildcard = TableNames("*")
-    patterns = (str(wildcard.database_path(Path(state_root))) for state_root in _STATE_ROOT_GLOBS)
-    return sorted({database for pattern in patterns for database in session_root.glob(pattern)})
+    agent_root = agent_root if agent_root is not None else session_root / "agent_state"
+    return sorted(
+        {
+            database
+            for root, patterns in ((agent_root, _AGENT_STATE_ROOT_GLOBS), (session_root, _OTHER_STATE_ROOT_GLOBS))
+            for pattern in patterns
+            for database in root.glob(str(wildcard.database_path(Path(pattern))))
+        },
+    )
 
 
-def _read_runs(session_root: Path, ids: _DebugReportIds) -> _SourceResult:
+def _read_runs(session_root: Path, ids: _DebugReportIds, *, agent_root: Path | None = None) -> _SourceResult:
     """Read stored runs by run ID or session ID from every conversation database under the session root.
 
     Databases are found by the runtime's path layouts rather than from the config so deleted agents' history is
@@ -286,7 +294,7 @@ def _read_runs(session_root: Path, ids: _DebugReportIds) -> _SourceResult:
     the failure is recorded as `<path>: <error>` in `error`. The status is "error" only when every database
     failed, and a database that fails part-way contributes none of its rows.
     """
-    databases = _session_databases(session_root)
+    databases = _session_databases(session_root, agent_root=agent_root)
     if not databases:
         return _SourceResult("missing", [str(session_root)])
     result = _SourceResult("ok", [str(database) for database in databases])
@@ -562,7 +570,12 @@ def _read_session_source(sources: DebugReportSources, ids: _DebugReportIds) -> _
         return _SourceResult("error", ["session storage"], error=sources.session_error)
     settings = sources.session_storage
     if settings is None or settings.backend == "sqlite":
-        return _read_guarded(lambda: _read_runs(sources.session_root, ids), sources.session_root)
+        agent_root = (
+            sources.session_root / "agent_state"
+            if sources.session_root == sources.storage_root
+            else sources.session_root
+        )
+        return _read_guarded(lambda: _read_runs(sources.session_root, ids, agent_root=agent_root), sources.session_root)
     return _read_postgres_sessions(settings, ids)
 
 

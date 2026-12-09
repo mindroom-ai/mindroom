@@ -178,10 +178,10 @@ def create_session_storage(
         owner=HistoryScope(kind="agent", scope_id=agent_name),
         requester_id=identity.requester_id if resolved.execution.is_private and identity is not None else None,
     )
+    if resolved.execution.policy.private_workspace_enabled:
+        # Discovery must find the instance even when its sessions are stored off-volume or in PostgreSQL.
+        resolved.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if settings.backend == "postgres":
-        if resolved.execution.policy.private_workspace_enabled:
-            # Startup discovers private agents by their state roots, even when there is no local session database.
-            resolved.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         store = ConversationStore.from_database(
             TableNames(agent_name).database_path(resolved.session_state_root),
             settings,
@@ -222,7 +222,6 @@ def probe_agent_storage(
         config,
         runtime_paths,
         execution_identity=execution_identity,
-        confine_shared_state_root=True,
     )
     names = TableNames(agent_name)
     path = names.database_path(resolved.session_state_root)

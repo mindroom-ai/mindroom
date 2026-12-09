@@ -24,7 +24,7 @@ from mindroom.thread_export.selection import export_rooms
 from mindroom.thread_export.service import export_threads_once, export_threads_to_sources
 from mindroom.thread_export.storage import clear_thread_export_root
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from mindroom.workspaces import resolve_agent_workspace_from_state_path
+from mindroom.workspaces import resolve_agent_workspace_from_scope
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -439,7 +439,7 @@ def _enabled_export_dirs(
             output_dirs.append(_shared_export_dir(runtime_paths, agent_name))
             continue
         for instance in private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per):
-            output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.state_root)
+            output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.scope_root)
             if output_dir is not None:
                 output_dirs.append(output_dir)
     return tuple(dict.fromkeys(output_dirs))
@@ -480,12 +480,12 @@ def _private_targets(
     assert private is not None
     targets: list[ThreadExportTarget] = []
     for instance in private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per):
-        output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.state_root)
+        output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.scope_root)
         if output_dir is None:
             logger.warning(
                 "Skipping private instance without a resolvable workspace",
                 agent_name=agent_name,
-                instance_root=str(instance.state_root),
+                instance_root=str(instance.scope_root),
             )
             continue
         if instance.requester_id is None or not is_access_checked_requester_id(
@@ -500,7 +500,7 @@ def _private_targets(
                 logger.info(
                     "Clearing exports of private instance until the primary records its owner",
                     agent_name=agent_name,
-                    instance_root=str(instance.state_root),
+                    instance_root=str(instance.scope_root),
                 )
             continue
         required_member_user_ids = (instance.requester_id,)
@@ -521,16 +521,16 @@ def _private_export_dir(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
-    state_root: Path,
+    scope_root: Path,
 ) -> Path | None:
     """Resolve one private instance's export directory inside its workspace."""
     try:
-        workspace = resolve_agent_workspace_from_state_path(
+        workspace = resolve_agent_workspace_from_scope(
             agent_name,
             config,
             runtime_paths=runtime_paths,
-            state_storage_path=state_root,
-            use_state_storage_path=True,
+            scope_root=scope_root,
+            use_private_scope=True,
         )
     except ValueError:
         return None
@@ -559,6 +559,6 @@ def _clear_disabled_agent_exports(
             _clear_export_tree(runtime_paths, _shared_export_dir(runtime_paths, agent_name))
             continue
         for instance in private_instances_for_agent(runtime_paths.storage_root, agent_name, agent_config.private.per):
-            output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.state_root)
+            output_dir = _private_export_dir(config, runtime_paths, agent_name, instance.scope_root)
             if output_dir is not None:
                 _clear_export_tree(runtime_paths, output_dir)

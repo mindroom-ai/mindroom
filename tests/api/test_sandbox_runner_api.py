@@ -3849,6 +3849,7 @@ def test_resolve_worker_base_dir_rejects_unverified_historical_scope(
     worker_key = "v1:default:user_agent:~@alice:example.org:writer"
     ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="@alice:example.org")
     canonical = private_instance_scope_root_path(tmp_path, worker_key)
+    canonical.mkdir(parents=True)
     legacy = private_instance_scope_root_path(tmp_path, "v1:default:user_agent:@alice:example.org:writer")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -3860,7 +3861,7 @@ def test_resolve_worker_base_dir_rejects_unverified_historical_scope(
     elif invalid != "missing_alias":
         legacy.symlink_to(canonical.name, target_is_directory=True)
     if invalid == "missing_owner":
-        (canonical / ".mindroom-private-instance.json").unlink()
+        (tmp_path / "tracking" / canonical.relative_to(tmp_path) / ".mindroom-private-instance.json").unlink()
     elif invalid == "traversal":
         requested = legacy / ".." / "foreign" / "writer/workspace"
     elif invalid == "symlink_escape":

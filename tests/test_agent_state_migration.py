@@ -1,0 +1,307 @@
+"""The v1 bridge moves bytes before opening stores and never trusts worker state again."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+from dataclasses import replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.config.main import Config
+from mindroom.constants import primary_records_dir, resolve_runtime_paths
+from mindroom.custom_tools.browser import BrowserTools, _profile_dir
+from mindroom.matrix_rtc.transcript import CallTranscript
+from mindroom.memory.config import _get_memory_config
+from mindroom.orchestration import agent_state_migration
+from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
+from mindroom.private_storage.private_instance_identity_store import (
+    PRIVATE_INSTANCE_RECORD_FILENAME,
+    load_private_instance_identity,
+    private_instance_record_path,
+    scan_private_instances_for_agent,
+)
+from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
+from mindroom.session_storage import legacy_agno3_conversion
+from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
+from mindroom.storage_format import StorageFormatError, check_storage_format, finalize_storage_format
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.history.types import HistoryScope
+    from mindroom.session_storage.schema import TableNames
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+def _setup(tmp_path: Path) -> tuple[RuntimePaths, Config]:
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "store", process_env={})
+    config = Config.model_validate(
+        {
+            "memory": {"backend": "none"},
+            "agents": {
+                "shared": {"display_name": "Shared", "role": "Test"},
+                "private": {"display_name": "Private", "role": "Test", "private": {"per": "user", "root": "data/home"}},
+            },
+        },
+    )
+    return paths, config
+
+
+def _identity(paths: RuntimePaths) -> ToolExecutionIdentity:
+    return build_requester_execution_identity(
+        agent_name="private",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+    )
+
+
+def _write(path: Path, content: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def _owner(worker_key: str, requester: str = "@alice:example.org") -> bytes:
+    return json.dumps(
+        {
+            "format": "mindroom-private-instance",
+            "version": 1,
+            "worker_key": worker_key,
+            "requester_id": requester,
+        },
+    ).encode()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: PLR0915 - two startups against the same volume
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use real startup, a real SQLite file, an old unprotected owner, and nested workspace content."""
+    paths, config = _setup(tmp_path)
+    root = paths.storage_root
+    _write(root / "tracking/storage_format.json", b'{"format_version": 1}')
+    private = resolve_agent_storage("private", config, paths, _identity(paths))
+    private_legacy = root / private.scope_path
+    worker_key = private.execution.worker_key
+    assert worker_key is not None
+    worker_owner = _write(private_legacy.parent / PRIVATE_INSTANCE_RECORD_FILENAME, _owner(worker_key))
+    workspace_note = _write(private_legacy / "data/home/note.md", b"workspace")
+    unknown = _write(private_legacy / "data/archive", b"state beside a nested workspace")
+    unconfigured = private_legacy.parent / "no_longer_configured"
+    retained = _write(unconfigured / "home/file", b"unknown workspace")
+    unconfigured_state = _write(unconfigured / "chroma/retained", b"old state")
+    old_archive = _write(private_legacy / "sessions.incompatible-old/backup", b"old bytes")
+    hardlink = workspace_note.with_name("archive-link")
+    hardlink.hardlink_to(old_archive)
+    old_inode = old_archive.stat().st_ino
+    old_store = create_agent_state_storage("shared", root / "agents/shared")
+    original_prepare = legacy_agno3_conversion._prepare_at_startup
+    opened: list[Path] = []
+
+    def prepare(
+        path: Path,
+        names: TableNames,
+        owner: HistoryScope | None,
+        pending: list[str] | None,
+        *,
+        defer: bool,
+    ) -> None:
+        assert path.is_relative_to(root / "agent_state")
+        opened.append(path)
+        original_prepare(path, names, owner, pending, defer=defer)
+
+    monkeypatch.setattr(legacy_agno3_conversion, "_prepare_at_startup", prepare)
+
+    async def before_conversion() -> None:
+        assert not old_store.path.exists()
+        assert not old_archive.exists()
+        assert unknown.exists()
+        assert not worker_owner.exists()
+        assert not unconfigured_state.exists()
+        assert load_private_instance_identity(root, private_legacy.parent) is not None
+
+    blockers = await prepare_runtime_storage(paths, before_conversion=before_conversion)
+    assert opened == [root / "agent_state/agents/shared/sessions/shared.db"]
+    assert not agent_state_migration.agent_state_migration_complete(root)
+    blockers += await prepare_configured_storage(paths, config)
+    assert not blockers
+    assert finalize_storage_format(paths, blockers=blockers)[0].format_version == 2
+    archive = private.state_root / "sessions.incompatible-old/backup"
+    assert archive.read_bytes() == b"old bytes"
+    assert archive.stat().st_ino != old_inode
+    assert archive.stat().st_nlink == 1
+    hardlink.write_bytes(b"changed by worker")
+    assert archive.read_bytes() == b"old bytes"
+    assert not unknown.exists()
+    assert (private.state_root / "data/archive").read_bytes() == b"state beside a nested workspace"
+    assert workspace_note.read_bytes() == b"workspace"
+    assert retained.read_bytes() == b"unknown workspace"
+    assert (private.state_root.parent / "no_longer_configured/chroma/retained").read_bytes() == b"old state"
+
+    planted = [
+        _write(old_store.path, b"not a database"),
+        _write(private_legacy / "sessions/forged.db", b"not another database"),
+        _write(worker_owner, _owner(worker_key, "@other:example.org")),
+        _write(root / "agents/shared/invited_rooms.json", b'["!planted:example.org"]'),
+    ]
+    # Even if a previous bridge receipt was lost, v2 must not run that older import again.
+    (root / "tracking/state_root_records_moved.json").unlink()
+    assert not await prepare_runtime_storage(paths)
+    assert not await prepare_configured_storage(paths, config)
+    assert all(path.is_file() for path in planted)
+    assert not (private.state_root / "sessions/forged.db").exists()
+    assert not (root / "tracking/agents/shared/invited_rooms.json").exists()
+    assert scan_private_instances_for_agent(root, "private", "user").instances[0].requester_id == "@alice:example.org"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "socket"])
+def test_bridge_refuses_non_regular_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """None of the three entry types is safe to copy, even if its apparent target stays within storage."""
+    entry = tmp_path / "agents/shared/sessions/blocked"
+    entry.parent.mkdir(parents=True)
+    target = _write(tmp_path / "sentinel", b"untouched")
+    with socket.socket(socket.AF_UNIX) as listener:
+        if kind == "symlink":
+            entry.symlink_to(target)
+        elif kind == "fifo":
+            os.mkfifo(entry)
+        else:
+            monkeypatch.chdir(entry.parent)
+            listener.bind(entry.name)
+        with pytest.raises(StorageFormatError, match=r"blocked: .*blocked: .*symlink or special file"):
+            agent_state_migration.migrate_agent_state(tmp_path)
+    assert not (tmp_path / "agent_state/agents/shared/sessions/blocked").exists()
+    assert target.read_bytes() == b"untouched"
+    assert not agent_state_migration.agent_state_migration_complete(tmp_path)
+
+
+def test_bridge_resumes_after_publication_before_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An interrupted unlink leaves two complete files; the restart retains the published inode."""
+    source = _write(tmp_path / "agents/shared/chroma/store", b"persisted data")
+    destination = tmp_path / "agent_state/agents/shared/chroma/store"
+    with monkeypatch.context() as fault:
+
+        def interrupt(*_: object) -> None:
+            assert destination.read_bytes() == b"persisted data"
+            msg = "interrupted before unlink"
+            raise OSError(msg)
+
+        fault.setattr(agent_state_migration, "_unlink_copied", interrupt)
+        with pytest.raises(StorageFormatError, match="interrupted before unlink"):
+            agent_state_migration.migrate_agent_state(tmp_path)
+    inode = destination.stat().st_ino
+    assert source.read_bytes() == b"persisted data"
+    agent_state_migration.migrate_agent_state(tmp_path)
+    agent_state_migration.migrate_agent_state(tmp_path, Config())
+    assert not source.exists()
+    assert destination.read_bytes() == b"persisted data"
+    assert destination.stat().st_ino == inode
+    assert agent_state_migration.agent_state_migration_complete(tmp_path)
+
+
+@pytest.mark.parametrize("relative", [".", "agents/shared/sessions", "private_instances", "shared_directories/child"])
+def test_session_volume_rejects_worker_mounts_even_through_aliases(tmp_path: Path, relative: str) -> None:
+    """Reject unsafe configured volumes by their canonical target, not just their spelling."""
+    paths, _ = _setup(tmp_path)
+    candidate = paths.storage_root / relative
+    candidate.mkdir(parents=True)
+    alias = tmp_path / "session-volume"
+    alias.symlink_to(candidate, target_is_directory=True)
+    paths = replace(paths, process_env=MappingProxyType({"MINDROOM_SESSION_STORAGE_PATH": str(alias)}))
+    with pytest.raises(StorageFormatError, match="MINDROOM_SESSION_STORAGE_PATH must not be"):
+        check_storage_format(paths)
+
+
+@pytest.mark.parametrize("link", ["agents", "agents/shared", "agents/shared/workspace"])
+def test_primary_workspace_resolution_refuses_every_link_component(tmp_path: Path, link: str) -> None:
+    """Any workspace link is refused, independently of access to the agent's database."""
+    paths, config = _setup(tmp_path)
+    target = tmp_path / "destination"
+    target.mkdir()
+    planted = paths.storage_root / link
+    planted.parent.mkdir(parents=True)
+    planted.symlink_to(target, target_is_directory=True)
+    # The session path no longer needs the workspace path, even when declaring a read-only store.
+    assert create_session_storage("shared", config, paths, None).path.is_relative_to(paths.storage_root / "agent_state")
+    with pytest.raises(ValueError, match=r"agent workspace root.*without symlinks"):
+        resolve_agent_runtime("shared", config, paths, None, create=True)
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_sandbox_runner_resolves_private_workspace_without_claiming_an_owner(tmp_path: Path, dedicated: bool) -> None:
+    """Runner-only workspace scaffolding never creates primary tracking or state."""
+    paths, config = _setup(tmp_path)
+    runner_env = {"MINDROOM_SANDBOX_RUNNER_MODE": "true"}
+    if dedicated:
+        runner_env["MINDROOM_SANDBOX_DEDICATED_WORKER_KEY"] = "v1:default:user:~%40alice%3Aexample.org"
+    paths = replace(paths, process_env=MappingProxyType(runner_env))
+    runtime = resolve_agent_runtime("private", config, paths, _identity(paths), create=True)
+    assert runtime.workspace.root.is_dir()
+    assert not (paths.storage_root / "tracking").exists()
+    assert not (paths.storage_root / "agent_state").exists()
+
+
+def test_primary_agent_and_browser_keep_only_workspaces_on_the_mount(tmp_path: Path) -> None:
+    """Sessions and primary browser data stay off the workspace mount; routed browser files remain usable."""
+    paths, config = _setup(tmp_path)
+    root = paths.storage_root
+    runtime = resolve_agent_runtime("shared", config, paths, None, create=True)
+    store = create_session_storage("shared", config, paths, None)
+    assert store.path.is_file()
+    assert store.path.parent.parent == runtime.state_root
+    config.memory.backend = "mem0"
+    _get_memory_config(runtime.state_root, config, paths, needs_llm=False)
+    assert all((runtime.state_root / name).is_dir() for name in ("chroma", "mem0"))
+    tracked = _write(primary_records_dir(runtime.state_root, paths) / "agent_modes.json", b"{}")
+    assert tracked.parent == root / "tracking/agents/shared"
+    primary = BrowserTools(runtime_paths=paths, agent_state_root=runtime.state_root)
+    assert _profile_dir(primary._profiles_root, "default").parent == runtime.state_root / "browser-profiles"
+    artifact = primary._next_output_path("png")
+    primary._publish_browser_artifact(artifact, b"capture")
+    assert artifact.parent == runtime.state_root / "browser"
+    runner_path = replace(paths, storage_root=root / "runner")
+    runner = BrowserTools(runtime_paths=runner_path)
+    runner.bind_worker_headless(runtime.workspace.root, {})
+    assert runner._resolve_output_dir() == runtime.workspace.root / "browser"
+    assert _profile_dir(runner._profiles_root, "default").is_relative_to(runner_path.storage_root)
+    assert list((root / "agents/shared").iterdir()) == [runtime.workspace.root]
+
+
+def test_private_state_shares_logical_scope_without_sharing_its_workspace(tmp_path: Path) -> None:
+    """Private workspaces, caller archives, and separate sessions keep their promised roots."""
+    paths, config = _setup(tmp_path)
+    root = paths.storage_root
+    identity = _identity(paths)
+    private = resolve_agent_runtime("private", config, paths, identity, create=True)
+    logical = root / private.scope_path
+    owner = private_instance_record_path(root, logical.parent)
+    assert owner.is_file()
+    assert list(logical.parent.iterdir()) == [logical]
+    assert list(logical.iterdir()) == [logical / "data"]
+    assert private.workspace.root == logical / "data/home"
+    assert private.state_root == root / "agent_state" / private.scope_path
+    transcript = CallTranscript.start(
+        agent_name="private",
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+        room_id="!voice:example.org",
+        room_display_name="Voice",
+    )
+    assert transcript.path.parent == private.state_root / "calls"
+    dedicated = replace(
+        paths,
+        process_env=MappingProxyType({"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "separate")}),
+    )
+    assert (
+        resolve_agent_storage("private", config, dedicated, identity).session_state_root
+        == tmp_path / "separate" / private.scope_path
+    )

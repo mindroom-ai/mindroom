@@ -432,6 +432,7 @@ def _publish_legacy_usage_alias(data: PrivateUsageData) -> tuple[Path, Path]:
     assert owner is not None
     historical_key = historical_private_instance_worker_key(owner.worker_key, owner.requester_id)
     primary_alias = private_instance_scope_root_path(data.paths.storage_root, historical_key)
+    primary_directory.mkdir(parents=True, exist_ok=True)
     primary_alias.symlink_to(primary_directory.name, target_is_directory=True)
     session_alias = session_directory.parent / primary_alias.name
     if session_alias != primary_alias:
@@ -457,7 +458,7 @@ def test_private_coverage_does_not_count_verified_alias_as_missing(tmp_path: Pat
 @pytest.mark.parametrize("damage", ["unverified_name", "absolute_target", "missing_primary", "different_target"])
 def test_private_coverage_preserves_warning_for_unverified_alias(tmp_path: Path, damage: str) -> None:
     """A readable symlink target alone must not suppress discovery warnings."""
-    data = private_usage_data(tmp_path)
+    data = private_usage_data(tmp_path, separate_sessions=True)
     primary_alias, session_alias = _publish_legacy_usage_alias(data)
     target = session_alias.resolve()
     if damage == "unverified_name":
@@ -499,10 +500,7 @@ def test_usage_isolates_rejected_private_paths(
         run_tokens=20,
         stored_requester=None,
     )
-    worker_root = (
-        database.parents[2] if admin else data.paths.storage_root / "private_instances" / database.parents[2].name
-    )
-    rejected_path = database if nested else worker_root
+    rejected_path = database if nested else database.parents[2]
     blocked_path = rejected_path.rename(tmp_path / "blocked-private-path")
     rejected_path.symlink_to(blocked_path, target_is_directory=not nested)
 

@@ -19,19 +19,19 @@ from mindroom.constants import (
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.worker_routing import (
+    agent_scope_root_path,
     build_agent_toolkit_worker_target,
     private_instance_scope_root_path,
-    resolve_agent_state_storage_path,
     shared_storage_root,
     written_by_other_workers,
 )
 from mindroom.workspaces import (
     ResolvedAgentWorkspace,
+    confined_directory_path,
     ensure_workspace_knowledge_links,
-    resolve_agent_workspace_from_state_path,
-    resolve_relative_path_within_root,
+    resolve_agent_workspace_from_scope,
     resolve_workspace_relative_path,
-    runs_in_dedicated_worker,
+    runs_in_sandbox_runner,
 )
 
 if TYPE_CHECKING:
@@ -77,6 +77,7 @@ class ResolvedAgentRuntime:
     """Resolved runtime state for one `(agent_name, execution_identity)` materialization."""
 
     execution: ResolvedAgentExecution
+    scope_path: Path
     state_root: Path
     session_state_root: Path
     workspace: ResolvedAgentWorkspace
@@ -87,6 +88,7 @@ class ResolvedAgentStorage:
     """Purely resolved state roots for one agent execution without workspace reconciliation."""
 
     execution: ResolvedAgentExecution
+    scope_path: Path
     state_root: Path
     session_state_root: Path
 
@@ -98,12 +100,12 @@ class ResolvedAgentStorage:
         create: bool = False,
     ) -> ResolvedAgentWorkspace:
         """Resolve this storage scope's workspace without reconciling knowledge links."""
-        return resolve_agent_workspace_from_state_path(
+        return resolve_agent_workspace_from_scope(
             self.execution.agent_name,
             config,
             runtime_paths=runtime_paths,
-            state_storage_path=self.state_root,
-            use_state_storage_path=self.execution.policy.private_workspace_enabled,
+            scope_root=shared_storage_root(runtime_paths.storage_root) / self.scope_path,
+            use_private_scope=self.execution.policy.private_workspace_enabled,
             create=create,
         )
 
@@ -125,37 +127,6 @@ def _knowledge_refresh_enabled(
 ) -> bool:
     """Return whether a knowledge base has any refresh mechanism available."""
     return file_watch_enabled or has_git_sync
-
-
-def _resolve_private_scope_root(
-    *,
-    runtime_paths: RuntimePaths,
-    worker_key: str,
-) -> Path:
-    """Return one canonical requester-scoped private root and reject symlink escapes."""
-    return resolve_relative_path_within_root(
-        runtime_paths.storage_root,
-        private_instance_scope_root_path(
-            runtime_paths.storage_root,
-            worker_key=worker_key,
-        ).relative_to(runtime_paths.storage_root.expanduser().resolve()),
-        field_name="Private scope root",
-    )
-
-
-def _resolved_private_state_root(
-    *,
-    runtime_paths: RuntimePaths,
-    worker_key: str,
-    agent_name: str,
-) -> Path:
-    """Return one canonical private-instance state root and reject symlink escapes."""
-    return resolve_relative_path_within_root(
-        _resolve_private_scope_root(runtime_paths=runtime_paths, worker_key=worker_key),
-        agent_name,
-        field_name="Private state root",
-        root_label="private scope root",
-    )
 
 
 def resolve_agent_execution(
@@ -201,9 +172,8 @@ def record_private_instance_owner(
     A scope that already holds data when its record is first written stays undiscoverable, so every primary path
     that creates private state calls this first.
     """
-    # The identity record sits in the private scope above the workspace, which
-    # dedicated workers never mount; only the primary creates or locks it.
-    if not resolved_execution.policy.private_workspace_enabled or runs_in_dedicated_worker(runtime_paths):
+    # An identity record in primary-only tracking is never written by a runner.
+    if not resolved_execution.policy.private_workspace_enabled or runs_in_sandbox_runner(runtime_paths):
         return
     execution_identity = resolved_execution.execution_identity
     worker_key = resolved_execution.worker_key
@@ -269,6 +239,7 @@ def resolve_agent_runtime(
         )
     return ResolvedAgentRuntime(
         execution=resolved_execution,
+        scope_path=resolved_storage.scope_path,
         state_root=state_root,
         session_state_root=resolved_storage.session_state_root,
         workspace=workspace,
@@ -280,14 +251,8 @@ def resolve_agent_storage(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
-    *,
-    confine_shared_state_root: bool = False,
 ) -> ResolvedAgentStorage:
-    """Resolve canonical state roots without creating or reconciling workspace content.
-
-    A confined shared state root must be a direct child of the resolved ``agents/`` directory.
-    This permits an operator symlink for ``agents/`` and aliases between siblings within it.
-    """
+    """Resolve the logical scope and primary roots without touching a workspace."""
     resolved_execution = resolve_agent_execution(
         agent_name,
         config,
@@ -299,23 +264,15 @@ def resolve_agent_storage(
         if worker_key is None:
             msg = f"Private agent '{agent_name}' could not resolve a worker key"
             raise ValueError(msg)
-        state_root = _resolved_private_state_root(
-            runtime_paths=runtime_paths,
-            worker_key=worker_key,
-            agent_name=agent_name,
-        )
+        scope_root = private_instance_scope_root_path(runtime_paths.storage_root, worker_key) / agent_name
     else:
-        state_path = resolve_agent_state_storage_path(
-            agent_name=agent_name,
-            base_storage_path=runtime_paths.storage_root,
-        )
-        state_root = state_path.resolve()
-        agents_root = state_path.parent.resolve()
-        if confine_shared_state_root and state_root.parent != agents_root:
-            msg = f"Shared state root must resolve to a direct child of the resolved agents/ directory: {state_path}"
-            raise ValueError(msg)
+        scope_root = agent_scope_root_path(runtime_paths.storage_root, agent_name)
+    storage_root = shared_storage_root(runtime_paths.storage_root)
+    scope_path = scope_root.relative_to(storage_root)
+    state_root = confined_directory_path(storage_root, Path("agent_state") / scope_path, field_name="Agent state root")
     return ResolvedAgentStorage(
         execution=resolved_execution,
+        scope_path=scope_path,
         state_root=state_root,
         session_state_root=resolve_session_state_root(state_root, runtime_paths),
     )
@@ -327,20 +284,18 @@ def shared_knowledge_path(raw_path: str, runtime_paths: RuntimePaths) -> Path:
     storage_root = shared_storage_root(runtime_paths.storage_root)
     lexical_storage_root = Path(os.path.normpath(runtime_paths.storage_root.expanduser().absolute()))
     for spelling in dict.fromkeys((lexical_storage_root, storage_root)):
-        if lexical.is_relative_to(spelling) and written_by_other_workers(relative := lexical.relative_to(spelling)):
-            return resolve_workspace_relative_path(storage_root, relative, field_name="shared knowledge base path")
+        if lexical.is_relative_to(spelling):
+            relative = lexical.relative_to(spelling)
+            if relative.parts[:1] == ("agents",) or written_by_other_workers(relative):
+                return resolve_workspace_relative_path(storage_root, relative, field_name="shared knowledge base path")
     return resolve_config_relative_path(raw_path, runtime_paths).resolve()
 
 
-def _private_knowledge_index_root(runtime_paths: RuntimePaths, state_root: Path) -> Path:
-    """Return the primary-only directory one requester's private knowledge indexes live under.
-
-    Not the agent's state root, which its static runner can write: indexes sit beside the other bases' in
-    ``knowledge_db``, as knowledge Git directories sit outside worker storage. The canonical state root names the
-    requester's namespace there, so no requester's index can share a directory with another's.
-    """
-    namespace = hashlib.sha256(str(state_root).encode("utf-8")).hexdigest()[:32]
-    return runtime_paths.storage_root.expanduser().resolve() / "knowledge_db" / "private" / namespace
+def _private_knowledge_index_root(runtime_paths: RuntimePaths, scope_path: Path) -> Path:
+    """Keep the pre-v2 absolute logical path as the hash input for private indexes."""
+    storage_root = shared_storage_root(runtime_paths.storage_root)
+    namespace = hashlib.sha256(str(storage_root / scope_path).encode("utf-8")).hexdigest()[:32]
+    return storage_root / "knowledge_db" / "private" / namespace
 
 
 def resolve_knowledge_binding(
@@ -379,7 +334,7 @@ def resolve_knowledge_binding(
     )
     return ResolvedKnowledgeBinding(
         base_id=base_id,
-        storage_root=_private_knowledge_index_root(runtime_paths, agent_runtime.state_root),
+        storage_root=_private_knowledge_index_root(runtime_paths, agent_runtime.scope_path),
         knowledge_path=resolve_workspace_relative_path(
             agent_runtime.workspace.root,
             base_config.path,

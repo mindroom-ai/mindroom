@@ -669,8 +669,10 @@ async def test_private_transcripts_and_memory_are_requester_scoped(
     bob_runtime = resolve_agent_runtime(AGENT, config, runtime_paths, execution_identity=bob_identity)
 
     assert alice.path.parent != bob.path.parent
-    assert alice.path.is_relative_to(alice_runtime.state_root)
-    assert bob.path.is_relative_to(bob_runtime.state_root)
+    alice_root = alice_runtime.workspace.root if memory_backend == "file" else alice_runtime.state_root
+    bob_root = bob_runtime.workspace.root if memory_backend == "file" else bob_runtime.state_root
+    assert alice.path.is_relative_to(alice_root)
+    assert bob.path.is_relative_to(bob_root)
     alice.record("user", "private ping", time.time())
     await alice.finalize(config=config, runtime_paths=runtime_paths)
 

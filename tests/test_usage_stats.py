@@ -391,7 +391,7 @@ def test_ledger_attribution_wins_over_contradictory_stored_attribution(
     That release reported model A's 10, or 10 under unknown when its details did not reconcile.
     """
     paths = _paths(tmp_path)
-    storage = create_agent_state_storage("code", paths.storage_root / "agents" / "code")
+    storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     run = RunRecord(
         run_id="b",
         user_id="@alice:example.test",
@@ -670,7 +670,7 @@ def test_admin_usage_since_reads_only_runs_from_that_time(tmp_path: Path, monkey
 def test_dated_admin_usage_totals_are_the_dated_ledger_rows(tmp_path: Path) -> None:
     """A dated admin report totals the usage rows written in range, per entity, not only per user and day."""
     paths = _paths(tmp_path)
-    storage = create_agent_state_storage("code", paths.storage_root / "agents" / "code")
+    storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     september = int(datetime(2026, 9, 15, tzinfo=UTC).timestamp())
     october = int(datetime(2026, 10, 2, tzinfo=UTC).timestamp())
     for session_id, created_at, total_tokens in (("september", september, 7), ("october", october, 20)):
@@ -813,7 +813,7 @@ def test_daily_usage_returns_empty_breakdown_without_retained_runs(
 def test_daily_and_combined_models_use_the_per_model_metrics_details(tmp_path: Path, admin: bool) -> None:
     paths = _paths(tmp_path)
     config = Config(agents={"code": AgentConfig(display_name="Code")})
-    storage = create_agent_state_storage("code", paths.storage_root / "agents" / "code")
+    storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     first_day = int(datetime(2026, 9, 14, tzinfo=UTC).timestamp())
     metrics = RunMetrics(
         tokens=TokenCounts(
@@ -972,7 +972,9 @@ def test_daily_and_combined_models_use_the_per_model_metrics_details(tmp_path: P
 @pytest.mark.parametrize("double_encoded", [False, True])
 def test_daily_models_read_real_agno_2_history(tmp_path: Path, double_encoded: bool) -> None:
     paths = _paths(tmp_path)
-    database = create_agno_2_sessions_db(paths.storage_root / "agents" / "code" / "sessions" / "code.db")
+    database = create_agno_2_sessions_db(
+        paths.storage_root / "agent_state" / "agents" / "code" / "sessions" / "code.db",
+    )
     if not double_encoded:
         with sqlite3.connect(database) as connection:
             runs = connection.execute("SELECT runs FROM code_sessions").fetchone()[0]
@@ -1005,7 +1007,7 @@ def test_daily_models_read_real_agno_2_history(tmp_path: Path, double_encoded: b
 def test_migration_keeps_valid_usage_beside_a_malformed_counter(tmp_path: Path) -> None:
     """A damaged historical metric must flag incomplete coverage without hiding usable neighbors."""
     paths = _paths(tmp_path)
-    database = create_agno_2_sessions_db(paths.storage_root / "agents/code/sessions/code.db")
+    database = create_agno_2_sessions_db(paths.storage_root / "agent_state/agents/code/sessions/code.db")
     with sqlite3.connect(database) as connection:
         connection.execute(
             "UPDATE code_sessions SET runs = ?",
@@ -1052,7 +1054,7 @@ def test_migration_keeps_valid_usage_beside_a_malformed_counter(tmp_path: Path) 
 def test_unusable_model_details_preserve_daily_totals(tmp_path: Path, details: object) -> None:
     paths = _paths(tmp_path)
     config = Config(agents={"code": AgentConfig(display_name="Code")})
-    storage = create_agent_state_storage("code", paths.storage_root / "agents" / "code")
+    storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     persist_runs(
         storage,
         ConversationSession(kind="agent", session_id="session-1", owner_id="code"),

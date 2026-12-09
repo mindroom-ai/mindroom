@@ -54,7 +54,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.thread_summary import notices
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 from tests.access_schema_support import joined_members_response, member_event
 from tests.bot_helpers import make_test_agent_bot
 from tests.identity_helpers import entity_ids
@@ -3077,7 +3077,7 @@ def test_ledgers_planted_in_a_worker_mounted_state_root_are_ignored(tmp_path: Pa
         Config(agents={"agent1": AgentConfig(display_name="Agent 1", role="Test agent")}),
         test_runtime_paths(tmp_path),
     )
-    planted = agent_state_root_path(runtime_paths_for(config).storage_root, "agent1")
+    planted = agent_scope_root_path(runtime_paths_for(config).storage_root, "agent1")
     planted.mkdir(parents=True)
     (planted / "invited_rooms.json").write_bytes(contents)
     (planted / "pending_room_invites.json").write_text('{"!attacker:evil.example": "@attacker:evil.example"}')
@@ -3103,13 +3103,13 @@ def test_repeated_invited_room_reads_resolve_the_record_path_once(
     )
     runtime_paths = runtime_paths_for(config)
     resolved: list[str] = []
-    resolve = agent_state_root_path
+    resolve = agent_scope_root_path
 
     def counting_resolve(base_storage_path: Path, agent_name: str) -> Path:
         resolved.append(agent_name)
         return resolve(base_storage_path, agent_name)
 
-    monkeypatch.setattr(invited_rooms_store, "agent_state_root_path", counting_resolve)
+    monkeypatch.setattr(invited_rooms_store, "agent_scope_root_path", counting_resolve)
 
     for _ in range(3):
         assert read_invited_rooms(runtime_paths, config, ROUTER_AGENT_NAME) == frozenset()
