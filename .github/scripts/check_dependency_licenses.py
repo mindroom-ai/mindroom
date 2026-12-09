@@ -64,6 +64,9 @@ LEGACY_NAMES = {
     "BaKoMa-Fonts-Licence": r"bakoma fonts licen[cs]e",
     "Public-Domain": r"public domain",
     "Commons-Clause": r"commons clause",
+    "OSL": rf"open software license{VERSION}",
+    "CPAL": rf"common public attribution license{VERSION}",
+    "RSAL": rf"redis source available license{VERSION}",
     "Elastic": rf"elastic license{VERSION}",
     "FSL": rf"functional source license{VERSION}",
     "PolyForm": rf"polyform (?:non[ -]?commercial|small[ -]business|strict|shield){VERSION}",
@@ -88,6 +91,7 @@ BOOTLOADER = re.compile(
 )
 DISALLOWED, UNVERIFIED, ALLOWED = -1, 0, 1
 PLACEHOLDERS = {"UNKNOWN", "NONE", "N/A", "NULL", "OTHER", "UNSPECIFIED", "SEE-LICENSE", "CUSTOM", "UNLICENSED"}
+UNVERIFIED_NAMES = {"COMMERCIAL", "PROPRIETARY", "CLOSED", "PRIVATE"}
 # An unknown addendum can add restrictions even to a permissive base.
 ALLOWED_EXCEPTIONS = frozenset(
     """
@@ -110,7 +114,10 @@ BSD_TEXT = re.compile(
 MIT_TEXT = re.compile(r"(?is)^(?:MIT\s+)?(?:copyright .{1,400}?\s+)?permission is hereby granted, free of charge")
 TOKENS = re.compile(r"[()]|[^\s()]+")
 IDENTIFIER = re.compile(r"(?ai)(?:DocumentRef-[a-z0-9.-]+:LicenseRef-[a-z0-9.-]+|[a-z0-9][a-z0-9.-]*)\+?")
-DENIED = re.compile(r"(?:A?GPL|SSPL|BUSL|BSL|Commons-Clause|Elastic|PolyForm|FSL)(?:[-.].*|V.*)?", re.IGNORECASE)
+DENIED = re.compile(
+    r"(?:A?GPL|SSPL|OSL|CPAL|BUSL|BSL|Commons-Clause|Elastic|PolyForm|FSL|RSAL)(?:[-.].*|V.*)?",
+    re.IGNORECASE,
+)
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
 PYPI_REGISTRY = re.compile(r"https://pypi\.org(?::443)?(?:/simple)?/?", re.IGNORECASE | re.ASCII)
@@ -228,7 +235,9 @@ def _classify(token: str) -> int:
     # BSL-1.0 is the permissive Boost Software License, not the Business Source License.
     if identifier in PLACEHOLDERS or (name != "BSL-1.0" and DENIED.fullmatch(name)):
         return DISALLOWED
-    return UNVERIFIED if identifier.startswith(("LICENSEREF-", "DOCUMENTREF-")) else ALLOWED
+    if identifier in UNVERIFIED_NAMES or identifier.startswith(("LICENSEREF-", "DOCUMENTREF-")):
+        return UNVERIFIED
+    return ALLOWED
 
 
 def _identifier(token: str) -> bool:
