@@ -7,7 +7,7 @@ import re
 import shutil
 import stat
 import sys
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
@@ -142,13 +142,50 @@ def _preflight(storage_root: Path, root: int) -> list[Path]:
 
     def check_mount(relative: Path, info: os.stat_result) -> None:
         if info.st_dev != device or storage_root / relative in mounts:
-            _reject(relative, "nested mount in legacy agent state")
+            _reject(relative, "nested mount in agent state migration")
+        if relative == Path("agents") and stat.S_ISLNK(info.st_mode):
+            _reject(relative, "symlinked namespace contains legacy agent state")
 
     for namespace in (Path("agents"), Path("private_instances")):
         if (info := _entry(root, namespace.name)) is not None:
-            with open_directory_within_root(root, namespace) as directory:
+            directory_context = (
+                open_directory_within_root(_linked_agents_directory(storage_root))
+                if namespace == Path("agents") and stat.S_ISLNK(info.st_mode)
+                else open_directory_within_root(root, namespace)
+            )
+            with directory_context as directory:
                 selected.extend(_scan_namespace(storage_root, directory, ((namespace, info),), check_mount))
+    # Include the stale staging payload: it is the first entry the migration may unlink.
+    _scan_destination(root, AGENT_STATE_MIGRATION_STAGING / "payload", check_mount)
+    for relative in selected:
+        _scan_destination(root, _AGENT_STATE_ROOT / relative, check_mount)
     return selected
+
+
+def _linked_agents_directory(storage_root: Path) -> Path:
+    namespace = Path("agents")
+    try:
+        target = (storage_root / namespace).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        _reject(namespace, f"invalid linked agents directory: {exc}")
+    if target.is_relative_to(storage_root) or storage_root.is_relative_to(target):
+        _reject(namespace, "linked agents directory overlaps the primary storage root")
+    return target  # The no-follow directory open also rejects non-directory targets.
+
+
+def _scan_destination(root: int, path: Path, check_mount: Callable[[Path, os.stat_result], None]) -> None:
+    """Check existing destination ancestors and contents without creating anything."""
+    with ExitStack() as directories:
+        relative = Path()
+        for name in path.parent.parts:
+            info = _entry(root, name)
+            if info is None:
+                return
+            relative /= name
+            check_mount(relative, info)
+            root = directories.enter_context(open_directory_within_root(root, name))
+        if _entry(root, path.name) is not None:
+            _scan_tree(root, path, check_mount)
 
 
 def _scan_namespace(
@@ -198,6 +235,8 @@ def _scan_tree(directory: int, relative: Path, check_mount: Callable[[Path, os.s
 
 
 def _is_chromium_lock(relative: Path, info: os.stat_result) -> bool:
+    if relative.parts[0] not in {"agents", "private_instances"}:
+        return False  # This exception applies only to legacy source trees.
     scope_depth = 2 if relative.parts[0] == "agents" else 3
     return (
         len(relative.parts) == scope_depth + 3
@@ -267,6 +306,8 @@ def _copy_file(staging: int, source: int, destination: int, relative: Path, info
         else:
             # A crash between publication and cleanup leaves both files. Anything but an identical, single-link
             # destination is a conflict; never overwrite primary state or delete differing legacy bytes.
+            if os.path.samestat(target, info):
+                _reject(relative, "legacy source and primary destination refer to the same file")
             if not stat.S_ISREG(target.st_mode) or target.st_nlink != 1 or target.st_size != info.st_size:
                 _reject(relative, "existing primary destination conflicts with legacy state")
             with os.fdopen(open_regular_file_at(destination, name), "rb") as existing:

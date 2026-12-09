@@ -401,15 +401,27 @@ def resolve_agent_workspace_from_scope(
     use_private_scope: bool,
     create: bool = False,
 ) -> ResolvedAgentWorkspace:
-    """Resolve one agent's workspace from its logical scope root, without following links."""
+    """Resolve one agent's workspace without following links inside the workspace namespace."""
     private_config = config.get_agent(agent_name).private
     file_memory = memory_backend(config, agent_name) == "file"
 
     storage_root = runtime_paths.storage_root.expanduser().resolve()
     relative_parent = scope_root.expanduser().relative_to(storage_root)
     if private_config is None:
+        workspace_base = storage_root
+        agents = storage_root / "agents"
+        if agents.is_symlink():
+            # Operators own this mountpoint. Workers can only change entries below it.
+            msg = f"agent workspace root must stay within the workspace or state namespace without symlinks: {agents}"
+            try:
+                workspace_base = agents.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(msg) from exc
+            if not workspace_base.is_dir():
+                raise ValueError(msg)
+            relative_parent = relative_parent.relative_to("agents")
         root = confined_directory_path(
-            storage_root,
+            workspace_base,
             relative_parent / "workspace",
             field_name="agent workspace root",
             create=create,

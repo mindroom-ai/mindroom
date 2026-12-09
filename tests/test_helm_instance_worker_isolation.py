@@ -30,14 +30,14 @@ from mindroom.matrix.personal_room_store import (
     personal_room_record_path,
     write_personal_room,
 )
-from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.private_storage.private_instance_identity_store import private_instance_record_path
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage import agent_storage
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from mindroom.session_storage.store import ConversationStore
 
 
 def _render_chart(
@@ -1407,46 +1407,58 @@ def test_static_runner_storage_mounts_hold_no_record_or_lock_the_primary_trusts(
         if "subPath" in mount
     }
     assert runner_subpaths == {"sandbox-runner", "agents", "private_instances", "shared_directories"}
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
-    for state_root in (
-        paths.storage_root / "agents" / "helper",
-        paths.storage_root / "private_instances" / "s" / "helper",
-    ):
-        set_agent_mode(paths, state_root, "helper", "session", "minimal")
-        _open_sessions(state_root)
-    ensure_private_instance_identity(
-        paths.storage_root,
-        worker_key="v1:default:user:~@alice:example.org",
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config.model_validate(
+        {
+            "agents": {
+                "helper": {"display_name": "Helper"},
+                "private": {"display_name": "Private", "private": {"per": "user"}},
+            },
+        },
+    )
+    requester = build_requester_execution_identity(
+        agent_name="private",
+        runtime_paths=paths,
         requester_id="@alice:example.org",
     )
-    locks = list(paths.storage_root.rglob("*.lock"))
-    # Session recovery stays beside the sessions it guards, so its lock may sit in a mounted subPath only because
-    # a planted or held one fails storage creation after SQLite's busy timeout instead of stalling it.
-    recovery_locks = [lock for lock in locks if lock.name == ".sessions-recovery.lock"]
+    scopes = (("helper", None), ("private", requester))
+    databases = {}
+    for name, identity in scopes:
+        resolved = resolve_agent_storage(name, config, paths, identity)
+        set_agent_mode(paths, paths.storage_root / resolved.scope_path, name, "session", "minimal")
+        databases[name] = create_session_storage(name, config, paths, identity).path
+    private = resolve_agent_storage("private", config, paths, requester)
+    owner_record = private_instance_record_path(paths.storage_root, paths.storage_root / private.scope_path.parent)
+    assert owner_record.is_file()
+    locks = set(paths.storage_root.rglob("*.lock"))
+    recovery_locks = {lock for lock in locks if lock.name == ".sessions-recovery.lock"}
     trusted = [
         personal_room_record_path(paths, "helper", "@alice:example.org"),
         invited_rooms_path(paths, "helper"),
         pending_room_invites_path(paths, "helper"),
+        owner_record,
         *paths.storage_root.rglob("agent_modes.json"),
-        *(lock for lock in locks if lock not in recovery_locks),
+        *locks,
+        *databases.values(),
     ]
-    assert len(trusted) == 8
-    assert not [path for path in trusted if path.relative_to(paths.storage_root).parts[0] in runner_subpaths]
-    assert len(recovery_locks) == 2
+    assert len(set(trusted)) == 13
+    assert all(path.relative_to(paths.storage_root).parts[0] not in runner_subpaths for path in trusted)
+    assert recovery_locks == {database.parent.parent / ".sessions-recovery.lock" for database in databases.values()}
+    assert all(
+        path.is_relative_to(paths.storage_root / "agent_state") for path in (*databases.values(), *recovery_locks)
+    )
     monkeypatch.setattr(agent_storage, "BUSY_TIMEOUT_SECONDS", 0.2)
-    for lock in recovery_locks:
+    for name, identity in scopes:
+        database = databases[name]
+        lock = database.parent.parent / ".sessions-recovery.lock"
         with lock.open("a") as holder:
             fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
             # A database this process already prepared opens without the lock.
-            database = _open_sessions(lock.parent).path
+            assert create_session_storage(name, config, paths, identity).path == database
             # Its first open in a process, as after a restart, takes the lock and fails instead of stalling.
             monkeypatch.delitem(agent_storage._PREPARED, database)
             with pytest.raises(TimeoutError, match="Session recovery lock"):
-                _open_sessions(lock.parent)
-
-
-def _open_sessions(state_root: Path) -> ConversationStore:
-    return create_agent_state_storage("helper", state_root)
+                create_session_storage(name, config, paths, identity)
 
 
 def test_instance_chart_static_runner_generates_primary_api_key_without_other_auth() -> None:
