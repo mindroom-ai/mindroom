@@ -1252,6 +1252,8 @@ depends_on = [
     "mindroom.constants",
     "mindroom.database_runtime",
     "mindroom.history.types",
+    "mindroom.logging_config",
+    "mindroom.requester_identity",
     "mindroom.runtime_resolution",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.legacy_agno3_conversion",
@@ -1495,6 +1497,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.native_compaction",
+    "mindroom.path_confinement",
     "mindroom.postgres_utils",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.codec",
@@ -5632,10 +5635,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
 expose = ["open_prepared_conversation_store"]
-visibility = [
-    "mindroom.knowledge_graph.legacy_ingestion",
-    "mindroom.memory.legacy_auto_flush",
-]
+visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
@@ -7023,7 +7023,6 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.schema",
-    "mindroom.session_storage.store",
 ]
 visibility = ["mindroom.memory.auto_flush"]
 
@@ -11864,6 +11863,11 @@ expose = [
 from = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
+from = ["mindroom.session_storage.agent_storage"]
+expose = ["configured_progress_databases", "open_progress_database"]
+visibility = ["mindroom.knowledge_graph.legacy_ingestion", "mindroom.memory.legacy_auto_flush"]
+
+[[interfaces]]
 expose = [
     "suggest_responder",
     "suggest_responder_for_message",
@@ -11974,6 +11978,11 @@ expose = [
     "shared_knowledge_path",
 ]
 from = ["mindroom.runtime_resolution"]
+
+[[interfaces]]
+from = ["mindroom.runtime_resolution"]
+expose = ["resolve_recorded_private_storage", "resolve_shared_agent_state_root"]
+visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
 expose = [
@@ -16940,9 +16949,7 @@ depends_on = [
     "mindroom.history.session_runs",
     "mindroom.knowledge_graph.scope",
     "mindroom.logging_config",
-    "mindroom.requester_identity",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.store",
 ]
 visibility = ["mindroom.knowledge_graph.ingestion"]
 

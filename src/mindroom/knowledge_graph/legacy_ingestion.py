@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history.session_runs import matrix_turns, start_seq
-from mindroom.knowledge_graph.scope import GRAPH_NAME_PREFIX, graph_scope_for_instance
+from mindroom.knowledge_graph.scope import GRAPH_NAME_PREFIX, graph_name_for_state_root
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import agent_instances
-from mindroom.session_storage.agent_storage import agent_session_database_path
-from mindroom.session_storage.store import open_prepared_conversation_store
+from mindroom.session_storage.agent_storage import configured_progress_databases, open_progress_database
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -22,10 +21,9 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge_graph.ingestion import IngestionSessionState
-    from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
-__all__ = ["migrate_ingestion_progress", "released_ingestion_markers"]
+__all__ = ["has_legacy_ingestion_markers", "migrate_ingestion_progress"]
 
 # A released ingestion marker is `[created_at, run_id, piece]`.
 _RELEASED_MARKER_LENGTH = 3
@@ -38,52 +36,67 @@ def migrate_ingestion_progress(
     runtime_paths: RuntimePaths,
     config: Config,
     new_session_state: Callable[[], IngestionSessionState],
-    translate_markers: _MarkerTranslator,
     *,
+    kinds: Sequence[str],
+    run_done: int,
     blockers: list[str] | None = None,
     defer: bool = False,
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     pending = [] if blockers is None else blockers
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    scopes: dict[str, GraphScope | None] | None = None
+    if defer:
+        _report_deferred_graph_progress(directory, pending)
+        return 0
 
-    def is_active(graph: str) -> bool:
-        nonlocal scopes
-        if scopes is None:
-            scopes = _migration_scopes(config, runtime_paths, pending)
-        return graph in scopes
+    @cache
+    def configured_graphs() -> tuple[dict[str, Path | None], bool]:
+        databases = configured_progress_databases(config, runtime_paths)
+        graphs: dict[str, Path | None] = {}
+        for key, database in databases.paths.items():
+            graph = graph_name_for_state_root(runtime_paths.storage_root / key, config, runtime_paths)
+            graphs[graph] = None if graph in graphs or databases.unresolved_shared_root else database
+        return graphs, databases.opaque_uncertainty
 
+    migrate_markers = partial(_released_ingestion_markers, kinds=kinds, run_done=run_done)
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory, pending):
-        if defer:
-            pending.append(
-                f"knowledge_graph: could not read {path}"
-                if state is None
-                else f"knowledge_graph: start with session_storage.backend=sqlite to convert {path}",
-            )
-            continue
-        history = sum(entry.old_marker for entry in legacy.values())
-        active = (state is None or history > 0) and is_active(path.stem)
+        history = any(entry.old_marker for entry in legacy.values())
+        graphs, opaque_uncertainty = configured_graphs() if state is None or history else ({}, False)
+        active = path.stem in graphs
+        database = graphs.get(path.stem)
         if state is None:
-            if active:
+            if active or opaque_uncertainty:
                 pending.append(f"knowledge_graph: could not read {path}")
             continue
-        scope = scopes.get(path.stem) if scopes is not None else None
-        storage = _migration_storage(scope, config, runtime_paths, pending) if history and scope is not None else None
-        if history and active and scope is None:
-            pending.append(f"knowledge_graph: unresolved shared-workspace legacy cursors in {path.stem}")
-            logger.warning(
-                "Knowledge graph legacy cursors unresolved in a shared workspace",
-                graph=path.stem,
-                unresolved_count=history,
+        if history and database is None and (active or opaque_uncertainty):
+            blocker = f"knowledge_graph: cannot verify the session database owner for {path.stem}"
+            pending.append(blocker)
+            logger.warning(blocker)
+        storage = (
+            open_progress_database(
+                database,
+                f"knowledge_graph: could not read the session database for {path.stem}",
+                pending,
             )
-        changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers, pending)
+            if database is not None
+            else None
+        )
+        changed = _convert_graph_progress(path, legacy, storage, new_session_state, migrate_markers, pending)
         if _save_graph_progress(path, state, changed):
             migrated += len(changed)
-        elif is_active(path.stem):
+        elif path.stem in configured_graphs()[0]:
             pending.append(f"knowledge_graph: could not save {path}")
     return migrated
+
+
+def _report_deferred_graph_progress(directory: Path, pending: list[str]) -> None:
+    pending.extend(
+        f"knowledge_graph: could not read {path}"
+        if state is None
+        else f"knowledge_graph: start with session_storage.backend=sqlite to convert {path}"
+        for path, state, _ in _legacy_graphs(directory, pending)
+    )
 
 
 def _save_graph_progress(
@@ -109,11 +122,18 @@ class _LegacySession(NamedTuple):
     old_marker: bool
 
 
+def has_legacy_ingestion_markers(markers: object) -> bool:
+    """Return whether any marker still needs the session log to convert."""
+    return isinstance(markers, dict) and any(
+        isinstance(marker, list) and len(marker) == _RELEASED_MARKER_LENGTH for marker in markers.values()
+    )
+
+
 def _legacy_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, _LegacySession]]:
     for session_id, entry in sessions.items():
         if not isinstance(entry, dict) or not isinstance(markers := (entry.get("markers") or {}), dict):
             continue
-        old_marker = any(isinstance(m, list) and len(m) == _RELEASED_MARKER_LENGTH for m in markers.values())
+        old_marker = has_legacy_ingestion_markers(markers)
         if old_marker or "recheck_at" in entry:
             yield session_id, _LegacySession(entry, markers, old_marker)
 
@@ -155,54 +175,6 @@ def _read_legacy_graph(path: Path) -> tuple[dict[str, Any], dict[str, _LegacySes
         logger.warning("Invalid knowledge graph ingestion progress", path=str(path))
         return None
     return (state, legacy) if (legacy := dict(_legacy_sessions(sessions))) else None
-
-
-def _migration_scopes(config: Config, runtime_paths: RuntimePaths, pending: list[str]) -> dict[str, GraphScope | None]:
-    scopes: dict[str, GraphScope | None] = {}
-    for agent in config.agents:
-        try:
-            instances = agent_instances(config, runtime_paths, [agent])
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            if isinstance(exc, OSError | sqlite3.Error):
-                pending.append(f"knowledge_graph: could not list instances of {agent}")
-            logger.warning("Knowledge graph migration could not list agent instances", agent=agent, error=str(exc))
-            continue
-        for name, requester in instances:
-            try:
-                scope = graph_scope_for_instance(name, requester, config, runtime_paths)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                if isinstance(exc, OSError | sqlite3.Error):
-                    pending.append(f"knowledge_graph: could not resolve scope for {name}")
-                logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
-                continue
-            graph = scope.graph_name
-            if graph not in scopes:
-                scopes[graph] = scope
-            elif (previous := scopes[graph]) is not None and previous != scope:
-                scopes[graph] = None
-    return scopes
-
-
-def _migration_storage(
-    scope: GraphScope,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    pending: list[str],
-) -> ConversationStore | None:
-    try:
-        path = agent_session_database_path(scope.agent_name, config, runtime_paths, scope.execution_identity)
-        if (storage := open_prepared_conversation_store(path)) is not None:
-            return storage
-        logger.warning("Knowledge graph migration could not find the session database", graph=scope.graph_name)
-    except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        if isinstance(exc, OSError | sqlite3.Error):
-            pending.append(f"knowledge_graph: could not read the session database for {scope.graph_name}")
-        logger.warning(
-            "Knowledge graph migration could not read the session database",
-            graph=scope.graph_name,
-            error=str(exc),
-        )
-    return None
 
 
 def _convert_graph_progress(
@@ -247,7 +219,7 @@ def _convert_graph_progress(
 # (`RUN_DONE` when all), with a `recheck_at` time; a kind without a marker had every run new. The current markers
 # are `[seq, piece]`.
 # Last legacy release: v2026.10.725; replacement: the next release keeps the log place of that run in each marker.
-# Handling: At startup (or on the next conversation read), each kind's marker M becomes `[place, RUN_DONE]`, the place
+# Handling: At configured startup, each kind's marker M becomes `[place, RUN_DONE]`, the place
 # before the first completed turn whose `(created_at, run_id)` is after M, or not before it when M stopped part-way
 # through a split run, so that run is rendered again from its start and its done pieces repeat once, repeating their
 # extraction; a kind without a marker starts at the log's beginning, and an entry with no marker at all starts as a
@@ -255,9 +227,11 @@ def _convert_graph_progress(
 # had not ingested is lost. A turn it skipped, one that sorted before an ingested turn created in the same second, is
 # not guaranteed to be recovered. An ingested turn is rendered again when an uningested one precedes it in the log,
 # which repeats its extraction cost and can add provenance, since episodes carry no stable id.
-# Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers
-# and tests/test_knowledge_graph_ingestion.py::test_released_progress_part_way_through_a_run_renders_it_again.
-def released_ingestion_markers(
+# If startup cannot prove ownership or read the DB, the worker leaves the cursor untouched until a repaired restart.
+# Coverage: tests/test_knowledge_graph_ingestion.py::test_released_progress_ingests_only_the_turns_after_its_markers,
+# tests/test_knowledge_graph_ingestion.py::test_released_progress_part_way_through_a_run_renders_it_again, and
+# tests/test_startup_convergence.py::test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts.
+def _released_ingestion_markers(
     markers: Mapping[str, Sequence[int | str]],
     turns: Sequence[LoggedRun],
     *,

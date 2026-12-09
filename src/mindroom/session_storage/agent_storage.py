@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import sqlite3
 import stat
-from contextlib import ExitStack, closing
-from dataclasses import replace
+from contextlib import ExitStack, closing, suppress
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import AGENT_NAME_PATTERN
+from mindroom.constants import AGENT_NAME_PATTERN, resolve_session_state_root
 from mindroom.database_runtime import effective_store_database
 from mindroom.history.types import HistoryScope
-from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
+from mindroom.logging_config import get_logger
+from mindroom.requester_identity import discover_agent_instances
+from mindroom.runtime_resolution import (
+    record_private_instance_owner,
+    resolve_agent_storage,
+    resolve_recorded_private_storage,
+    resolve_shared_agent_state_root,
+)
 from mindroom.session_storage.activity import SessionActivityScope
 from mindroom.session_storage.legacy_agno3_conversion import (
     convert_conversation_database,
@@ -34,12 +42,12 @@ from mindroom.session_storage.store import (
     ConversationStore,
     connect_by_name,
     connect_read_only_by_name,
+    open_prepared_conversation_store,
 )
 from mindroom.sqlite_utils import begun
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER
 
 if TYPE_CHECKING:
-    import sqlite3
     from pathlib import Path
 
     from mindroom.config.database import ResolvedStoreDatabase
@@ -48,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.runtime_resolution import ResolvedAgentExecution
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+logger = get_logger(__name__)
 
 # The database files this process prepared, each with the device and inode it had then. A file replaced, put behind a
 # link, or deleted and not yet recreated no longer matches and is prepared again at its next open. A file rewritten in
@@ -235,8 +244,8 @@ def probe_agent_storage(
     with closing(connection):
         try:
             version = layout_version(connection, names)
-        except TypeError:
-            # A malformed layout marker can be missing its singleton row.
+        except ValueError:
+            # A missing or malformed singleton layout marker is not a prepared store.
             return None
     if version != LOG_VERSION:
         return None
@@ -264,6 +273,95 @@ def agent_session_database_path(
     return TableNames(agent_name).database_path(resolved_storage.session_state_root)
 
 
+@dataclass(frozen=True)
+class _ProgressDatabases:
+    paths: dict[str, Path | None]  # Canonical storage-relative keys; None means ownership is blocked.
+    unlisted_private_agents: set[str]
+    unresolved_shared_root: bool
+
+    def unlisted_private_key(self, key: str) -> bool:
+        parts = key.split("/")
+        return (
+            len(parts) == 3
+            and parts[0] == "private_instances"
+            and parts[1] not in {"", ".", ".."}
+            and parts[2] in self.unlisted_private_agents
+        )
+
+    @property
+    def opaque_uncertainty(self) -> bool:
+        return bool(self.unlisted_private_agents) or self.unresolved_shared_root
+
+
+def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -> _ProgressDatabases:
+    """Index all potential owners of history cursors, including disabled agents and peers without a DB."""
+    root = runtime_paths.storage_root
+    listing = discover_agent_instances(config, runtime_paths, config.agents)
+    uncertain = set(listing.uncertain_scopes)
+    paths: dict[str, Path | None] = {}
+    verified_private: set[str] = set()
+    unresolved_shared_root = False
+    for agent, requester in listing.instances:
+        if requester is None:
+            session_root = None
+            try:
+                state_root = resolve_shared_agent_state_root(agent, runtime_paths)
+                # Non-strict resolution allows missing roots, but must not hide EACCES or a link loop.
+                with suppress(FileNotFoundError):
+                    state_root.stat()
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Could not resolve a shared progress owner", agent=agent, error=str(exc))
+                unresolved_shared_root = True
+                continue
+        else:
+            resolved, failed_owner = resolve_recorded_private_storage(agent, requester, config, runtime_paths)
+            if failed_owner is not None:
+                uncertain.add(failed_owner)
+            if resolved is None:
+                continue
+            state_root, session_root = resolved.state_root, resolved.session_state_root
+        if not state_root.is_relative_to(root):
+            continue  # This root has no storage-relative cursor key.
+        key = state_root.relative_to(root).as_posix()
+        if requester is not None:
+            verified_private.add(key)
+        try:
+            session_root = session_root or resolve_session_state_root(state_root, runtime_paths)
+            database = TableNames(agent).database_path(session_root)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Could not resolve a progress owner's session database path", agent=agent, error=str(exc))
+            database = None
+        # A known but inaccessible owner still counts as an owner when detecting collisions.
+        paths[key] = None if key in paths else database
+
+    databases = _ProgressDatabases(
+        paths,
+        {agent for agent, scope in uncertain if scope is None or not scope.is_relative_to(root)},
+        unresolved_shared_root,
+    )
+    # A shared link can point into an unreadable private scope. An exact, unique private proof wins over
+    # incidental discovery failures (e.g. stat of a normalized alias), but never over another verified owner.
+    localized = {
+        (scope / agent).relative_to(root).as_posix()
+        for agent, scope in uncertain
+        if scope is not None and scope.is_relative_to(root)
+    }
+    unlisted = {key for key in paths if databases.unlisted_private_key(key)}
+    paths.update(dict.fromkeys((localized | unlisted) - verified_private))
+    return databases
+
+
+def open_progress_database(path: Path, blocker: str, blockers: list[str] | None) -> ConversationStore | None:
+    """Open a prepared DB; a proof failure for a configured owner must withhold the format stamp."""
+    try:
+        return open_prepared_conversation_store(path)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if blockers is not None:
+            blockers.append(blocker)
+        logger.warning(blocker, error=str(exc))
+        return None
+
+
 async def prepare_configured_conversation_storage(
     runtime_paths: RuntimePaths,
     config: Config,
@@ -286,9 +384,11 @@ async def prepare_configured_conversation_storage(
 __all__ = [
     "agent_session_database_path",
     "agent_store_key",
+    "configured_progress_databases",
     "create_agent_state_storage",
     "create_session_storage",
     "create_state_storage",
+    "open_progress_database",
     "postgres_state_storage",
     "prepare_configured_conversation_storage",
     "prepare_conversation_database",

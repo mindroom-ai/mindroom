@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from yaml import YAMLError
+
 from mindroom.config.resolution import agent_knowledge_base_ids, agent_policy
 from mindroom.constants import (
     RuntimePaths,
@@ -16,12 +18,18 @@ from mindroom.constants import (
     resolve_config_relative_path_preserving_leaf,
     resolve_session_state_root,
 )
-from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstanceIdentityError,
+    ensure_private_instance_identity,
+    is_recorded_private_instance,
+)
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
+    build_requester_execution_identity,
     private_instance_scope_root_path,
     resolve_agent_state_storage_path,
+    resolve_worker_key,
     shared_storage_root,
     written_by_other_workers,
 )
@@ -275,6 +283,19 @@ def resolve_agent_runtime(
     )
 
 
+def resolve_shared_agent_state_root(agent_name: str, runtime_paths: RuntimePaths, *, confine: bool = False) -> Path:
+    """Resolve a shared agent's primary state root independently of its session volume."""
+    state_path = resolve_agent_state_storage_path(
+        agent_name=agent_name,
+        base_storage_path=runtime_paths.storage_root,
+    )
+    state_root = state_path.resolve()
+    if confine and state_root.parent != state_path.parent.resolve():
+        msg = f"Shared state root must resolve to a direct child of the resolved agents/ directory: {state_path}"
+        raise ValueError(msg)
+    return state_root
+
+
 def resolve_agent_storage(
     agent_name: str,
     config: Config,
@@ -305,20 +326,42 @@ def resolve_agent_storage(
             agent_name=agent_name,
         )
     else:
-        state_path = resolve_agent_state_storage_path(
-            agent_name=agent_name,
-            base_storage_path=runtime_paths.storage_root,
-        )
-        state_root = state_path.resolve()
-        agents_root = state_path.parent.resolve()
-        if confine_shared_state_root and state_root.parent != agents_root:
-            msg = f"Shared state root must resolve to a direct child of the resolved agents/ directory: {state_path}"
-            raise ValueError(msg)
+        state_root = resolve_shared_agent_state_root(agent_name, runtime_paths, confine=confine_shared_state_root)
     return ResolvedAgentStorage(
         execution=resolved_execution,
         state_root=state_root,
         session_state_root=resolve_session_state_root(state_root, runtime_paths),
     )
+
+
+def resolve_recorded_private_storage(
+    agent_name: str,
+    requester_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[ResolvedAgentStorage | None, tuple[str, Path | None] | None]:
+    """Resolve an exact owner; on failure pair the agent with its scope, or None if the scope could not be resolved."""
+    private = config.agents[agent_name].private
+    assert private is not None
+    root = runtime_paths.storage_root
+    scope_dir = None
+    try:
+        identity = build_requester_execution_identity(
+            agent_name=agent_name,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
+        if (worker_key := resolve_worker_key(private.per, identity)) is None:
+            return None, None
+        scope_dir = private_instance_scope_root_path(root, worker_key)
+        if is_recorded_private_instance(root, worker_key, requester_id, strict=True):
+            resolved = resolve_agent_storage(agent_name, config, runtime_paths, identity)
+            if resolved.execution.worker_key == worker_key and resolved.state_root == scope_dir / agent_name:
+                return resolved, None
+    except (OSError, ValueError, RuntimeError, YAMLError) as exc:
+        if scope_dir is None or not isinstance(exc, PrivateInstanceIdentityError) or isinstance(exc.__cause__, OSError):
+            return None, (agent_name, scope_dir)
+    return None, None
 
 
 def shared_knowledge_path(raw_path: str, runtime_paths: RuntimePaths) -> Path:
@@ -401,5 +444,7 @@ __all__ = [
     "resolve_agent_runtime",
     "resolve_agent_storage",
     "resolve_knowledge_binding",
+    "resolve_recorded_private_storage",
+    "resolve_shared_agent_state_root",
     "shared_knowledge_path",
 ]

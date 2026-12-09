@@ -39,6 +39,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
@@ -186,7 +187,8 @@ def _expected_database_path(path: Path) -> str:
 
 
 def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: str) -> sqlite3.Connection:
-    (opened,) = connection.execute("SELECT file FROM pragma_database_list WHERE name = 'main'").fetchone()
+    # A table named pragma_database_list can shadow the table-valued form of the pragma.
+    opened = next((file for _, name, file in connection.execute("PRAGMA database_list") if name == "main"), None)
     if opened != expected:
         connection.close()
         msg = f"Refusing to open {path}: SQLite opened {opened} instead"
@@ -194,22 +196,42 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
     return connection
 
 
+def _could_be_conversation_database(path: Path) -> bool:
+    if path.suffix != ".db":
+        return False
+    if path.name not in OS_NOISE_ENTRY_NAMES:
+        return True
+    # Thumbs.db can be a real conversation DB. Only ignore it when we can rule out SQLite safely.
+    magic = b"SQLite format 3\x00"
+    return read_regular_file_within_root(path.parent, path.name, max_bytes=len(magic), truncate=True) == magic
+
+
 def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
     """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
+    try:
+        mode = path.parent.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(mode):
+        msg = f"Not a real sessions directory: {path.parent}"
+        raise ValueError(msg)
     # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
-    if path.parent.is_dir(follow_symlinks=False) and any(
-        sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
-    ):
+    if any(sibling.name != path.name and _could_be_conversation_database(sibling) for sibling in path.parent.iterdir()):
         msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
         raise ValueError(msg)
     connection = connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
-        return None
-    with closing(connection):
-        if layout_version(connection, TableNames.of_database(path)) != LOG_VERSION:
-            msg = f"Conversation database is not at the current layout: {path}"
-            raise ValueError(msg)
-    return ConversationStore(path, read_only=True)
+        # Read-only probes also return None for empty files; startup can only ignore missing files.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+    else:
+        with closing(connection):
+            if layout_version(connection, TableNames.of_database(path)) == LOG_VERSION:
+                return ConversationStore(path, read_only=True)
+    msg = f"Conversation database is not yet in the current layout: {path}"
+    raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +312,11 @@ class ConversationStore:
             if write:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
-            connection = connect_read_only_by_name(self.path, timeout=self.read_timeout)
+            try:
+                connection = connect_read_only_by_name(self.path, timeout=self.read_timeout)
+            except ValueError as exc:
+                # A refused reopen is an access failure, not a bad session payload.
+                raise OSError(str(exc)) from exc
             if connection is None:
                 raise FileNotFoundError(self.path)
         with closing(connection), begun(connection, write=write):

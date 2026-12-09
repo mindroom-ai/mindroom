@@ -37,7 +37,7 @@ from mindroom.knowledge_graph.episodes import (
     newest_display_names,
     render_episodes,
 )
-from mindroom.knowledge_graph.legacy_ingestion import migrate_ingestion_progress, released_ingestion_markers
+from mindroom.knowledge_graph.legacy_ingestion import has_legacy_ingestion_markers, migrate_ingestion_progress
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scopes
 from mindroom.knowledge_graph.store import StaleGraphScopeError, record_knowledge_graph_failure
@@ -134,11 +134,10 @@ async def migrate_legacy_knowledge_graph_ingestion_state(
 ) -> int:
     """Convert old progress for every resolvable graph, or report pending conversions without writing."""
     return await run_blocking_until_complete(
-        partial(migrate_ingestion_progress, blockers=blockers, defer=defer),
+        partial(migrate_ingestion_progress, kinds=_EPISODE_KINDS, run_done=RUN_DONE, blockers=blockers, defer=defer),
         runtime_paths,
         config,
         _new_session_state,
-        partial(released_ingestion_markers, kinds=_EPISODE_KINDS, run_done=RUN_DONE),
     )
 
 
@@ -151,26 +150,11 @@ def _progress(
 ) -> IngestionSessionState:
     """Return the conversation's progress, with where each kind starts fixed when it is first read."""
     entry = sessions.setdefault(session_id, _new_session_state())
-    markers = released_ingestion_markers(entry["markers"], turns, kinds=_EPISODE_KINDS, run_done=RUN_DONE)
-    if markers is None:
-        if entry["markers"]:
-            return entry
-        # A conversation nothing was ingested from yet starts after the backfill window, so a long conversation adds
-        # only its recent turns, however it was first recorded.
+    if not entry["markers"]:
+        # A conversation nothing was ingested from yet starts after the backfill window.
         start = start_seq(turns, older=lambda run: run.created_at < cutoff)
-        markers = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
-    # Rebuilt rather than updated, so a released entry's `recheck_at` leaves the file.
-    current: IngestionSessionState = {
-        "updated_at": entry["updated_at"],
-        "markers": markers,
-        "failures": entry["failures"],
-        "bad_outputs": entry["bad_outputs"],
-        "failing_since": entry["failing_since"],
-        "failing_piece": entry["failing_piece"],
-        "retry_at": entry["retry_at"],
-    }
-    sessions[session_id] = current
-    return current
+        entry["markers"] = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
+    return entry
 
 
 def _finish(entry: IngestionSessionState, updated_at: int) -> None:
@@ -340,7 +324,10 @@ class KnowledgeGraphIngestionWorker:
             outcomes.extend(progressed)
             # A conversation's failure is saved with it, so health stays failing until it succeeds, even across
             # passes in which it is not due.
-            if any(entry["failures"] for entry in sessions.values()):
+            if any(
+                entry and not has_legacy_ingestion_markers(entry.get("markers")) and entry["failures"]
+                for entry in sessions.values()
+            ):
                 outcomes.append(False)
         except Exception as exc:
             self._hold_failure(scope, "Knowledge graph ingestion failed for an agent", exc)
@@ -372,6 +359,7 @@ class KnowledgeGraphIngestionWorker:
         The caller reports each conversation it could not read on the event loop, where its graph's health is held.
         """
         settings = config.knowledge_graph.ingest
+        in_contact_room = contact_session_check(config, self.runtime_paths, scope.agent_name)
         scan = due_conversations(
             storage,
             sessions,
@@ -380,7 +368,10 @@ class KnowledgeGraphIngestionWorker:
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
-            skip=contact_session_check(config, self.runtime_paths, scope.agent_name),
+            skip=lambda session_id: (
+                in_contact_room(session_id)
+                or has_legacy_ingestion_markers((sessions.get(session_id) or {}).get("markers"))
+            ),
         )
         for session_id, updated_at in scan.empty:
             _finish(sessions.setdefault(session_id, _new_session_state()), updated_at)

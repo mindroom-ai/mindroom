@@ -80,6 +80,7 @@ class PrivateInstanceListing:
     instances: tuple[PrivateInstance, ...]
     directory_errors: tuple[OSError, ...] = ()
     owner_errors: tuple[PrivateInstanceIdentityError | OSError, ...] = ()
+    uncertain_scopes: frozenset[Path | None] = frozenset()  # None means the namespace could not be listed.
 
     @property
     def errors(self) -> tuple[Exception, ...]:
@@ -120,29 +121,33 @@ def scan_private_instances_for_agent(
     except (FileNotFoundError, NotADirectoryError):
         return PrivateInstanceListing(())
     except OSError as exc:
-        return PrivateInstanceListing((), directory_errors=(exc,))
+        return PrivateInstanceListing((), directory_errors=(exc,), uncertain_scopes=frozenset({None}))
 
     instances: list[PrivateInstance] = []
     directory_errors: list[OSError] = []
     owner_errors: list[PrivateInstanceIdentityError | OSError] = []
+    uncertain_scopes: set[Path | None] = set()
     for scope_root in scope_roots:
         if scope_root.name in OS_NOISE_ENTRY_NAMES:
             continue
         for state_root in _instance_state_roots(scope_root, names):
             if isinstance(state_root, OSError):
                 directory_errors.append(state_root)
+                uncertain_scopes.add(scope_root)
                 continue
             try:
                 requester_id = _instance_requester(trusted_base_path, scope_root, worker_scope)
             except (PrivateInstanceIdentityError, OSError) as exc:
                 if _is_record_io_error(exc):
                     owner_errors.append(exc)
+                    uncertain_scopes.add(scope_root)
                 requester_id = None
             instances.append(PrivateInstance(state_root, requester_id))
     return PrivateInstanceListing(
         tuple(sorted(instances, key=lambda instance: instance.state_root)),
         directory_errors=tuple(directory_errors),
         owner_errors=tuple(owner_errors),
+        uncertain_scopes=frozenset(uncertain_scopes),
     )
 
 

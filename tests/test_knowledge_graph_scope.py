@@ -11,7 +11,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.embeddings.signatures import effective_mem0_embedder_signature
-from mindroom.knowledge_graph.scope import _graph_name, graph_scope, graph_scopes
+from mindroom.knowledge_graph.scope import _graph_name, graph_name_for_state_root, graph_scope, graph_scopes
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import (
@@ -98,7 +98,9 @@ def test_a_new_generation_names_new_graphs(tmp_path: Path) -> None:
 
     # Relate must not inherit the FalkorDB graph's ingestion progress and silently stay empty.
     assert first != "kg_73840b33d9c5004c75e430fc"
-    assert len({first, second, graph_scope("mind", rebuilt, paths, None).graph_name}) == 3
+    third = graph_scope("mind", rebuilt, paths, None).graph_name
+    assert len({first, second, third}) == 3
+    assert graph_name_for_state_root(paths.storage_root / "agents" / "mind", rebuilt, paths) == third
 
 
 def test_local_embedder_graph_is_separate_from_graphs_without_prompts(

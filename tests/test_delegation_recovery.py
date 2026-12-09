@@ -149,7 +149,7 @@ async def test_read_child_in_shared_agents_directory(tmp_path: Path, target: str
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "layout",
-    ["empty", "empty-with-wal", "1-byte-with-wal", "older", "missing-meta", "corrupt"],
+    ["empty", "empty-with-wal", "1-byte-with-wal", "older", "missing-meta", "invalid-meta", "corrupt"],
 )
 async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, layout: str) -> None:
     """An unusable database and its sidecars stay byte-for-byte unchanged, with no new files."""
@@ -167,6 +167,8 @@ async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, 
         with closing(sqlite3.connect(path, isolation_level=None)) as connection:
             if layout == "older":
                 connection.execute("UPDATE child_sessions_log_meta SET version = ?", (LOG_VERSION - 1,))
+            elif layout == "invalid-meta":
+                connection.execute("UPDATE child_sessions_log_meta SET version = 'invalid'")
             else:
                 connection.execute("DELETE FROM child_sessions_log_meta")
     if layout in ("empty-with-wal", "1-byte-with-wal"):

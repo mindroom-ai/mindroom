@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 import pytest
 
+from mindroom import requester_identity
 from mindroom.ai_policy import current_ai_policy_scope, require_embedder_allowed
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
@@ -36,6 +37,7 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.contacts.test_store import _record as _contact_record
 from tests.history_helpers import unreadable_conversations
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -471,8 +473,8 @@ def _save_released_state(
 
 
 @pytest.mark.asyncio
-async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn(tmp_path: Path) -> None:
-    """Starting up with an ambiguous cursor leaves it usable by the next agent replying in the same session."""
+async def test_ambiguous_shared_workspace_ingests_only_the_fresh_session(tmp_path: Path) -> None:
+    """A legacy cursor and stale null entry do not stop ingestion for a fresh session in the same graph."""
     config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
     config.agents = {
         "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=False),
@@ -488,16 +490,28 @@ async def test_unresolved_shared_graph_cursor_does_not_skip_the_peers_first_turn
     _seed(config, paths, session, [f"old-{i}" for i in range(12)], agent="agent_a")
     _save_released_state(config, paths, session, {"conversation": [T0 + 11, "old-11", RUN_DONE]}, agent="agent_a")
     progress = _state_path(config, paths, agent="agent_a")
+    state = json.loads(progress.read_bytes())
+    state["sessions"][session]["failures"] = 3  # Frozen legacy failures are not current retries.
+    del state["sessions"][session]["retry_at"]  # Skip it before even reading cursor fields.
+    original = {"stale": None, **state["sessions"]}
+    state["sessions"] = original
+    progress.write_text(json.dumps(state), encoding="utf-8")
     before = progress.read_bytes()
     assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
     assert progress.read_bytes() == before
 
     _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_b")
+    fresh = "!room:x:$fresh"
+    _seed(config, paths, fresh, ["fresh_b"], at=T0 + 51, agent="agent_b")
+    record_knowledge_graph_failure("prior extraction failure")
     assert await _pass(worker, config, now=T0 + 100)
 
-    assert {episode.name.rsplit(" ", 1)[-1] for _, episode, _ in store.episodes} == {"new_b"}
-    actual = json.loads(progress.read_bytes())["sessions"][session]
-    assert actual["markers"]["conversation"] == [1, RUN_DONE]
+    assert store.sessions() == [fresh]
+    actual = json.loads(progress.read_bytes())["sessions"]
+    assert actual[session] == original[session]
+    assert actual["stale"] is None
+    assert len(actual[fresh]["markers"]["conversation"]) == 2
+    assert knowledge_graph_failure() is None
 
 
 @pytest.mark.asyncio
@@ -509,6 +523,7 @@ async def test_released_progress_ingests_only_the_turns_after_its_markers(tmp_pa
     _seed(config, paths, session, ["P", "R", "N"])
     marker: list[object] = [T0 + 1, "R", RUN_DONE]
     _save_released_state(config, paths, session, {"conversation": marker, "tool_results": marker})
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     await _pass(_worker(config, paths, store), config, now=T0 + 10)
 
@@ -534,6 +549,7 @@ async def test_released_progress_part_way_through_a_run_renders_it_again(tmp_pat
     session = "!room:x:$t1"
     _seed(config, paths, session, ["r1", "split"], edit=_eight_results)
     _save_released_state(config, paths, session, {"tool_results": [T0 + 1, "split", 2]})
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     await _pass(_worker(config, paths, store), config, now=T0 + 10)
 
@@ -1203,6 +1219,34 @@ async def test_a_pass_that_waited_for_a_place_runs_on_the_settings_after_the_wai
 
 
 @pytest.mark.asyncio
+async def test_unreadable_requester_routing_counts_as_a_graph_listing_failure(tmp_path: Path) -> None:
+    """An unreadable private owner route must not look like a successful list with no graphs."""
+    config, paths = _config(), _paths(tmp_path)
+    config.agents["mind"].private = AgentPrivateConfig(per="user")
+    identity = build_requester_execution_identity(
+        agent_name="mind",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+    )
+    create_session_storage("mind", config, paths, identity)
+    worker = _worker(config, paths, _FakeStore())
+    scopes = await worker._maintained_graphs(config)
+    assert len(scopes) == 1
+    with (
+        patch.object(
+            requester_identity,
+            "is_private_instance_requester_id",
+            side_effect=PermissionError("cannot read Matrix state"),
+        ),
+        pytest.raises(PermissionError, match="cannot read Matrix state"),
+    ):
+        await worker._maintained_graphs(config)
+    assert worker._clean[ingestion._LISTING] is False
+    assert await worker._maintained_graphs(config) == scopes
+    assert ingestion._LISTING not in worker._clean
+
+
+@pytest.mark.asyncio
 async def test_graphs_that_cannot_be_listed_are_reported_and_looked_for_again(tmp_path: Path) -> None:
     """A failure to list the maintained graphs is reported and leaves the worker running."""
     config, paths = _config(interval_seconds=3600), _paths(tmp_path)
@@ -1747,7 +1791,7 @@ async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable
     before = path.stat().st_mtime_ns
     with patch.object(
         legacy_ingestion,
-        "agent_instances",
+        "configured_progress_databases",
         side_effect=AssertionError("resolved scopes for clean files"),
     ):
         assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0

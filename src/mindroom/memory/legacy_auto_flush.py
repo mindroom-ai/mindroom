@@ -11,9 +11,8 @@ from mindroom.durable_write import write_json_file_durable
 from mindroom.history.session_runs import matrix_turns, start_seq
 from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
-from mindroom.session_storage.agent_storage import agent_session_database_path
+from mindroom.session_storage.agent_storage import configured_progress_databases, open_progress_database
 from mindroom.session_storage.schema import TableNames
-from mindroom.session_storage.store import open_prepared_conversation_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -21,12 +20,12 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.memory.auto_flush import FlushConversationState, FlushScope
+    from mindroom.memory.auto_flush import FlushConversationState
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
 __all__ = [
     "migrate_auto_flush_progress",
-    "released_flush_start",
+    "needs_legacy_flush_history",
     "released_note_covers",
     "released_note_turns",
     "remove_legacy_flush_queue",
@@ -42,7 +41,6 @@ def migrate_auto_flush_progress(
     path: Path,
     runtime_paths: RuntimePaths,
     config: Config,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
     new_conversation: Callable[[], FlushConversationState],
     *,
     blockers: list[str] | None = None,
@@ -56,7 +54,10 @@ def migrate_auto_flush_progress(
                 return 0
         except (FileNotFoundError, NotADirectoryError):
             return 0
-        state = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError):
+            state = None
         if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
             logger.warning("Invalid memory auto-flush progress", path=str(path))
             return 0
@@ -70,7 +71,6 @@ def migrate_auto_flush_progress(
             legacy,
             config,
             runtime_paths,
-            scopes_for_agents,
             new_conversation,
             blockers,
         )
@@ -78,7 +78,7 @@ def migrate_auto_flush_progress(
             write_json_file_durable(path, state, strict_atomic_replace=True)
             logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
     except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
+        if blockers is not None:
             blockers.append(f"auto_flush: could not migrate {path}")
         logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
         return 0
@@ -108,20 +108,13 @@ def _prepare_legacy_flush_queue(storage_root: Path, blockers: list[str] | None, 
             blockers.append(f"auto_flush: start with session_storage.backend=sqlite to remove {path}")
 
 
-def _needs_session_log(entry: dict[str, Any]) -> bool:
+def needs_legacy_flush_history(entry: Mapping[str, object]) -> bool:
+    """Return whether a released cursor needs the session log to convert."""
     marker = entry.get("marker")
     return isinstance(marker, list) and bool(marker) and entry.get("seq") is None
 
 
-def _migration_database_path(
-    key: str,
-    scope: FlushScope | None,
-    runtime_paths: RuntimePaths,
-    config: Config,
-) -> Path:
-    if scope is not None:
-        return agent_session_database_path(scope.agent_name, config, runtime_paths, scope.execution_identity)
-
+def _retired_database_path(key: str, runtime_paths: RuntimePaths, config: Config) -> Path | None:
     prefix, _, name = key.partition("/")
     if (
         prefix == "agents"
@@ -133,53 +126,12 @@ def _migration_database_path(
     ):
         agents = runtime_paths.storage_root / "agents"
         root = agents / name
-        if not agents.is_symlink() and not root.is_symlink():
-            return TableNames(name).database_path(root)
-    msg = "Cannot verify the session database location"
-    raise ValueError(msg)
-
-
-def _flush_migration_storage(
-    key: str,
-    scope: FlushScope | None,
-    runtime_paths: RuntimePaths,
-    config: Config,
-    blockers: list[str] | None,
-) -> ConversationStore | None:
-    try:
-        path = _migration_database_path(key, scope, runtime_paths, config)
-        storage = open_prepared_conversation_store(path)
-        if storage is not None:
-            return storage
-        logger.warning("Memory auto-flush migration could not find the session database", scope=key)
-    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
-        if blockers is not None and scope is not None and isinstance(exc, OSError | sqlite3.Error):
-            blockers.append(f"auto_flush: could not open the session database for {key}")
-        logger.warning("Memory auto-flush migration could not read the session database", scope=key, error=str(exc))
-    return None
-
-
-def _migration_scopes(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
-    blockers: list[str] | None,
-) -> dict[str, FlushScope | None]:
-    configured: dict[str, FlushScope | None] = {}
-    for name in config.agents:
         try:
-            scopes = scopes_for_agents(config, runtime_paths, [name])
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
-                blockers.append(f"auto_flush: could not inspect the session scope for {name}")
-            logger.warning("Memory auto-flush migration skipped an agent scope", agent=name, error=str(exc))
-            continue
-        for scope in scopes:
-            if scope.key not in configured:
-                configured[scope.key] = scope
-            elif (previous := configured[scope.key]) is not None and previous != scope:
-                configured[scope.key] = None
-    return configured
+            if stat.S_ISDIR(agents.lstat().st_mode) and stat.S_ISDIR(root.lstat().st_mode):
+                return TableNames(name).database_path(root)
+        except (OSError, ValueError):
+            pass  # This historical root has no provable location.
+    return None
 
 
 def _legacy_flush_entries(scopes: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
@@ -199,33 +151,39 @@ def _migrate_flush_scopes(
     legacy: dict[str, dict[str, dict[str, Any]]],
     config: Config,
     runtime_paths: RuntimePaths,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
     new_conversation: Callable[[], FlushConversationState],
     blockers: list[str] | None,
 ) -> int:
     configured = (
-        _migration_scopes(config, runtime_paths, scopes_for_agents, blockers)
-        if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values())
-        else {}
+        configured_progress_databases(config, runtime_paths)
+        if any(needs_legacy_flush_history(entry) for entries in legacy.values() for entry in entries.values())
+        else None
     )
 
     migrated = 0
     for key, entries in legacy.items():
-        scope = configured.get(key)
         storage = None
-        if history_count := sum(map(_needs_session_log, entries.values())):
-            # A known but ambiguous scope must not fall back to the removed-agent path.
-            if scope is None and key in configured:
+        live = False
+        if configured is not None and any(map(needs_legacy_flush_history, entries.values())):
+            path = configured.paths.get(key)
+            if configured.unresolved_shared_root or (
+                path is None and (key in configured.paths or configured.unlisted_private_key(key))
+            ):
+                blocker = f"auto_flush: cannot verify the session database owner for {key}"
                 if blockers is not None:
-                    blockers.append(f"auto_flush: unresolved shared-workspace legacy cursors in {key}")
-                logger.warning(
-                    "Memory auto-flush legacy cursors unresolved in a shared workspace",
-                    scope=key,
-                    unresolved_count=history_count,
-                )
+                    blockers.append(blocker)
+                logger.warning(blocker)
             else:
-                storage = _flush_migration_storage(key, scope, runtime_paths, config, blockers)
-        changed = _convert_flush_entries(entries, storage, new_conversation, blockers if scope is not None else None)
+                live = path is not None
+                if path is None:
+                    path = _retired_database_path(key, runtime_paths, config)
+                if path is not None:
+                    storage = open_progress_database(
+                        path,
+                        f"auto_flush: could not open the session database for {key}",
+                        blockers if live else None,
+                    )
+        changed = _convert_flush_entries(entries, storage, new_conversation, blockers if live else None)
         state["scopes"][key].update(changed)
         migrated += len(changed)
     return migrated
@@ -244,11 +202,11 @@ def _convert_flush_entries(
             logger.warning("Memory auto-flush migration skipped a malformed marker", session_id=session_id)
             continue
         # An empty marker becomes the current unstarted cursor; the worker applies its live start time on first read.
-        if _needs_session_log(entry):
+        if needs_legacy_flush_history(entry):
             if storage is None:
                 continue
             try:
-                seq = released_flush_start(entry, matrix_turns(storage, session_id))
+                seq = _released_flush_start(entry, matrix_turns(storage, session_id))
             except Exception as exc:
                 if blockers is not None and isinstance(exc, OSError | sqlite3.Error):
                     blockers.append(f"auto_flush: could not read the session log for {session_id}")
@@ -279,16 +237,19 @@ def remove_legacy_flush_queue(storage_root: Path) -> None:
 # `[created_at, run_id]` of the last turn flushed or given up in creation order (empty before the first flush), and
 # a `recheck_at` time; the current entry keeps `seq` instead.
 # Last legacy release: v2026.10.725; replacement: the next release keeps the log place of that turn as `seq`.
-# Handling: At startup (or on the next conversation read), a marker M becomes the place before the first completed
+# Handling: At configured startup, a marker M becomes the place before the first completed
 # turn whose `(created_at, run_id)` is after M, saved in one progress write; an empty marker
 # starts like a conversation first seen. No turn the released code had not flushed is lost. A turn it skipped, one
 # that sorted before a flushed turn created in the same second, is not guaranteed to be recovered, since the marker
 # cannot tell it from one flushed normally. A flushed turn is read once more when an unflushed one precedes it in the
 # log, between turns created in the same second, so one extraction can repeat facts. An entry
 # held back for an approval is read again once that turn's approval ends and saves it, which updates the conversation.
-# Coverage: tests/test_memory_auto_flush.py::test_released_progress_reads_only_the_turns_after_its_marker and
-# tests/test_memory_auto_flush.py::test_released_progress_that_never_flushed_starts_like_a_conversation_first_seen.
-def released_flush_start(entry: Mapping[str, Any], turns: Sequence[LoggedRun]) -> int | None:
+# If startup cannot prove ownership or read the DB, the worker leaves the cursor untouched until a repaired restart.
+# Coverage: tests/test_memory_auto_flush.py::test_released_progress_reads_only_the_turns_after_its_marker,
+# tests/test_memory_auto_flush.py::test_released_progress_that_never_flushed_starts_like_a_conversation_first_seen,
+# tests/test_memory_auto_flush.py::test_legacy_flush_retries_on_startup_after_a_sessions_directory_listing_error, and
+# tests/test_startup_convergence.py::test_background_passes_preserve_ambiguous_legacy_cursors_across_restarts.
+def _released_flush_start(entry: Mapping[str, Any], turns: Sequence[LoggedRun]) -> int | None:
     """Return the place a released entry's unflushed turns follow, or None when it is current or never flushed."""
     marker = entry.get("marker")
     if not isinstance(marker, list) or not marker:

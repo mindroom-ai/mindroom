@@ -291,12 +291,10 @@ def test_a_current_database_costs_reading_its_version(tmp_path: Path, monkeypatc
     monkeypatch.setattr(store_module, "connect_conversation_database", traced)
     prepare_conversation_database(database, names, _OWNER)
 
-    # SQLite traces the pragma a table-valued function runs as a comment of its own.
-    run = [statement for statement in statements if not statement.startswith("--")]
-    assert len(run) == 3
-    assert "pragma_database_list" in run[0]
-    assert run[1].startswith("SELECT 1 FROM sqlite_master")
-    assert run[2].startswith("SELECT version FROM")
+    assert len(statements) == 3
+    assert statements[0] == "PRAGMA database_list"
+    assert statements[1].startswith("SELECT 1 FROM sqlite_master")
+    assert statements[2].startswith("SELECT version FROM")
 
 
 @pytest.mark.parametrize("link", ["database", "dangling", "directory"])
