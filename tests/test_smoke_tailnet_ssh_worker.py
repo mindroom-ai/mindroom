@@ -219,18 +219,25 @@ def test_the_charts_gateway_is_never_applied(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     ("phases", "timeout", "sleeps", "poll_timeouts", "error"),
     [
-        pytest.param(("Pending", "Running", "Succeeded"), 30, [2.0, 2.0], [30.0, 28.0, 26.0], None, id="succeeded"),
+        pytest.param(
+            ("Pending", "Pending", "Running", "Succeeded"),
+            30,
+            [2.0, 2.0, 2.0],
+            [30.0, 28.0, 26.0, 24.0],
+            None,
+            id="succeeded",
+        ),
         pytest.param(("Running", "Failed"), 30, [2.0], [30.0, 28.0], "entered phase Failed", id="failed"),
         pytest.param(("Running", "Running"), 1, [1.0], [1.0, 1.0], "after 1s (last phase: Running)", id="timeout"),
         pytest.param(("Running", "Succeeded"), 1, [1.0], [1.0, 1.0], None, id="succeeded-on-final-poll"),
         pytest.param(("Running",), 0, [], [1.0], "after 0s (last phase: Running)", id="zero-budget"),
         pytest.param((None,), 30, [], [30.0], "NotFound", id="missing"),
         pytest.param(
-            (subprocess.TimeoutExpired("kubectl get pod", 30),),
+            (subprocess.TimeoutExpired("kubectl get pod", 30, stderr=b"apiserver slow\n"),),
             30,
             [],
             [30.0],
-            "timed out after",
+            "timed out after 30 seconds: apiserver slow",
             id="kubectl-timeout",
         ),
     ],
@@ -258,6 +265,11 @@ def test_smoke_polls_until_the_probe_finishes_or_times_out(
     assert tools.commands.count(poll) == len(phases)
     if error is None:
         assert [*ns, "describe", "pods"] not in tools.commands
+        prefix = "[smoke] pod/tailnet-ssh-worker-probe phase="
+        stdout = capsys.readouterr().out
+        assert [line for line in stdout.splitlines() if line.startswith(prefix)] == [
+            f"{prefix}{phase}" for phase in dict.fromkeys(phases)
+        ]
     else:
         stderr = capsys.readouterr().err
         assert stderr.startswith("[error] tailnet SSH smoke failed: ")
@@ -269,6 +281,19 @@ def test_smoke_polls_until_the_probe_finishes_or_times_out(
             [*_KUBECTL, "delete", "namespace", created, "--timeout=300s"],
         ]
     assert tools.probe_timeouts == poll_timeouts
+
+
+def test_smoke_gives_kubectl_a_full_second_with_a_subsecond_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A poll with 0.5 seconds remaining still gets a one-second subprocess timeout."""
+    tools = _Tools(probe_phases=("Running", "Succeeded"))
+    clock = _Clock()
+    monkeypatch.setattr(smoke, "time", clock)
+    monkeypatch.setattr(smoke, "_PROBE_POLL_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setenv("TAILNET_SSH_SMOKE_TIMEOUT_SECONDS", "1")
+
+    assert _run_smoke(monkeypatch, tools) == 0
+    assert clock.sleeps == [0.5]
+    assert tools.probe_timeouts == [1.0, 1.0]
 
 
 def test_the_probe_runs_in_the_charts_primary_pod_with_only_its_command_replaced() -> None:

@@ -87,10 +87,14 @@ def _wait_for_probe(ns: list[str], timeout_seconds: int) -> None:
     pod_name = _PROBE.stem.replace("_", "-")
     command = [*ns, "get", "pod", pod_name, "-o", "jsonpath={.status.phase}"]
     deadline = time.monotonic() + timeout_seconds
+    last_phase = ""
     while True:
         remaining = deadline - time.monotonic()
-        # Check the phase at the deadline too, with a bounded subprocess timeout.
-        phase = run_command(command, capture_output=True, timeout=remaining if remaining > 0 else 1.0).stdout.strip()
+        # Give kubectl at least a second, including the final poll at the deadline.
+        phase = run_command(command, capture_output=True, timeout=max(remaining, 1.0)).stdout.strip()
+        if phase and phase != last_phase:
+            log(f"[smoke] pod/{pod_name} phase={phase}")
+            last_phase = phase
         if phase == "Succeeded":
             return
         if phase == "Failed":
@@ -137,8 +141,10 @@ def main() -> int:
         yaml.YAMLError,
     ) as exc:
         details = str(exc)
-        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-            details = f"{details}: {exc.stderr.strip()}"
+        if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and (stderr := exc.stderr):
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            details = f"{details}: {stderr.strip()}"
         error(f"[error] tailnet SSH smoke failed: {details}")
         if created:
             run_command([*ns, "describe", "pods"], check=False)
