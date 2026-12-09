@@ -1135,6 +1135,7 @@ class _MultiAgentOrchestrator:
             raise
         self._commit_plugins(generation, config, watch)
         await self._plugin_lifespans.apply_published()
+        await backfill_legacy_subagent_parent_runs(self.event_journal_store(), config, self.runtime_paths)
         warn_about_config_risks(config, self.runtime_paths)
         if sync_mcp:
             await self._sync_mcp_manager(config)
@@ -1708,7 +1709,13 @@ class _MultiAgentOrchestrator:
             msg = "PostgreSQL workflow schema belongs to another event journal; use a separate workflow schema."
             raise PermanentStartupError(msg)
         await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
-        await backfill_legacy_subagent_parent_runs(store, config, self.runtime_paths, blockers=blockers)
+        await backfill_legacy_subagent_parent_runs(
+            store,
+            config,
+            self.runtime_paths,
+            blockers=blockers,
+            settle_orphans=False,
+        )
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.

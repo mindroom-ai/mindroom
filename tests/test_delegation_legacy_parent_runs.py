@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import subagent_sessions_dir, tracking_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import legacy_parent_runs
@@ -21,7 +22,14 @@ from mindroom.delegation.lifecycle import start_child_turn
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delegation.sessions import load_owned_subagent_turn, reserve_subagent_turn, subagent_owner
-from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationChild
+from mindroom.delegation.state import (
+    DELEGATION_STATE_KEY,
+    RESTART_INTERRUPTION_REASON,
+    DelegationChild,
+    DelegationState,
+    child_execution_identity,
+)
+from mindroom.delegation.storage import open_child_storage
 from mindroom.durable_write import write_json_file_durable
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
@@ -29,7 +37,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
-from mindroom.session_storage.store import ConversationStore
+from mindroom.session_storage.store import ConversationStore, delete_runs_in_transaction
 from mindroom.teams import leader as team_leader
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -60,6 +68,7 @@ from tests.identity_helpers import entity_ids
 from tests.reply_span_helpers import paused_for_approval
 from tests.test_delegation_audit import _child
 from tests.test_delegation_execution import _child_script, _config, _leader_identity
+from tests.test_plugin_lifecycle import _probe, _write
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -822,6 +831,36 @@ async def test_failed_binding_write_aborts_startup_with_ready_approval_intact(
         assert report.written == ["written"]
 
 
+async def _pause_with_legacy_grandchild(
+    config: Config,
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path]:
+    """Save an inline nested pause with no journaled approval and return its two legacy handles."""
+    ScriptedAgents(
+        {
+            "leader": ScriptedModel([calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report"))]),
+            "code": ScriptedModel(_child_script(nested=True, retry=False, siblings=1)),
+        },
+    ).install(monkeypatch)
+    paused = await respond(
+        "leader",
+        "Delegate",
+        run_id="parent-run",
+        config=config,
+        runtime_paths=paths,
+        identity=_leader_identity(),
+    )
+    assert isinstance(paused, PausedAttempt)
+    [card] = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
+    child_id, grandchild_id, _ = card.tool_call_id.split(":")
+    root = subagent_sessions_dir(paths)
+    child_path, grandchild_path = root / f"{child_id}.json", root / f"{grandchild_id}.json"
+    for path in (child_path, grandchild_path):
+        assert strip_parent_run_binding(path)["child"]["status"] == "paused"
+    return child_path, grandchild_path
+
+
 @pytest.mark.asyncio
 async def test_startup_cancels_an_orphans_grandchild_when_its_caller_was_removed(
     tmp_path: Path,
@@ -830,34 +869,14 @@ async def test_startup_cancels_an_orphans_grandchild_when_its_caller_was_removed
     """A removed caller's orphan still has frozen storage for recovering its paused descendant."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
-    ScriptedAgents(
-        {
-            "leader": ScriptedModel([calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report"))]),
-            "code": ScriptedModel(_child_script(nested=True, retry=False, siblings=1)),
-        },
-    ).install(monkeypatch)
     with registered_report_tool() as report:
-        paused = await respond(
-            "leader",
-            "Delegate",
-            run_id="parent-run",
-            config=config,
-            runtime_paths=paths,
-            identity=_leader_identity(),
-        )
-        assert isinstance(paused, PausedAttempt)
-        [card] = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
-        child_id, grandchild_id, _ = card.tool_call_id.split(":")
-        root = subagent_sessions_dir(paths)
-        child_path, grandchild_path = root / f"{child_id}.json", root / f"{grandchild_id}.json"
-        child = strip_parent_run_binding(child_path)["child"]
-        grandchild = strip_parent_run_binding(grandchild_path)["child"]
-        assert child["status"] == grandchild["status"] == "paused"
+        child_path, grandchild_path = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
+        child = json.loads(child_path.read_text())["child"]
         assert "leader" in child["storage_bindings"]
         del config.agents["leader"]
 
         async with _open_journal(tmp_path / "journal.db") as store:
-            with _without_parent_reads(paused.run_id):
+            with _without_parent_reads("parent-run"):
                 await backfill_legacy_subagent_parent_runs(store, config, paths)
 
         _assert_unbound_failure(child_path)
@@ -867,6 +886,172 @@ async def test_startup_cancels_an_orphans_grandchild_when_its_caller_was_removed
         assert retained["child"]["result"] == RESTART_INTERRUPTION_REASON
         assert (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
         assert report.written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_state", ["missing-run", "missing-descendant", "failed-on-prior-boot", "other-owner"])
+async def test_startup_settles_proven_descendants_without_the_parents_runner_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_state: str,
+) -> None:
+    """Primary-owned handles and audits can prove a wait abandoned even if the parent cannot cascade to it."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    with registered_report_tool() as report:
+        child_path, grandchild_path = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
+        parent = json.loads(child_path.read_text())
+        child = DelegationChild.from_dict(parent["child"])
+        storage = open_child_storage(config, paths, child_execution_identity(child))
+        if parent_state == "missing-run":
+            with storage.transaction(write=True, session_id=child.session_id) as connection:
+                deleted = delete_runs_in_transaction(
+                    connection,
+                    storage.names,
+                    [child.run_id],
+                    session_id=child.session_id,
+                )
+            assert deleted == {child.run_id}
+        elif parent_state == "missing-descendant":
+            assert storage.patch_run_metadata(child.session_id, child.run_id, {DELEGATION_STATE_KEY: {}})
+        else:
+            grandchild = json.loads(grandchild_path.read_text())
+            if parent_state == "other-owner":
+                grandchild["owner"] = subagent_owner(
+                    replace(child_execution_identity(child), transport_agent_name="other"),
+                )
+            grandchild_path.write_text(json.dumps({**grandchild, "parent_run_id": child.run_id}))
+            parent["child"].update(status="failed", result=RESTART_INTERRUPTION_REASON)
+            child_path.write_text(json.dumps(parent))
+        before = child_path.read_bytes()
+        receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
+
+        async with _open_journal(tmp_path / "journal.db") as store:
+            with _without_parent_reads("parent-run"):
+                if parent_state == "failed-on-prior-boot":
+                    waiting = grandchild_path.read_bytes()
+                    blockers: list[str] = []
+                    await backfill_legacy_subagent_parent_runs(
+                        store,
+                        config,
+                        paths,
+                        blockers=blockers,
+                        settle_orphans=False,
+                    )
+                    assert not blockers
+                    assert not receipt.exists()
+                    assert grandchild_path.read_bytes() == waiting
+                await backfill_legacy_subagent_parent_runs(store, config, paths)
+
+        _assert_unbound_failure(child_path)
+        if parent_state == "failed-on-prior-boot":
+            assert child_path.read_bytes() == before
+        retained = json.loads(grandchild_path.read_text())
+        assert retained["parent_run_id"] == child.run_id
+        if parent_state == "other-owner":
+            assert retained["child"]["status"] == "paused"
+        else:
+            assert retained["child"]["status"] == "failed"
+            assert retained["child"]["result"] == RESTART_INTERRUPTION_REASON
+        assert receipt.exists()
+        assert report.written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        *(
+            pytest.param({name: None}, id=f"null-{name}")
+            for name in ("children", "gates", "hooks", "pending_tools", "pending_tool_sources", "storage_bindings")
+        ),
+        pytest.param({"children": [[]]}, id="non-object-child"),
+        pytest.param({"hooks": {"wait": None}}, id="non-object-hook"),
+        pytest.param({"pending_tool_sources": {"card": None}}, id="non-object-source"),
+    ],
+)
+async def test_malformed_orphan_runner_metadata_withholds_the_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: dict[str, object],
+) -> None:
+    """A structurally corrupt runner row leaves the orphan untouched rather than crashing every boot."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    with registered_report_tool():
+        child_path, _ = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
+    before = child_path.read_bytes()
+    child = DelegationChild.from_dict(json.loads(before)["child"])
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    assert storage.patch_run_metadata(child.session_id, child.run_id, {DELEGATION_STATE_KEY: malformed})
+    blockers: list[str] = []
+
+    async with _open_journal(tmp_path / "journal.db") as store:
+        await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
+
+    assert blockers == ["subagent_parent_runs: could not verify every legacy binding"]
+    assert child_path.read_bytes() == before
+    assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_startup_settles_orphans_after_plugin_lifespans_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binding alone leaves a legacy orphan paused; initialize emits its descendant's terminal hook once."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    with registered_report_tool() as report:
+        child_path, grandchild_path = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
+        before = child_path.read_bytes()
+        child = DelegationChild.from_dict(json.loads(before)["child"])
+        storage = open_child_storage(config, paths, child_execution_identity(child))
+        run = storage.get_run(child.run_id)
+        assert run is not None
+        [hook] = DelegationState.from_metadata(run.metadata).hooks.values()
+        assert not hook.after_called
+        probe = _probe()
+        _write(
+            tmp_path,
+            probe,
+            "recovery_probe",
+            tools=f"""
+import sys
+from mindroom.plugin_api import hook
+
+@hook("tool:after_call")
+async def finished(ctx):
+    sys.modules[{probe.__name__!r}].events.append((ctx.agent_name, ctx.tool_name, ctx.arguments["task"], str(ctx.error)))
+""",
+        )
+        config.plugins = [PluginEntryConfig(path="./plugins/recovery_probe", required=True)]
+        runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+        receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
+        blockers: list[str] = []
+        try:
+            await runtime._bind_event_journal(blockers=blockers)
+            retained = json.loads(grandchild_path.read_text())
+            assert retained["parent_run_id"] == child.run_id
+            assert retained["child"]["status"] == "paused"
+            assert not blockers
+            assert child_path.read_bytes() == before
+            assert not receipt.exists()
+            assert storage.get_run(child.run_id) == run
+            assert probe.events == []
+
+            await runtime.initialize(sync_mcp=False)
+
+            assert probe.events == [
+                ("start", "recovery_probe", 1, None, {}),
+                ("code", "run_subagent", "Nested report", RESTART_INTERRUPTION_REASON),
+            ]
+            _assert_unbound_failure(child_path)
+            assert json.loads(grandchild_path.read_text())["child"]["status"] == "cancelled"
+            assert receipt.exists()
+            assert report.written == []
+        finally:
+            await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -970,7 +1155,7 @@ async def test_a_legacy_pause_with_unhashable_status_withholds_the_receipt(tmp_p
 
     blockers: list[str] = []
     async with _open_journal(tmp_path / "journal.db") as store:
-        await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
+        await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers, settle_orphans=False)
 
     assert blockers == ["subagent_parent_runs: could not verify every legacy binding"]
     assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
@@ -989,5 +1174,5 @@ async def test_an_empty_install_records_the_receipt_without_reading_approvals(tm
             "approval_continuations",
             side_effect=AssertionError("Unneeded journal scan"),
         ):
-            await backfill_legacy_subagent_parent_runs(store, config, paths)
+            await backfill_legacy_subagent_parent_runs(store, config, paths, settle_orphans=False)
     assert json.loads((tracking_dir(paths) / "subagent_parent_runs_backfilled.json").read_text()) == {"version": 1}

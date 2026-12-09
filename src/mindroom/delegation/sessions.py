@@ -287,7 +287,7 @@ async def load_owned_subagent_turn(
             if matched_owner is None:
                 return None
             retained = DelegationChild.from_dict(payload["child"])
-        except (OSError, ValueError, KeyError, TypeError):
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
             return None
         if (
             retained.subagent_id == child.subagent_id

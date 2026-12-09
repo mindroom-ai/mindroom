@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 
@@ -11,7 +12,7 @@ from mindroom.tool_system.worker_routing import parse_tool_execution_identity_pa
 from mindroom.workers.models import WorkerSandboxConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection
 
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
@@ -108,6 +109,27 @@ type PersonaSourceKind = Literal["inline", "profile", "workflow"]
 _SOURCE_KINDS: tuple[PersonaSourceKind, ...] = ("inline", "profile", "workflow")
 
 
+def _stored_object(value: object, name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        msg = f"Invalid delegation snapshot: {name} must be an object"
+        raise TypeError(msg)
+    return value
+
+
+def _stored_object_list(value: object, name: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        msg = f"Invalid delegation snapshot: {name} must be a list"
+        raise TypeError(msg)
+    return [_stored_object(entry, name) for entry in value]
+
+
+def _stored_bindings(value: object) -> dict[str, dict[str, object]]:
+    return {
+        name: _stored_object(binding, "storage binding")
+        for name, binding in _stored_object(value, "storage_bindings").items()
+    }
+
+
 @dataclass(frozen=True)
 class SubagentPersona:
     """The authored presentation of one child: its authored prompt and optional tool, skill, and knowledge subsets."""
@@ -139,6 +161,9 @@ class SubagentPersona:
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> SubagentPersona:
         """Read a snapshot that ``asdict`` wrote into delegation state or a session record."""
+        if not isinstance(data, Mapping):
+            msg = "Invalid subagent persona snapshot"
+            raise TypeError(msg)
         source_kind, source_name, system_prompt, tools, skills, knowledge = (
             data["source_kind"],
             data["source_name"],
@@ -318,7 +343,15 @@ class DelegationChild:
 
         The worker fields (see ``LEGACY_COMPAT``) and the cost-limit fields default on the model when absent.
         """
+        if not isinstance(data, Mapping):
+            msg = "Invalid delegation child snapshot"
+            raise TypeError(msg)
         fields: dict[str, Any] = dict(data)
+        for name in ("execution_identity", "record_locator", "tool_started_at"):
+            if name in fields:
+                _stored_object(fields[name], name)
+        if "storage_bindings" in fields:
+            fields["storage_bindings"] = _stored_bindings(fields["storage_bindings"])
         persona = fields.pop("persona")
         raw_sandbox = fields.pop("worker_sandbox", None)
         try:
@@ -415,29 +448,36 @@ class DelegationState:
     @classmethod
     def from_metadata(cls, metadata: dict[str, Any] | None) -> DelegationState:
         """Read the driver-owned snapshot attached to a run's metadata."""
-        stored = (metadata or {}).get(DELEGATION_STATE_KEY)
+        stored = None if metadata is None else _stored_object(metadata, "metadata").get(DELEGATION_STATE_KEY)
         if stored is None:
             return cls()
-        if not isinstance(stored, dict):
-            msg = "Invalid delegation runtime state"
-            raise TypeError(msg)
-        snapshot = cast("dict[str, Any]", stored)
+        snapshot = _stored_object(stored, DELEGATION_STATE_KEY)
+        hooks = {}
+        for key, value in _stored_object(snapshot.get("hooks", {}), "hooks").items():
+            hook = DelegationHookState(**_stored_object(value, "hook"))
+            _stored_object(hook.execution_identity, "hook.execution_identity")
+            _stored_object(hook.arguments, "hook.arguments")
+            hooks[key] = hook
+        sources = {}
+        for call_id, value in _stored_object(snapshot.get("pending_tool_sources", {}), "pending_tool_sources").items():
+            source = _stored_object(value, "pending tool source")
+            sources[call_id] = DelegationPendingTool(
+                child=DelegationChild.from_dict(source["child"]),
+                tool_call_id=source["tool_call_id"],
+                toolkit_name=source.get("toolkit_name"),
+            )
         return cls(
-            children=[DelegationChild.from_dict(child) for child in snapshot.get("children", [])],
-            gates=dict(snapshot.get("gates", {})),
-            hooks={key: DelegationHookState(**value) for key, value in snapshot.get("hooks", {}).items()},
-            pending_tools=list(snapshot.get("pending_tools", [])),
-            pending_tool_sources={
-                call_id: DelegationPendingTool(
-                    child=DelegationChild.from_dict(source["child"]),
-                    tool_call_id=source["tool_call_id"],
-                    toolkit_name=source.get("toolkit_name"),
-                )
-                for call_id, source in snapshot.get("pending_tool_sources", {}).items()
-            },
+            children=[
+                DelegationChild.from_dict(child)
+                for child in _stored_object_list(snapshot.get("children", []), "children")
+            ],
+            gates=dict(_stored_object(snapshot.get("gates", {}), "gates")),
+            hooks=hooks,
+            pending_tools=_stored_object_list(snapshot.get("pending_tools", []), "pending_tools"),
+            pending_tool_sources=sources,
             pending_agent_name=snapshot.get("pending_agent_name"),
             pending_child_id=snapshot.get("pending_child_id"),
-            storage_bindings=dict(snapshot.get("storage_bindings", {})),
+            storage_bindings=_stored_bindings(snapshot.get("storage_bindings", {})),
         )
 
     def clear_pending(self) -> None:

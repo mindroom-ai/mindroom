@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import stat
-from dataclasses import dataclass, replace
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -242,6 +243,44 @@ def _audit_claims(
     return claims, clean
 
 
+async def _find_backfills(
+    store: EventJournalStore,
+    sessions: Mapping[str, _Session],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[dict[str, str], bool]:
+    if not any("parent_run_id" not in entry.payload for entry in sessions.values()):
+        return {}, True
+    candidates: dict[str, str | None] = {}
+    clean = True
+
+    def claim(entry: _Session, parent_run_id: str) -> None:
+        nonlocal clean
+        delegation_id = entry.child.delegation_id
+        if delegation_id not in candidates:
+            candidates[delegation_id] = parent_run_id
+        elif (existing := candidates[delegation_id]) is not None and existing != parent_run_id:
+            logger.warning("subagent_parent_run_backfill_conflict", path=str(entry.path))
+            candidates[delegation_id] = None
+            clean = False
+
+    root_owners: _RootOwners = {}
+    member_anchors: _MemberAnchors = {}
+    async for entry, parent_run_id in _journal_claims(store, sessions, root_owners, member_anchors):
+        claim(entry, parent_run_id)
+    audit_claims, audit_clean = await run_blocking_until_complete(
+        _audit_claims,
+        sessions,
+        root_owners,
+        member_anchors,
+        config,
+        runtime_paths,
+    )
+    for entry, parent_run_id in audit_claims:
+        claim(entry, parent_run_id)
+    return {key: run_id for key, run_id in candidates.items() if run_id is not None}, clean and audit_clean
+
+
 def _write_backfill(entry: _Session, parent_run_id: str) -> None:
     path = entry.path
     lock_path = path.with_suffix(".lock")
@@ -263,25 +302,68 @@ def _write_backfills(backfills: Iterable[tuple[_Session, str]]) -> None:
         _write_backfill(entry, parent_run_id)
 
 
-async def _settle_orphans(orphans: Iterable[_Session], config: Config, runtime_paths: RuntimePaths) -> bool:
+def _orphan_tree(
+    sessions: Mapping[str, _Session],
+    backfills: Mapping[str, str],
+) -> tuple[list[Path], dict[Path, list[Path]]]:
+    parents_by_run: dict[str, list[_Session]] = defaultdict(list)
+    for entry in sessions.values():
+        if isinstance(run_id := entry.child.run_id, str) and run_id:
+            parents_by_run[run_id].append(entry)
+
+    roots: list[Path] = []
+    descendants: dict[Path, list[Path]] = defaultdict(list)
+    for delegation_id, entry in sessions.items():
+        if not entry.has_live_wait:
+            continue
+        parent_run_id = backfills.get(delegation_id, entry.payload.get("parent_run_id"))
+        if isinstance(parent_run_id, str) and parent_run_id:
+            for parent in parents_by_run.get(parent_run_id, ()):
+                if entry.payload.get("owner") != parent.child_owner:
+                    continue
+                descendants[parent.path].append(entry.path)
+                if parent.child.status in TERMINAL_CHILD_STATUSES:
+                    # A previous boot may have settled the parent before reaching this bound wait.
+                    roots.append(entry.path)
+        elif "parent_run_id" not in entry.payload:
+            roots.append(entry.path)
+    return roots, descendants
+
+
+async def _settle_orphans(
+    pending: list[Path],
+    descendants: Mapping[Path, list[Path]],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
     clean = True
-    for entry in orphans:
-        child = replace(entry.child)
+    visited: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        if path in visited:
+            continue
+        visited.add(path)
         try:
-            if child.child_agent_name in config.agents or child.child_agent_name in child.storage_bindings:
-                await interrupt_child(
-                    child,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    reason=RESTART_INTERRUPTION_REASON,
-                    status="failed",
-                )
-            else:
-                child.status, child.result = "failed", RESTART_INTERRUPTION_REASON
-                await update_subagent_turn(child, runtime_paths)
+            # A runner cascade may already have settled this handle; its on-disk outcome stands.
+            child = (await run_blocking_until_complete(_read_session, path)).child
+            if child.status not in TERMINAL_CHILD_STATUSES:
+                if child.child_agent_name in config.agents or child.child_agent_name in child.storage_bindings:
+                    await interrupt_child(
+                        child,
+                        config=config,
+                        runtime_paths=runtime_paths,
+                        reason=RESTART_INTERRUPTION_REASON,
+                        status="failed",
+                    )
+                else:
+                    child.status, child.result = "failed", RESTART_INTERRUPTION_REASON
+                    await update_subagent_turn(child, runtime_paths)
         except (ValueError, TypeError, KeyError, RuntimeError) as error:
-            logger.warning("subagent_parent_run_backfill_orphan_unsettled", path=str(entry.path), error=str(error))
+            logger.warning("subagent_parent_run_backfill_orphan_unsettled", path=str(path), error=str(error))
             clean = False
+            continue
+        # Even a terminal parent can have an abandoned wait its runner row did not visit.
+        pending.extend(descendants.get(path, ()))
     return clean
 
 
@@ -298,13 +380,18 @@ def _write_receipt(receipt: Path) -> None:
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
 # primary audit snapshots corroborated by a journaled root owner, member run proven by a journaled card and its
 # root child's audit, or live parent handle. Never use workspace exports or parent conversation DBs as evidence.
-# After all bindings are written, settle unclaimed live waits on a clean scan, reading only their own child runs as
-# needed. Malformed or conflicting records withhold the receipt; operational read, binding, or settlement errors
-# abort startup for retry. Missing session directories and pre-record waits are not errors.
+# After all bindings are written and plugins are active, settle unclaimed waits and their proven descendants on a
+# clean scan, including waits whose parent was settled on a prior boot. Read only their own child runs as needed.
+# Malformed or conflicting records withhold the receipt; operational read, binding, or settlement errors abort
+# startup for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_binds_a_sibling_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_settles_another_members_child_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_without_a_record_does_not_block_the_receipt,
+# tests/test_delegation_legacy_parent_runs.py::test_startup_settles_proven_descendants_without_the_parents_runner_state,
+# tests/test_delegation_legacy_parent_runs.py::test_malformed_orphan_runner_metadata_withholds_the_receipt,
+# tests/test_delegation_legacy_parent_runs.py::test_startup_settles_orphans_after_plugin_lifespans_start,
+# tests/test_delegation_legacy_parent_runs.py::test_an_empty_install_records_the_receipt_without_reading_approvals,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_orphan_settlement_error_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_with_unhashable_status_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_failed_binding_write_aborts_startup_with_ready_approval_intact,
@@ -315,49 +402,25 @@ async def backfill_legacy_subagent_parent_runs(
     runtime_paths: RuntimePaths,
     *,
     blockers: list[str] | None = None,
+    settle_orphans: bool = True,
 ) -> None:
-    """Recover legacy inline waits while startup holds the journal and no bots run."""
+    """Bind legacy inline waits before approvals load and settle abandoned waits once plugins are active."""
     receipt = tracking_dir(runtime_paths) / _RECEIPT
     if await run_blocking_until_complete(_receipt_current, receipt):
         return
-    sessions, clean = await run_blocking_until_complete(_scan_sessions, subagent_sessions_dir(runtime_paths))
-    backfills: dict[Path, tuple[_Session, str] | None] = {}
-
-    def claim(entry: _Session, parent_run_id: str) -> None:
-        nonlocal clean
-        path = entry.path
-        if path not in backfills:
-            backfills[path] = (entry, parent_run_id)
-        elif (existing := backfills[path]) is not None and existing[1] != parent_run_id:
-            logger.warning("subagent_parent_run_backfill_conflict", path=str(path))
-            backfills[path] = None
-            clean = False
-
-    if any("parent_run_id" not in entry.payload for entry in sessions.values()):
-        root_owners: _RootOwners = {}
-        member_anchors: _MemberAnchors = {}
-        async for entry, parent_run_id in _journal_claims(store, sessions, root_owners, member_anchors):
-            claim(entry, parent_run_id)
-        audit_claims, audit_clean = await run_blocking_until_complete(
-            _audit_claims,
-            sessions,
-            root_owners,
-            member_anchors,
-            config,
-            runtime_paths,
-        )
-        for entry, parent_run_id in audit_claims:
-            claim(entry, parent_run_id)
-        clean = clean and audit_clean
-    bindings = (binding for binding in backfills.values() if binding is not None)
-    await run_blocking_until_complete(_write_backfills, bindings)
+    sessions, sessions_clean = await run_blocking_until_complete(_scan_sessions, subagent_sessions_dir(runtime_paths))
+    backfills, claims_clean = await _find_backfills(store, sessions, config, runtime_paths)
     # Bind any proven descendants first, so interrupting their orphaned parent can cancel them too.
-    orphans = (
-        entry
-        for entry in sessions.values()
-        if "parent_run_id" not in entry.payload and entry.has_live_wait and entry.path not in backfills
+    await run_blocking_until_complete(
+        _write_backfills,
+        ((sessions[key], run_id) for key, run_id in backfills.items()),
     )
-    if clean and await _settle_orphans(orphans, config, runtime_paths):
-        await run_blocking_until_complete(_write_receipt, receipt)
-    elif blockers is not None:
+    if sessions_clean and claims_clean:
+        orphans, descendants = _orphan_tree(sessions, backfills)
+        if orphans and not settle_orphans:
+            return  # The binding pass must not run terminal hooks before plugins are active.
+        if not orphans or await _settle_orphans(orphans, descendants, config, runtime_paths):
+            await run_blocking_until_complete(_write_receipt, receipt)
+            return
+    if blockers is not None:
         blockers.append("subagent_parent_runs: could not verify every legacy binding")
