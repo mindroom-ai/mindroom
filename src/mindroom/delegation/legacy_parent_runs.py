@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import stat
 from collections import defaultdict
 from dataclasses import dataclass
@@ -358,7 +359,7 @@ async def _settle_orphans(
                 else:
                     child.status, child.result = "failed", RESTART_INTERRUPTION_REASON
                     await update_subagent_turn(child, runtime_paths)
-        except (ValueError, TypeError, KeyError, RuntimeError) as error:
+        except (ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as error:
             logger.warning("subagent_parent_run_backfill_orphan_unsettled", path=str(path), error=str(error))
             clean = False
             continue
@@ -382,9 +383,10 @@ def _write_receipt(receipt: Path) -> None:
 # root child's audit, or live parent handle. Never use workspace exports or parent conversation DBs as evidence.
 # After job runtime initialization and plugin lifespan startup, settle unclaimed waits and their proven descendants
 # on a clean scan, including waits whose parent was settled on a prior boot. Read only their own child runs as needed.
-# If settlement is deferred to that phase, withhold the storage-format stamp until a later boot sees the receipt.
-# Malformed or conflicting records withhold the receipt; operational read, binding, or settlement errors abort
-# startup for retry. Missing session directories and pre-record waits are not errors.
+# Successful deferred settlement allows the storage-format stamp on the same boot if no other migration is blocked.
+# Malformed or conflicting records and child SQLite errors withhold the receipt without aborting startup.
+# Primary-owned session file read or write errors abort startup for retry.
+# Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_binds_a_sibling_paused_before_the_journal_advanced,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_settles_another_members_child_paused_before_the_journal_advanced,
@@ -405,11 +407,11 @@ async def backfill_legacy_subagent_parent_runs(
     *,
     blockers: list[str] | None = None,
     settle_orphans: bool = True,
-) -> None:
-    """Bind legacy inline waits before approvals load and settle abandoned waits once plugins are active."""
+) -> bool:
+    """Bind legacy inline waits before approvals load; return whether orphan settlement is deferred until plugins start."""
     receipt = tracking_dir(runtime_paths) / _RECEIPT
     if await run_blocking_until_complete(_receipt_current, receipt):
-        return
+        return False
     sessions, sessions_clean = await run_blocking_until_complete(_scan_sessions, subagent_sessions_dir(runtime_paths))
     backfills, claims_clean = await _find_backfills(store, sessions, config, runtime_paths)
     # Bind any proven descendants first, so interrupting their orphaned parent can cancel them too.
@@ -422,9 +424,10 @@ async def backfill_legacy_subagent_parent_runs(
         if orphans and not settle_orphans:
             if blockers is not None:
                 blockers.append("subagent_parent_runs: orphan settlement pending until plugins start")
-            return
+            return True
         if not orphans or await _settle_orphans(orphans, descendants, config, runtime_paths):
             await run_blocking_until_complete(_write_receipt, receipt)
-            return
+            return False
     if blockers is not None:
         blockers.append("subagent_parent_runs: could not verify every legacy binding")
+    return False

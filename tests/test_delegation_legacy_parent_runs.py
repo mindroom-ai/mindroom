@@ -81,7 +81,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.storage_format import VolumeFormatStatus
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -1058,62 +1057,71 @@ async def finished(ctx):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["no-orphan", "clean-orphan", "non-object-metadata"])
+@pytest.mark.parametrize(
+    "case",
+    ["no-orphan", "clean-orphan", "clean-orphan-with-prior-blocker", "non-object-metadata", "corrupt-sqlite-db"],
+)
 async def test_storage_format_stamp_waits_for_legacy_orphan_settlement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """Stamp immediately without orphans, after a successful retry, or not at all while corruption remains."""
+    """Stamp on the same boot once all migrations, including any deferred orphan settlement, succeed."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
+    corrupt = case in {"non-object-metadata", "corrupt-sqlite-db"}
+    prior_blockers = ["another startup migration did not finish"] if case == "clean-orphan-with-prior-blocker" else []
     child_path = None
     if case != "no-orphan":
         with registered_report_tool():
             child_path, _ = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
-        if case == "non-object-metadata":
+        if corrupt:
             child = DelegationChild.from_dict(json.loads(child_path.read_text())["child"])
             storage = open_child_storage(config, paths, child_execution_identity(child))
-            with storage.transaction(write=True, session_id=child.session_id) as connection:
-                cursor = connection.execute(
-                    f"UPDATE {quote_identifier(storage.names.log_runs)} SET metadata = ? WHERE run_id = ?",  # noqa: S608
-                    ('["bad"]', child.run_id),
-                )
-                assert cursor.rowcount == 1
+            if case == "corrupt-sqlite-db":
+                assert storage.path.is_file()
+                storage.path.write_bytes(b"not a sqlite database")
+            else:
+                table = quote_identifier(storage.names.log_runs)
+                with storage.transaction(write=True, session_id=child.session_id) as connection:
+                    cursor = connection.execute(
+                        f"UPDATE {table} SET metadata = ? WHERE run_id = ?",  # noqa: S608
+                        ('["bad"]', child.run_id),
+                    )
+                    assert cursor.rowcount == 1
 
-    async def boot() -> VolumeFormatStatus:
+    async def boot() -> None:
         initial = check_storage_format(paths)
-        blockers: list[str] = []
+        blockers = prior_blockers.copy()
         runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
         try:
-            await runtime._bind_event_journal(blockers=blockers)
+            await runtime._bind_event_journal(blockers=blockers, initial_statuses=initial)
             [volume] = finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
-            await runtime.initialize(sync_mcp=False)
+            assert (volume.status == "current") == (child_path is None)
+            assert volume.stamp_path.exists() == (child_path is None)
+            assert receipt.exists() == (child_path is None)
+
+            with patch("mindroom.orchestrator.finalize_storage_format", wraps=finalize_storage_format) as finalize:
+                await runtime.initialize(sync_mcp=False)
+
+            [volume] = check_storage_format(paths)
+            should_stamp = not corrupt and not prior_blockers
+            assert (volume.status == "current") == should_stamp
+            assert volume.stamp_path.exists() == should_stamp
+            assert receipt.exists() == (not corrupt)
+            assert finalize.call_count == int(child_path is not None)
         finally:
             await runtime.stop()
-        return volume
+        if child_path is not None:
+            if corrupt:
+                assert json.loads(child_path.read_text())["child"]["status"] == "paused"
+            else:
+                _assert_unbound_failure(child_path)
 
-    [initial] = check_storage_format(paths)
-    assert not initial.stamp_path.exists()
-    volume = await boot()
-    assert receipt.exists() == (case != "non-object-metadata")
-    if child_path is None:
-        assert volume.status == "current"
-        assert volume.stamp_path.exists()
-        return
-
-    assert volume.status != "current"
-    assert not volume.stamp_path.exists()
-    if case == "clean-orphan":
-        _assert_unbound_failure(child_path)
-        assert (await boot()).status == "current"
-        assert volume.stamp_path.exists()
-    else:
-        assert json.loads(child_path.read_text())["child"]["status"] == "paused"
-        assert (await boot()).status != "current"
-        assert not volume.stamp_path.exists()
-        assert not receipt.exists()
+    await boot()
+    if corrupt:
+        await boot()
 
 
 @pytest.mark.asyncio

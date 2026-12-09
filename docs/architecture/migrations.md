@@ -19,7 +19,9 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
 MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
 New migrations converge local formats before their runtime owners start, even when those features are disabled.
 Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/*.json`, `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
-Before approval signals or job recovery, startup backfills `parent_run_id` in `subagent_sessions/*.json` for live waits verified by current reply approval cards or primary-owned delegation audit snapshots; it settles orphaned waits after job runtime initialization and plugin lifespan startup, withholding the storage-format stamp until a later boot sees the settlement receipt.
+Before approval signals or job recovery, startup backfills `parent_run_id` in `subagent_sessions/*.json` for live waits verified by current reply approval cards or primary-owned delegation audit snapshots; it settles orphaned waits after job runtime initialization and plugin lifespan startup.
+Successful orphan settlement allows the storage-format stamp on the same boot if no other migration is blocked.
+Malformed orphan records or unreadable child SQLite databases leave the migration receipt and stamp unwritten without aborting startup.
 When multiple configured agents share a workspace, startup leaves history-dependent legacy cursors untouched and logs them as unresolved rather than guessing which agent's conversation database they track.
 Startup can still remove stale cursor metadata that does not depend on conversation history.
 Corrupt or unresolvable state is not replaced with a guess.

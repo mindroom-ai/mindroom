@@ -166,7 +166,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
     from types import FrameType
 
@@ -328,6 +328,11 @@ class _MultiAgentOrchestrator:
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
     _journal_held: bool = field(default=False, init=False, repr=False)
+    _deferred_storage_format: tuple[tuple[str, ...], tuple[VolumeFormatStatus, ...]] | None = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
     running: bool = field(default=False, init=False)
     _idle_compaction: IdleCompactionService = field(init=False, repr=False)
     _memory_auto_flush: MemoryAutoFlushService = field(init=False, repr=False)
@@ -1135,7 +1140,24 @@ class _MultiAgentOrchestrator:
             raise
         self._commit_plugins(generation, config, watch)
         await self._plugin_lifespans.apply_published()
-        await backfill_legacy_subagent_parent_runs(self.event_journal_store(), config, self.runtime_paths)
+        post_blockers: list[str] = []
+        await backfill_legacy_subagent_parent_runs(
+            self.event_journal_store(),
+            config,
+            self.runtime_paths,
+            blockers=post_blockers,
+        )
+        if self._deferred_storage_format is not None:
+            prior_blockers, initial_statuses = self._deferred_storage_format
+            self._deferred_storage_format = None
+            await run_blocking_until_complete(
+                partial(
+                    finalize_storage_format,
+                    self.runtime_paths,
+                    blockers=(*prior_blockers, *post_blockers),
+                    initial_statuses=initial_statuses,
+                ),
+            )
         warn_about_config_risks(config, self.runtime_paths)
         if sync_mcp:
             await self._sync_mcp_manager(config)
@@ -1679,7 +1701,12 @@ class _MultiAgentOrchestrator:
         finally:
             await self._script_runtime.reopen_script_calls()
 
-    async def _bind_event_journal(self, *, blockers: list[str] | None = None) -> None:
+    async def _bind_event_journal(
+        self,
+        *,
+        blockers: list[str] | None = None,
+        initial_statuses: Sequence[VolumeFormatStatus] | None = None,
+    ) -> None:
         """Refuse startup unless the configured database is this install's journal.
 
         Runs before any bot is created, so a store this install is not bound to
@@ -1709,13 +1736,16 @@ class _MultiAgentOrchestrator:
             msg = "PostgreSQL workflow schema belongs to another event journal; use a separate workflow schema."
             raise PermanentStartupError(msg)
         await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root, blockers=blockers)
-        await backfill_legacy_subagent_parent_runs(
+        pre_orphan_blockers = tuple(blockers) if blockers is not None else ()
+        deferred_orphans = await backfill_legacy_subagent_parent_runs(
             store,
             config,
             self.runtime_paths,
             blockers=blockers,
             settle_orphans=False,
         )
+        if deferred_orphans and initial_statuses is not None:
+            self._deferred_storage_format = (pre_orphan_blockers, tuple(initial_statuses))
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
@@ -2426,7 +2456,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
             )
             # Hold the journal and finish its legacy imports before serving API requests or starting bots.
             blockers = [*pre_blockers, *post_blockers]
-            await orchestrator._bind_event_journal(blockers=blockers)
+            await orchestrator._bind_event_journal(blockers=blockers, initial_statuses=initial_statuses)
             await run_blocking_until_complete(
                 partial(finalize_storage_format, runtime_paths, blockers=blockers, initial_statuses=initial_statuses),
             )
