@@ -4298,6 +4298,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.limits"
 depends_on = [
+    "mindroom.budgets.run_budget",
     "mindroom.background_tasks",
     "mindroom.budgets.limits",
     "mindroom.delegation.cost",
@@ -15908,13 +15909,17 @@ from = ["mindroom.budgets.run_budget"]
 expose = [
     "DEFAULT_CHILD_BUDGET_FRACTION",
     "RunCostBudget",
+    "RunCostMeterSnapshot",
+    "WallTimeBudget",
     "current_run_cost_budget",
+    "current_wall_time_budget",
     "lookup_workflow_budget_binding",
     "mark_workflow_budget_stopped",
     "register_workflow_budget",
     "run_cost_budget_scope",
     "unregister_workflow_budget",
     "validate_child_budget_fraction",
+    "wall_time_budget_scope",
     "workflow_budget_reporting",
     "workflow_budget_stopped",
 ]
@@ -16930,6 +16935,7 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.budgets.run_budget",
     "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
@@ -20686,6 +20692,8 @@ expose = [
     "HeadlessWorkflowResult",
     "HeadlessWorkflowUsage",
     "RequestHeadersSpec",
+    "RunCostBudget",
+    "WallTimeBudget",
     "run_agent",
     "run_team",
     "run_turn",
@@ -21268,6 +21276,7 @@ visibility = ["mindroom._headless_workflow", "mindroom.headless"]
 [[modules]]
 path = "mindroom._headless_workflow"
 depends_on = [
+    "mindroom.budgets.run_budget",
     "mindroom._headless_gateway",
     "mindroom.agent_cli.session",
     "mindroom.api.script_gateway",
@@ -21301,6 +21310,7 @@ visibility = ["mindroom._headless_config", "mindroom.headless"]
 [[modules]]
 path = "mindroom.workflow_runs.start"
 depends_on = [
+    "mindroom.budgets.run_budget",
     "mindroom.background_tasks",
     "mindroom.config.resolution",
     "mindroom.delegation.lifecycle",

@@ -28,6 +28,7 @@ from mindroom.background_tasks import (
     run_blocking_until_complete,
     run_coroutine_until_complete,
 )
+from mindroom.budgets.run_budget import current_wall_time_budget, wall_time_budget_scope
 from mindroom.delegation.lifecycle import bind_child_run, running_child_run
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.file_locks import wait_for_exclusive_lock
@@ -382,7 +383,7 @@ async def execute_workflow(
     wall_deadline: float | None = None,
     limits: WorkflowLimits | None = None,
     resume: WorkflowResume | None = None,
-    recover_storage: bool = False,
+    standalone: bool = False,
 ) -> AsyncIterator[tuple[WorkflowRun, WorkflowRunStore]]:
     """Reserve or reopen an inline root, then launch, settle and yield it while the store is still open."""
     authority, identity, paths = context.authority, context.execution_identity, context.runtime_paths
@@ -411,8 +412,8 @@ async def execute_workflow(
         # Standalone calls sweep storage. For tool calls, the quota spans this agent and requester's conversations.
         list_active = partial(
             store.list_runs,
-            agent_name=None if recover_storage else identity.agent_name,
-            owner_user_id=None if recover_storage else identity.requester_id,
+            agent_name=None if standalone else identity.agent_name,
+            owner_user_id=None if standalone else identity.requester_id,
             include_finished=False,
         )
         active = await run_blocking_until_complete(list_active)
@@ -426,7 +427,7 @@ async def execute_workflow(
         stack.enter_context(_admission_lock(locks, owner_id, store))
         bind = await _open_gateway(stack, engine, context, workdir=workdir, mcp=mcp, headers=headers)
         if resume is None:
-            run = await reserve_workflow(limits, engine, context, owner_id, arguments)
+            run = await reserve_workflow(limits, engine, context, owner_id, arguments, standalone=standalone)
             owner.run_id = run.run_id
         else:
             try:
@@ -459,6 +460,7 @@ async def _open_gateway(
 ) -> _NodeScope:
     paths, identity = context.runtime_paths, context.execution_identity
     initiating_child = running_child_run()
+    wall_budget = current_wall_time_budget()
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.include_router(script_router)
     app.include_router(workflow_router)
@@ -478,6 +480,7 @@ async def _open_gateway(
         runtime = engine.agents()
         with (
             bind_child_run(initiating_child),
+            wall_time_budget_scope(wall_budget),
             tool_execution_scope(context),
             tool_workdir(workdir),
             mcp_server_manager_scope(mcp),

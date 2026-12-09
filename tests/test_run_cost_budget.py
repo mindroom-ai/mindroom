@@ -9,6 +9,8 @@ import pytest
 
 from mindroom.budgets.run_budget import (
     RunCostBudget,
+    RunCostMeterSnapshot,
+    WallTimeBudget,
     current_run_cost_budget,
     lookup_workflow_budget_binding,
     register_workflow_budget,
@@ -22,6 +24,50 @@ def test_budget_rejects_invalid_limits(limit: float, fraction: float) -> None:
     """The run and child pool both have a valid finite limit."""
     with pytest.raises(ValueError, match=r"max_cost_usd|child_budget_fraction"):
         RunCostBudget(limit, fraction)
+
+
+@pytest.mark.parametrize("invalid", [False, float("nan"), float("inf"), -1, 10**400])
+def test_observed_spend_validation(invalid: float) -> None:
+    """Observed spend can be zero, but cannot be negative, infinite, or a boolean."""
+    with pytest.raises(ValueError, match="Observed total USD"):
+        RunCostBudget(1).record_observed_total_usd(invalid)
+
+
+def test_observed_spend_is_a_floor_only_on_the_outer_ledger() -> None:
+    """Observed dollars constrain run headroom but are never added to local or child charges."""
+    session = RunCostBudget(1)
+    send = session.for_send(0.4, 1)
+    send.register_child("node", None, 0.3)
+    send.record_spend("node", 0.1, is_child=True, unknown=True)
+    send.record_observed_total_usd(0.6)
+    send.record_observed_total_usd(0.5)
+    assert send.meter_snapshot() == RunCostMeterSnapshot(0.1, 0.4, True)
+    assert send.remaining_for_child("node") == pytest.approx(0.2)
+    send.record_observed_total_usd(0.9)
+    assert send.meter_snapshot() == RunCostMeterSnapshot(0.9, 1, True)
+    send.record_spend("root", 1, is_child=False)
+    assert session.total_spend_usd == pytest.approx(1.1)
+    assert session.child_spend_usd == send.child_spend_usd == 0.1
+    assert send.child_limit_decision("node", request_index=1) == "stop"
+
+
+def test_meter_distinguishes_unpriced_spend_from_observed_zero() -> None:
+    """Unknown spend still reports the cap; a zero observation is not the absence of one."""
+    budget = RunCostBudget(1)
+    budget.record_spend("root", None, is_child=False, unknown=True)
+    assert budget.meter_snapshot() == RunCostMeterSnapshot(None, 1, True)
+    budget.record_observed_total_usd(0)
+    assert budget.meter_snapshot() == RunCostMeterSnapshot(0.0, 1, True)
+
+
+@pytest.mark.parametrize(("start", "seconds"), [(True, 1), (float("inf"), 1), (0, True), (0, 0), (0, float("nan"))])
+def test_wall_time_requires_a_valid_window(start: float, seconds: float) -> None:
+    """A finite monotonic window has positive length."""
+    with pytest.raises(ValueError, match="WallTimeBudget"):
+        WallTimeBudget(start, seconds)
+    wall = WallTimeBudget(1, 3)
+    assert wall.elapsed_seconds(now=0) == 0
+    assert wall.elapsed_seconds(now=7) == 6
 
 
 def test_cumulative_own_spend_is_monotonic_across_parallel_branches() -> None:

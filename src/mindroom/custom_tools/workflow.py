@@ -253,7 +253,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """List model choices in the source parameter, outside Claude Code's tool description limit."""
-        config = self._authoring_context[0]
+        config, agent_name, _, _ = self._authoring_context
         if function.name != _WORKFLOW_WRITE:
             return function
         if not self._resource_profiles:
@@ -271,6 +271,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n"
             f"{format_model_catalog(config.models)}"
         )
+        caller = config.agents.get(agent_name) if agent_name is not None else None
+        if caller is not None and (default := caller.default_subagent_model) is not None:
+            description += f"\nOmit model on self-copies to use {default} unless the profile sets it."
         if previous := source.get("description"):
             description = f"{previous}\n{description}"
         properties = {**properties, "source": {**source, "description": description}}

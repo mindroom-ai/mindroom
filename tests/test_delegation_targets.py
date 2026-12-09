@@ -85,6 +85,7 @@ async def test_a_resumed_follow_up_keeps_its_child_after_the_caller_lost_a_perso
     paths = _runtime_paths(tmp_path)
     retained = _retained(paths)
     without_file = _config(())
+    without_file.agents["leader"].default_subagent_model = "default"
 
     with tool_runtime_context(_delegate_runtime_context(without_file, paths, execution_identity=_identity())):
         target = await resolve_follow_up_target(
@@ -98,6 +99,7 @@ async def test_a_resumed_follow_up_keeps_its_child_after_the_caller_lost_a_perso
 
     assert not isinstance(target, str), target
     assert (target.agent_name, target.task, target.previous_child) == ("leader", "Again", retained)
+    assert target.model is None
 
 
 @pytest.mark.asyncio
@@ -160,6 +162,42 @@ def test_a_fresh_call_stores_its_title_short_and_redacted(tmp_path: Path) -> Non
     assert not isinstance(result, str)
     assert len(result.title) <= 80
     assert result.title.startswith("Measure cold start Measure cold start")
+
+
+def test_only_fresh_self_copies_use_the_live_default_after_explicit_and_profile_models(tmp_path: Path) -> None:
+    """Neither another agent nor a retained call inherits the self-copy default."""
+    config = _config(("file",))
+    live = config.model_copy(deep=True)
+    live.agents["leader"].default_subagent_model = "default"
+    paths = _runtime_paths(tmp_path)
+    profiles = tmp_path / "subagents"
+    profiles.mkdir()
+    (profiles / "editor.md").write_text("---\ndescription: Edit prose.\nmodel: profile_model\n---\nEdit.\n")
+    resolve = partial(
+        resolve_fresh_target,
+        caller_name="leader",
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        workspace_root=lambda: tmp_path,
+        cap=None,
+    )
+    fallback = resolve({"task": "Edit."})
+    assert not isinstance(fallback, str)
+    assert fallback.model is None
+    with tool_runtime_context(_delegate_runtime_context(live, paths, execution_identity=_identity())):
+        for args, expected in (
+            ({}, "default"),
+            ({"profile": "editor"}, "profile_model"),
+            ({"profile": "editor", "model": "explicit"}, "explicit"),
+            ({"agent_name": "other"}, None),
+        ):
+            target = resolve({"task": "Edit.", **args})
+            assert not isinstance(target, str)
+            assert target.model == expected
+        retained = resolve({"task": "Edit."}, retained=_retained(paths))
+        assert not isinstance(retained, str)
+        assert retained.model is None
 
 
 def test_matrix_delegation_refuses_a_toolkit_removed_by_plugin_reload(tmp_path: Path) -> None:

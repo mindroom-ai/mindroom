@@ -65,8 +65,10 @@ from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     DEFAULT_CHILD_BUDGET_FRACTION,
     RunCostBudget,
+    WallTimeBudget,
     run_cost_budget_scope,
     validate_child_budget_fraction,
+    wall_time_budget_scope,
 )
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
@@ -157,6 +159,8 @@ __all__ = [
     "HeadlessWorkflowResult",
     "HeadlessWorkflowUsage",
     "RequestHeadersSpec",
+    "RunCostBudget",
+    "WallTimeBudget",
     "run_agent",
     "run_team",
     "run_turn",
@@ -785,6 +789,8 @@ class _AgentOptions(_RuntimeOptions, total=False):
     minimal: bool
     max_cost_usd: float | None
     child_budget_fraction: float
+    cost_budget: RunCostBudget | None
+    wall_budget: WallTimeBudget | None
 
 
 class _SendOptions(TypedDict, total=False):
@@ -820,13 +826,20 @@ class _RunTeamOptions(_RuntimeOptions, total=False):
     session_id: str | None
 
 
+def _validate_budget_options(max_cost_usd: float | None, cost_budget: RunCostBudget | None) -> None:
+    if max_cost_usd is not None and cost_budget is not None:
+        msg = "Pass either max_cost_usd or cost_budget, not both."
+        raise ValueError(msg)
+
+
 class HeadlessSession:
     """An async context manager for sequential, steerable turns in one headless conversation.
 
     Omit storage for invocation-local SQLite history and workflow runs in a temporary directory. Configured PostgreSQL
     stores are used only with an explicit storage path. An optional approval callback decides only the foreground call
     it receives; it cannot pause a run for approval in another process. A cost limit counts known spend across sends
-    and their descendants. It is checked between requests, so in-flight calls can overshoot it.
+    and their descendants. It is checked between requests, so in-flight calls can overshoot it. A supplied
+    ``cost_budget`` replaces the configured cap and child fraction; ``wall_budget`` only supplies telemetry.
     """
 
     def __init__(
@@ -846,6 +859,8 @@ class HeadlessSession:
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
         child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
+        cost_budget: RunCostBudget | None = None,
+        wall_budget: WallTimeBudget | None = None,
         session_id: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
@@ -873,9 +888,16 @@ class HeadlessSession:
         self._goal = goal
         self._request_headers = request_headers
         self._max_model_calls = max_model_calls
-        validate_child_budget_fraction(child_budget_fraction)
-        self._child_budget_fraction = child_budget_fraction
-        self._cost_budget = None if max_cost_usd is None else RunCostBudget(max_cost_usd, child_budget_fraction)
+        _validate_budget_options(max_cost_usd, cost_budget)
+        if cost_budget is None:
+            validate_child_budget_fraction(child_budget_fraction)
+            if max_cost_usd is not None:
+                cost_budget = RunCostBudget(max_cost_usd, child_budget_fraction)
+        self._child_budget_fraction = (
+            child_budget_fraction if cost_budget is None else cost_budget.child_budget_fraction
+        )
+        self._cost_budget = cost_budget
+        self._wall_budget = wall_budget
         self._loop: asyncio.AbstractEventLoop | None = None
         self._entering = False
         self._open: _OpenSession | None = None
@@ -903,6 +925,8 @@ class HeadlessSession:
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
         child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
+        cost_budget: RunCostBudget | None = None,
+        wall_budget: WallTimeBudget | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
     ) -> Self:
@@ -923,6 +947,8 @@ class HeadlessSession:
             max_model_calls=max_model_calls,
             max_cost_usd=max_cost_usd,
             child_budget_fraction=child_budget_fraction,
+            cost_budget=cost_budget,
+            wall_budget=wall_budget,
             on_approval=on_approval,
             approval_timeout=approval_timeout,
         )
@@ -1134,7 +1160,7 @@ class HeadlessSession:
                 if observer is not None:
                     await observer(chunk)
 
-            with run_cost_budget_scope(cost_budget):
+            with run_cost_budget_scope(cost_budget), wall_time_budget_scope(self._wall_budget):
                 async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
                     result = await ai_response(
                         replace(
@@ -1268,6 +1294,8 @@ async def run_turn(
     max_model_calls: int | None = None,
     max_cost_usd: float | None = None,
     child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
+    cost_budget: RunCostBudget | None = None,
+    wall_budget: WallTimeBudget | None = None,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
@@ -1297,6 +1325,8 @@ async def run_turn(
         max_model_calls=max_model_calls,
         max_cost_usd=max_cost_usd,
         child_budget_fraction=child_budget_fraction,
+        cost_budget=cost_budget,
+        wall_budget=wall_budget,
         on_approval=on_approval,
         approval_timeout=approval_timeout,
     ) as session:
@@ -1359,6 +1389,8 @@ async def run_agent(
     max_model_calls: int | None = None,
     max_cost_usd: float | None = None,
     child_budget_fraction: float = DEFAULT_CHILD_BUDGET_FRACTION,
+    cost_budget: RunCostBudget | None = None,
+    wall_budget: WallTimeBudget | None = None,
     on_event: EventHandler | None = None,
     include_reasoning: bool = False,
     schema: _Schema | None = None,
@@ -1385,6 +1417,8 @@ async def run_agent(
         max_model_calls=max_model_calls,
         max_cost_usd=max_cost_usd,
         child_budget_fraction=child_budget_fraction,
+        cost_budget=cost_budget,
+        wall_budget=wall_budget,
         on_approval=on_approval,
         approval_timeout=approval_timeout,
     ) as session:
@@ -1572,17 +1606,24 @@ async def run_workflow(
     max_concurrent: int = 16,
     max_cost_usd: float | None = None,
     max_wall_seconds: float | None = None,
+    cost_budget: RunCostBudget | None = None,
+    wall_budget: WallTimeBudget | None = None,
 ) -> HeadlessWorkflowResult:
     """Run trusted local workflow Python as ``agent`` without a Matrix homeserver.
 
     Supply either inline ``source`` or the ``name`` of a saved workflow in the owner's workspace. ``workdir``
     changes the file and shell tools' base directory, not the script workspace. Cancellation stops the owned
-    process and agent jobs before propagating; a wall deadline instead returns an interrupted result.
+    process and agent jobs before propagating; a ``max_wall_seconds`` deadline instead returns an interrupted
+    result. A supplied ``wall_budget`` only supplies telemetry, and ``cost_budget`` replaces ``max_cost_usd``.
     """
     started = monotonic()
+    _validate_budget_options(max_cost_usd, cost_budget)
     try:
         arguments = _workflow_arguments(source, name, args, max_concurrent, max_cost_usd, max_wall_seconds)
         wall_deadline = None if max_wall_seconds is None else started + max_wall_seconds
+        effective_wall_budget = wall_budget
+        if effective_wall_budget is None and max_wall_seconds is not None:
+            effective_wall_budget = WallTimeBudget(started, max_wall_seconds)
         validated, paths, workdir, identity, local = validated_config(
             config,
             agent=agent,
@@ -1597,7 +1638,11 @@ async def run_workflow(
         )
         plugins = load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
-        with detached_child_run_scope(), run_cost_budget_scope(None):
+        with (
+            detached_child_run_scope(),
+            run_cost_budget_scope(cost_budget),
+            wall_time_budget_scope(effective_wall_budget),
+        ):
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
                 _headless_http_connections(),
@@ -1611,7 +1656,7 @@ async def run_workflow(
                         mcp=mcp,
                         headers=partial(_headers_scope, agent, request_headers),
                         wall_deadline=wall_deadline,
-                        recover_storage=True,
+                        standalone=True,
                     ) as (run, store):
                         return await run_blocking_until_complete(_workflow_result, run, store)
     except (ScriptRunManagerError, WorkflowRunStoreError) as exc:

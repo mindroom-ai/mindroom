@@ -9,10 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
 from mindroom.config.schema_hints import dashboard_hint
+from mindroom.config.worker_projection import worker_config_data
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -98,6 +99,23 @@ def test_every_config_field_has_description() -> None:
     """The dashboard shows each description as helper text, so none may be missing."""
     missing = [f"{model.__name__}.{name}" for model, name, field in _walk_fields() if not field.description]
     assert missing == []
+
+
+@pytest.mark.parametrize("personal", [False, True])
+def test_default_subagent_model_references_a_model_without_requiring_delegation(personal: bool) -> None:
+    """Both authored agents and personal templates validate this primary-only model alias."""
+    agent = {"display_name": "Writer", "default_subagent_model": "small", "tools": ["workflow"]}
+    models = {"default": {"provider": "openai", "id": "lead"}, "small": {"provider": "openai", "id": "worker"}}
+    group = {"personal_agents": {"writer": {"agent": agent}}} if personal else {"agents": {"writer": agent}}
+    config = Config.model_validate({"models": models, **group})
+    authored = config.personal_agents["writer"].agent if personal else config.agents["writer"]
+    assert authored.default_subagent_model == "small"
+    assert not authored.delegate_to
+    assert worker_config_data({"agents": {"writer": agent}})["agents"] == {
+        "writer": {"display_name": "Writer", "tools": ["workflow"]},
+    }
+    with pytest.raises(ValidationError, match=r"default_subagent_model: 'small'"):
+        Config.model_validate({"models": {"default": models["default"]}, **group})
 
 
 def test_schema_hints_use_known_vocabulary() -> None:

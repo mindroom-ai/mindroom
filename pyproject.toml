@@ -764,6 +764,8 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "HeadlessApprovalDecision",
   "HeadlessApprovalRequest",
   "HeadlessConfigError",
+  "RunCostBudget",
+  "WallTimeBudget",
   "validate_config",
 ]
 "mindroom.hooks" = [
