@@ -9,6 +9,7 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunManagerError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.settings import normalize_script_allowed_tools
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
@@ -43,8 +44,10 @@ class ScriptTools(Toolkit):
         max_tool_calls_per_minute: int = 30,
         max_runtime_hours: float = 24,
     ) -> None:
+        # The config field is a list, but untyped stored settings may still supply legacy text.
+        names = normalize_script_allowed_tools(allowed_tools)
         self.limits = ScriptRunLimits(
-            allowed_tools=_normalized_allowed_tools(allowed_tools),
+            allowed_tools=tuple(dict.fromkeys(names or ())) or None,
             max_concurrent_runs=max_concurrent_runs,
             max_tool_calls_per_minute=max_tool_calls_per_minute,
             max_runtime_hours=max_runtime_hours,
@@ -203,8 +206,3 @@ def _public_run(run: ScriptRunRecord) -> dict[str, object]:
         "max_runtime_seconds": run.max_runtime_seconds,
         "grants": [{"toolkit_name": grant.toolkit_name, "function_name": grant.function_name} for grant in run.grants],
     }
-
-
-def _normalized_allowed_tools(allowed_tools: list[str] | None) -> tuple[str, ...] | None:
-    normalized = (name.strip() for name in allowed_tools or ())
-    return tuple(dict.fromkeys(name for name in normalized if name)) or None

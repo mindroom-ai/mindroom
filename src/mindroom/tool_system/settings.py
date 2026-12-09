@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
-from mindroom.config.legacy_fields import retired_stored_tool_setting, retired_tool_message, retired_tool_override
+from mindroom.config.legacy_fields import (
+    retired_script_allowlist_message,
+    retired_stored_tool_setting,
+    retired_tool_override,
+)
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.credentials.manager import get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.mcp.config import validate_mcp_agent_overrides
@@ -51,6 +55,7 @@ __all__ = [
     "sanitize_tool_init_overrides",
     "serialize_tool_validation_snapshot",
     "validate_authored_tool_entry_overrides",
+    "validate_script_allowed_tools",
 ]
 
 # These verified media defaults supersede older provider SDK constructor defaults.
@@ -174,7 +179,7 @@ def _validate_text_authored_override_value(
     try:
         if field.type == "string[]":
             if metadata.name == "script" and field.name == "allowed_tools":
-                return normalize_script_allowed_tools(value)
+                return validate_script_allowed_tools(value)
             values = _normalize_string_array_override(value, preserve_empty_list=True)
             pattern = (field.validation or {}).get("pattern")
             if pattern:
@@ -557,8 +562,6 @@ def _build_tool_config_init_kwargs(
     )
     if tool_name == "shell":
         _validate_shell_sandbox_options({"local_sandbox": "off", **init_kwargs})
-    if tool_name == "script" and "allowed_tools" in init_kwargs:
-        init_kwargs["allowed_tools"] = normalize_script_allowed_tools(init_kwargs["allowed_tools"])
     if "base_dir" in init_kwargs and isinstance(init_kwargs["base_dir"], str):
         init_kwargs["base_dir"] = Path(init_kwargs["base_dir"])
     return init_kwargs
@@ -962,16 +965,19 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
 
 
 def normalize_script_allowed_tools(value: object) -> list[str] | None:
-    """Normalize an explicit script allowlist without dropping retired toolkit names."""
+    """Parse a script allowlist without checking launch eligibility."""
     try:
-        names = _normalize_string_array_override(value, preserve_empty_list=True)
+        return _normalize_string_array_override(value, preserve_empty_list=True)
     except TypeError as exc:
         msg = f"script.allowed_tools: {exc}."
         raise ToolConfigOverrideError(msg) from exc
-    for name in names or ():
-        if guidance := retired_tool_message(name):
-            msg = f"script.allowed_tools: {guidance}"
-            raise ToolConfigOverrideError(msg)
+
+
+def validate_script_allowed_tools(value: object) -> list[str] | None:
+    """Reject retired entries when authoring or saving an allowlist, without granting a replacement."""
+    names = normalize_script_allowed_tools(value)
+    if guidance := retired_script_allowlist_message(names or ()):
+        raise ToolConfigOverrideError(guidance)
     return names
 
 

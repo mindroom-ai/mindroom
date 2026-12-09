@@ -19585,6 +19585,7 @@ path = "mindroom.custom_tools.script"
 depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.settings",
     "mindroom.tools.native_helpers",
     "mindroom.workers.models",
     "mindroom.script_runs.manager",
@@ -20888,6 +20889,7 @@ depends_on = [
     "mindroom.agent_cli_launchers",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.config.legacy_fields",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",
     "mindroom.constants",

@@ -59,6 +59,7 @@ __all__ = [
     "retired_builtin_approval_error",
     "retired_consolidated_approval_error",
     "retired_model_setting",
+    "retired_script_allowlist_message",
     "retired_stored_tool_setting",
     "retired_tool_message",
     "retired_tool_override",
@@ -295,7 +296,8 @@ _RETIRED_TOOL_REPLACEMENTS = {
     # LEGACY_COMPAT: Retired financial data toolkit.
     # Legacy format: Configured tool names, including dashboard script allowlists, accepted `openbb`.
     # Last legacy release: v2026.12.307; replacement: unreleased; use `yfinance` or `financial_datasets_api`.
-    # Handling: Reject the old name; do not enable either replacement implicitly.
+    # Handling: Reject the old name in config, dashboard saves, and new script launches without enabling a replacement.
+    #   A saved script allowlist does not affect existing runs or room workspace access.
     # Coverage: tests/test_retired_tools.py.
     "openbb": "remove it, or configure `yfinance` or `financial_datasets_api` if you want financial data",
     # LEGACY_COMPAT: Dynamic Workflows and the alias that replaced them.
@@ -317,6 +319,14 @@ def retired_tool_message(name: str) -> str | None:
     toolkit = name.partition(".")[0]
     if toolkit in _RETIRED_TOOL_REPLACEMENTS:
         return f"Tool {toolkit!r} was removed; {_RETIRED_TOOL_REPLACEMENTS[toolkit]}."
+    return None
+
+
+def retired_script_allowlist_message(names: Iterable[str]) -> str | None:
+    """Return the migration error for the first retired toolkit in a background script allowlist."""
+    for name in names:
+        if guidance := retired_tool_message(name):
+            return f"script.allowed_tools: {guidance}"
     return None
 
 

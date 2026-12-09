@@ -42,7 +42,7 @@ from mindroom.credentials.service_names import validate_service_name
 from mindroom.credentials.sync import canonical_provider_service, resolve_provider_service_api_key
 from mindroom.embeddings.embedder_health import handle_embedder_credential_change
 from mindroom.embeddings.factory import embedder_client_signature
-from mindroom.tool_system.settings import normalize_script_allowed_tools
+from mindroom.tool_system.settings import validate_script_allowed_tools
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 
 if TYPE_CHECKING:
@@ -182,7 +182,7 @@ class _DashboardCredentialAccess:
         reject_oauth_token_service(service)
         try:
             if service == "script":
-                normalize_script_allowed_tools(credentials.get("allowed_tools"))
+                validate_script_allowed_tools(credentials.get("allowed_tools"))
             save_credentials_for_target(service, credentials, self.target)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

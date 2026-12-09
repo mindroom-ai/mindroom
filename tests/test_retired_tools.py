@@ -1,20 +1,32 @@
 """Retired tool names fail config loading rather than granting a replacement."""
 
+import json
+import re
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from mindroom.api.credentials import router as credentials_router
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.custom_tools.script import ScriptTools
+from mindroom.script_runs.wire import WorkerScriptStatus
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
-from mindroom.tool_system.settings import ToolConfigOverrideError, resolve_tool_settings
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.settings import resolve_tool_settings
 from tests.api.conftest import make_api_app
+from tests.api.test_plugin_room_agents import ALICE, _room
+from tests.support.turn_inputs import bound_worker_launch_config
+from tests.test_script_run_manager import _context as make_script_context
+from tests.test_script_run_manager import _manager as make_script_manager
 
 _DYNAMIC_WORKFLOW_GUIDANCE = (
     r"`workflow` executes arbitrary Python.*`allowed_tools` no longer applies.*inherits its caller's tools"
@@ -120,17 +132,15 @@ def test_retired_openbb_is_rejected_in_tool_restrictions_and_templates(
         validate_config_with_runtime(data, paths)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("allowlist", [["yfinance", "openbb"], ["openbb.openbb_get"], " openbb.openbb_get "])
-def test_dashboard_script_allowlist_requires_explicit_retirement_migration(
+async def test_dashboard_script_allowlist_requires_explicit_retirement_migration(
     tmp_path: Path,
     allowlist: list[str] | str,
 ) -> None:
-    """Stored restrictions are rejected without rewriting them and can still be edited in the dashboard."""
-    paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
+    """Reject new saves and launches without rewriting the allowlist or hiding existing runs."""
+    context = make_script_context(tmp_path)
+    paths = context.runtime_paths
     api_app = make_api_app(paths)
     api_app.include_router(credentials_router)
     client = TestClient(api_app)
@@ -141,16 +151,46 @@ def test_dashboard_script_allowlist_requires_explicit_retirement_migration(
     assert response.status_code == 400
     assert "script.allowed_tools: Tool 'openbb' was removed;" in response.json()["detail"]
 
+    manager, _, worker_client = make_script_manager(tmp_path)
+    with bound_worker_launch_config(context.config):
+        existing = await manager.run(context, source="print('ok')\n")
+    worker_client.status_results.append(WorkerScriptStatus(state="running"))
     get_runtime_credentials_manager(paths).save_credentials("script", stored)
     tools = builtin_tool_registry()
-    with pytest.raises(ToolConfigOverrideError, match=rf"script\.allowed_tools: {_OPENBB_GUIDANCE}"):
-        resolve_tool_settings("script", paths, tools=tools, worker_target=None)
+    toolkit = get_tool_by_name("script", paths, tools=tools, worker_target=None)
+    assert isinstance(toolkit, ScriptTools)
+    orchestrator = SimpleNamespace(script_runtime=SimpleNamespace(tool_manager=manager))
+    with tool_runtime_context(replace(context, orchestrator=orchestrator)):
+        rejected = json.loads(await toolkit.script_write(action="start", source="print('ok')\n"))
+        inspected = json.loads(await toolkit.script_read(action="get", run_id=existing.run_id))
+        cancelled = json.loads(await toolkit.script_write(action="cancel", run_id=existing.run_id))
+
+    assert rejected["status"] == "error"
+    assert re.search(rf"script\.allowed_tools: {_OPENBB_GUIDANCE}", rejected["message"])
+    assert inspected["run"]["state"] == "running"
+    assert cancelled["run"]["state"] == "cancelled"
+    assert [run.run_id for run in manager.store.list_runs()] == [existing.run_id]
     assert client.get(endpoint).json()["credentials"] == stored
 
     response = client.post(endpoint, json={"credentials": {"allowed_tools": ["yfinance"]}})
     assert response.status_code == 200
     settings = resolve_tool_settings("script", paths, tools=tools, worker_target=None)
     assert settings.values["allowed_tools"] == ["yfinance"]
+
+
+@pytest.mark.asyncio
+async def test_retired_script_allowlist_does_not_hide_the_agent_workspace(tmp_path: Path) -> None:
+    """Listing and direct access keep the workspace granted by the working filesystem toolkit."""
+    room = _room(
+        tmp_path,
+        {"helper": AgentConfig(display_name="Helper", tools=["filesystem", "script"], access={"users": [ALICE]})},
+    )
+    get_runtime_credentials_manager(room.paths).save_credentials("script", {"allowed_tools": ["openbb"]})
+
+    [listed] = await room.agents(ALICE)
+    opened = await room.agent(ALICE, room.ids["helper"])
+    assert listed.name == opened.name == "helper"
+    assert listed.files == opened.files == "write"
 
 
 @pytest.mark.parametrize("scope", ["listen", "template", "alongside-workflow"])
