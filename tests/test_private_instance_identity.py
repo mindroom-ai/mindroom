@@ -418,7 +418,7 @@ def test_scan_private_instances_for_agent_lists_owned_roots_and_flags_the_rest(t
 
 
 def test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote(tmp_path: Path) -> None:
-    """A self-consistent owner record that sandbox runner code plants in a scope never names an owner at runtime."""
+    """Only the matching authenticated requester can make a legacy owner record authoritative."""
     requester_id = "@secret:example.test"
     worker_key = f"v1:tenant-a:user:~{requester_id}"
     scope_root = _scope_root(tmp_path, worker_key)
@@ -438,9 +438,14 @@ def test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote(tm
 
     assert private_instances_for_agent(tmp_path, "secret", "user") == (PrivateInstance(scope_root / "secret", None),)
 
-    assert ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id=requester_id) is None
     assert not private_instance_record_path(tmp_path, scope_root).exists()
-    assert private_instances_for_agent(tmp_path, "secret", "user") == (PrivateInstance(scope_root / "secret", None),)
+    identity = ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id=requester_id)
+    assert identity == PrivateInstanceIdentity(worker_key, requester_id)
+    assert private_instance_record_path(tmp_path, scope_root).is_file()
+    assert load_private_instance_identity(tmp_path, scope_root) == identity
+    assert private_instances_for_agent(tmp_path, "secret", "user") == (
+        PrivateInstance(scope_root / "secret", requester_id),
+    )
 
 
 @pytest.mark.parametrize("namespace_kind", ["missing", "file", "symlink"])

@@ -276,16 +276,26 @@ def _session_databases_in(root: Path, patterns: tuple[str, ...]) -> set[Path]:
     return {database for pattern in patterns for database in root.glob(str(wildcard.database_path(Path(pattern))))}
 
 
-def _session_databases(session_root: Path, *, agent_root: Path | None = None) -> list[Path]:
+def _session_databases(
+    session_root: Path,
+    *,
+    agent_root: Path | None = None,
+    include_agents: bool = True,
+) -> list[Path]:
     """Return every conversation database in the state roots under `session_root`, whatever its storage name."""
-    agent_root = agent_root if agent_root is not None else session_root / "agent_state"
-    return sorted(
-        _session_databases_in(agent_root, _AGENT_STATE_ROOT_GLOBS)
-        | _session_databases_in(session_root, _OTHER_STATE_ROOT_GLOBS),
-    )
+    databases = _session_databases_in(session_root, _OTHER_STATE_ROOT_GLOBS)
+    if include_agents:
+        databases.update(_session_databases_in(agent_root or session_root / "agent_state", _AGENT_STATE_ROOT_GLOBS))
+    return sorted(databases)
 
 
-def _read_runs(session_root: Path, ids: _DebugReportIds, *, agent_root: Path | None = None) -> _SourceResult:
+def _read_runs(
+    session_root: Path,
+    ids: _DebugReportIds,
+    *,
+    agent_root: Path | None = None,
+    include_agents: bool = True,
+) -> _SourceResult:
     """Read stored runs by run ID or session ID from every conversation database under the session root.
 
     Databases are found by the runtime's path layouts rather than from the config so deleted agents' history is
@@ -296,7 +306,7 @@ def _read_runs(session_root: Path, ids: _DebugReportIds, *, agent_root: Path | N
     the failure is recorded as `<path>: <error>` in `error`. The status is "error" only when every database
     failed, and a database that fails part-way contributes none of its rows.
     """
-    databases = _session_databases(session_root, agent_root=agent_root)
+    databases = _session_databases(session_root, agent_root=agent_root, include_agents=include_agents)
     if not databases:
         return _SourceResult("missing", [str(session_root)])
     result = _SourceResult("ok", [str(database) for database in databases])
@@ -580,15 +590,17 @@ def _read_sqlite_session_source(sources: DebugReportSources, ids: _DebugReportId
     agent_root = agent_session_namespace_for_roots(sources.storage_root, sources.session_root)
     if (
         sources.session_root == sources.storage_root
-        and not agent_root.exists()
         and not (sources.storage_root / AGENT_STATE_MIGRATION_RECEIPT).exists()
         and _session_databases_in(sources.storage_root, _AGENT_STATE_ROOT_GLOBS)
     ):
-        return _SourceResult(
-            "error",
-            [str(agent_root)],
-            error="Agent state v2 relocation is pending; start MindRoom to migrate storage.",
-        )
+        result = _read_runs(sources.session_root, ids, include_agents=False)
+        pending = f"{agent_root}: Agent state v2 relocation is pending; start MindRoom to migrate storage."
+        if result.status == "missing":
+            return _SourceResult("error", [str(agent_root)], error=pending)
+        if result.status == "error":
+            result.paths.insert(0, str(agent_root))
+        result.error = f"{pending}; {result.error}" if result.error else pending
+        return result
     return _read_runs(sources.session_root, ids, agent_root=agent_root)
 
 

@@ -68,7 +68,7 @@ else:
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-    from typing import TextIO
+    from typing import Any, TextIO
 
     from mindroom.config.database import ResolvedStoreDatabase
 
@@ -796,16 +796,53 @@ def test_build_debug_report_marks_missing_sources(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("relative", ["agents/example", "private_instances/user/example"])
-def test_debug_report_explains_pending_agent_state_relocation(tmp_path: Path, relative: str) -> None:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_debug_report_explains_pending_agent_state_relocation(tmp_path: Path, relative: str, interrupted: bool) -> None:
     """Explain why a legacy SQLite store was not read instead of reporting missing sessions."""
     database = tmp_path / relative / "sessions/example.db"
     database.parent.mkdir(parents=True)
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE example (id text)")
+    if interrupted:
+        _seed_runs(tmp_path / "agent_state/agents/example", f"{ROOM}:$root", [("partial", 1)])
     ids = collect_ids(None, event_ids=["$x"])
     result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
     assert result["status"] == "error"
+    assert result["paths"] == [str(tmp_path / "agent_state")]
     assert "Agent state v2 relocation is pending" in result["error"]
+
+
+@pytest.mark.parametrize("safe_db", ["teams/ops", "system", "corrupt"])
+def test_pending_relocation_still_reads_non_agent_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    safe_db: str,
+) -> None:
+    """Report healthy team/system runs and errors without opening legacy or partially copied agent databases."""
+    session_id = f"{ROOM}:$root"
+    for root in ("agents/legacy", "agent_state/agents/partial"):
+        _seed_runs(tmp_path / root, session_id, [(root, 1)])
+    broken = tmp_path / "teams/broken/sessions/broken.db"
+    _write_corrupt_database(broken)
+    if safe_db != "corrupt":
+        _seed_runs(tmp_path / safe_db, session_id, [("safe-run", 2)])
+    original = debug_report_module._read_run_database
+
+    def read(path: Path, conditions: Sequence[str], params: Sequence[object]) -> tuple[int, list[dict[str, Any]]]:
+        assert path.is_relative_to(tmp_path / "teams") or path.is_relative_to(tmp_path / "system")
+        return original(path, conditions, params)
+
+    monkeypatch.setattr(debug_report_module, "_read_run_database", read)
+    ids = collect_ids(None, room_id=ROOM, thread_id="$root")
+    result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
+    assert "Agent state v2 relocation is pending" in result["error"]
+    assert str(broken) in result["error"]
+    if safe_db == "corrupt":
+        assert result["status"] == "error"
+        assert result["paths"] == [str(tmp_path / "agent_state"), str(broken)]
+    else:
+        assert result["status"] == "ok"
+        assert [item["run_id"] for item in result["items"]] == ["safe-run"]
 
 
 def _write_corrupt_database(path: Path) -> None:

@@ -30093,6 +30093,8 @@ Each old directory name stays behind as a relative symlink to its new directory,
 Keep these links when backing up and restoring the volumes; they are not recreated if lost.
 Worker credential directories are not moved.
 
+If a private scope has only a legacy in-scope owner record, the move preserves its paths but does not grant primary ownership. Discovery and thread exports resume when the matching requester next materializes that scope on an authenticated turn.
+
 Private scopes without an owner record, which older releases could create, are left in place with the warning `Preserving private scope without an owner record; not migrating`.
 They are not attached to the requester's new private scope.
 Recover that history manually only after independently verifying its owner, with all writers stopped.

@@ -26,6 +26,7 @@ from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths, resolve_session_state_root
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
+from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.orchestration import storage_preparation
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
@@ -95,7 +96,63 @@ def test_blank_kubernetes_scratch_does_not_reserve_entire_volume(tmp_path: Path,
     assert resolve_session_state_root(root, paths) == dedicated
 
 
-@pytest.mark.parametrize("alias_of", ["storage-root", "worker-mount", "worker-mount-parent"])
+def test_nested_session_volume_remains_valid_when_runtime_lock_creates_the_primary(tmp_path: Path) -> None:
+    """A nested session directory outside the worker trees is valid before and after startup takes the lock."""
+    root = tmp_path / "storage"
+    session_root = root / "session-volume"
+    paths = _paths(root, session_root)
+    assert not root.exists()
+    assert check_storage_format(paths)[1].root == session_root
+    lock = try_exclusive_file_lock(root / "tracking/runtime.lock")
+    assert lock is not None
+    try:
+        for _ in range(2):
+            assert check_storage_format(paths)[1].root == session_root
+            assert (
+                resolve_session_state_root(root / "agent_state/agents/example", paths)
+                == session_root / "agents/example"
+            )
+            session_root.mkdir(exist_ok=True)
+    finally:
+        release_file_lock(lock)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [".", "agents/example", "private_instances/scope", "workers/job", "scratch/jobs/job", "session-volume"],
+)
+def test_session_volume_projects_alternate_pvc_paths_back_to_primary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    """Even a not-yet-created worker mount is unsafe through a second mount of the PVC."""
+    root = tmp_path / "storage"
+    root.mkdir()
+    alternate = tmp_path / "same-pvc"
+    alternate.mkdir()
+    session_root = alternate / suffix
+    paths = _paths(root, session_root)
+    paths = replace(
+        paths,
+        process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": "scratch/jobs"},
+    )
+    original = Path.stat
+
+    def bind_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        return original(root if path == alternate else path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", bind_stat)
+    if suffix == "session-volume":
+        assert check_storage_format(paths)[1].root == session_root
+    else:
+        with pytest.raises(StorageFormatError, match="must not be the storage root or overlap"):
+            check_storage_format(paths)
+        with pytest.raises(ValueError, match="must not be the storage root or overlap"):
+            resolve_session_state_root(root, paths)
+
+
+@pytest.mark.parametrize("alias_of", ["worker-mount", "worker-mount-parent"])
 def test_dual_mount_identity_rejects_an_overlapping_session_volume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -114,15 +171,15 @@ def test_dual_mount_identity_rejects_an_overlapping_session_volume(
         process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": "scratch/jobs"},
     )
     original = Path.stat
-    target = {"storage-root": root, "worker-mount": worker, "worker-mount-parent": worker.parent}[alias_of]
+    target = worker.parent if alias_of == "worker-mount-parent" else worker
 
     def bind_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
         return original(target if path == mount else path, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(Path, "stat", bind_stat)
-    with pytest.raises(StorageFormatError, match="share filesystem identity"):
+    with pytest.raises(StorageFormatError, match="overlap a worker mount by filesystem identity"):
         check_storage_format(paths)
-    with pytest.raises(ValueError, match="share filesystem identity"):
+    with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
         resolve_session_state_root(root / "agent_state/agents/example", paths)
 
 

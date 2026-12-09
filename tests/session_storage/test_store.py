@@ -27,6 +27,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.activity import (
+    PrivateOwnerBackfill,
     SessionActivity,
     SessionActivityScope,
     subscribe_session_activity,
@@ -1770,12 +1771,12 @@ def test_activity_reports_committed_writes_and_isolates_listeners(store: Convers
     store = replace(store, activity_scope=scope)
     seen: list[tuple[SessionActivity, list[str]]] = []
 
-    def broken(_event: SessionActivity) -> None:
+    def broken(_event: SessionActivity | PrivateOwnerBackfill) -> None:
         msg = "listener unavailable"
         raise RuntimeError(msg)
 
     class Listener:
-        def on_activity(self, event: SessionActivity) -> None:
+        def on_activity(self, event: SessionActivity | PrivateOwnerBackfill) -> None:
             assert isinstance(event, SessionActivity)
             seen.append((event, [run.run.run_id for run in store.logged_runs(event.session_id)]))
 
@@ -1813,9 +1814,7 @@ def test_activity_survives_listener_gc_during_subscribe_and_notify() -> None:
         from pathlib import Path
         from weakref import ref
 
-        from mindroom.history.types import HistoryScope
         from mindroom.session_storage import activity
-        from mindroom.session_storage.activity import SessionActivity, SessionActivityScope
 
         class Listener:
             def receive(self, event):
@@ -1852,7 +1851,7 @@ def test_activity_survives_listener_gc_during_subscribe_and_notify() -> None:
             return (head, *items)
 
         activity.tuple = collect_during_snapshot
-        event = SessionActivity(SessionActivityScope(Path("."), HistoryScope(kind="agent", scope_id="demo"), None), "session")
+        event = activity.PrivateOwnerBackfill(Path("."))
         activity.notify_session_activity(event)
         del activity.tuple
         assert seen == [event]

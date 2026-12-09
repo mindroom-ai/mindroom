@@ -23,7 +23,6 @@ Managed workers must be absent before inspecting or moving any scope contents.
 from __future__ import annotations
 
 import os
-import re
 import stat
 import sys
 from contextlib import ExitStack
@@ -35,7 +34,7 @@ from mindroom.constants import resolve_session_state_root, tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, linux_mountpoints
 from mindroom.private_storage.legacy_private_storage_aliases import historical_private_instance_worker_key
 from mindroom.private_storage.private_instance_identity_store import (
     PRIVATE_INSTANCE_RECORD_FILENAME,
@@ -52,7 +51,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["is_preserved_private_storage_alias", "linux_mountpoints", "migrate_private_storage"]
+__all__ = ["is_preserved_private_storage_alias", "migrate_private_storage"]
 
 PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME = ".mindroom-private-storage-migration.json"
 _LOCK = ".mindroom-storage-upgrade.lock"
@@ -366,37 +365,6 @@ def _raise_scan_error(error: OSError) -> NoReturn:
     raise error
 
 
-def linux_mountpoints() -> list[Path]:
-    """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
-    try:
-        lines = Path("/proc/self/mountinfo").read_text().splitlines()
-    except (OSError, UnicodeError) as error:
-        message = "Private storage migration: mount table is unreadable"
-        raise ValueError(message) from error
-    if not lines:
-        _reject("mount table is empty")
-    mountpoints = []
-    for line in lines:
-        fields = line.split()
-        if (
-            len(fields) < 10
-            or not fields[0].isdigit()
-            or not fields[1].isdigit()
-            or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
-            or not fields[4].startswith("/")
-            or fields.count("-") != 1
-            or fields.index("-") < 6
-            or len(fields) - fields.index("-") != 4
-            or re.search(r"\\(?![0-7]{3})", fields[4])
-        ):
-            _reject("mount table is malformed")
-        mountpoint = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
-        if ".." in mountpoint.parts:
-            _reject("mount table contains an unnormalized path")
-        mountpoints.append(mountpoint)
-    return mountpoints
-
-
 def _check_tree(scope: Path) -> None:
     """On non-Linux systems inspect mounts without following workspace symlinks."""
     device = scope.lstat().st_dev
@@ -477,12 +445,12 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
         if old_record.parent.is_dir():
             old_record.unlink(missing_ok=True)
             fsync_directory_durable(old_record.parent)
-        if primary != sessions and intent.session_inode is not None:
-            _publish_alias(sessions, intent)
-        _publish_alias(primary, intent)
     else:
-        # Worker-writable records can preserve legacy paths, but cannot authorize ownership or aliases.
+        # Preserve filesystem paths without granting authority to the worker-writable record.
         write_json_file_durable(destination / PRIVATE_INSTANCE_RECORD_FILENAME, payload, strict_atomic_replace=True)
+    if primary != sessions and intent.session_inode is not None:
+        _publish_alias(sessions, intent)
+    _publish_alias(primary, intent)
     (destination / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME).unlink()
     fsync_directory_durable(destination)
 

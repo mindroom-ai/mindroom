@@ -7,6 +7,7 @@ import inspect
 import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -90,7 +91,7 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
-from mindroom.orchestration.agent_state_migration import agent_state_migration_complete, migrate_agent_state
+from mindroom.orchestration.agent_state_migration import migrate_agent_state, needs_agent_state_migration
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
@@ -99,7 +100,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
-from mindroom.storage_format import StorageFormatError, check_storage_format
+from mindroom.storage_format import StorageFormatError
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -675,6 +676,8 @@ class _TurnControl:
 
 _OPEN_CONVERSATIONS: set[tuple[Path | str, str]] = set()
 _OPEN_CONVERSATIONS_LOCK = Lock()
+_STORAGE_MIGRATIONS: dict[Path, Future[None]] = {}
+_STORAGE_MIGRATIONS_LOCK = Lock()
 
 
 @contextmanager
@@ -694,19 +697,34 @@ def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[Non
 
 
 async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
-    def needs_relocation() -> bool:
-        primary, *_ = check_storage_format(paths)
-        return primary.status == "older_supported" and not agent_state_migration_complete(primary.root)
-
-    if not needs_relocation():
+    root = paths.storage_root
+    while needs_agent_state_migration(paths):
+        # Concurrent invocations in this process wait for the first one to seal the store. The file lock
+        # still fails fast if a different process owns the runtime.
+        with _STORAGE_MIGRATIONS_LOCK:
+            pending = _STORAGE_MIGRATIONS.get(root)
+            if pending is None:
+                _STORAGE_MIGRATIONS[root] = Future()
+        if pending is not None:
+            await asyncio.shield(asyncio.wrap_future(pending))
+            continue
+        try:
+            await _migrate_persistent_storage(paths)
+        finally:
+            with _STORAGE_MIGRATIONS_LOCK:
+                completed = _STORAGE_MIGRATIONS.pop(root)
+            completed.set_result(None)
         return
+
+
+async def _migrate_persistent_storage(paths: RuntimePaths) -> None:
     lock_path = tracking_dir(paths) / "runtime.lock"
     lock = try_exclusive_file_lock(lock_path)
     if lock is None:
         msg = f"Agent state v2 migration requires exclusive access; another MindRoom process holds {lock_path}"
         raise StorageFormatError(msg)
     try:
-        if needs_relocation():
+        if needs_agent_state_migration(paths):
             await migrate_private_storage(paths)
             blockers: list[str] = []
             await migrate_state_root_records(paths, blockers=blockers)

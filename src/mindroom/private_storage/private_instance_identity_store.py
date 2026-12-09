@@ -254,7 +254,17 @@ def ensure_private_instance_identity(
         if existing_identity is not None:
             return _matching_identity(existing_identity, requested_identity)
         relative_scope = scope_root.relative_to(trusted_base_path)
-        if any(
+        # LEGACY_COMPAT: v2026.10.52 and earlier kept the owner only in the worker-writable scope.
+        # Only an authenticated materialization can backfill its matching record into primary tracking.
+        legacy = load_private_instance_record_payload(
+            relative_scope / PRIVATE_INSTANCE_RECORD_FILENAME,
+            dir_fd_root=trusted_base_path,
+        )
+        if legacy is not None:
+            legacy_identity = parse_private_instance_identity_payload(legacy)
+            validate_private_instance_identity(legacy_identity, trusted_base_path, scope_root)
+            _matching_identity(legacy_identity, requested_identity)
+        elif any(
             _scope_has_preexisting_data(trusted_base_path, relative)
             for relative in (
                 relative_scope,
@@ -271,7 +281,12 @@ def ensure_private_instance_identity(
         ) as directory:
             atomic_write_bytes_at(directory, record.name, payload)
             os.fsync(directory)
-        return requested_identity
+    if legacy is not None:
+        # Keep registry imports free of session storage.
+        from mindroom.session_storage.activity import PrivateOwnerBackfill, notify_session_activity  # noqa: PLC0415
+
+        notify_session_activity(PrivateOwnerBackfill(trusted_base_path))
+    return requested_identity
 
 
 def _matching_identity(

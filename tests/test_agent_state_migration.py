@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -283,7 +284,7 @@ def test_bridge_checks_all_mounts_before_any_mutation(
     early = _write(tmp_path / "agents/alpha/chroma/index", b"untouched")
     nested = _write(tmp_path / "agents/zulu/sessions/deep-mount/saved.db", b"untouched")
     if mount_type == "bind":
-        monkeypatch.setattr(agent_state_migration.sys, "platform", "linux")
+        monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [tmp_path, nested.parent])
     else:
         original = agent_state_migration._entry
@@ -301,6 +302,30 @@ def test_bridge_checks_all_mounts_before_any_mutation(
         agent_state_migration.migrate_agent_state(tmp_path)
     assert early.read_bytes() == nested.read_bytes() == b"untouched"
     assert not (tmp_path / "agent_state").exists()
+
+
+@pytest.mark.parametrize("mount", ["agents", "agents/code", "agents/code/sessions"])
+@pytest.mark.parametrize("has_state", [False, True], ids=["workspace-only", "legacy-state"])
+def test_bridge_rejects_mounts_only_when_selected_state_would_move(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mount: str,
+    has_state: bool,
+) -> None:
+    """A workspace mount is untouched, but the same boundary around legacy state blocks all changes."""
+    workspace = _write(tmp_path / "agents/code/workspace/notes.txt", b"workspace")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [tmp_path, tmp_path / mount])
+    if has_state:
+        session_file = _write(tmp_path / "agents/code/sessions/code.db", b"legacy")
+        with pytest.raises(StorageFormatError, match=f"{mount}: nested mount"):
+            agent_state_migration.migrate_agent_state(tmp_path)
+        assert session_file.read_bytes() == b"legacy"
+        assert not (tmp_path / "agent_state").exists()
+    else:
+        agent_state_migration.migrate_agent_state(tmp_path)
+        assert agent_state_migration.agent_state_migration_complete(tmp_path)
+    assert workspace.read_bytes() == b"workspace"
 
 
 def test_bridge_resumes_after_publication_before_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

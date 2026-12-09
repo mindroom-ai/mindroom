@@ -24,12 +24,11 @@ from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
-from mindroom.orchestration.agent_state_migration import agent_state_migration_complete, migrate_agent_state
+from mindroom.orchestration.agent_state_migration import migrate_agent_state, needs_agent_state_migration
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage, session_database_settings
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
-from mindroom.storage_format import check_storage_format
 from mindroom.workers.backends.docker import migrate_docker_worker_metadata
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
 
@@ -57,11 +56,6 @@ def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
         return True
 
 
-def _needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
-    primary, *_ = check_storage_format(runtime_paths)
-    return primary.status != "current" and not agent_state_migration_complete(primary.root)
-
-
 async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
@@ -73,7 +67,7 @@ async def prepare_runtime_storage(
     Retire the old worker mounts before starting probes or relocating state. If a relocation prerequisite needs a
     retry, return its blockers without opening v2 stores or calling ``before_conversion`` to load config.
     """
-    relocate_agents = await run_blocking_until_complete(_needs_agent_state_migration, runtime_paths)
+    relocate_agents = await run_blocking_until_complete(needs_agent_state_migration, runtime_paths)
     relocation_blockers: list[str] = []
     blockers: list[str] = []
     if relocate_agents:

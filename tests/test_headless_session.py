@@ -13,6 +13,7 @@ import pytest
 
 from mindroom import ai, headless, logging_config
 from mindroom.agent_cli.lifetime import CliTurnLifetime
+from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.headless import HeadlessConfigError, run_turn
@@ -158,6 +159,28 @@ async def test_headless_session_relocates_v1_history_under_runtime_lock(
         assert (await reopened.send("Continue")).text == "Continued"
     assert "Remember this v1 request" in _sent(model.requests[-1], "user")
     assert "Persisted answer" in _sent(model.requests[-1], "assistant")
+
+
+@pytest.mark.asyncio
+async def test_fresh_persistent_headless_session_seals_before_first_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second session must never import state planted after the first one starts writing."""
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("First"), answer("Second")])})
+    config = _config(tools=[])
+    storage = tmp_path / "storage"
+    async with headless.HeadlessSession(config, agent="coder", storage=storage) as session:
+        assert (storage / AGENT_STATE_MIGRATION_RECEIPT).is_file()
+        assert (await session.send("Start")).text == "First"
+
+    planted = storage / "agents/coder/sessions/planted.db"
+    planted.parent.mkdir(parents=True)
+    planted.write_bytes(b"untrusted state from a legacy workspace mount")
+    async with headless.HeadlessSession(config, agent="coder", storage=storage) as session:
+        assert (await session.send("Start another")).text == "Second"
+    assert planted.is_file()
+    assert not (storage / "agent_state" / planted.relative_to(storage)).exists()
 
 
 @pytest.mark.asyncio

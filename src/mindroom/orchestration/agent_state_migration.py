@@ -17,18 +17,21 @@ from mindroom.config.agent import is_reserved_private_root_part
 from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
+    linux_mountpoints,
     open_directory_within_root,
     open_durable_directory_within_root,
     open_regular_file_at,
     read_regular_file_within_root,
 )
-from mindroom.private_storage.legacy_private_storage import is_preserved_private_storage_alias, linux_mountpoints
-from mindroom.storage_format import StorageFormatError
+from mindroom.private_storage.legacy_private_storage import is_preserved_private_storage_alias
+from mindroom.storage_format import StorageFormatError, check_storage_format
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-__all__ = ["agent_state_migration_complete", "migrate_agent_state"]
+    from mindroom.constants import RuntimePaths
+
+__all__ = ["agent_state_migration_complete", "migrate_agent_state", "needs_agent_state_migration"]
 
 _RECEIPT_PAYLOAD = b'{"version": 2}\n'
 _STAGING = Path("agent_state/.migration-v2")
@@ -54,6 +57,12 @@ def agent_state_migration_complete(storage_root: Path) -> bool:
         msg = f"invalid completion receipt {AGENT_STATE_MIGRATION_RECEIPT}"
         raise _migration_error(msg)
     return True
+
+
+def needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
+    """Validate the storage format and check whether the legacy namespace still needs sealing."""
+    primary, *_ = check_storage_format(runtime_paths)
+    return primary.status != "current" and not agent_state_migration_complete(primary.root)
 
 
 def migrate_agent_state(storage_root: Path) -> None:
@@ -127,11 +136,10 @@ def _preflight(storage_root: Path, root: int, mounts: frozenset[Path]) -> list[P
         if info.st_dev != device or storage_root / relative in mounts:
             _reject(relative, "nested mount in legacy agent state")
 
-    for namespace, remaining in ((Path("agents"), 0), (Path("private_instances"), 1)):
+    for namespace in (Path("agents"), Path("private_instances")):
         if (info := _entry(root, namespace.name)) is not None:
-            check_mount(namespace, info)
             with open_directory_within_root(root, namespace) as directory:
-                selected.extend(_scan_namespace(storage_root, directory, namespace, remaining, check_mount))
+                selected.extend(_scan_namespace(storage_root, directory, namespace, ((namespace, info),), check_mount))
     return selected
 
 
@@ -139,7 +147,7 @@ def _scan_namespace(
     storage_root: Path,
     directory: int,
     relative: Path,
-    remaining: int,
+    ancestors: tuple[tuple[Path, os.stat_result], ...],
     check_mount: Callable[[Path, os.stat_result], None],
 ) -> Iterator[Path]:
     for name in _entries(directory):
@@ -151,15 +159,19 @@ def _scan_namespace(
             if not is_preserved_private_storage_alias(storage_root, storage_root / path):
                 _reject(path, "unverified symlink in the private instance namespace")
             continue
-        check_mount(path, info)
         with open_directory_within_root(directory, name) as child:
-            if remaining:
-                yield from _scan_namespace(storage_root, child, path, remaining - 1, check_mount)
-            else:
-                for entry in _entries(child):
-                    if _is_legacy_agent_state(child, entry):
-                        _scan_tree(child, path / entry, check_mount)
-                        yield path / entry
+            lineage = (*ancestors, (path, info))
+            if relative == Path("private_instances"):
+                yield from _scan_namespace(storage_root, child, path, lineage, check_mount)
+                continue
+            selected = [entry for entry in _entries(child) if _is_legacy_agent_state(child, entry)]
+            if not selected:
+                continue
+            for ancestor, ancestor_info in lineage:
+                check_mount(ancestor, ancestor_info)
+            for entry in selected:
+                _scan_tree(child, path / entry, check_mount)
+                yield path / entry
 
 
 def _is_inert_namespace_entry(name: str, info: os.stat_result) -> bool:

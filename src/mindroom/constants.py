@@ -582,14 +582,21 @@ def _filesystem_identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def _reject_worker_session_alias(path: Path, protected: tuple[Path, ...]) -> None:
-    identity = _filesystem_identity(path)
-    ancestors = {_filesystem_identity(parent) for parent in (path, *path.parents)} - {None}
-    for mount in protected:
+def _reject_worker_session_alias(path: Path, storage_root: Path, worker_mounts: tuple[Path, ...]) -> None:
+    identities = {ancestor: _filesystem_identity(ancestor) for ancestor in (path, *path.parents)}
+    primary = _filesystem_identity(storage_root)
+    if primary is not None:
+        for ancestor, identity in identities.items():
+            if identity == primary:
+                # Project alternate mounts of the PVC back onto its primary path, even for absent subdirectories.
+                _reject_worker_session_path(storage_root / path.relative_to(ancestor), storage_root, worker_mounts)
+    identity = identities[path]
+    ancestors = set(identities.values()) - {None}
+    for mount in worker_mounts:
         if _filesystem_identity(mount) in ancestors or (
             identity is not None and any(_filesystem_identity(parent) == identity for parent in mount.parents)
         ):
-            msg = "MINDROOM_SESSION_STORAGE_PATH must not share filesystem identity with the storage root or worker mounts"
+            msg = "MINDROOM_SESSION_STORAGE_PATH must not overlap a worker mount by filesystem identity"
             raise ValueError(msg)
 
 
@@ -627,8 +634,7 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
     session_storage_root = _storage_volume_path(configured_path)
     canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
     _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
-    protected = (storage_root, *canonical_mounts)
-    _reject_worker_session_alias(session_storage_root, protected)
+    _reject_worker_session_alias(session_storage_root, storage_root, canonical_mounts)
     if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root
     try:
@@ -641,7 +647,7 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
     _reject_worker_session_path(resolved_session_state_root, storage_root, canonical_mounts)
-    _reject_worker_session_alias(resolved_session_state_root, protected)
+    _reject_worker_session_alias(resolved_session_state_root, storage_root, canonical_mounts)
     return resolved_session_state_root
 
 

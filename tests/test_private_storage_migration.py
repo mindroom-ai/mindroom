@@ -187,17 +187,22 @@ async def test_v2_upgrade_keeps_in_scope_owners_untrusted(tmp_path: Path, alread
     """Old owner evidence can identify a legacy path, but cannot authorize ownership in tracking."""
     paths = _paths(tmp_path)
     old = private_instance_scope_root_path(paths.storage_root, _OLD)
+    old_mirror = resolve_session_state_root(old, paths)
     scope = _seed(paths, _NEW if already_moved else _OLD, _REQUESTER, authoritative=False)
     if already_moved:
         old.symlink_to(scope.name)
-        resolve_session_state_root(old, paths).symlink_to(scope.name)
+        old_mirror.symlink_to(scope.name)
     assert not await storage_preparation.prepare_runtime_storage(paths)
     target = private_instance_scope_root_path(paths.storage_root, _NEW)
     assert json.loads((target / _RECORD).read_text())["worker_key"] == _NEW
     assert load_private_instance_identity(paths.storage_root, target) is None
     assert not _owner_record(paths, old).exists()
-    assert old.is_symlink() == already_moved
+    assert old.readlink() == Path(target.name)
+    assert old_mirror.readlink() == Path(target.name)
     assert (resolve_session_state_root(target, paths) / "writer/sessions/writer.db").is_file()
+    owner = ensure_private_instance_identity(paths.storage_root, worker_key=_NEW, requester_id=_REQUESTER)
+    assert owner is not None
+    assert load_private_instance_identity(paths.storage_root, target) == owner
 
 
 @pytest.mark.asyncio

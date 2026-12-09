@@ -13,6 +13,7 @@ files non-blocking so a planted FIFO cannot stall it, and cap what they read.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import time
 from contextlib import contextmanager, suppress
@@ -29,6 +30,7 @@ __all__ = [
     "MAX_READ_BYTES",
     "OS_NOISE_ENTRY_NAMES",
     "is_git_metadata_path",
+    "linux_mountpoints",
     "open_directory_within_root",
     "open_durable_directory_within_root",
     "open_regular_file_at",
@@ -56,6 +58,40 @@ OS_NOISE_ENTRY_NAMES: frozenset[str] = frozenset(
 )
 # Directories a walk only passes through need search permission, not read permission.
 _WALK_ONLY = getattr(os, "O_PATH", 0)
+
+
+def linux_mountpoints() -> list[Path]:
+    """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except (OSError, UnicodeError) as error:
+        message = "Linux mount table is unreadable"
+        raise ValueError(message) from error
+    if not lines:
+        msg = "Linux mount table is empty"
+        raise ValueError(msg)
+    mountpoints = []
+    for line in lines:
+        fields = line.split()
+        if (
+            len(fields) < 10
+            or not fields[0].isdigit()
+            or not fields[1].isdigit()
+            or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
+            or not fields[4].startswith("/")
+            or fields.count("-") != 1
+            or fields.index("-") < 6
+            or len(fields) - fields.index("-") != 4
+            or re.search(r"\\(?![0-7]{3})", fields[4])
+        ):
+            msg = "Linux mount table is malformed"
+            raise ValueError(msg)
+        mountpoint = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
+        if ".." in mountpoint.parts:
+            msg = "Linux mount table contains an unnormalized path"
+            raise ValueError(msg)
+        mountpoints.append(mountpoint)
+    return mountpoints
 
 
 def sweep_generated_output(

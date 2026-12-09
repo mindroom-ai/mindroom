@@ -158,6 +158,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.json_utils",
     "mindroom.path_confinement",
+    "mindroom.session_storage.activity",
     "mindroom.tool_system.worker_routing",
     "mindroom.file_locks",
 ]
@@ -1293,6 +1294,7 @@ path = "mindroom.session_storage.activity"
 depends_on = ["mindroom.logging_config"]
 visibility = [
     "mindroom.memory.auto_flush",
+    "mindroom.private_storage.private_instance_identity_store",
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.store",
 ]
@@ -15352,7 +15354,7 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.runtime_env_policy", "mindroom.startup_errors"]
-visibility = ["mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator"]
+visibility = ["mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestrator"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -15411,7 +15413,6 @@ depends_on = [
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.slack.legacy_watch_migration",
-    "mindroom.storage_format",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.legacy_state_root_mounts",
 ]

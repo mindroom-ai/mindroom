@@ -55,7 +55,7 @@ from mindroom.private_storage.private_instance_identity_store import is_recorded
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_storage.activity import subscribe_session_activity
+from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage, session_database_settings
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
@@ -492,13 +492,19 @@ class _MemoryAutoFlushWorker:
     # In insertion order: work that is processed and still dirty goes to the tail, behind skipped scopes.
     _pending: dict[_Target, float] = field(default_factory=dict, init=False)
     _pending_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _private_owners_changed: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         """Listen before listing any scopes so that writes racing discovery are not lost."""
         self._storage_root = self.runtime_paths.storage_root.expanduser().resolve()
         self._unsubscribe = subscribe_session_activity(self._on_activity)
 
-    def _on_activity(self, event: SessionActivity) -> None:
+    def _on_activity(self, event: SessionActivity | PrivateOwnerBackfill) -> None:
+        if isinstance(event, PrivateOwnerBackfill):
+            if event.storage_root == self._storage_root:
+                with self._pending_lock:
+                    self._private_owners_changed = True
+            return
         scope = event.scope
         if scope.storage_root == self._storage_root and scope.owner.kind == "agent":
             self._enqueue((scope.owner.scope_id, scope.requester_id), 0.0)
@@ -573,6 +579,12 @@ class _MemoryAutoFlushWorker:
 
     async def _reconcile(self, plan: _FlushPlan) -> None:
         """Enqueue verified keys once, retrying incomplete listings without reopening healthy scopes."""
+        with self._pending_lock:
+            private_owners_changed = self._private_owners_changed
+            self._private_owners_changed = False
+        if private_owners_changed:
+            # One backfill can make several agents' old sessions discoverable without a run save.
+            self._undiscovered_agents.update({name: set() for name, private in plan.agents.items() if private})
         remaining = self._undiscovered_agents
         if not remaining:
             return
