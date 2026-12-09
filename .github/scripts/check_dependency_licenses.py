@@ -31,7 +31,7 @@ LOCKFILES = (
     "frontend/bun.lock",
     "saas-platform/platform-frontend/bun.lock",
 )
-CACHE_SCHEMA = 2
+CACHE_SCHEMA = 3  # Older entries were not identity-checked.
 type RegistryMetadata = dict[str, object]
 type Cache = dict[str, RegistryMetadata]
 METADATA_FIELDS = {"pypi": ("license_expression", "license", "classifiers"), "npm": ("license", "licenses")}
@@ -64,6 +64,9 @@ LEGACY_NAMES = {
     "BaKoMa-Fonts-Licence": r"bakoma fonts licen[cs]e",
     "Public-Domain": r"public domain",
     "Commons-Clause": r"commons clause",
+    "Elastic": rf"elastic license{VERSION}",
+    "FSL": rf"functional source license{VERSION}",
+    "PolyForm": rf"polyform (?:non[ -]?commercial|small[ -]business|strict|shield){VERSION}",
     "LicenseRef-Proprietary": r"other/proprietary license",
     "LicenseRef-NVIDIA-Proprietary": r"nvidia proprietary software",
     "LGPL": rf"(?:gnu )?(?:library or lesser |lesser |library )general public license{VERSION}(?: \(lgplv?(?P<short>[\d.]*)\))?",
@@ -83,6 +86,19 @@ BOOTLOADER = re.compile(
     r"non-free programs \(including commercial ones\)",
     re.IGNORECASE,
 )
+DISALLOWED, UNVERIFIED, ALLOWED = -1, 0, 1
+PLACEHOLDERS = {"UNKNOWN", "NONE", "N/A", "NULL", "OTHER", "UNSPECIFIED", "SEE-LICENSE", "CUSTOM", "UNLICENSED"}
+# An unknown addendum can add restrictions even to a permissive base.
+ALLOWED_EXCEPTIONS = frozenset(
+    """
+    LLVM-exception Swift-exception Autoconf-exception-2.0 Autoconf-exception-3.0 Bison-exception-2.2
+    Font-exception-2.0 Libtool-exception OpenSSL-exception Universal-FOSS-exception-1.0 Classpath-exception-2.0
+    GCC-exception-2.0 GCC-exception-3.1 Bootloader-exception 389-exception Asterisk-exception FLTK-exception
+    Freertos-exception-2.0 GNAT-exception Qt-GPL-exception-1.0 Qt-LGPL-exception-1.1 Qwt-exception-1.0
+    SHL-2.0 SHL-2.1 WxWindows-exception-3.1 eCos-exception-2.0 mif-exception u-boot-exception-2.0
+    Fawkes-Runtime-exception
+""".upper().split(),
+)
 PRECEDENCE = {"OR": 1, "AND": 2}
 OPERATOR = r"(?:AND|OR|WITH)\b"
 HEADER_PREFIX = r"(?:license|spdx-license-identifier):[ \t]*"
@@ -94,7 +110,7 @@ BSD_TEXT = re.compile(
 MIT_TEXT = re.compile(r"(?is)^(?:MIT\s+)?(?:copyright .{1,400}?\s+)?permission is hereby granted, free of charge")
 TOKENS = re.compile(r"[()]|[^\s()]+")
 IDENTIFIER = re.compile(r"(?ai)(?:DocumentRef-[a-z0-9.-]+:LicenseRef-[a-z0-9.-]+|[a-z0-9][a-z0-9.-]*)\+?")
-DENIED = re.compile(r"(?:A?GPL|SSPL|BUSL|BSL)(?:[-.].*|V.*)?|Commons-Clause(?:[-.].*)?", re.IGNORECASE)
+DENIED = re.compile(r"(?:A?GPL|SSPL|BUSL|BSL|Commons-Clause|Elastic|PolyForm|FSL)(?:[-.].*|V.*)?", re.IGNORECASE)
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
 PYPI_REGISTRY = re.compile(r"https://pypi\.org(?::443)?(?:/simple)?/?", re.IGNORECASE | re.ASCII)
@@ -130,13 +146,17 @@ def _local_path(value: str, lockfile: Path) -> bool:
     return (base / value).resolve().is_relative_to(root)
 
 
+def _normalize_pypi_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def _uv_packages(text: str, path: Path) -> Iterator[Package]:
     for entry in tomllib.loads(text)["package"]:
         source = entry["source"]
         kind = next(iter(source), "unknown")
         if len(source) == 1 and kind in {"editable", "directory", "virtual"} and _local_path(source[kind], path):
             continue
-        name = re.sub(r"[-_.]+", "-", entry["name"]).lower()
+        name = _normalize_pypi_name(entry["name"])
         version = entry.get("version", "")
         if not PYPI_NAME.fullmatch(name):
             msg = "invalid PyPI package name"
@@ -202,49 +222,55 @@ def _family(token: str) -> str:
     return re.split(r"-(?=\d)|V(?=\d)", token.upper().removesuffix("+"), maxsplit=1)[0]
 
 
-def _permitted(token: str) -> bool:
-    identifier = token.removesuffix("+").rsplit(":", 1)[-1].removeprefix("LICENSEREF-")
+def _classify(token: str) -> int:
+    identifier = token.removesuffix("+").rsplit(":", 1)[-1]
+    name = identifier.removeprefix("LICENSEREF-")
     # BSL-1.0 is the permissive Boost Software License, not the Business Source License.
-    return identifier == "BSL-1.0" or not DENIED.fullmatch(identifier)
+    if identifier in PLACEHOLDERS or (name != "BSL-1.0" and DENIED.fullmatch(name)):
+        return DISALLOWED
+    return UNVERIFIED if identifier.startswith(("LICENSEREF-", "DOCUMENTREF-")) else ALLOWED
 
 
 def _identifier(token: str) -> bool:
-    return token.removesuffix("+") not in {"AND", "OR", "WITH"} and IDENTIFIER.fullmatch(token) is not None
+    return token in PLACEHOLDERS or (
+        token.removesuffix("+") not in {"AND", "OR", "WITH"} and IDENTIFIER.fullmatch(token) is not None
+    )
 
 
-def _parse(tokens: deque[str], families: set[str] | None, minimum: int = 1) -> bool:
+def _parse(tokens: deque[str], families: set[str] | None, minimum: int = 1) -> int:
     base = tokens.popleft()
     if base == "(":
-        allowed = _parse(tokens, families)
+        result = _parse(tokens, families)
         if tokens.popleft() != ")":
             raise ValueError
     elif _identifier(base):
         if families is not None:
             families.add(_family(base))
-        allowed = _permitted(base)
+        result = _classify(base)
         if tokens and tokens[0] == "WITH":
             tokens.popleft()
             exception = tokens.popleft()
             if exception.endswith("+") or not _identifier(exception):
                 raise ValueError
-            allowed &= _permitted(exception)
+            if exception not in ALLOWED_EXCEPTIONS:
+                result = DISALLOWED
     else:
         raise ValueError
-    # Always consume both operands; a permitted OR branch cannot hide malformed syntax.
+    # Consume both operands. Only a confirmed allowed OR branch can rescue a denied one.
     while tokens and (precedence := PRECEDENCE.get(tokens[0], 0)) >= minimum:
         operator = tokens.popleft()
         right = _parse(tokens, families, precedence + 1)
-        allowed = allowed and right if operator == "AND" else allowed or right
-    return allowed
+        result = ALLOWED if operator == "OR" and ALLOWED in (result, right) else min(result, right)
+    return result
 
 
 def _evaluate(text: str, families: set[str] | None = None) -> bool | None:
     if text.isascii():
         tokens = deque(TOKENS.findall(text.upper()))
         with suppress(ValueError, IndexError, RecursionError):
-            allowed = _parse(tokens, families)
+            result = _parse(tokens, families)
             if not tokens:
-                return allowed
+                return result >= UNVERIFIED
     return None  # Malformed, not merely prohibited.
 
 
@@ -283,7 +309,7 @@ def _legacy_declarations(text: str) -> list[str]:
     # Read recognizable titles and boilerplate, not incidental GPL mentions in their prose.
     first_token = heading.partition(" ")[0].rstrip(",").upper()
     named_heading = IDENTIFIER.fullmatch(heading) and heading != first.strip()
-    if (first_token and not _permitted(first_token)) or (body and named_heading):
+    if (first_token and _classify(first_token) == DISALLOWED) or (body and named_heading):
         declaration = heading
     elif BSD_TEXT.search(text):
         declaration = "BSD"
@@ -297,7 +323,8 @@ def _legacy_declarations(text: str) -> list[str]:
 def _pypi_license(info: RegistryMetadata) -> str:
     if expression := _text(info.get("license_expression")):
         return expression
-    terms = _legacy_declarations(_text(info.get("license")))
+    legacy = _text(info.get("license"))
+    terms = _legacy_declarations(legacy)
     families: set[str] = set()
     for term in terms:
         _evaluate(term, families)
@@ -307,7 +334,8 @@ def _pypi_license(info: RegistryMetadata) -> str:
                 term = _normalize(classifier.rsplit(" :: ", 1)[-1])
                 if term and term not in {"OSI Approved", "DFSG approved"} and _family(term) not in families:
                     terms.append(term)
-    return _combined(terms)
+    # A legacy missing-field marker can defer to actual classifiers, but can't grant permission itself.
+    return _combined(terms) or (legacy if legacy.upper() in PLACEHOLDERS else "")
 
 
 def _npm_license(info: RegistryMetadata) -> str:
@@ -330,6 +358,29 @@ def _retry_delay(header: str) -> float:
         return 0.0
 
 
+def _registry_metadata(data: object, package: Package) -> RegistryMetadata:
+    pypi = package.ecosystem == "pypi"
+    if not isinstance(data, dict) or "error" in data:
+        msg = "unexpected registry metadata response"
+        raise ValueError(msg)
+    info = data.get("info") if pypi else data
+    if not isinstance(info, dict) or "error" in info:
+        msg = "unexpected registry metadata response"
+        raise ValueError(msg)
+
+    name, version = info.get("name"), info.get("version")
+    normalize_name = _normalize_pypi_name if pypi else str.lower
+    if (
+        not isinstance(name, str)
+        or normalize_name(name) != package.name
+        or not isinstance(version, str)
+        or (version.strip() if pypi else version) != package.version
+    ):
+        msg = f"registry response identity does not match {package.key} (name={name!r}, version={version!r})"
+        raise ValueError(msg)
+    return {field: info[field] for field in METADATA_FIELDS[package.ecosystem] if field in info}
+
+
 def fetch_metadata(package: Package) -> RegistryMetadata:
     """Fetch only the raw license fields for a pinned registry release."""
     name, version = quote(package.name, safe="@"), quote(package.version, safe="")
@@ -344,16 +395,12 @@ def fetch_metadata(package: Package) -> RegistryMetadata:
         try:
             with urlopen(request, timeout=15) as response:  # noqa: S310
                 data = json.load(response)
-            info = data.get("info") if pypi and isinstance(data, dict) else data
-            if not isinstance(info, dict) or "error" in info:
-                msg = "unexpected registry metadata response"
-                raise ValueError(msg)
-            return {field: info[field] for field in METADATA_FIELDS[package.ecosystem] if field in info}
+            return _registry_metadata(data, package)
         except HTTPError as exc:
             delay = max(delay, _retry_delay(exc.headers.get("Retry-After", "")))
             if attempt == 3 or (exc.code != 429 and not 500 <= exc.code < 600) or delay > 60:
                 raise
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException, ValueError):
             if attempt == 3:
                 raise
         time.sleep(delay)

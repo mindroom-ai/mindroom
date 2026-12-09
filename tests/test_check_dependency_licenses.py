@@ -136,6 +136,11 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         "Unicode-3.0",
         "NCSA",
         "LicenseRef-Proprietary",
+        "LicenseRef-NVIDIA-Proprietary",
+        "Apache-2.0 AND LicenseRef-LiveKit-Model",
+        "LicenseRef-custom OR DocumentRef-source:LicenseRef-special",
+        "MIT OR N/A",
+        "MIT OR Elastic License 2.0",
         "Lesser General Public License",
         "Library General Public License",
         "Apache-2.0 OR GPL-2.0",
@@ -179,6 +184,22 @@ def test_allowed_licenses(expression: str) -> None:
         "GPL-2.0-only WITH Classpath-exception-2.0",
         "GPL-2.0-or-later WITH Bootloader-exception",
         "Apache-2.0 WITH Commons-Clause",
+        "Apache-2.0 WITH LicenseRef-NonCommercial",
+        "Apache-2.0 WITH Custom-Restriction",
+        "GPL-3.0-only OR unknown",
+        "GPL-3.0-only OR LicenseRef-custom",
+        "GPL-3.0-only OR (MIT AND LicenseRef-custom)",
+        "DocumentRef-source:LicenseRef-special OR GPL-3.0-only",
+        "Elastic-2.0",
+        "Elastic License 2.0",
+        "PolyForm-Noncommercial-1.0.0",
+        "PolyForm-Small-Business-1.0.0",
+        "PolyForm-Strict-1.0.0",
+        "PolyForm-Shield-1.0.0",
+        "PolyForm Noncommercial",
+        "PolyForm Small Business",
+        "FSL-1.1-MIT",
+        "Functional Source License",
         "MIT WITH LicenseRef-Commons-Clause",
         "MIT WITH SSPL-1.0",
         "(MIT OR GPL-2.0-only) AND AGPL-3.0-only",
@@ -202,6 +223,16 @@ def test_rejected_licenses(expression: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "placeholder",
+    ["UNKNOWN", "NONE", "N/A", "NULL", "OTHER", "UNSPECIFIED", "SEE-LICENSE", "CUSTOM", "UNLICENSED"],
+)
+def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
+    """A placeholder is not a license, even when offered as an alternative."""
+    assert not checker.license_allowed(placeholder)
+    assert not checker.license_allowed(f"GPL-3.0-only OR {placeholder}")
+
+
+@pytest.mark.parametrize(
     ("info", "allowed"),
     [
         (
@@ -213,6 +244,8 @@ def test_rejected_licenses(expression: str) -> None:
         ),
         ({"license_expression": "GPL-3.0-only", "license": "BSD"}, False),
         ({"license": "UNKNOWN", "classifiers": ["License :: OSI Approved :: MIT License"]}, True),
+        ({"license": "UNKNOWN"}, False),
+        ({"license_expression": "N/A", "classifiers": ["License :: OSI Approved :: MIT License"]}, False),
         ({"license": "BSD 3-Clause OR Apache-2.0"}, True),
         ({"license": "MIT OR GPL-2.0-only", "classifiers": ["License :: OSI Approved :: MIT License"]}, True),
         (
@@ -338,7 +371,8 @@ def test_cli_warm_cache_reextracts_raw_metadata(
     monkeypatch.setattr(checker, "_pypi_license", changed_extraction)
     assert checker.main(["--cache-file", str(cache)]) == 1
     assert "AGPL-3.0-only" in capsys.readouterr().err
-    cache.write_text(json.dumps({"schema": 1, "entries": {"pypi:example-lib@1.2.3": "MIT"}}), encoding="utf-8")
+    # Version 2 contains raw fields but did not verify the registry response identity.
+    cache.write_text(json.dumps({"schema": 2, "entries": {"pypi:example-lib@1.2.3": {}}}), encoding="utf-8")
     assert checker._read_cache(cache) == {}
 
 
@@ -393,8 +427,12 @@ def test_cli_empty_registry_metadata_is_reported(
 
     def urlopen(request: Request, *, timeout: int) -> io.BytesIO:
         assert timeout > 0
-        payload = b'{"info":{"license":"","classifiers":["License :: OSI Approved"],"summary":"dropped"}}'
-        return io.BytesIO(payload if "example-lib" in request.full_url else b'{"info":{}}')
+        if "example-lib" in request.full_url:
+            return io.BytesIO(
+                b'{"info":{"name":"Example.Lib","version":" 1.2.3 ","license":"",'
+                b'"classifiers":["License :: OSI Approved"],"summary":"dropped"}}',
+            )
+        return io.BytesIO(b'{"info":{"name":"other-lib","version":"1.2.3"}}')
 
     monkeypatch.setattr(checker, "urlopen", urlopen)
     cache = tmp_path / "cache.json"
@@ -424,7 +462,12 @@ def test_registry_retries_transient_failures_and_quotes_scoped_name(monkeypatch:
     headers = Message()
     headers["Retry-After"] = "2"
     responses = iter(
-        [HTTPError(None, 429, "throttled", headers, None), TimeoutError(), io.BytesIO(b'{"license":"MIT"}')],
+        [
+            HTTPError(None, 429, "throttled", headers, None),
+            TimeoutError(),
+            io.BytesIO(b"{"),
+            io.BytesIO(b'{"name":"@Scope/Pkg","version":"1.2.3+metadata","license":"MIT"}'),
+        ],
     )
     delays: list[float] = []
 
@@ -440,7 +483,7 @@ def test_registry_retries_transient_failures_and_quotes_scoped_name(monkeypatch:
     monkeypatch.setattr(checker, "urlopen", urlopen)
     monkeypatch.setattr(checker.time, "sleep", delays.append)
     assert checker.fetch_metadata(checker.Package("npm", "@scope/pkg", "1.2.3+metadata")) == {"license": "MIT"}
-    assert delays == [2, 1]
+    assert delays == [2, 1, 2]
 
 
 @pytest.mark.parametrize(("status", "expected_delays"), [(404, []), (503, [0.5, 1, 2])])
@@ -463,3 +506,56 @@ def test_registry_fails_when_lookup_cannot_succeed(
         checker.fetch_metadata(checker.Package("pypi", "example-lib", "1.2.3"))
     assert exc.value.code == status
     assert delays == expected_delays
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "payload"),
+    [
+        pytest.param("npm", {"message": "Service unavailable"}, id="npm-error-body"),
+        pytest.param("pypi", {"message": "Service unavailable"}, id="pypi-error-body"),
+        pytest.param("npm", {"name": "other-lib", "version": "1.2.3", "license": "MIT"}, id="npm-wrong-name"),
+        pytest.param("npm", {"name": "example-lib", "version": "1.2.3 ", "license": "MIT"}, id="npm-wrong-version"),
+        pytest.param(
+            "pypi",
+            {"info": {"name": "other-lib", "version": "1.2.3", "license": "MIT"}},
+            id="pypi-wrong-name",
+        ),
+        pytest.param(
+            "pypi",
+            {"info": {"name": "example-lib", "version": "v1.2.3", "license": "MIT"}},
+            id="pypi-wrong-version",
+        ),
+    ],
+)
+def test_cli_retries_and_rejects_unverified_registry_responses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    ecosystem: str,
+    payload: dict[str, object],
+) -> None:
+    """An HTTP 200 error body or wrong release is a lookup failure, not undeclared metadata."""
+    lock = (
+        _lock(tmp_path, "uv.lock", _uv("example-lib"))
+        if ecosystem == "pypi"
+        else _lock(tmp_path, "bun.lock", '{"packages":{"example-lib":["example-lib@1.2.3"]}}')
+    )
+    cache = tmp_path / "cache.json"
+    requests: list[str] = []
+    delays: list[float] = []
+
+    def urlopen(request: Request, *, timeout: int) -> io.BytesIO:
+        assert timeout > 0
+        requests.append(request.full_url)
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(checker, "urlopen", urlopen)
+    monkeypatch.setattr(checker.time, "sleep", delays.append)
+    assert checker.main([str(lock), "--cache-file", str(cache)]) == 1
+    assert len(requests) == 4
+    assert delays == [0.5, 1, 2]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{ecosystem}:example-lib@1.2.3" in captured.err
+    assert "registry lookup failed" in captured.err
+    assert checker._read_cache(cache) == {}
