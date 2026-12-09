@@ -8,6 +8,7 @@ import asyncio
 import json
 from dataclasses import replace
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -15,7 +16,9 @@ import pytest
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
+from mindroom.delegation import steering
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.sessions import load_subagent
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS, STEERING_UNAVAILABLE
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.summary_message import is_compaction_summary
@@ -25,7 +28,7 @@ from mindroom.tool_system.runtime_context import detached_tool_scope, tool_runti
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.workflow_runs import agent_nodes, peer_delivery
 from mindroom.workflow_runs.replay import CALLING_NODE
-from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStoreError
+from mindroom.workflow_runs.store import WorkflowRunNotFoundError, WorkflowRunStore, WorkflowRunStoreError
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
 from tests.test_k8s_sandbox_subagents_and_workflows import (
@@ -38,6 +41,8 @@ from tests.test_workflow_peers import _delivered_mail, _enable_compaction, _unre
 from tests.workflow_helpers import NodeFailed
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.llm.provider import ModelRequest
     from tests.fakes.scripted_model import ScriptStep
     from tests.workflow_helpers import WorkflowStack
@@ -308,6 +313,15 @@ async def test_undelivered_steering_is_audited_without_editing_raw_result(stack:
     finally:
         release.set()
     assert await stack.result("@0", "agent", _PROMPT) == _DRAFT
+    job = stack.node_job("@0")
+    child = await load_subagent(
+        delegation_child(job).subagent_id,
+        owner=job.owner,
+        config=stack.context.config,
+        runtime_paths=stack.context.runtime_paths,
+        depth=job.depth,
+    )
+    assert child.result == _DRAFT
     assert _audited_deliveries(stack) == [False] * MAX_PENDING_STEERS
 
 
@@ -328,6 +342,51 @@ async def test_workflow_steering_waits_for_approval(gated: WorkflowStack) -> Non
     assert await gated.result("@0", "agent", _PROMPT) == "done"
     assert gated.counting_tool.lines == ["a"]
     assert "Use green" in _notes(model.requests[1])[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["graceful", "kill"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_steering_sequence_and_limit_survive_approval_recovery(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel: bool,
+    stop: str,
+) -> None:
+    """A fresh mailbox for the same approval-paused turn preserves its cumulative count but not its notes."""
+    monkeypatch.setattr(steering, "MAX_TOTAL_STEERS_PER_TURN", 2)
+    cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "c1", line="a")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await asyncio.wait_for(cards.posted.wait(), 10)
+    before = gated.node_job("@0")
+    assert (await _steer(gated, message="Before restart"))["seq"] == 1
+
+    await (gated.restart() if stop == "graceful" else gated.kill())
+    prior = [False] if stop == "graceful" else []
+    assert _audited_deliveries(gated) == prior
+    cards.journal = gated.jobs.journal
+    cards.posted.clear()
+    model = gated.child_script(answer("done"))
+    await gated.continue_agents()
+    assert await gated.recover() == [gated.run_id]
+    await asyncio.wait_for(cards.posted.wait(), 10)
+    after = gated.node_job("@0")
+    assert after.job_id == before.job_id
+    assert delegation_child(after).delegation_id == delegation_child(before).delegation_id
+    receipt = await _steer(gated, message="After restart")
+    assert (receipt["seq"], receipt["pending_count"]) == (2, 1)
+    with pytest.raises(WorkflowRunStoreError, match="this turn reached the limit"):
+        await _steer(gated)
+    if cancel:
+        await gated.engine.cancel(gated.run_id, reason="Do not approve the tool")
+        assert not model.requests
+    else:
+        cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+        assert await gated.result("@0", "agent", _PROMPT) == "done"
+        assert _notes(model.requests[0]) == ["[PARENT STEERING UPDATE from watcher]\nAfter restart"]
+    assert _audited_deliveries(gated) == [*prior, not cancel]
 
 
 @pytest.mark.asyncio
@@ -415,11 +474,17 @@ async def test_steering_requires_exact_owner_and_live_grant(stack: WorkflowStack
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True])
-async def test_unread_steering_does_not_survive_retry_or_restart(stack: WorkflowStack, restart: bool) -> None:
-    """A fresh steer can reach the replacement, but the old mailbox is never replayed."""
-    old_model = stack.child_script(_held(asyncio.Event()))
+async def test_unread_steering_does_not_survive_retry_or_restart(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Fresh steering can reach the replacement even when workflow replay overlaps child recovery."""
+    old_turns = [calls(tool_call("append", "c1", line="a"))] if restart else []
+    old_model = stack.child_script(*old_turns, _held(asyncio.Event()))
     await stack.submit("@0", "agent", _PROMPT)
-    await stack.until(lambda: len(old_model.requests) == 1)
+    await stack.until(lambda: len(old_model.requests) == len(old_turns) + 1)
     before = stack.node_job("@0")
     old = await _steer(stack, message="Stale update")
     if restart:
@@ -432,8 +497,29 @@ async def test_unread_steering_does_not_survive_retry_or_restart(stack: Workflow
     model = stack.child_script(_held(release, "recovered"), answer("new"))
     try:
         if restart:
+            binding, replayed = Event(), Event()
+
+            def hold_binding[**P](bind: Callable[P, bool]) -> Callable[P, bool]:
+                def bind_after_replay(*args: P.args, **kwargs: P.kwargs) -> bool:
+                    binding.set()
+                    assert replayed.wait(10)
+                    return bind(*args, **kwargs)
+
+                return bind_after_replay
+
+            monkeypatch.setattr(
+                WorkflowRunStore,
+                "bind_recovered_child_turn",
+                hold_binding(WorkflowRunStore.bind_recovered_child_turn),
+            )
             await stack.continue_agents()
-            assert await stack.recover() == [stack.run_id]
+            try:
+                await stack.until(binding.is_set)
+                epoch = stack.store.get_run(stack.run_id).epoch
+                assert await stack.recover() == [stack.run_id]
+                assert stack.store.get_run(stack.run_id).epoch > epoch
+            finally:
+                replayed.set()
         else:
             await stack.resume(stack.run_id)
             await stack.submit("@0", "agent", _PROMPT)
@@ -447,6 +533,7 @@ async def test_unread_steering_does_not_survive_retry_or_restart(stack: Workflow
     finally:
         release.set()
     assert (await stack.result("@0", "agent", _PROMPT)).endswith("new")
+    assert stack.counting_tool.lines == (["a"] if restart else [])
     first, revised = model.requests
     assert not _notes(first)
     assert _notes(revised) == ["[PARENT STEERING UPDATE from watcher]\nFresh update"]

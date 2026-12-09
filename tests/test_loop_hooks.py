@@ -168,7 +168,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "participation_hook",
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
-        "child_steering_before_request_hook",
+        "child_steering_hooks",
         "mid_turn_compaction_hook",
     ]
     assert _stages(leader.before_request) == [
@@ -185,8 +185,9 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     # The agent's calls run through its tool-call policy behind the admission of its tool jobs.
     assert _stages(agent.tool_middleware) == ["with_job_admission", "_middleware"]
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
+    assert _stages(agent.after_turn) == ["child_steering_hooks", "native_compaction_after_turn_hook"]
+    assert _stages(leader.after_turn) == ["native_compaction_after_turn_hook"]
     for hooks in (agent, leader):
-        assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
 

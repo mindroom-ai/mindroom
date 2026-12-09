@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
@@ -467,13 +468,23 @@ def test_node_round_trips_every_field(open_backend_store: OpenStore, tmp_path: P
     assert node.handle == DispatchHandle("job", "job-7", dispatched=True)
 
 
-def test_bind_recovered_child_turn_checks_the_live_attempt_generation_and_job(
+def test_bind_recovered_child_turn_checks_the_live_owner_generation_and_job(
     open_backend_store: OpenStore,
     tmp_path: Path,
 ) -> None:
-    """A recovered job can change its own live turn link, not one owned by another attempt or job."""
+    """A recovered job can change its own live turn link, not one owned by another conversation or job."""
     store = open_backend_store(tmp_path / "w.sqlite3")
-    intent, _ = store.reserve_run(_run())
+    owner = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="planner",
+        requester_id="@requester:example.org",
+        room_id="!room:example.org",
+        thread_id="$root",
+        resolved_thread_id="$root",
+        session_id="s1",
+    )
+    saved = replace(owner, thread_id="$reply")
+    intent, _ = store.reserve_run(_run(execution_identity=serialize_tool_execution_identity(saved)))
     run = set_run(store, intent.run_id, state=WorkflowRunState.RUNNING)
     node = store.put_node(
         _node(
@@ -486,16 +497,16 @@ def test_bind_recovered_child_turn_checks_the_live_attempt_generation_and_job(
         run.epoch,
     )
     branch = (run.run_id, node.key, node.generation)
-    bind = partial(store.bind_recovered_child_turn, delegation_id="replacement")
-    with pytest.raises(SupersededAttemptError):
-        bind(branch, intent.epoch, job_id="job-7")
-    assert not bind((run.run_id, node.key, 1), run.epoch, job_id="job-7")
-    assert not bind(branch, run.epoch, job_id="job-8")
+    bind = partial(store.bind_recovered_child_turn, delegation_id="replacement", owner=owner, depth=run.depth)
+    assert not bind(branch, job_id="job-7", owner=replace(owner, session_id="other"))
+    assert not bind(branch, job_id="job-7", depth=run.depth + 1)
+    assert not bind((run.run_id, node.key, 1), job_id="job-7")
+    assert not bind(branch, job_id="job-8")
     assert _saved(store).links == node.links
-    assert bind(branch, run.epoch, job_id="job-7")
+    assert bind(branch, job_id="job-7")
     assert _saved(store) == replace(node, links={"delegation_id": "replacement", "event_id": "$card"})
     assert store.settle_node(*branch, run.epoch, state=WorkflowNodeState.COMPLETED)
-    assert not bind(branch, run.epoch, job_id="job-7")
+    assert not bind(branch, job_id="job-7")
 
 
 def test_reserve_is_idempotent_per_origin_job(open_backend_store: OpenStore, tmp_path: Path) -> None:

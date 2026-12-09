@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -39,8 +38,6 @@ from mindroom.tool_jobs.runtime import BackgroundOutcome, waited_for_approval, w
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
-from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
-from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -193,27 +190,22 @@ def _bind_recovered_turn(
     """After the runtime accepts the replacement, bind it before it can register a steering channel."""
     branch = delegation_child(job).workflow_branch
 
-    async def bind() -> bool:
-        if branch is None or branch != follow_up.workflow_branch or engine.is_stopping(branch[0]):
-            return False
-        with suppress(WorkflowRunNotFoundError, SupersededAttemptError):
-            run = await asyncio.to_thread(engine.store.get_run, branch[0])
-            saved = parse_tool_execution_identity_payload(run.execution_identity)
-            owner = replace(saved, thread_id=saved.resolved_thread_id)
-            if (owner, run.depth) == (job.owner, job.depth):
-                return await asyncio.to_thread(
-                    engine.store.bind_recovered_child_turn,
-                    branch,
-                    run.epoch,
-                    job_id=job.job_id,
-                    delegation_id=follow_up.delegation_id,
-                )
-        return False
-
     async def operation() -> BackgroundOutcome:
-        if await bind():
-            return await spec.operation()
-        return BackgroundOutcome("interrupted", "The workflow no longer owns the recovered child turn.")
+        if (
+            branch is None
+            or branch != follow_up.workflow_branch
+            or engine.is_stopping(branch[0])
+            or not await asyncio.to_thread(
+                engine.store.bind_recovered_child_turn,
+                branch,
+                owner=job.owner,
+                depth=job.depth,
+                job_id=job.job_id,
+                delegation_id=follow_up.delegation_id,
+            )
+        ):
+            return BackgroundOutcome("interrupted", "The workflow no longer owns the recovered child turn.")
+        return await spec.operation()
 
     return replace(spec, operation=operation)
 

@@ -1698,7 +1698,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
         "participation_hook",
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
-        "child_steering_before_request_hook",
+        "child_steering_hooks",
         "mid_turn_compaction_hook",
         "checkpoint_hooks",
     ]

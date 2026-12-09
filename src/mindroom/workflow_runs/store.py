@@ -19,7 +19,11 @@ from mindroom.postgres_utils import release_postgres_pool, run_with_retry
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.sqlite_utils import enter_wal
-from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import (
+    durable_conversation_scope,
+    parse_tool_execution_identity_payload,
+    serialize_tool_execution_identity,
+)
 from mindroom.turn_restrictions import (
     TurnRestrictions,
     decode_stored_turn_restrictions,
@@ -584,16 +588,25 @@ class WorkflowRunStore:
     def bind_recovered_child_turn(
         self,
         branch: tuple[str, str, int],
-        epoch: int,
         *,
+        owner: ToolExecutionIdentity,
+        depth: int,
         job_id: str,
         delegation_id: str,
     ) -> bool:
-        """Point a live node at the replacement turn of the job it already owns."""
+        """Bind a recovered job to its live node in one transaction, even if replay advanced the run epoch."""
         run_id, key, _generation = branch
 
         def bind(connection: WorkflowConnection) -> bool:
-            _fenced(connection, run_id, epoch)
+            run = connection.execute(
+                "SELECT state, depth, execution_identity_json FROM workflow_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run is None or run["state"] not in LIVE_RUN_STATES or run["depth"] != depth:
+                return False
+            saved = parse_tool_execution_identity_payload(json.loads(run["execution_identity_json"]))
+            if replace(saved, thread_id=saved.resolved_thread_id) != owner:
+                return False
             row = connection.execute(
                 "SELECT handle_json, links_json FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ? "
                 "AND stale = 0 AND kind IN ('agent', 'turn') AND state IN ('running', 'waiting')",

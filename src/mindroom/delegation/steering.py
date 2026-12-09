@@ -24,6 +24,7 @@ __all__ = [
     "MAX_STEERING_CHARS",
     "MAX_TOTAL_STEERS_PER_TURN",
     "STEERING_UNAVAILABLE",
+    "WORKFLOW_STEERING_SEQ_KEY",
     "SteeringChannel",
     "SteeringMailbox",
     "SteeringNote",
@@ -34,6 +35,8 @@ __all__ = [
     "steering_channel",
     "workflow_steering_channel",
 ]
+
+WORKFLOW_STEERING_SEQ_KEY = "workflow_steering_seq"  # Primary job adapter; only same-turn resumes carry it.
 
 MAX_STEERING_CHARS = 4_000
 MAX_PENDING_STEERS = 5
@@ -77,7 +80,7 @@ class SteeringMailbox[Note]:
     """A bounded, ordered mailbox whose enqueue and close are mutually exclusive."""
 
     _pending: deque[Note] = field(default_factory=deque, init=False)
-    _next_seq: int = field(default=1, init=False)
+    _next_seq: int = field(default=1, kw_only=True)
     _closed: bool = field(default=False, init=False)
     _lock: Lock = field(default_factory=Lock, init=False)
 
@@ -252,6 +255,7 @@ def workflow_steering_channel(
     caller_depth: int,
     storage_bindings: dict[str, dict[str, object]],
     status_provider: Callable[[], _ChildStatus] | None = None,
+    last_seq: int = 0,
 ) -> Iterator[SteeringChannel]:
     """Publish to the workflow only, for the lifetime of this exact job and turn."""
     key = (storage_root.resolve(), job_id)
@@ -263,6 +267,7 @@ def workflow_steering_channel(
         caller_depth,
         storage_bindings,
         status_provider,
+        _next_seq=last_seq + 1,
     )
     entry = _WorkflowChannel((*branch, delegation_id), channel)
     with _registry_lock:

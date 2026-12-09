@@ -19,7 +19,7 @@ from mindroom.approval.receipt_readers import add_approval_receipt_reader, appro
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
-from mindroom.delegation.audit import record_undelivered_child_steering
+from mindroom.delegation.audit import last_audited_steering_seq, record_undelivered_child_steering
 from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
 from mindroom.delegation.hooks import after_delegation, before_delegation
@@ -58,7 +58,7 @@ from mindroom.delegation.state import (
     delegation_card_id,
     member_call_id,
 )
-from mindroom.delegation.steering import steering_channel, workflow_steering_channel
+from mindroom.delegation.steering import WORKFLOW_STEERING_SEQ_KEY, steering_channel, workflow_steering_channel
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
@@ -793,6 +793,18 @@ def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
         raise RuntimeError(msg)
 
 
+async def _resumed_steering_seq(
+    child: DelegationChild,
+    job: BackgroundJob | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> int:
+    # Include notes audited before an interrupted or failed adapter save, as well as receipts from before a crash.
+    audited = await last_audited_steering_seq(child, config=config, runtime_paths=runtime_paths)
+    saved = job.adapter.get(WORKFLOW_STEERING_SEQ_KEY) if job is not None else None
+    return max(audited, saved) if type(saved) is int else audited
+
+
 async def _run_job_child(  # noqa: C901
     child: DelegationChild,
     *,
@@ -872,6 +884,9 @@ async def _run_job_child(  # noqa: C901
                         job_id=job_id,
                         branch=branch,
                         delegation_id=child.delegation_id,
+                        last_seq=0
+                        if paused is None
+                        else await _resumed_steering_seq(child, runtime.retained_job(job_id), config, runtime_paths),
                     )
                 )
                 steering = stack.enter_context(

@@ -262,9 +262,15 @@ class DelegationRecordOwner:
         """Re-resolve and validate one record from its persisted identity."""
         return await run_blocking_until_complete(self._reopen, locator)
 
-    async def highest_event_index(self, handle: DelegationRecordHandle, prefix: str) -> int:
-        """Return the largest integer a committed event id carries after ``prefix``, or 0 when none does."""
-        return await run_blocking_until_complete(self._highest_event_index, handle, prefix)
+    async def highest_event_index(
+        self,
+        handle: DelegationRecordHandle,
+        prefix: str,
+        *,
+        separator: str | None = None,
+    ) -> int:
+        """Return the highest committed event index after the prefix and before any separator."""
+        return await run_blocking_until_complete(self._highest_event_index, handle, prefix, separator)
 
     async def append_event(
         self,
@@ -374,13 +380,16 @@ class DelegationRecordOwner:
             _load_state(handle)
         return handle
 
-    def _highest_event_index(self, handle: DelegationRecordHandle, prefix: str) -> int:
+    def _highest_event_index(self, handle: DelegationRecordHandle, prefix: str, separator: str | None) -> int:
         handle = self._validated_handle(handle)
         with _record_lock(handle):
             state = _load_state(handle)
             if isinstance(state, WorkspaceOnlyRecord):
                 return 0
-            indexes = (_event_index(json.loads(line)["event_id"], prefix) for line in _committed_lines(handle, state))
+            indexes = (
+                _event_index(json.loads(line)["event_id"], prefix, separator)
+                for line in _committed_lines(handle, state)
+            )
             return max(indexes, default=0)
 
     def _append_event(self, handle: DelegationRecordHandle, event: DelegationEvent) -> None:
@@ -604,12 +613,14 @@ def _event_id_digest(event_id: str) -> str:
     return hashlib.blake2b(event_id.encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
 
 
-def _event_index(event_id: object, prefix: str) -> int:
-    """Return the integer ``event_id`` carries after ``prefix``, or 0 for an id of another shape."""
+def _event_index(event_id: object, prefix: str, separator: str | None) -> int:
+    """Return the index carried by ``event_id``, or 0 for an id of another shape."""
     if not isinstance(event_id, str) or not event_id.startswith(prefix):
         return 0
-    suffix = event_id[len(prefix) :]
-    return int(suffix) if suffix.isascii() and suffix.isdigit() else 0
+    index = event_id[len(prefix) :]
+    if separator is not None:
+        index = index.partition(separator)[0]
+    return int(index) if index.isascii() and index.isdigit() else 0
 
 
 @contextmanager

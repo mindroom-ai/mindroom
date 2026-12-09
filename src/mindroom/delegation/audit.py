@@ -38,6 +38,7 @@ __all__ = [
     "child_response_usage",
     "finish_child_record",
     "flush_child_audit",
+    "last_audited_steering_seq",
     "open_child_audit",
     "record_child_event",
     "record_child_response",
@@ -154,11 +155,26 @@ async def flush_child_audit(audit: ChildAudit) -> DelegationRecordHandle:
     return handle
 
 
+async def last_audited_steering_seq(
+    child: DelegationChild,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> int:
+    """Recover a resumed turn's steering count from its primary audit, not its old mailbox."""
+    owner, handle = await _open_record(child, config=config, runtime_paths=runtime_paths)
+    return await owner.highest_event_index(handle, _steering_prefix(child.delegation_id), separator=":")
+
+
+def _steering_prefix(delegation_id: str) -> str:
+    return f"steer:{delegation_id}:"
+
+
 def _steering_event(delegation_id: str, note: SteeringNote, *, delivered: bool) -> DelegationEvent:
     delivery = "delivered" if delivered else "undelivered"
     return DelegationEvent(
         kind="parent_steering",
-        event_id=f"steer:{delegation_id}:{note.seq}:{delivery}",
+        event_id=f"{_steering_prefix(delegation_id)}{note.seq}:{delivery}",
         timestamp=note.created_at,
         data={
             "seq": note.seq,

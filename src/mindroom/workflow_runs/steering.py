@@ -14,9 +14,11 @@ from mindroom.delegation.steering import (
     MAX_PENDING_STEERS,
     MAX_STEERING_CHARS,
     MAX_TOTAL_STEERS_PER_TURN,
+    WORKFLOW_STEERING_SEQ_KEY,
     find_workflow_steering_channel,
 )
 from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import is_workflow_node_job
@@ -34,7 +36,7 @@ from mindroom.workflow_runs.store import (
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.steering import SteeringChannel, SteeringReceipt
-    from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
@@ -42,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = ["steer_workflow"]
+
+logger = get_logger(__name__)
 
 _TURN_NOT_LIVE = "The workflow child turn is not live; nothing was queued."
 
@@ -81,9 +85,14 @@ async def steer_workflow(
     authorized = engine.authorize(run)
     if authorized is None or isinstance(authorized, str):
         raise WorkflowRunStoreError(authorized or "The workflow grant is not available; nothing was queued.")
-    channel = _live_steering_channel(jobs, run, node, owner, context.runtime_paths)
+    job, channel = _live_steering_channel(jobs, run, node, owner, context.runtime_paths)
     assert node is not None
     receipt = _queue_workflow_steer(channel, run, message, owner, authorized)
+    # Persist only the ordinal. An approval-paused turn can resume after a crash, but its notes never replay.
+    try:
+        await jobs.save_adapter(job.job_id, **{WORKFLOW_STEERING_SEQ_KEY: receipt.seq})
+    except Exception:
+        logger.exception("Could not save workflow steering sequence", job_id=job.job_id)
     # A queued update is not undone if the attempt ends or the log is unavailable.
     preview = " ".join(redact_sensitive_text(message).splitlines())
     if len(preview) > 160:
@@ -142,7 +151,7 @@ def _live_steering_channel(
     node: WorkflowNode | None,
     owner: ToolExecutionIdentity,
     paths: RuntimePaths,
-) -> SteeringChannel:
+) -> tuple[BackgroundJob, SteeringChannel]:
     if node is not None and not node.stale and node.kind == "session":
         msg = "Steer the session's active turn node, not the spawn session node."
         raise WorkflowRunStoreError(msg)
@@ -171,7 +180,7 @@ def _live_steering_channel(
     channel = find_workflow_steering_channel(paths.storage_root, job.job_id, branch=branch, delegation_id=delegation_id)
     if channel is None or channel.child_agent_name != child.child_agent_name:
         raise WorkflowRunStoreError(_TURN_NOT_LIVE)
-    return channel
+    return job, channel
 
 
 def _queue_workflow_steer(
