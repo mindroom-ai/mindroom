@@ -1833,7 +1833,7 @@ async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) 
     state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
     digest = hashlib.sha256(f"{base}:{source}".encode()).hexdigest()[:8]
     released = state_root / "knowledge_db" / f"__agent_private___agent_a_{digest}"
-    released.parent.mkdir()
+    released.parent.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "chroma.sqlite3").write_bytes(b"not trusted data")

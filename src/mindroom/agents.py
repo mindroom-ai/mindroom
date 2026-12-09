@@ -2165,12 +2165,7 @@ def _create_sandbox_agent(
     """Build a sandboxed subagent strictly by allowlist (no workspace scaffold, memory, skills, knowledge, or ambient prompt)."""
     with _agent_create_timing("resolve_runtime"):
         storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
-        agent_runtime = ResolvedAgentRuntime(
-            execution=storage.execution,
-            state_root=storage.state_root,
-            session_state_root=storage.session_state_root,
-            workspace=storage.workspace(config, runtime_paths, create=False),
-        )
+        agent_runtime = storage.with_workspace(storage.workspace(config, runtime_paths, create=False))
     agent_config = config.get_agent(agent_name)
     if provider is None:
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)

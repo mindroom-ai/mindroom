@@ -195,7 +195,7 @@ def test_a_temporary_file_hard_linked_after_its_creation_is_refused(
 def test_a_linked_database_or_sessions_directory_is_not_backed_up(tmp_path: Path, link: str) -> None:
     """The copy follows no link for the database or its directory, so it never reads a file the link names."""
     elsewhere = _database(tmp_path / "elsewhere")
-    database = tmp_path / "state" / "agents" / "code" / "sessions" / "code.db"
+    database = tmp_path / "state" / "agent_state" / "agents" / "code" / "sessions" / "code.db"
     if link == "database":
         database.parent.mkdir(parents=True)
         database.symlink_to(elsewhere)
@@ -326,7 +326,7 @@ async def test_neither_the_startup_sweep_nor_the_debug_report_takes_a_backup_for
     """The backup name does not end in ``.db``, so it is never converted or reported as a conversation database."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
-    database = create_agno_2_sessions_db(root / "agents" / "code" / "sessions" / "code.db")
+    database = create_agno_2_sessions_db(root / "agent_state" / "agents" / "code" / "sessions" / "code.db")
     backup = _write_backup(database)
     backup_bytes = backup.read_bytes()
 
@@ -335,4 +335,4 @@ async def test_neither_the_startup_sweep_nor_the_debug_report_takes_a_backup_for
     with closing(sqlite3.connect(database)) as connection:
         assert connection.execute("SELECT count(*) FROM code_sessions_usage").fetchone() == (3,)
     assert backup.read_bytes() == backup_bytes
-    assert _session_databases(root) == [database]
+    assert _session_databases(root, agent_root=root / "agent_state") == [database]

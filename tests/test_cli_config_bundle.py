@@ -21,7 +21,7 @@ from mindroom.config.bundle import _tree_digest, install_config_bundle
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
-from mindroom.storage_format import StorageFormatError, check_storage_format
+from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION, StorageFormatError, check_storage_format
 from tests.support.common import normalize_console_output
 from tests.support.config_reload import make_config_reload_lifecycle
 
@@ -738,9 +738,10 @@ def test_helm_bootstrap_does_not_touch_an_incompatible_storage_volume(
         )
     tracking = root / "tracking"
     tracking.mkdir(parents=True)
-    (tracking / "storage_format.json").write_text('{"format_version":2}\n')
+    future_version = CURRENT_STORAGE_FORMAT_VERSION + 1
+    (tracking / "storage_format.json").write_text(json.dumps({"format_version": future_version}) + "\n")
     before = {path.relative_to(root): path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
-    with pytest.raises(StorageFormatError, match="has storage format v2"):
+    with pytest.raises(StorageFormatError, match=rf"has storage format v{future_version}\b"):
         install_config_bundle(
             source,
             target,
@@ -767,7 +768,8 @@ def test_bootstrap_expands_session_storage_before_applying_the_cli_primary_path(
     (source / ".env").write_text("MINDROOM_SESSION_STORAGE_PATH=${MINDROOM_STORAGE_PATH:-..}/sessions\n")
     session_tracking = tmp_path / "sessions" / "tracking"
     session_tracking.mkdir(parents=True)
-    (session_tracking / "storage_format.json").write_text('{"format_version":2}\n')
+    future_version = CURRENT_STORAGE_FORMAT_VERSION + 1
+    (session_tracking / "storage_format.json").write_text(json.dumps({"format_version": future_version}) + "\n")
 
     result = runner.invoke(
         app,
@@ -782,9 +784,8 @@ def test_bootstrap_expands_session_storage_before_applying_the_cli_primary_path(
         ],
     )
     assert result.exit_code == 1, result.output
-    assert f"session_storage at {session_tracking.parent} has storage format v2" in normalize_console_output(
-        result.output,
-    )
+    output = normalize_console_output(result.output)
+    assert f"session_storage at {session_tracking.parent} has storage format v{future_version}" in output
     assert not target.exists()
     assert not (target.parent / ".active.lock").exists()
     assert not list(target.parent.glob(".active.stage-*"))

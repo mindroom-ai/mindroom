@@ -53,7 +53,7 @@ from mindroom.token_counting.families import load_o200k
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     agent_workspace_root_path,
     private_instance_scope_root_path,
     resolve_worker_key,
@@ -1671,7 +1671,7 @@ async def test_file_backend_team_conversation_memory_lives_once_in_the_team_stor
     team_text = _team_memory_file(storage_path, "team_calculator+general").read_text(encoding="utf-8")
     assert team_text.count("Alice-authored shared team memory") == 1
     for member in ("general", "calculator"):
-        assert not (agent_state_root_path(storage_path, member) / "memory_files").exists()
+        assert not (agent_scope_root_path(storage_path / "agent_state", member) / "memory_files").exists()
         assert not (agent_workspace_root_path(storage_path, member) / "MEMORY.md").exists()
 
 

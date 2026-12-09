@@ -126,7 +126,7 @@ def _publish_failed_config_load(client: TestClient, detail: str) -> None:
 
 
 def _seed_usage_database(storage_root: Path) -> None:
-    database = storage_root / "agents/test_agent/sessions/test_agent.db"
+    database = storage_root / "agent_state/agents/test_agent/sessions/test_agent.db"
     database.parent.mkdir(parents=True)
     metrics = {
         "input_tokens": 12,

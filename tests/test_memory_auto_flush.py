@@ -256,6 +256,22 @@ def _entry(tmp_path: Path, session_id: str) -> dict[str, object]:
 
 
 @contextmanager
+def _deny_owner_record(blocked: Path) -> Iterator[None]:
+    from mindroom.private_storage import private_instance_identity_store  # noqa: PLC0415
+
+    load = private_instance_identity_store.load_private_instance_record_payload
+
+    def denied_owner(path: Path, *, dir_fd_root: Path | None = None) -> object | None:
+        if dir_fd_root is not None and dir_fd_root / path == blocked:
+            msg = "owner record could not be read"
+            raise PermissionError(msg)
+        return load(path, dir_fd_root=dir_fd_root)
+
+    with patch.object(private_instance_identity_store, "load_private_instance_record_payload", denied_owner):
+        yield
+
+
+@contextmanager
 def _deny_path_operation(
     blocked: Path,
     operation: str = "lstat",
@@ -490,7 +506,11 @@ async def test_workspace_owner_backfill_flushes_existing_turns_for_all_agents_in
     for agent in config.agents:
         session = _thread(agent)
         _seed(config, session, [_run(agent, session, T0 + 10)], agent=agent, identity=_requester(config, ALICE, agent))
-    (tmp_path / "tracking" / scope_root.relative_to(tmp_path) / ".mindroom-private-instance.json").unlink()
+    # Older releases wrote this record in the workspace tree instead of tracking.
+    record = tmp_path / "tracking" / scope_root.relative_to(tmp_path) / ".mindroom-private-instance.json"
+    scope_root.mkdir(parents=True, exist_ok=True)
+    (scope_root / record.name).write_bytes(record.read_bytes())
+    record.unlink()
 
     worker = _worker(config, clock)
     await worker._run_cycle()
@@ -528,7 +548,7 @@ async def test_private_scope_retries_owner_read_error(tmp_path: Path, extractor:
         patch.object(auto_flush, "create_session_storage", wraps=create_session_storage) as open_store,
         patch.object(auto_flush, "discover_agent_instances", wraps=requester_identity.discover_agent_instances) as scan,
     ):
-        with _deny_path_operation(owner_record):
+        with _deny_owner_record(owner_record):
             await worker._run_cycle()
             await worker._run_cycle()
         open_store.assert_called_once_with("mind", config, paths, execution_identity=bob)
@@ -969,7 +989,7 @@ async def test_startup_migrates_healthy_private_cursor_despite_unreadable_siblin
     owner_record = progress.parent / alice_scope / ".mindroom-private-instance.json"
 
     blockers: list[str] = []
-    with _deny_path_operation(owner_record):
+    with _deny_owner_record(owner_record):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config, blockers=blockers) == 1
 
     assert _entry(tmp_path, session) == {"updated_at": 0, "seq": 1, "failures": 0, "failing_since": 0, "retry_at": 0}
@@ -989,13 +1009,10 @@ async def test_ambiguous_shared_workspace_flushes_only_the_fresh_session(
         tmp_path,
         agents={
             "agent_a": AgentConfig(display_name="Agent A", memory_backend="none"),
-            "agent_b": AgentConfig(display_name="Agent B", memory_backend="file"),
+            "agent_a_": AgentConfig(display_name="Agent B", memory_backend="file"),
         },
     )
     paths = runtime_paths_for(config)
-    root = paths.storage_root / "agents" / "agent_a"
-    root.mkdir(parents=True)
-    root.with_name("agent_b").symlink_to(root, target_is_directory=True)
     worker = await _started(config)
     session = _thread("shared")
     _seed(config, session, [_run(f"old-{i}", session, T0 + i + 1) for i in range(12)], agent="agent_a")
@@ -1013,9 +1030,9 @@ async def test_ambiguous_shared_workspace_flushes_only_the_fresh_session(
     assert not volume.stamp_path.exists()
     assert progress.read_bytes() == before
 
-    _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_b")
+    _seed(config, session, [_run("new_b", session, T0 + 50)], agent="agent_a_")
     fresh = _thread("fresh")
-    _seed(config, fresh, [_run("fresh_b", fresh, T0 + 51)], agent="agent_b")
+    _seed(config, fresh, [_run("fresh_b", fresh, T0 + 51)], agent="agent_a_")
     await worker._run_cycle()
 
     assert extractor.lines() == [_lines("fresh_b")]
@@ -1656,7 +1673,7 @@ async def test_private_discovery_retries_directory_errors(
     worker = _worker(config, clock)
     worker_key = resolve_worker_key("user", alice, agent_name="mind")
     assert worker_key is not None
-    scope_root = private_instance_scope_root_path(tmp_path, worker_key)
+    scope_root = private_instance_scope_root_path(tmp_path / "agent_state", worker_key)
     unreadable = {"namespace": scope_root.parent, "instance": scope_root, "agent": scope_root / "mind"}[level]
 
     healthy_instances = [] if level == "namespace" else [("mind", BOB)]
@@ -2281,7 +2298,7 @@ async def test_startup_migrates_flush_progress_for_all_locatable_agents(tmp_path
     _seed(config, session, [_run("first", session, T0), _run("next", session, T0 + 1)], agent="removed")
     _seed(config, session, [_run("earlier", session, T0), _run("later", session, T0 + 1)])
     del config.agents["removed"]
-    corrupt = tmp_path / "agents" / "broken" / "sessions" / "broken.db"
+    corrupt = tmp_path / "agent_state" / "agents" / "broken" / "sessions" / "broken.db"
     corrupt.parent.mkdir(parents=True)
     corrupt.write_bytes(b"not a database")
     legacy = {"marker": [T0, "first"], "updated_at": T0 + 10, "failures": 2, "recheck_at": 3}

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from mindroom.config.models import ModelConfig
 
@@ -21,11 +21,17 @@ def _model_choice(name: str, model: ModelConfig) -> str:
     return f"{choice} ({model.id})" if model.id and model.id != name else choice
 
 
-def format_model_catalog(models: Mapping[str, ModelConfig], *, prefix: str = "Available models") -> str:
+def format_model_catalog(
+    models: Mapping[str, ModelConfig],
+    *,
+    prefix: str = "Available models",
+    allowed: Collection[str] | None = None,
+) -> str:
     """List configured model choices and explain the reasoning syntax when relevant."""
-    if not models:
+    filtered = models if allowed is None else {name: model for name, model in models.items() if name in allowed}
+    if not filtered:
         return ""
-    if any(model.reasoning for model in models.values()):
+    if any(model.reasoning for model in filtered.values()):
         prefix += " (append @<level> for reasoning effort; * = default)"
-    choices = ", ".join(_model_choice(name, model) for name, model in sorted(models.items()))
+    choices = ", ".join(_model_choice(name, model) for name, model in sorted(filtered.items()))
     return f"{prefix}: {choices}."

@@ -28,7 +28,7 @@ from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryAutoFlushConfig, MemoryConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import matrix_state_file, primary_records_dir, resolve_runtime_paths
+from mindroom.constants import matrix_state_file, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
@@ -54,7 +54,11 @@ from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker, migra
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
-from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
+from mindroom.private_storage import private_instance_identity_store
+from mindroom.private_storage.private_instance_identity_store import (
+    is_recorded_private_instance,
+    private_instance_record_path,
+)
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -81,7 +85,7 @@ from tests.support.postgres import postgres_schema_target
 from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from typing import IO
 
     from mindroom.constants import RuntimePaths
@@ -457,7 +461,7 @@ async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise
         {"sessions": {"history": {"markers": {"conversation": [10, "covered", RUN_DONE]}}}},
     )
     noise = paths.storage_root / "private_instances" / "lost+found"
-    noise.mkdir()
+    noise.mkdir(parents=True)
     if permission_error == "simulated":
         iterdir = Path.iterdir
 
@@ -480,19 +484,30 @@ async def test_startup_converts_private_graph_cursor_despite_unreadable_os_noise
             noise.chmod(0o700)
 
     assert (pre, post) == ((), ())
-    assert (cursor, volume.format_version) == ([covered.seq, RUN_DONE], 1)
-    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 1
+    assert (cursor, volume.format_version) == ([covered.seq, RUN_DONE], 2)
+    assert json.loads(volume.stamp_path.read_bytes())["format_version"] == 2
 
 
 def _deny_private_listing(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     iterdir = Path.iterdir
 
     def list_scope(path: Path) -> Iterator[Path]:
-        if path == root / "private_instances":
+        if path in {root / "private_instances", root / "agent_state/private_instances"}:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
         return iterdir(path)
 
     monkeypatch.setattr(Path, "iterdir", list_scope)
+
+
+def _deny_owner_record(owner: Path) -> Callable[..., object | None]:
+    load = private_instance_identity_store.load_private_instance_record_payload
+
+    def deny_owner(path: Path, *, dir_fd_root: Path | None = None) -> object | None:
+        if dir_fd_root is not None and dir_fd_root / path == owner:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), owner)
+        return load(path, dir_fd_root=dir_fd_root)
+
+    return deny_owner
 
 
 def _private_discovery_failure(
@@ -506,15 +521,20 @@ def _private_discovery_failure(
     lstat = Path.lstat
 
     def stat_owner(path: Path) -> os.stat_result:
-        if path == (alias if failure == "alias_io" else owner):
+        if path == alias:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
         return lstat(path)
 
     if failure == "listing":
         _deny_private_listing(root, monkeypatch)
-    elif failure in {"owner_io", "alias_io"}:
-        if failure == "alias_io":
-            alias.mkdir()
+    elif failure == "owner_io":
+        monkeypatch.setattr(
+            private_instance_identity_store,
+            "load_private_instance_record_payload",
+            _deny_owner_record(owner),
+        )
+    elif failure == "alias_io":
+        alias.mkdir()
         monkeypatch.setattr(Path, "lstat", stat_owner)
     elif failure == "second_read_io":
 
@@ -522,7 +542,11 @@ def _private_discovery_failure(
             assert strict
             if requester == "@bob:example.org":
                 return is_recorded_private_instance(base, key, requester, strict=strict)
-            with patch.object(Path, "lstat", stat_owner):
+            with patch.object(
+                private_instance_identity_store,
+                "load_private_instance_record_payload",
+                _deny_owner_record(owner),
+            ):
                 return is_recorded_private_instance(base, key, requester, strict=strict)
 
         monkeypatch.setattr(runtime_resolution, "is_recorded_private_instance", verify_with_io_failure)
@@ -549,9 +573,12 @@ async def test_private_cursor_discovery_blocks_only_on_io(
     store = create_session_storage(name, config, paths, identity)
     _seed_turns(store, "history", "covered", "later")
     state_root = store.path.parent.parent
-    owner = primary_records_dir(state_root.parent, paths) / ".mindroom-private-instance.json"
+    owner = private_instance_record_path(
+        root,
+        root / resolve_agent_storage(name, config, paths, identity).scope_path.parent,
+    )
     assert owner.is_file()
-    scope_key = state_root.relative_to(root).as_posix()
+    scope_key = resolve_agent_storage(name, config, paths, identity).scope_path.as_posix()
     graph_name = graph_scope(name, config, paths, identity).graph_name
     flush = _write(
         root / "tracking" / "memory_auto_flush.json",
@@ -604,7 +631,7 @@ async def test_retired_private_flush_cursor_does_not_block_on_listing_failure(
         requester_id="@li:example.org",
     )
     store = create_session_storage("removed", config, paths, identity)
-    key = store.path.parent.parent.relative_to(root).as_posix()
+    key = store.path.parent.parent.relative_to(root / "agent_state").as_posix()
     del config.agents["removed"]
     flush = _write(
         root / "tracking" / "memory_auto_flush.json",
@@ -635,7 +662,7 @@ def _legacy_progress_files(
 ) -> tuple[Path, Path]:
     scope = graph_scope(agent, config, paths, identity)
     root = paths.storage_root
-    scope_key = resolve_agent_storage(agent, config, paths, identity).state_root.relative_to(root).as_posix()
+    scope_key = resolve_agent_storage(agent, config, paths, identity).scope_path.as_posix()
     flush = root / "tracking" / "memory_auto_flush.json"
     scopes = json.loads(flush.read_bytes())["scopes"] if flush.exists() else {}
     scopes[scope_key] = {session: {"marker": [10, run_id]} for session, run_id in covered_runs.items()}
@@ -675,7 +702,7 @@ async def test_unverifiable_private_requester_does_not_abort_shared_progress_mig
     shared = create_session_storage("shared", config, paths, None)
     _seed_turns(shared, "history", "covered", "later")
     flush, graph = _legacy_progress_files(paths, config, "shared", history="covered")
-    key = private.path.parent.parent.relative_to(paths.storage_root).as_posix()
+    key = private.path.parent.parent.relative_to(paths.storage_root / "agent_state").as_posix()
     if private_history:
         _seed_turns(private, "history", "covered", "later")
         _, private_graph = _legacy_progress_files(paths, config, "pal", identity=alice, history="covered")
@@ -693,7 +720,7 @@ async def test_unverifiable_private_requester_does_not_abort_shared_progress_mig
         listing = discover_agent_instances(config, paths, ["shared", "pal"])
         assert listing.instances == [("shared", None)]
         assert listing.incomplete_agents == {"pal"}
-        assert listing.uncertain_scopes == {("pal", private.path.parents[2])}
+        assert listing.uncertain_scopes == {("pal", paths.storage_root / key.rpartition("/")[0])}
         assert [str(exc) for exc in listing.errors] == [str(raised.value)]
     blockers = await prepare_configured_storage(paths, config)
     volume = finalize_storage_format(paths, blockers=blockers)[0]
@@ -741,15 +768,16 @@ async def test_only_healthy_private_cursor_converts_and_stamps_despite_sibling_e
     paths = _paths(tmp_path)
     config = Config(agents={"pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user"))})
     alice = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@alice:example.org")
-    alice_scope = create_session_storage("pal", config, paths, alice).path.parents[2]
+    create_session_storage("pal", config, paths, alice)
+    alice_scope = paths.storage_root / resolve_agent_storage("pal", config, paths, alice).scope_path.parent
     bob = replace(alice, requester_id="@bob:example.org")
     storage = create_session_storage("pal", config, paths, bob)
     _seed_turns(storage, "history", "covered", "later")
     flush, graph = _legacy_progress_files(paths, config, "pal", identity=bob, history="covered")
-    key = storage.path.parents[1].relative_to(paths.storage_root).as_posix()
+    key = storage.path.parents[1].relative_to(paths.storage_root / "agent_state").as_posix()
 
     if failure == "owner_io":
-        owner = primary_records_dir(alice_scope, paths) / ".mindroom-private-instance.json"
+        owner = private_instance_record_path(paths.storage_root, alice_scope)
         _private_discovery_failure(monkeypatch, "owner_io", paths.storage_root, alice_scope / "pal", owner)
     else:
 
@@ -809,16 +837,15 @@ async def test_shared_cursor_blocks_only_if_ownership_is_uncertain(
         },
     )
     scope_dir = root / "private_instances" / "unreadable-scope"
-    if uncertain in {"namespace", "scope"}:
-        leaf = scope_dir / "pal"
-        leaf.mkdir(parents=True)
-        (root / "agents").mkdir()
-        (root / "agents" / "shared").symlink_to(leaf, target_is_directory=True)
     store = create_session_storage("shared", config, paths, None)
     _seed_turns(store, "history", "covered", "later")
     flush, graph = _legacy_progress_files(paths, config, "shared", history="covered")
-    key = store.path.parent.parent.relative_to(root).as_posix()
+    key = store.path.parent.parent.relative_to(root / "agent_state").as_posix()
     before = (flush.read_bytes(), graph.read_bytes())
+    if uncertain in {"namespace", "scope"}:
+        scope_dir.mkdir(parents=True)
+        state_root = store.path.parents[1]
+        state_root.symlink_to(state_root.rename(scope_dir / "pal"), target_is_directory=True)
     if uncertain == "scope":
         iterdir = Path.iterdir
 
@@ -830,7 +857,7 @@ async def test_shared_cursor_blocks_only_if_ownership_is_uncertain(
         monkeypatch.setattr(Path, "iterdir", deny_scope)
     elif uncertain == "shared-root":
         config.agents["unresolved"] = AgentConfig(display_name="Unresolved")
-        loop = root / "agents" / "unresolved"
+        loop = root / "agent_state/agents/unresolved"
         loop.symlink_to(loop)
     else:
         (root / "private_instances").mkdir(exist_ok=True)
@@ -945,22 +972,20 @@ async def test_unrelated_private_owner_io_does_not_block_retired_shared_cursor(
         },
     )
     identity = build_requester_execution_identity(agent_name="pal", runtime_paths=paths, requester_id="@li:example.org")
-    private = create_session_storage("pal", config, paths, identity)
-    owner = primary_records_dir(private.path.parent.parent.parent, paths) / ".mindroom-private-instance.json"
+    create_session_storage("pal", config, paths, identity)
+    owner = private_instance_record_path(
+        paths.storage_root,
+        paths.storage_root / resolve_agent_storage("pal", config, paths, identity).scope_path.parent,
+    )
     assert owner.is_file()
     flush, graph = _legacy_progress_files(paths, config, "removed", history="covered")
     del config.agents["removed"]
     before = (flush.read_bytes(), graph.read_bytes())
-    lstat = Path.lstat
-
-    def stat_owner(path: Path) -> os.stat_result:
-        if path == owner:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
-        return lstat(path)
-
-    monkeypatch.setattr(Path, "lstat", stat_owner)
+    deny_owner = Mock(wraps=_deny_owner_record(owner))
+    monkeypatch.setattr(private_instance_identity_store, "load_private_instance_record_payload", deny_owner)
     blockers = await prepare_configured_storage(paths, config)
     [volume] = finalize_storage_format(paths, blockers=blockers)
+    deny_owner.assert_any_call(owner.relative_to(paths.storage_root), dir_fd_root=paths.storage_root)
     assert not blockers
     assert volume.stamp_path.exists()
     assert (flush.read_bytes(), graph.read_bytes()) == before
@@ -1010,7 +1035,7 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     config = Config(agents={"off_": AgentConfig(display_name="Off", knowledge_graph=False)})
     assert not config.memory.auto_flush.enabled
     store = create_session_storage("off_", config, paths, None)
-    directory = paths.storage_root / "agents" / "off"
+    directory = paths.storage_root / "agent_state" / "agents" / "off"
     assert store.path == directory / "sessions" / "off_.db"
     _seed_turns(store, "healthy", "covered", "later")
     [covered, _later] = matrix_turns(store, "healthy")
@@ -1038,7 +1063,7 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     assert json.loads(graph.read_bytes())["sessions"]["healthy"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
 
 
-@pytest.mark.parametrize("agent_order", [("agent_a", "agent_b"), ("agent_b", "agent_a")])
+@pytest.mark.parametrize("agent_order", [("agent_a", "agent_a_"), ("agent_a_", "agent_a")])
 async def test_startup_keeps_history_markers_when_configured_agents_share_a_workspace(
     tmp_path: Path,
     agent_order: tuple[str, str],
@@ -1047,7 +1072,7 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
     paths = _paths(tmp_path)
     agents = {
         "agent_a": AgentConfig(display_name="Agent A", memory_backend="none", knowledge_graph=False),
-        "agent_b": AgentConfig(display_name="Agent B", memory_backend="file", knowledge_graph=True),
+        "agent_a_": AgentConfig(display_name="agent_a_", memory_backend="file", knowledge_graph=True),
     }
     config = Config(
         agents={name: agents[name] for name in agent_order},
@@ -1055,17 +1080,14 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
         knowledge_graph=KnowledgeGraphConfig(model="test"),
     )
     config.memory.auto_flush.enabled = True
-    workspace = paths.storage_root / "agents" / "agent_a"
-    workspace.mkdir(parents=True)
-    workspace.with_name("agent_b").symlink_to(workspace, target_is_directory=True)
     owner = create_session_storage("agent_a", config, paths, None)
     _seed_turns(owner, "history", "covered", "later")
-    peer_db = agent_session_database_path("agent_b", config, paths, None)
+    peer_db = agent_session_database_path("agent_a_", config, paths, None)
     assert owner.path.parent == peer_db.parent
     assert not peer_db.exists()
 
     flush, graph = _legacy_progress_files(paths, config, "agent_a", history="covered", second="older")
-    assert graph.stem == graph_scope("agent_b", config, paths, None).graph_name
+    assert graph.stem == graph_scope("agent_a_", config, paths, None).graph_name
     flush_payload = json.loads(flush.read_bytes())
     graph_payload = json.loads(graph.read_bytes())
     flush_payload["scopes"]["agents/agent_a"]["empty"] = {"marker": []}
@@ -1115,24 +1137,21 @@ async def test_startup_keeps_history_markers_when_configured_agents_share_a_work
         ("legacy_agno3/storage/agent_code.sql", None),
     ],
 )
-async def test_post_config_sweep_upgrades_a_released_sibling_database(
+async def test_post_config_sweep_upgrades_a_database_discovered_after_pre_config(
     tmp_path: Path,
     fixture_path: str,
     before: int | None,
 ) -> None:
-    """Only the config-aware sweep finds a released DB whose name does not match the shared directory."""
+    """The configured pass handles a known store that was absent at pre-config discovery."""
     paths = _paths(tmp_path)
-    config = Config(agents={name: AgentConfig(display_name=name) for name in ("agent_a", "alias_agent")})
-    workspace = paths.storage_root / "agents" / "agent_a"
-    workspace.mkdir(parents=True)
-    workspace.with_name("alias_agent").symlink_to(workspace, target_is_directory=True)
+    config = Config(agents={"alias_agent": AgentConfig(display_name="alias_agent")})
+    await prepare_runtime_storage(paths)
     database = agent_session_database_path("alias_agent", config, paths, None)
-    database.parent.mkdir()
+    database.parent.mkdir(parents=True)
     fixture = Path(__file__).parent / "fixtures" / fixture_path
     names = TableNames("alias_agent")
     with closing(sqlite3.connect(database)) as db:
         db.executescript(fixture.read_text(encoding="utf-8").replace("code_sessions", names.sessions))
-    await prepare_runtime_storage(paths)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == before
     await prepare_configured_conversation_storage(paths, config)

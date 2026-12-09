@@ -28,8 +28,9 @@ Chroma conversion is scheduled from existing publications for configured shared 
 
 `src/mindroom/storage_format.py` owns the storage-root compatibility gate. `CURRENT_STORAGE_FORMAT_VERSION` is the stamp written to each primary or dedicated session volume, `MIN_SUPPORTED_STORAGE_FORMAT_VERSION` is the oldest format startup opens, and `BRIDGE_RELEASES` maps older formats to the release and format at the next hop. These are distinct from per-database schema versions and migration receipts.
 
-1. The **Convergence Bridge** ships with `CURRENT=1`, `MIN=0`, and no bridge hops. Fresh and existing volumes get v1 only after the pre-config and configured migrations and event journal import finish without blockers. Background Chroma knowledge conversion does not gate the stamp.
-2. After active deployments have converged, a later change raises `MIN` to 1 and adds the published v1 bridge release to `BRIDGE_RELEASES[0]`. The gate then refuses unstamped existing storage and directs operators to that bridge before startup can mutate any volume. Legacy conversions may be retired at that point; the stamping release retains them.
+1. The historical **Convergence Bridge** introduced the v1 stamp with `CURRENT=1`, `MIN=0`, and no required bridge hops.
+2. The current runtime stamps v2. It moves primary agent state out of worker mounts and into `agent_state/` on the primary volume before opening conversation databases or merging team memory. Dedicated session volumes keep their existing paths.
+3. `MIN` remains 0: v0 and v1 can converge directly to v2. Fresh and upgraded volumes receive the stamp only after startup migrations and event journal import finish without blockers. Background Chroma knowledge conversion does not gate the stamp.
 
 The bridge hop also applies when restoring a backup older than the floor. See [Storage format and upgrade hops](../deployment/upgrades.md#storage-format-and-upgrade-hops).
 Immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs stay untouched where rewriting is impossible or impractical. Configuration security guards stay in place and reject unsafe input rather than rewriting it.

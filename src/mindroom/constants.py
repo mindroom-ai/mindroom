@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from collections import ChainMap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,13 @@ from dotenv.variables import parse_variables
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.path_confinement import (
+    LinuxMount,
+    linux_mounts,
+    mount_backing,
+    mount_backings_overlap,
+    mount_tree_backings,
+)
 from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 
@@ -29,6 +37,8 @@ __all__ = [
     "ACTING_REQUESTER_KEY",
     "AGENT_AUTHORED_KEY",
     "AGENT_NAME_PATTERN",
+    "AGENT_STATE_MIGRATION_RECEIPT",
+    "AGENT_STATE_MIGRATION_STAGING",
     "AI_RUN_METADATA_KEY",
     "AI_RUN_METADATA_VERSION",
     "ATTACHMENT_IDS_KEY",
@@ -56,6 +66,7 @@ __all__ = [
     "DEFAULT_TOOL_OUTPUT_MAX_BYTES",
     "DEFAULT_TOOL_TRACE_PREVIEW_LIMITS",
     "DEFAULT_WORKER_GRANTABLE_CREDENTIALS",
+    "DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX",
     "DIRECT_CHILD_RUNS_KEY",
     "DURABLE_DELIVERY_ID_KEY",
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
@@ -92,6 +103,7 @@ __all__ = [
     "OWNER_RUN_METADATA_KEY",
     "PER_FIRE_THREAD_ROOT_EVENT_ID_KEY",
     "PER_FIRE_THREAD_ROOT_KEY",
+    "PRIMARY_STORAGE_DIRS",
     "PRIOR_USAGE_BY_RUN_METADATA_KEY",
     "PRIOR_USAGE_RUN_METADATA_KEY",
     "PROMPT_CACHE_IDLE_SECONDS",
@@ -175,9 +187,12 @@ __all__ = [
     "RuntimeEnvFileError",
     "RuntimePaths",
     "ToolTracePreviewLimits",
+    "agent_session_namespace",
+    "agent_session_namespace_for_roots",
     "build_execution_tool_env",
     "config_relative_path",
     "config_search_locations",
+    "configured_kubernetes_worker_storage_subpath_prefix",
     "deserialize_runtime_paths",
     "deserialize_startup_manifest",
     "encryption_keys_dir",
@@ -189,6 +204,7 @@ __all__ = [
     "is_silent_schedule_no_report_response",
     "is_workspace_env_overlay_name_allowed",
     "isolated_runtime_paths",
+    "kubernetes_worker_storage_subpath_prefix",
     "llm_request_log_dir",
     "matrix_state_file",
     "normalize_worker_dir_part",
@@ -238,6 +254,50 @@ VISIBLE_ROUTER_VOICE_ECHO_KEY = "com.mindroom.visible_router_voice_echo"
 VOICE_SOURCE_EVENT_ID_KEY = "com.mindroom.voice_source_event_id"
 CONFIG_CONFIRMATION_REACTION_KEY = "com.mindroom.config_confirmation_reaction"
 DEFAULT_MINDROOM_URL = "http://127.0.0.1:8765"
+DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
+AGENT_STATE_MIGRATION_RECEIPT = Path("tracking/agent_state_migrated.json")
+AGENT_STATE_MIGRATION_STAGING = Path("agent_state/.migration-v2")
+_KUBERNETES_SCRATCH_PREFIX_ENV = runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY[
+    "storage_subpath_prefix"
+]
+_WORKER_MOUNT_NAMES = ("agents", "private_instances", "shared_directories", "sandbox-runner")
+PRIMARY_STORAGE_DIRS = (
+    "agent_state",
+    "private_instances",
+    "teams",
+    "system",
+    "team_memory",
+    "encryption_keys",
+    "sync_continuity",
+    "knowledge_db",
+    "knowledge_git",
+    "knowledge_graph",
+    "subagent_sessions",
+    "credentials",
+    "private_oauth",
+    "oauth_state",
+    "temporary_secrets",
+    "plugins",
+    "primary_runtime_scoped_credentials",
+    "accounts",
+    "workers",
+    "control_state",
+    "egress_broker",
+    "mcp_gateway",
+    "attachments",
+    "incoming_media",
+    "budgets",
+    "todo",
+    "call_transcripts",
+    "report_publishing",
+    "thread_exports",
+    "desktop_bridge",
+    "tool_jobs",
+)
+_RESERVED_KUBERNETES_SCRATCH_ROOTS = frozenset(
+    {*PRIMARY_STORAGE_DIRS, *_WORKER_MOUNT_NAMES, "browser-profiles", "logs", "sessions", "tracking"}
+    - {DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX},
+)
 DEFAULT_MATRIX_HOMESERVER = "https://mindroom.chat"
 # Raise the per-room Classic Sync timeline limit above the homeserver default
 # (~10) so a room has to flood much harder before the server truncates its
@@ -512,28 +572,135 @@ def _storage_volume_path(path: Path, *, base_dir: Path | None = None) -> Path:
         return path
 
 
-def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
-    """Map a canonical state root into optional dedicated session storage."""
+def _agent_scope_path(storage_relative_path: Path) -> Path:
+    """Recover the stable logical scope from a storage-relative physical state path."""
+    if storage_relative_path.parts[:2] in {("agent_state", "agents"), ("agent_state", "private_instances")}:
+        return storage_relative_path.relative_to("agent_state")
+    return storage_relative_path
+
+
+def _reject_worker_session_path(path: Path, storage_root: Path, worker_mounts: tuple[Path, ...]) -> None:
+    if path == storage_root or any(path.is_relative_to(mount) or mount.is_relative_to(path) for mount in worker_mounts):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root or overlap a worker-mounted directory"
+        raise ValueError(msg)
+
+
+def _filesystem_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _overlaps_worker_mount_backing(
+    path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: list[LinuxMount],
+) -> bool:
+    session_backings = mount_tree_backings(path.resolve(), mounts)
+    return mount_backing(storage_root, mounts) in session_backings or mount_backings_overlap(
+        session_backings,
+        (backing for mount in worker_mounts for backing in mount_tree_backings(mount, mounts)),
+    )
+
+
+def _reject_worker_session_alias(
+    path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: list[LinuxMount],
+) -> None:
+    identities = {ancestor: _filesystem_identity(ancestor) for ancestor in (path, *path.parents)}
+    primary = _filesystem_identity(storage_root)
+    if primary is not None:
+        for ancestor, identity in identities.items():
+            if identity == primary:
+                # Project alternate mounts of the PVC back onto its primary path, even for absent subdirectories.
+                _reject_worker_session_path(storage_root / path.relative_to(ancestor), storage_root, worker_mounts)
+    identity = identities[path]
+    ancestors = set(identities.values()) - {None}
+    inode_overlap = any(
+        _filesystem_identity(mount) in ancestors
+        or (identity is not None and any(_filesystem_identity(parent) == identity for parent in mount.parents))
+        for mount in worker_mounts
+    )
+    if inode_overlap or (mounts and _overlaps_worker_mount_backing(path, storage_root, worker_mounts, mounts)):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not overlap a worker mount by filesystem identity"
+        raise ValueError(msg)
+
+
+def kubernetes_worker_storage_subpath_prefix(value: str | None) -> str:
+    """Normalize the Kubernetes scratch prefix and keep it out of reserved storage trees."""
+    prefix = (value or "").strip() or DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX
+    parts = prefix.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or "\x00" in prefix:
+        msg = f"{_KUBERNETES_SCRATCH_PREFIX_ENV} must be a relative path without traversal segments."
+        raise ValueError(msg)
+    if parts[0] in _RESERVED_KUBERNETES_SCRATCH_ROOTS:
+        msg = f"{_KUBERNETES_SCRATCH_PREFIX_ENV} overlaps the reserved storage namespace {parts[0]!r}."
+        raise ValueError(msg)
+    return prefix
+
+
+def configured_kubernetes_worker_storage_subpath_prefix(runtime_paths: RuntimePaths) -> str:
+    """Read and validate the effective Kubernetes scratch prefix."""
+    return kubernetes_worker_storage_subpath_prefix(runtime_paths.env_value(_KUBERNETES_SCRATCH_PREFIX_ENV))
+
+
+def resolve_session_state_root(
+    state_root: Path,
+    runtime_paths: RuntimePaths,
+    *,
+    mounts: list[LinuxMount] | None = None,
+) -> Path:
+    """Map primary state into optional dedicated session storage using its unchanged logical scope."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
     if configured_root is None:
         return state_root
 
-    session_storage_root = _storage_volume_path(Path(configured_root), base_dir=runtime_paths.config_dir)
-    if state_root == runtime_paths.storage_root:
+    storage_root = runtime_paths.storage_root.expanduser().resolve()
+    kubernetes_scratch = configured_kubernetes_worker_storage_subpath_prefix(runtime_paths)
+    # Both charts mount the sidecar scratch directory and workspace trees. Docker always uses workers/;
+    # Kubernetes can mount its scratch space below a different prefix on the same volume.
+    worker_mounts = tuple(
+        storage_root / mount
+        for mount in dict.fromkeys((*_WORKER_MOUNT_NAMES, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, kubernetes_scratch))
+    )
+    configured_path = runtime_paths.config_dir / Path(configured_root).expanduser()
+    _reject_worker_session_path(Path(os.path.normpath(configured_path)), storage_root, worker_mounts)
+    session_storage_root = _storage_volume_path(configured_path)
+    canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
+    _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
+    if mounts is None:
+        mounts = linux_mounts() if sys.platform == "linux" else []
+    _reject_worker_session_alias(session_storage_root, storage_root, canonical_mounts, mounts)
+    if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root
-    session_storage_root = session_storage_root.resolve()
-    canonical_storage_root = runtime_paths.storage_root.expanduser().resolve()
-    canonical_state_root = state_root.expanduser().resolve()
     try:
-        relative_state_root = canonical_state_root.relative_to(canonical_storage_root)
+        relative_state_root = state_root.expanduser().absolute().relative_to(storage_root)
     except ValueError as exc:
         msg = "Session state root must originate inside the canonical storage root"
         raise ValueError(msg) from exc
-    resolved_session_state_root = (session_storage_root / relative_state_root).resolve()
-    if not resolved_session_state_root.is_relative_to(session_storage_root):
+    resolved_session_state_root = (session_storage_root / _agent_scope_path(relative_state_root)).resolve()
+    if not resolved_session_state_root.is_relative_to(session_storage_root.resolve()):
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
+    _reject_worker_session_path(resolved_session_state_root, storage_root, canonical_mounts)
+    _reject_worker_session_alias(resolved_session_state_root, storage_root, canonical_mounts, mounts)
     return resolved_session_state_root
+
+
+def agent_session_namespace(runtime_paths: RuntimePaths) -> Path:
+    """Return the parent of the logical agent session namespaces, not the separate team/system stores."""
+    root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
+    return agent_session_namespace_for_roots(runtime_paths.storage_root, root)
+
+
+def agent_session_namespace_for_roots(storage_root: Path, session_root: Path) -> Path:
+    """Map resolved volume roots to the parent of the agent session trees."""
+    return session_root / "agent_state" if session_root == storage_root else session_root
 
 
 def llm_request_log_dir(configured: str | None, storage_root: Path) -> Path:
@@ -1231,13 +1398,9 @@ def tracking_dir(runtime_paths: RuntimePaths) -> Path:
 
 
 def primary_records_dir(state_root: Path, runtime_paths: RuntimePaths) -> Path:
-    """Map a canonical state root to the primary-only directory for the records the primary trusts about it.
-
-    The Kubernetes sandbox runner sidecar mounts `agents` and `private_instances` read-write,
-    so these records keep the state root's storage-relative path below the tracking directory, which no worker mounts.
-    """
-    # The configured path is fixed, but its canonical target can change when storage moves.
-    return tracking_dir(runtime_paths) / state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
+    """Keep primary authority records under tracking at the original logical scope path."""
+    relative = state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
+    return tracking_dir(runtime_paths) / _agent_scope_path(relative)
 
 
 def encryption_keys_dir(runtime_paths: RuntimePaths) -> Path:

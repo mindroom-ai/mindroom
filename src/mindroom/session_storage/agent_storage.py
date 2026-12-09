@@ -187,10 +187,10 @@ def create_session_storage(
         owner=HistoryScope(kind="agent", scope_id=agent_name),
         requester_id=identity.requester_id if resolved.execution.is_private and identity is not None else None,
     )
+    if resolved.execution.policy.private_workspace_enabled:
+        # Discovery must find the instance even when its sessions are stored off-volume or in PostgreSQL.
+        resolved.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if settings.backend == "postgres":
-        if resolved.execution.policy.private_workspace_enabled:
-            # Startup discovers private agents by their state roots, even when there is no local session database.
-            resolved.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         store = ConversationStore.from_database(
             TableNames(agent_name).database_path(resolved.session_state_root),
             settings,
@@ -231,7 +231,6 @@ def probe_agent_storage(
         config,
         runtime_paths,
         execution_identity=execution_identity,
-        confine_shared_state_root=True,
     )
     names = TableNames(agent_name)
     path = names.database_path(resolved.session_state_root)
@@ -296,6 +295,7 @@ class _ProgressDatabases:
 def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -> _ProgressDatabases:
     """Index all potential owners of history cursors, including disabled agents and peers without a DB."""
     root = runtime_paths.storage_root
+    agent_state = root / "agent_state"
     listing = discover_agent_instances(config, runtime_paths, config.agents)
     uncertain = set(listing.uncertain_scopes)
     paths: dict[str, Path | None] = {}
@@ -306,6 +306,8 @@ def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -
             session_root = None
             try:
                 state_root = resolve_shared_agent_state_root(agent, runtime_paths)
+                if not state_root.is_relative_to(agent_state):
+                    continue  # An external target cannot own a storage-relative cursor.
                 # Non-strict resolution allows missing roots, but must not hide EACCES or a link loop.
                 with suppress(FileNotFoundError):
                     state_root.stat()
@@ -320,9 +322,7 @@ def configured_progress_databases(config: Config, runtime_paths: RuntimePaths) -
             if resolved is None:
                 continue
             state_root, session_root = resolved.state_root, resolved.session_state_root
-        if not state_root.is_relative_to(root):
-            continue  # This root has no storage-relative cursor key.
-        key = state_root.relative_to(root).as_posix()
+        key = state_root.relative_to(agent_state).as_posix()  # Legacy cursors name logical scopes.
         if requester is not None:
             verified_private.add(key)
         try:

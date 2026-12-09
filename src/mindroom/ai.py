@@ -36,11 +36,10 @@ from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS, GOAL_START_INVOCA
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
-    authorize_delegation,
     child_tool_runtime_context,
-    delegation_grant,
     note_child_run_id,
     observe_child_event,
+    reauthorize_child,
     reload_stopped_child_result,
     running_child_run,
 )
@@ -1376,15 +1375,12 @@ async def run_delegated_child_response(
     A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
-    authorized_config = authorize_delegation(
-        child.caller_agent_name,
-        child.child_agent_name,
+    authorized_config = reauthorize_child(
+        child,
         prompt,
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=replace(identity, agent_name=child.caller_agent_name),
-        depth=child.depth - 1,
-        grant=delegation_grant(child),
     )
     if isinstance(authorized_config, str):
         return authorized_config
@@ -1442,15 +1438,28 @@ async def run_delegated_child_response(
             supports_native_tool_approval and child.agent_mode == "standard" and identity.channel != "headless"
         ),
     )
-    sinks = TurnSinks(
-        # Delegation recovery records a child's interruption.
-        persist_interrupted=False,
-        on_attempt_start=lambda run_id, model_name: note_child_run_id(
+    requested_model_name: str | None = None
+
+    def on_requested_model(model: str) -> None:
+        nonlocal requested_model_name
+        requested_model_name = model
+
+    def on_attempt_start(run_id: str, model_name: str) -> None:
+        nonlocal requested_model_name
+        note_child_run_id(
             child,
             run_id,
             runtime_paths,
             model_name=model_name,
-        ),
+            requested_model_name=requested_model_name,
+        )
+        requested_model_name = None
+
+    sinks = TurnSinks(
+        # Delegation recovery records a child's interruption.
+        persist_interrupted=False,
+        on_attempt_start=on_attempt_start,
+        on_requested_model=on_requested_model,
         # The child's settlement adds what its subagents cost to its own.
         subagent_cost=None if observation is None else observation.subagent_cost,
     )
@@ -1666,7 +1675,8 @@ async def _stream_agent_attempt_chunks(
     attempt: _AgentAttempt,
     storage: RunStorage,
     state: _StreamingAttemptState,
-    on_attempt_start: Callable[[str, str], None] | None,
+    sinks: TurnSinks,
+    requested_model_name: str | None,
     include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
 ) -> AsyncGenerator[AIStreamChunk]:
@@ -1674,8 +1684,10 @@ async def _stream_agent_attempt_chunks(
     show_tool_calls = run_context.turn.show_tool_calls
     pipeline_timing = run_context.turn.pipeline_timing
     try:
-        if on_attempt_start is not None:
-            on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
+        if requested_model_name is not None and sinks.on_requested_model is not None:
+            sinks.on_requested_model(requested_model_name)
+        if sinks.on_attempt_start is not None:
+            sinks.on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
         request_context = _attempt_request_log_context(run_context)
         with bind_llm_request_log_context(**request_context):
             if pipeline_timing is not None:
@@ -1842,7 +1854,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             attempt=attempt,
             storage=storage,
             state=state,
-            on_attempt_start=sinks.on_attempt_start,
+            sinks=sinks,
+            requested_model_name=continuation_state.requested_model_name,
             include_folded_tool_outputs=resume is None or resume.include_folded_tool_outputs,
             on_usage_updated=on_usage_updated,
         )

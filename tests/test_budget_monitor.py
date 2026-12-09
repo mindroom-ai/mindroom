@@ -33,7 +33,7 @@ from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import ModelMetrics, RunMetrics, TokenCounts
 from mindroom.providers.registry import build_model_provider
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.budget_helpers import set_month_spend
 from tests.identity_helpers import fixture_entity_matrix_id
@@ -800,7 +800,7 @@ async def test_a_rescan_keeps_the_total_a_finished_reply_added(tmp_path: Path) -
         details={"model": [ModelMetrics(tokens=tokens, id=model.id, provider=model.provider)]},
     )
     persist_session(
-        create_agent_state_storage("code", paths.storage_root / "agents" / "code"),
+        create_session_storage("code", config, paths, None),
         ConversationSession(
             kind="agent",
             session_id="session-1",

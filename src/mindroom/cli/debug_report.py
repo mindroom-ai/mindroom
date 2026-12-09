@@ -133,9 +133,16 @@ def _resolve_sources(runtime_paths: RuntimePaths, *, require_config: bool = Fals
         except ValueError:
             # Validation errors can quote authored connection details. Do not include them in the report.
             session_error = "PostgreSQL session storage configuration could not be resolved"
+    session_root = storage_root
+    if session_error is None and (session_storage is None or session_storage.backend == "sqlite"):
+        try:
+            session_root = resolve_session_state_root(storage_root, runtime_paths)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # A rejected SQLite path must not cause the report to read from the primary volume instead.
+            session_error = str(exc)
     return DebugReportSources(
         storage_root=storage_root,
-        session_root=resolve_session_state_root(storage_root, runtime_paths),
+        session_root=session_root,
         journal_postgres_url=journal_postgres_url,
         llm_request_log_dir=_llm_request_log_dir(config_source, storage_root),
         journal_error=journal_error,

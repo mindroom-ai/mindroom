@@ -18,6 +18,7 @@ from mindroom.config.main import Config
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation import records
 from mindroom.delegation.audit import start_child_record
+from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -175,6 +176,8 @@ async def setup_resume(
     assert paused.status is RunStatus.paused
     for child in DelegationState.from_metadata(paused.metadata).children:
         _open_dump("helper", config, paths, child_execution_identity(child), f"agent_helper__before_{run_id}")
+        # The run dumps do not include the primary-owned subagent session from the paused capture.
+        await reserve_subagent_turn(child, owner=identity, runtime_paths=paths)
         # The child's audit record is on disk beside its store; the capture started it on its frozen clock.
         monkeypatch.setattr(records, "_utc_timestamp", lambda: "2027-01-15T08:26:00+00:00")
         await start_child_record(

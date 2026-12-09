@@ -285,7 +285,7 @@ def _final_ai_run_metadata(bot: AgentBot) -> tuple[str, dict[str, Any]]:
 
 def _recorded_usage_tokens(bot: AgentBot) -> list[tuple[str, int, int]]:
     """Return ``(run_id, input_tokens, output_tokens)`` rows recorded in the agent's usage ledger."""
-    db_path = bot.runtime_paths.storage_root / "agents" / "general" / "sessions" / "general.db"
+    db_path = bot.runtime_paths.storage_root / "agent_state" / "agents" / "general" / "sessions" / "general.db"
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute("SELECT usage_data FROM general_sessions_usage ORDER BY rowid").fetchall()
     result = []

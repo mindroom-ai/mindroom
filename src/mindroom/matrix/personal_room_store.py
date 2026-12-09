@@ -12,7 +12,7 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.constants import ROUTER_AGENT_NAME, primary_records_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -109,7 +109,7 @@ def personal_room_digest(user_id: str) -> str:
 def personal_room_record_path(runtime_paths: RuntimePaths, agent_name: str, user_id: str) -> Path:
     """Keep lifecycle records in primary-only storage, outside every directory a worker mounts."""
     return (
-        primary_records_dir(agent_state_root_path(runtime_paths.storage_root, agent_name), runtime_paths)
+        primary_records_dir(agent_scope_root_path(runtime_paths.storage_root, agent_name), runtime_paths)
         / "personal_rooms"
         / f"{personal_room_digest(user_id)}.json"
     )
@@ -180,7 +180,7 @@ def _personal_room_records(runtime_paths: RuntimePaths, agent_name: str) -> list
 def _every_agents_personal_room_records(runtime_paths: RuntimePaths) -> list[PersonalRoomRecord]:
     """Read the room lifecycle records of every agent."""
     directory = primary_records_dir(
-        agent_state_root_path(runtime_paths.storage_root, ROUTER_AGENT_NAME),
+        agent_scope_root_path(runtime_paths.storage_root, ROUTER_AGENT_NAME),
         runtime_paths,
     ).parent
     return [

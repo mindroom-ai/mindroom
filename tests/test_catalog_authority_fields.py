@@ -236,6 +236,7 @@ _AUTHORITY_EDITS: dict[str, Callable[[Config], object]] = {
     ),
     "agent.allow_ai_tags": lambda c: setattr(c.agents["helper"], "allow_ai_tags", ["internal"]),
     "agent.allow_self_config": lambda c: setattr(c.agents["helper"], "allow_self_config", True),
+    "agent.allowed_subagent_models": lambda c: setattr(c.agents["helper"], "allowed_subagent_models", ["default"]),
     "agent.compaction": lambda c: setattr(
         c.agents["helper"],
         "compaction",

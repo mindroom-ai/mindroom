@@ -26,7 +26,7 @@ from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCo
 from mindroom.matrix_rtc.call_tools import record_call_token_usage
 from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponseUsage
 from mindroom.providers.registry import build_model_provider
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage
@@ -285,7 +285,7 @@ def test_spend_prices_usage_recorded_through_session_storage(tmp_path: Path) -> 
     config = _config()
     paths = _paths(tmp_path)
     model = build_model_provider(config, paths, "astra").identity
-    storage = create_agent_state_storage("code", paths.storage_root / "agents" / "code")
+    storage = create_session_storage("code", config, paths, None)
     metrics = RunMetrics(
         tokens=TokenCounts(input_tokens=1_000_000, output_tokens=100_000, total_tokens=1_100_000),
         details={
@@ -363,7 +363,7 @@ def test_spend_charges_a_resumed_run_for_its_requests_this_month(
         messages=[request(started)],
         metrics=metrics(1_000_000),
     )
-    storage = create_agent_state_storage("code", paths.storage_root / "agents" / "code")
+    storage = create_session_storage("code", config, paths, None)
     with monkeypatch.context() as clock:
         clock.setattr("mindroom.session_storage.store.time", lambda: started)
         session = persist_session(

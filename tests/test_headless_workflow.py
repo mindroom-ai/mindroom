@@ -2234,6 +2234,42 @@ async def test_standalone_workflow_uses_the_host_ledger_without_charging_its_spe
 
 
 @pytest.mark.asyncio
+async def test_workflow_agent_calls_and_follow_ups_obey_the_model_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both self-copies and named targets must use an allowed alias in a real workflow."""
+    config = _config(
+        "workflow",
+        default_subagent_model="fast",
+        allowed_subagent_models=["fast"],
+        delegate_to=["helper"],
+    )
+    config["models"]["fast"] = priced_model("fast")
+    config["agents"]["helper"] = {"display_name": "Helper"}
+    model = ScriptedModel([answer(text) for text in ("Self", "Named", "First", "Follow-up")])
+    install_model_providers(monkeypatch, {"fast": model})
+    source = """\
+from mindroom.workflow import AgentError, agent, spawn
+
+def main(args):
+    results = [agent("Self-copy"), agent("Named target", agent_name="helper", model="fast")]
+    for options in ({"model": "default"}, {"agent_name": "helper"}):
+        try:
+            agent("Refused", **options)
+        except AgentError as exc:
+            results.append(str(exc))
+    helper = spawn("reviewer", agent_name="helper", model="fast")
+    return [*results, helper.ask("First"), helper.ask("Follow up")]
+"""
+    result = await run_workflow(config, agent="coder", storage=tmp_path, source=source)
+    assert result.state == WorkflowRunState.COMPLETED, result.error
+    refusal = "Cannot delegate: model is not allowed. Allowed models: fast."
+    assert result.result == ["Self", "Named", refusal, refusal, "First", "Follow-up"]
+    assert len(model.requests) == 4
+
+
+@pytest.mark.asyncio
 async def test_standalone_workflow_does_not_launch_at_the_cost_limit(tmp_path: Path) -> None:
     """A pre-exhausted host ledger prevents even a workflow with no nodes from starting a script."""
     budget = RunCostBudget(1)

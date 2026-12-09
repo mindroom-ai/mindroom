@@ -13,22 +13,28 @@ files non-blocking so a planted FIFO cannot stall it, and cap what they read.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.atomic_file import atomic_write_bytes_at
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator, Sequence
     from re import Pattern
 
 __all__ = [
     "MAX_READ_BYTES",
     "OS_NOISE_ENTRY_NAMES",
+    "LinuxMount",
     "is_git_metadata_path",
+    "linux_mounts",
+    "mount_backing",
+    "mount_backings_overlap",
+    "mount_tree_backings",
     "open_directory_within_root",
     "open_durable_directory_within_root",
     "open_regular_file_at",
@@ -56,6 +62,84 @@ OS_NOISE_ENTRY_NAMES: frozenset[str] = frozenset(
 )
 # Directories a walk only passes through need search permission, not read permission.
 _WALK_ONLY = getattr(os, "O_PATH", 0)
+
+
+class LinuxMount(NamedTuple):
+    """A mount and the subtree it exposes on its backing device."""
+
+    device: str
+    root: Path
+    mountpoint: Path
+
+
+def linux_mounts() -> list[LinuxMount]:
+    """Read one complete Linux mount snapshot, rejecting unusable kernel metadata."""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except (OSError, UnicodeError) as error:
+        message = "Linux mount table is unreadable"
+        raise ValueError(message) from error
+    if not lines:
+        msg = "Linux mount table is empty"
+        raise ValueError(msg)
+    mounts = []
+    for line in lines:
+        fields = line.split()
+        if (
+            len(fields) < 10
+            or not fields[0].isdigit()
+            or not fields[1].isdigit()
+            or re.fullmatch(r"[0-9]+:[0-9]+", fields[2]) is None
+            or fields.count("-") != 1
+            or fields.index("-") < 6
+            or len(fields) - fields.index("-") != 4
+        ):
+            msg = "Linux mount table is malformed"
+            raise ValueError(msg)
+        root = fields[3]
+        if fields[-3] == "nsfs" and re.fullmatch(r"[a-z_]+:\[[0-9]+\]", root):
+            # Namespace mounts expose one kernel object, not a directory tree. The kernel prints e.g. net:[42].
+            root = f"/{root}"
+        mounts.append(LinuxMount(fields[2], _mount_path(root), _mount_path(fields[4])))
+    return mounts
+
+
+def _mount_path(field: str) -> Path:
+    if not field.startswith("/") or re.search(r"\\(?![0-7]{3})", field):
+        msg = "Linux mount table is malformed"
+        raise ValueError(msg)
+    decoded = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+    path = Path(decoded)
+    if ".." in path.parts or "\x00" in decoded:
+        msg = "Linux mount table contains an unnormalized path"
+        raise ValueError(msg)
+    return path
+
+
+def mount_backing(path: Path, mounts: Sequence[LinuxMount]) -> tuple[str, Path] | None:
+    """Resolve a canonical path into its device and path on that device."""
+    # max() keeps the first equal key; reverse mountinfo order so a later stacked mount wins.
+    mount = max(
+        (mount for mount in reversed(mounts) if path.is_relative_to(mount.mountpoint)),
+        key=lambda entry: len(entry.mountpoint.parts),
+        default=None,
+    )
+    return (mount.device, mount.root / path.relative_to(mount.mountpoint)) if mount else None
+
+
+def mount_tree_backings(root: Path, mounts: Sequence[LinuxMount]) -> list[tuple[str, Path]]:
+    """Resolve the backing paths of a canonical root and all mounts below it without walking it."""
+    points = {root, *(mount.mountpoint for mount in mounts if mount.mountpoint.is_relative_to(root))}
+    return [backing for point in points if (backing := mount_backing(point, mounts)) is not None]
+
+
+def mount_backings_overlap(left: Sequence[tuple[str, Path]], right: Iterable[tuple[str, Path]]) -> bool:
+    """Check whether either tree exposes a subtree of the other on the same device."""
+    return any(
+        left_device == right_device and (left_path.is_relative_to(right_path) or right_path.is_relative_to(left_path))
+        for right_device, right_path in right
+        for left_device, left_path in left
+    )
 
 
 def sweep_generated_output(

@@ -378,6 +378,25 @@
             "reference": "model"
           }
         },
+        "allowed_subagent_models": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional allowlist of configured model aliases (without @<level>) for subagents and workflow agent() calls started by this agent; null allows all configured models",
+          "title": "Allowed Subagent Models",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "timezone": {
           "anyOf": [
             {
@@ -874,7 +893,7 @@
             }
           ],
           "default": null,
-          "description": "Private root path relative to the canonical private-instance state root; defaults to <agent_name>_data",
+          "description": "Workspace path relative to the private-instance agent directory under private_instances/; defaults to <agent_name>_data",
           "title": "Root"
         },
         "template_dir": {

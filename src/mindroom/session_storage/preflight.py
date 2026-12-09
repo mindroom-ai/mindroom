@@ -69,11 +69,7 @@ def session_storage_preflight(
 
 @contextmanager
 def _recovery_lock(state_root: Path, *, timeout_seconds: float) -> Iterator[None]:
-    """Serialize recovery of one state root without following links, blocking on a FIFO, or waiting forever.
-
-    Sandbox runners can write state roots, so worker code can plant or hold this lock.
-    A holder then fails storage creation after SQLite's own busy timeout, as a held database lock would.
-    """
+    """Serialize recovery of an owned store, bounded by the same timeout as SQLite."""
     state_root.mkdir(parents=True, exist_ok=True)
     with open_directory_within_root(state_root) as directory:
         descriptor = open_regular_file_at(directory, _RECOVERY_LOCK, os.O_RDWR | os.O_CREAT)

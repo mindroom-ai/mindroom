@@ -21,6 +21,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ModelConfig
 from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
@@ -364,6 +365,52 @@ async def test_a_childs_gated_call_asks_as_a_phase_of_its_subagents_job(
             if not cards.decision.done():
                 cards.decision.cancel()
             await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_approving_a_background_child_cannot_resume_a_revoked_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hot reload can revoke the child's model while the operator is deciding on its tool call."""
+    config = _config()
+    config.models["saved"] = ModelConfig(provider="openai", id="scripted-saved")
+    config.models["replacement"] = ModelConfig(provider="openai", id="scripted-replacement")
+    config.agents["leader"].allowed_subagent_models = ["saved"]
+    config.agents["code"].model = "saved"
+    live = config
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    with registered_report_tool() as reports:
+        await conversation.open(calls(tool_call("write_report", "write-once")), answer("Child done"))
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        context = replace(
+            _delegate_runtime_context(config, conversation.paths, execution_identity=_IDENTITY),
+            config_provider=lambda: live,
+        )
+        leader = DelegatingLeader(config, conversation.paths, _IDENTITY, conversation.agents)
+        try:
+            with tool_runtime_context(context):
+                parent = await leader.reply(_delegate("first", background_after=0), answer("Parent free"))
+            job_id = json.loads(str(answer_of(parent, "first").content))["job_id"]
+            await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
+            assert (await conversation.job(job_id)).status == "awaiting_approval"
+            live = config.model_copy(deep=True)
+            live.agents["leader"].allowed_subagent_models = ["replacement"]
+            live.agents["code"].model = "replacement"
+            cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+            await wait_for_status(conversation.runtime, job_id, "failed")
+            job = await conversation.job(job_id)
+            assert delegation_child(job).status == "failed"
+            assert job.result is not None
+            assert "Cannot delegate: model is not allowed. Allowed models: replacement." in job.result
+            assert "saved" not in job.result
+            assert reports.written == []
+            assert len(conversation.agents.models["code"].requests) == 1
+        finally:
+            if not cards.decision.done():
+                cards.decision.cancel()
+            await conversation.close()
 
 
 _KEY = ConversationKey("leader", "!room:example.org", None, DELEGATING_REQUESTER, silent=False)

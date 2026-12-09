@@ -116,7 +116,7 @@ def _usage_runtime(tmp_path: Path) -> tuple[Config, RuntimePaths]:
 def _usage_store(tmp_path: Path, *runs: RunRecord) -> tuple[Config, RuntimePaths, ConversationStore]:
     """Open the agent's store through the production storage owner and persist ``runs`` as their turns do."""
     config, paths = _usage_runtime(tmp_path)
-    storage = create_agent_state_storage("code", tmp_path / "agents/code")
+    storage = create_agent_state_storage("code", tmp_path / "agent_state/agents/code")
     persist_runs(storage, _session(), *runs)
     return config, paths, storage
 
@@ -260,7 +260,7 @@ def test_unreconciled_request_details_preserve_aggregates_and_mark_coverage(
 def test_a_compaction_summary_stored_with_an_untagged_request_reports_its_model(tmp_path: Path) -> None:
     """A summary row from before its request named its model reports the request under the summary's model."""
     config, paths = _usage_runtime(tmp_path)
-    storage = create_agent_state_storage("code", tmp_path / "agents/code")
+    storage = create_agent_state_storage("code", tmp_path / "agent_state/agents/code")
     counters = {"input_tokens": 40, "output_tokens": 4, "total_tokens": 44}
     # The row as compaction summaries stored it before its request named its model.
     stored = {
@@ -508,7 +508,7 @@ def test_initial_conversion_imports_available_requests_without_reseeding_old_led
     config, paths = _usage_runtime(tmp_path)
     # A database from before the usage ledger: its Agno-layout run row holds the run's messages.
     names = AgnoTableNames("code")
-    state_root = tmp_path / "agents/code"
+    state_root = tmp_path / "agent_state/agents/code"
     database = names.database_path(state_root)
     database.parent.mkdir(parents=True)
     run = _run()

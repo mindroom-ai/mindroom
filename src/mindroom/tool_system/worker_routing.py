@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
-from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part
+from mindroom.constants import AGENT_NAME_PATTERN, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 
@@ -31,7 +31,7 @@ __all__ = [
     "SerializedToolExecutionIdentity",
     "ToolExecutionIdentity",
     "WorkerScope",
-    "agent_state_root_path",
+    "agent_scope_root_path",
     "agent_workspace_relative_path",
     "agent_workspace_root_path",
     "bind_detached_execution_identity",
@@ -56,7 +56,6 @@ __all__ = [
     "private_root_name",
     "requires_explicit_private_agent_visibility",
     "resolve_agent_owned_path",
-    "resolve_agent_state_storage_path",
     "resolve_unscoped_worker_key",
     "resolve_worker_key",
     "resolve_worker_target",
@@ -799,7 +798,7 @@ def worker_dir_name(worker_key: str) -> str:
 
 def worker_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the persistent runtime root path for a worker key."""
-    return _scoped_root(base_storage_path, "workers", worker_dir_name(worker_key))
+    return _scoped_root(base_storage_path, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, worker_dir_name(worker_key))
 
 
 def shared_storage_root(base_storage_path: Path) -> Path:
@@ -819,12 +818,8 @@ def _scoped_root(base_storage_path: Path, parent_dirname: str, dir_name: str) ->
     return resolved_base_path / parent_dirname / dir_name
 
 
-def agent_state_root_path(base_storage_path: Path, agent_name: str) -> Path:
-    """Return the canonical shared state root for one agent.
-
-    Agent-state resolution accepts the shared storage root or a pre-resolved
-    canonical agent root.
-    """
+def agent_scope_root_path(base_storage_path: Path, agent_name: str) -> Path:
+    """Return the shared agent scope path (the workspace parent, not primary state)."""
     return _scoped_root(base_storage_path, "agents", normalize_worker_dir_part(agent_name))
 
 
@@ -838,7 +833,10 @@ def private_instance_scope_root_path(base_storage_path: Path, worker_key: str) -
     return _scoped_root(base_storage_path, _PRIVATE_INSTANCE_ROOT_DIRNAME, worker_dir_name(worker_key))
 
 
-def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("workers")) -> bool:
+def written_by_other_workers(
+    relative_path: Path,
+    worker_roots: Path = Path(DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX),
+) -> bool:
     """Return whether sandbox workers can write below this storage-relative path."""
     parts = relative_path.parts
     return (
@@ -849,7 +847,7 @@ def written_by_other_workers(relative_path: Path, worker_roots: Path = Path("wor
 
 
 def private_root_name(agent_name: str, authored_root: str | None) -> str:
-    """Return the private workspace path below one private state root."""
+    """Return the private workspace path below the private instance's agent directory."""
     return authored_root or f"{agent_name}_data"
 
 
@@ -896,7 +894,7 @@ def visible_workspace_roots(
 
 def agent_workspace_root_path(base_storage_path: Path, agent_name: str) -> Path:
     """Return the canonical workspace root for one agent."""
-    return agent_state_root_path(base_storage_path, agent_name) / _AGENT_WORKSPACE_DIRNAME
+    return agent_scope_root_path(base_storage_path, agent_name) / _AGENT_WORKSPACE_DIRNAME
 
 
 def agent_workspace_relative_path(path_text: str) -> Path:
@@ -952,16 +950,3 @@ def resolve_agent_owned_path(
         msg = f"Agent workspace must not be reached through a link: {lexical_workspace_root}"
         raise ValueError(msg)
     return _resolve_agent_workspace_target(relative_target, agent_root=agent_workspace_root)
-
-
-def resolve_agent_state_storage_path(
-    *,
-    agent_name: str,
-    base_storage_path: Path,
-) -> Path:
-    """Return the canonical durable state root for one agent.
-
-    Requester-scoped worker runtimes do not partition file-backed memory, mem0 state,
-    or sessions. All durable agent state lives under one root per agent.
-    """
-    return agent_state_root_path(base_storage_path, agent_name)
