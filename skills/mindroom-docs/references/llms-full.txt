@@ -22562,10 +22562,10 @@ Key contracts:
 When MindRoom renders `<untrusted_event_data>` in a reactive wake message, it limits `title`, `summary`, and `text` to 8,000 characters each.
 Longer values keep the first 8,000 characters followed by `[... <N> characters truncated ...]`, where `<N>` is the number omitted.
 
-The same 8,000-character limit applies to the serialized JSON for `data`.
+The same 8,000-character limit applies to the unindented JSON serialization of `data`.
 If that JSON exceeds the limit, `data` becomes a string containing the first 8,000 characters of the JSON and the same truncation marker, so putting a long document in `data` does not preserve it verbatim.
 
-When cheap triage (`triage_instructions`) is enabled, it evaluates a smaller excerpt: up to 2,000 UTF-8 bytes each for `title`, `summary`, `text`, and serialized `data`, and up to 10,000 bytes total for the payload inside `<untrusted_event_data>`.
+When cheap triage (`triage_instructions`) is enabled, it evaluates a smaller excerpt: up to 2,000 UTF-8 bytes each for `title`, `summary`, `text`, and the unindented JSON serialization of `data`, and up to 10,000 UTF-8 bytes for the full pretty-printed payload inside `<untrusted_event_data>`.
 
 If your agent needs a long document verbatim (such as an email or incident report), give it a separate way to read the original.
 For example, emit an identifier or summary and let the agent retrieve the full document through a plugin tool or an external reference.
