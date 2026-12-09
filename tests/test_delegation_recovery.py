@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -80,8 +80,10 @@ async def test_read_private_children_in_one_sessions_directory(
         child.execution_identity = serialize_tool_execution_identity(identity)
         child.storage_bindings = freeze_delegation_storage(config, (agent,))
         resolved = resolve_agent_storage(agent, config, paths, identity)
+        before = set(tmp_path.rglob("*"))
         assert await read_child_run(child, config, paths) is None
         assert not resolved.state_root.exists()
+        assert set(tmp_path.rglob("*")) == before
         resolved.session_state_root.parent.mkdir(parents=True, exist_ok=True)
         resolved.session_state_root.symlink_to(shared_state, target_is_directory=True)
         store = create_session_storage(agent, config, paths, identity)
@@ -147,33 +149,86 @@ async def test_read_child_in_shared_agents_directory(tmp_path: Path, target: str
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "layout",
-    ["empty", "empty-with-wal", "1-byte-with-wal", "older", "missing-meta", "corrupt", "wal"],
+    ["empty", "empty-with-wal", "1-byte-with-wal", "older", "missing-meta", "corrupt"],
 )
 async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, layout: str) -> None:
     """An unusable database and its sidecars stay byte-for-byte unchanged, with no new files."""
     config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
     path = create_session_storage("child", config, paths, _identity("child", child.session_id)).path
-    raw_databases = {"empty": b"", "empty-with-wal": b"", "1-byte-with-wal": b"\x00", "corrupt": b"Not a database"}
+    raw_databases = {
+        "empty": b"",
+        "empty-with-wal": b"",
+        "1-byte-with-wal": b"\x00",
+        "corrupt": b"Not a database".ljust(100, b"\x00"),
+    }
     if layout in raw_databases:
         path.write_bytes(raw_databases[layout])
     else:
         with closing(sqlite3.connect(path, isolation_level=None)) as connection:
             if layout == "older":
                 connection.execute("UPDATE child_sessions_log_meta SET version = ?", (LOG_VERSION - 1,))
-            elif layout == "missing-meta":
-                connection.execute("DELETE FROM child_sessions_log_meta")
             else:
-                assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+                connection.execute("DELETE FROM child_sessions_log_meta")
     if layout in ("empty-with-wal", "1-byte-with-wal"):
         path.with_name(f"{path.name}-wal").write_bytes(b"Existing WAL bytes")
     before = {entry.name: entry.read_bytes() for entry in path.parent.iterdir()}
 
-    if layout in ("1-byte-with-wal", "corrupt", "wal"):
+    if layout in ("1-byte-with-wal", "corrupt"):
         with pytest.raises(sqlite3.DatabaseError):
             await read_child_run(child, config, paths)
     else:
         assert await read_child_run(child, config, paths) is None
     assert {entry.name: entry.read_bytes() for entry in path.parent.iterdir()} == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("journal_mode", "keep_writer"),
+    [("delete", False), ("wal", True), ("wal", False)],
+    ids=["rollback", "wal-active", "wal-closed"],
+)
+async def test_read_child_from_sqlite_session_database(tmp_path: Path, journal_mode: str, keep_writer: bool) -> None:
+    """Read a stored run in rollback mode and in WAL mode before and after checkpointing."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    identity = _identity("child", child.session_id)
+    store = create_session_storage("child", config, paths, identity)
+
+    with ExitStack() as connections:
+        writer = connections.enter_context(closing(sqlite3.connect(store.path)))
+        assert writer.execute(f"PRAGMA journal_mode = {journal_mode}").fetchone() == (journal_mode,)
+        if keep_writer:
+            # Pin the pre-save snapshot so SQLite cannot checkpoint the new frames during the save.
+            writer.execute("BEGIN")
+            assert writer.execute("SELECT version FROM child_sessions_log_meta").fetchone() == (LOG_VERSION,)
+        before_save = store.path.read_bytes()
+        store.save_run(
+            new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+            RunRecord(
+                run_id=child.run_id,
+                session_id=child.session_id,
+                user_id=identity.requester_id,
+                content="retained",
+            ),
+            record_usage=False,
+        )
+        if keep_writer:
+            writer.rollback()
+            writer.execute("BEGIN IMMEDIATE")
+            assert store.path.with_name(f"{store.path.name}-wal").stat().st_size > 0
+            assert store.path.read_bytes() == before_save
+        else:
+            connections.close()
+            assert set(store.path.parent.iterdir()) == {store.path}
+        if journal_mode == "wal":
+            assert store.path.read_bytes()[18:20] == b"\x02\x02"
+        before_read = set(store.path.parent.iterdir())
+
+        run = await read_child_run(child, config, paths)
+
+        assert run is not None
+        assert (run.run_id, run.content) == (child.run_id, "retained")
+        if journal_mode == "delete":
+            assert set(store.path.parent.iterdir()) == before_read
 
 
 @pytest.mark.asyncio

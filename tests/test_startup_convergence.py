@@ -116,7 +116,7 @@ async def test_read_only_database_open_treats_a_file_disappearing_after_stat_as_
 ) -> None:
     """A real SQLite error is not suppressed if the file still exists."""
     database = tmp_path / "agent_a.db"
-    database.touch()
+    database.write_bytes(b"\x00" * 100)
 
     def connect(*_args: object, **_kwargs: object) -> None:
         if vanishes:
