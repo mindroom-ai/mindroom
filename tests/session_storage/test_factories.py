@@ -101,7 +101,7 @@ def test_a_new_database_gets_every_table_when_it_opens(tmp_path: Path) -> None:
 
 
 def test_sqlite_read_connections_keep_their_store_settings(tmp_path: Path) -> None:
-    """Child probes wait for a writer without creating sidecars, while prepared progress reads fail fast."""
+    """Child probes wait for a writer, while prepared progress reads fail fast."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(agents={"code": AgentConfig(display_name="Code")}), runtime_paths)
     identity = build_requester_execution_identity(
@@ -116,15 +116,17 @@ def test_sqlite_read_connections_keep_their_store_settings(tmp_path: Path) -> No
     probe = agent_storage.probe_agent_storage("code", config, runtime_paths, identity)
     assert probe is not None
 
-    cases = ((writable, 30_000, "normal"), (prepared, 1_000, "normal"), (probe, 30_000, "exclusive"))
-    for store, timeout, locking_mode in cases:
+    cases = ((writable, 30_000, 0), (prepared, 1_000, 2), (probe, 30_000, 2))
+    for store, timeout, temp_store in cases:
         with store.transaction(write=False) as connection:
             assert connection.execute("PRAGMA busy_timeout").fetchone() == (timeout,)
-            assert connection.execute("PRAGMA locking_mode").fetchone() == (locking_mode,)
+            assert connection.execute("PRAGMA locking_mode").fetchone() == ("normal",)
+            assert connection.execute("PRAGMA temp_store").fetchone() == (temp_store,)
         with store._recall_snapshot() as connection:
             assert connection is not None
             assert connection.execute("PRAGMA busy_timeout").fetchone() == (timeout,)
-            assert connection.execute("PRAGMA locking_mode").fetchone() == (locking_mode,)
+            assert connection.execute("PRAGMA locking_mode").fetchone() == ("normal",)
+            assert connection.execute("PRAGMA temp_store").fetchone() == (2,)
 
 
 def test_a_storage_name_that_leaves_the_sessions_directory_opens_nothing(tmp_path: Path) -> None:

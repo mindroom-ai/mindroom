@@ -262,13 +262,8 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
     real_connect = store_module.connect_read_only_by_name
     commits: list[int] = []
 
-    def connect(
-        path: Path,
-        *,
-        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
-        rollback_only: bool = False,
-    ) -> sqlite3.Connection | None:
-        connection = real_connect(path, timeout=timeout, rollback_only=rollback_only)
+    def connect(path: Path, *, timeout: float = store_module.BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
+        connection = real_connect(path, timeout=timeout)
         assert connection is not None
 
         def before_query(action: int, table: str | None, *_details: str | None) -> int:
