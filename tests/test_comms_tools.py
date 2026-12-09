@@ -242,6 +242,20 @@ def test_telegram_validates_edit_result(telegram_http: _TelegramHTTP, reply: obj
     assert json.loads(tools.telegram_manage("edit", 8, text="Hi"))["status"] == expected_status
 
 
+@pytest.mark.parametrize("action", ["delete", "react", "pin"])
+def test_telegram_manage_requires_acknowledgment(
+    telegram_http: _TelegramHTTP,
+    action: Literal["delete", "react", "pin"],
+) -> None:
+    """An ok response with a false result must not report the action as successful."""
+    telegram_http[1].append(httpx.Response(200, json={"ok": True, "result": False}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234", all=True)
+    assert json.loads(tools.telegram_manage(action, 8, emoji="👍" if action == "react" else None)) == {
+        "status": "error",
+        "message": "Invalid Telegram API response.",
+    }
+
+
 @pytest.mark.parametrize("action", ["photo", "document", "video", "audio", "animation", "sticker"])
 def test_telegram_uploads_media_as_multipart(
     telegram_http: _TelegramHTTP,
@@ -373,6 +387,29 @@ def test_telegram_skips_download_without_a_remote_path(telegram_http: _TelegramH
         "message": "File path not available",
     }
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "file_id_fields",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"file_id": ""}, id="empty"),
+        pytest.param({"file_id": " \t"}, id="whitespace"),
+        pytest.param({"file_id": 123}, id="non-string"),
+    ],
+)
+def test_telegram_skips_download_without_a_valid_file_id(
+    telegram_http: _TelegramHTTP,
+    file_id_fields: dict[str, object],
+) -> None:
+    """An invalid identifier must stop the download even when a path is available."""
+    requests, responses = telegram_http
+    info = {"file_path": "files/report.txt", "file_unique_id": "unique", **file_id_fields}
+    responses.append(httpx.Response(200, json={"ok": True, "result": info}))
+    tools = telegram_tools()(token=_TELEGRAM_KEY, enable_get_file=True)
+    result = json.loads(tools.telegram_read("get_file", file_id="abc"))
+    assert len(requests) == 1
+    assert result == {"status": "error", "message": "Invalid Telegram API response."}
 
 
 @pytest.mark.parametrize("invalid", [" ", "\t", "\x00", "\x7f", "/", "\\", "?", "#", "@", "%", "\u00a0"])

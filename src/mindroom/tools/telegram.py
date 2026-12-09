@@ -266,6 +266,9 @@ class _TelegramTools(Toolkit):
         remote_path = file_info.get("file_path")
         if not isinstance(remote_path, str) or not remote_path:
             return self._error_json("File path not available")
+        returned_file_id = file_info.get("file_id")
+        if not isinstance(returned_file_id, str) or not returned_file_id.strip():
+            return self._error_json(_INVALID_RESPONSE)
         # Escape dot segments too, so URL normalization cannot remove the bot prefix.
         quoted_path = "/".join(
             part.replace(".", "%2E") if part in {".", ".."} else quote(part, safe="") for part in remote_path.split("/")
@@ -273,7 +276,7 @@ class _TelegramTools(Toolkit):
         file_content = self._request(quoted_path, download=True)
         result: dict[str, Any] = {
             "status": "success",
-            "file_id": file_info["file_id"],
+            "file_id": returned_file_id,
             "file_size": file_info.get("file_size"),
         }
         if self.save_downloads and self.output_directory is not None:
@@ -398,21 +401,20 @@ class _TelegramTools(Toolkit):
             result: dict[str, Any] = {"status": "success"}
             if action == "edit":
                 edited = self._request("editMessageText", payload | {"text": text}, result_type=(dict, bool))
-                if edited is not True and not _is_message_result(edited):
-                    return self._error_json(_INVALID_RESPONSE)
+                acknowledged = edited is True or _is_message_result(edited)
                 result["message_id"] = message_id
             elif action == "delete":
-                self._request("deleteMessage", payload, result_type=bool)
+                acknowledged = self._request("deleteMessage", payload, result_type=bool)
                 result["deleted"] = True
             elif action == "react":
                 payload["reaction"] = [{"type": "emoji", "emoji": emoji}]
-                self._request("setMessageReaction", payload, result_type=bool)
+                acknowledged = self._request("setMessageReaction", payload, result_type=bool)
                 result.update(message_id=message_id, emoji=emoji)
             else:
                 payload["disable_notification"] = disable_notification
-                self._request("pinChatMessage", payload, result_type=bool)
+                acknowledged = self._request("pinChatMessage", payload, result_type=bool)
                 result.update(pinned=True, message_id=message_id)
-            return json.dumps(result)
+            return json.dumps(result) if acknowledged is True else self._error_json(_INVALID_RESPONSE)
         except _MissingChatIDError:
             raise
         except Exception as exc:
