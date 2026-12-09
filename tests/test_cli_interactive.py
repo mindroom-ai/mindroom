@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import pty
-import select
+import resource
+import selectors
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -20,6 +22,7 @@ from mindroom.cli import interactive
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from typing import IO
 
 _CHOICES = (("openai", "OpenAI"), ("anthropic", "Anthropic"), ("ollama", "Ollama"))
 _DOWN = "\x1b[B"
@@ -146,18 +149,47 @@ def test_dumb_terminals_get_line_prompts(monkeypatch: pytest.MonkeyPatch, term: 
     assert interactive._arrow_keys_work() is expected
 
 
-def test_keys_typed_before_a_prompt_are_not_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+def _wait_until_readable(stream: IO[str], *, timeout: float) -> bool:
+    """Poll the PTY without select()'s fd limit or kqueue's PTY errors on macOS."""
+    with selectors.PollSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
+@pytest.mark.parametrize("high_fd", [False, True], ids=["default-fd", "high-fd"])
+def test_keys_typed_before_a_prompt_are_not_its_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    *,
+    high_fd: bool,
+) -> None:
     """An Enter pressed while pairing waits must not accept "Is this your account?" once it appears."""
+    min_fd = 1024  # FD_SETSIZE on Linux and macOS.
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if high_fd and 0 <= limits[0] <= min_fd:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min_fd + 1, limits[1]))
+        except (OSError, ValueError):
+            pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
+        request.addfinalizer(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, limits))
+
     primary, secondary = pty.openpty()
-    with os.fdopen(secondary, "r") as terminal_input:
-        monkeypatch.setattr(sys, "stdin", terminal_input)
-        os.write(primary, b"\r")
-        assert select.select([terminal_input], [], [], 1)[0]
+    try:
+        if high_fd:
+            fd = fcntl.fcntl(secondary, fcntl.F_DUPFD_CLOEXEC, min_fd)
+            os.close(secondary)
+            secondary = fd
+        with os.fdopen(secondary, "r", closefd=False) as terminal_input:
+            monkeypatch.setattr(sys, "stdin", terminal_input)
+            os.write(primary, b"\r")
+            assert _wait_until_readable(terminal_input, timeout=1)
 
-        interactive._discard_typeahead()
+            interactive._discard_typeahead()
 
-        assert not select.select([terminal_input], [], [], 0)[0]
-    os.close(primary)
+            assert not _wait_until_readable(terminal_input, timeout=0)
+    finally:
+        os.close(secondary)
+        os.close(primary)
 
 
 def test_every_prompt_discards_typeahead_before_asking(monkeypatch: pytest.MonkeyPatch) -> None:
