@@ -5,25 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Only PR updates and changes to the full-suite label can supersede a run for the same ref.
+# A newer push to the same pull request makes older runs obsolete; other events never share a group.
 concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
-    ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:full-pytest') &&
-    github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   plan:
-    if: >-
-      github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
-      || github.event.label.name == 'ci:full-pytest'
     runs-on: ubuntu-latest
     outputs:
       run_313: ${{ steps.plan.outputs.run_313 }}
@@ -327,7 +320,7 @@ jobs:
   pytest:
     name: pytest
     needs: [plan, test, test-314]
-    if: always() && needs.plan.result != 'skipped'
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require all planned pytest jobs to pass

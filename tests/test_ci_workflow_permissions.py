@@ -287,7 +287,7 @@ _OWN_CONCURRENCY_POLICY = {"docs.yml", "plugin-fleet.yml"}
 _PULL_REQUEST_WORKFLOWS = sorted(
     path.name
     for path in WORKFLOW_DIR.glob("*.yml")
-    if path.name not in _OWN_CONCURRENCY_POLICY | {"pytest.yml"} and "pull_request" in _load_workflow(path.name)["on"]
+    if path.name not in _OWN_CONCURRENCY_POLICY and "pull_request" in _load_workflow(path.name)["on"]
 )
 
 
@@ -297,21 +297,11 @@ def test_pull_request_workflows_cancel_only_superseded_pull_request_runs(name: s
     assert _load_workflow(name).get("concurrency") == PULL_REQUEST_CONCURRENCY
 
 
-def test_pytest_only_plans_and_supersedes_pr_runs_for_relevant_events() -> None:
-    """Pushes and unrelated label changes never share the PR concurrency group."""
+def test_pytest_uses_default_pull_request_events_and_always_plans() -> None:
+    """A skipped label-only run must not mask a previous failure of the required check."""
     workflow = _load_workflow("pytest.yml")
-    trigger = (
-        "(github.event.action != 'labeled' && github.event.action != 'unlabeled')"
-        " || github.event.label.name == 'ci:full-pytest'"
-    )
-    concurrency = workflow["concurrency"]
-    assert concurrency["cancel-in-progress"] is True
-    assert " ".join(concurrency["group"].split()) == (
-        "${{ github.workflow }}-${{ github.event_name == 'pull_request' && "
-        f"({trigger})"
-        " && github.ref || github.run_id }}"
-    )
-    assert " ".join(workflow["jobs"]["plan"]["if"].split()) == f"github.event_name != 'pull_request' || {trigger}"
+    assert "types" not in workflow["on"]["pull_request"]
+    assert "if" not in workflow["jobs"]["plan"]
 
 
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))
@@ -347,7 +337,7 @@ def test_pytest_plans_with_the_suite_python_version() -> None:
 def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:
     """The stable required check must reject failed plans, cancelled shards and accidental skips."""
     gate = _load_workflow("pytest.yml")["jobs"]["pytest"]
-    assert gate["if"] == "always() && needs.plan.result != 'skipped'"
+    assert gate["if"] == "always()"
     assert gate["needs"] == ["plan", "test", "test-314"]
     [step] = gate["steps"]
     assert step["env"] == {
