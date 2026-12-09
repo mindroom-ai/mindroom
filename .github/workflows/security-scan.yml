@@ -50,3 +50,43 @@ jobs:
             --workdir /repo \
             mirror.gcr.io/zricethezav/gitleaks:v8.18.4@sha256:75bdb2b2f4db213cde0b8295f13a88d6b333091bbfbf3012a4e083d00d31caba \
             detect --no-banner --redact --exit-code 0 --source .
+  license-check:
+    name: SPDX dependency license policy
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Check for changes to dependency policy inputs
+        id: changes
+        shell: bash
+        run: |
+          run_check=true
+          # Only skip if a PR merge commit's diff against its base parent is known to be clean.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+             git rev-parse --verify --quiet HEAD^2 >/dev/null &&
+             git diff --no-ext-diff --quiet HEAD^1 HEAD -- \
+               ':(glob)**/uv.lock' ':(glob)**/bun.lock' \
+               .github/scripts/check_dependency_licenses.py .github/workflows/security-scan.yml; then
+            run_check=false
+          fi
+          printf 'run=%s\n' "$run_check" >> "$GITHUB_OUTPUT"
+      - name: Set up Python
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Cache registry license metadata
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dependency-licenses-cache.json
+          key: dependency-licenses-v1-${{ hashFiles('uv.lock', 'saas-platform/platform-backend/uv.lock', 'frontend/bun.lock', 'saas-platform/platform-frontend/bun.lock') }}
+          restore-keys: dependency-licenses-v1-
+      - name: Check locked dependency licenses
+        if: steps.changes.outputs.run == 'true'
+        run: python .github/scripts/check_dependency_licenses.py --cache-file "$RUNNER_TEMP/dependency-licenses-cache.json"
