@@ -1081,12 +1081,14 @@ def _damage_orphan_storage(
 
         monkeypatch.setattr(Path, "lstat", deny_database_stat)
     else:
-        table = quote_identifier(storage.names.log_runs)
+        if case == "non-object-tool-row":
+            table = quote_identifier(storage.names.log_tools)
+            query = f"UPDATE {table} SET data = ? WHERE run_id = ? AND ord = 0"  # noqa: S608
+        else:
+            table = quote_identifier(storage.names.log_runs)
+            query = f"UPDATE {table} SET metadata = ? WHERE run_id = ?"  # noqa: S608
         with storage.transaction(write=True, session_id=child.session_id) as connection:
-            cursor = connection.execute(
-                f"UPDATE {table} SET metadata = ? WHERE run_id = ?",  # noqa: S608
-                ('["bad"]', child.run_id),
-            )
+            cursor = connection.execute(query, ('["bad"]', child.run_id))
             assert cursor.rowcount == 1
 
 
@@ -1098,6 +1100,7 @@ def _damage_orphan_storage(
         "clean-orphan",
         "clean-orphan-with-prior-blocker",
         "non-object-metadata",
+        "non-object-tool-row",
         "corrupt-sqlite-db",
         "unsearchable-sessions",
     ],
@@ -1111,7 +1114,7 @@ async def test_storage_format_stamp_waits_for_legacy_orphan_settlement(
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
-    unreadable = case in {"non-object-metadata", "corrupt-sqlite-db", "unsearchable-sessions"}
+    unreadable = case in {"non-object-metadata", "non-object-tool-row", "corrupt-sqlite-db", "unsearchable-sessions"}
     prior_blockers = ["another startup migration did not finish"] if case == "clean-orphan-with-prior-blocker" else []
     child_path = None
     if case != "no-orphan":

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -163,7 +162,9 @@ async def _run_child_storage_operation[Result](
             operation,
             session_id=session_id,
         )
-    except (OSError, sqlite3.Error) as error:
+    except Exception as error:
+        if isinstance(error, (RuntimeError, TypeError, ValueError, KeyError)):
+            raise
         msg = f"Cannot access child conversation storage for {identity.agent_name}: {error}"
         raise RuntimeError(msg) from error
 
