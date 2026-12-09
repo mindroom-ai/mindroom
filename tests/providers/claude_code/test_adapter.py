@@ -32,6 +32,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.claude_sdk_process import ClaudeProcess
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
     ProviderError,
@@ -897,6 +898,50 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
     await _closed()
     assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
     assert len(cli.events("spawn")) == len(cli.events("exit")) == 2
+
+
+@pytest.mark.parametrize("with_parked", [True, False], ids=["parked-conversation", "no-eviction-candidate"])
+async def test_repetition_retry_waits_for_its_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_parked: bool,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 2 if with_parked else 1)
+    request = ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP])
+    if with_parked:
+        other = fake_cli(tmp_path / "other", {"turns": [[{"tools": [call("toolu_parked", "a")]}]]})
+        await complete(other.provider(), request)
+    parked = SESSIONS.resting.copy()
+    looping = {**call("toolu_loop", "a"), "input_deltas": [" " * 16_384]}
+    cli = fake_cli(tmp_path / "request", {"turns": [[{"tools": [looping]}]]}, {"turns": [text_turn("Done.")]})
+    closing, release = asyncio.Event(), asyncio.Event()
+    original_close = ClaudeProcess.close
+
+    async def hold_first_close(process: ClaudeProcess) -> None:
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await original_close(process)
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_first_close)
+    with capture_logs() as logs:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            turn = tasks.create_task(complete(pipeline_provider(cli.provider()), request))
+            try:
+                await closing.wait()
+                early_retry = any(entry["event"] == "provider_request_retried" for entry in logs)
+            finally:
+                release.set()
+
+    assert turn.result().content == "Done."
+    assert SESSIONS.resting == parked
+    retries = [
+        (entry["reason"], entry["delay_seconds"]) for entry in logs if entry["event"] == "provider_request_retried"
+    ]
+    assert retries == [(STREAM_DEGENERATE, 0.0)]
+    assert not early_retry
+    assert len(cli.events("spawn")) == 2
 
 
 # --- failures ---------------------------------------------------------------------------------------------------------
