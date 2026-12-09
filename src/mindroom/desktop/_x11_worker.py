@@ -237,17 +237,27 @@ class _Display:
         raise DesktopGUIError(msg)
 
     def _latin_accelerator(self, symbols: set[int], keycodes: range, state: int) -> int | None:
+        def is_non_ascii_letter(symbol: int) -> bool:
+            codepoint = self.x11.KeySymToUcs4(symbol)
+            return 0x7F < codepoint <= 0x10FFFF and chr(codepoint).isalpha()
+
         # Toolkits such as GTK can match Latin accelerators in another configured group.
-        # Do not turn an active ASCII or navigation key into a different shortcut.
-        for group in range(_XKB_MAX_GROUPS):
-            if group == state >> _XKB_GROUP_SHIFT:
-                continue
-            alternate = (group << _XKB_GROUP_SHIFT) | (state & 0xFF)
+        # Reject a key that could trigger a different shortcut in any group.
+        alternates = [
+            (group << _XKB_GROUP_SHIFT) | (state & 0xFF)
+            for group in range(_XKB_MAX_GROUPS)
+            if group != state >> _XKB_GROUP_SHIFT
+        ]
+        for alternate in alternates:
             for code in keycodes:
-                if self._lookup(code, alternate) in symbols:
-                    active = self.x11.KeySymToUcs4(self._lookup(code, state))
-                    if 0x7F < active <= 0x10FFFF and chr(active).isalpha():
-                        return code
+                if self._lookup(code, alternate) not in symbols or not is_non_ascii_letter(self._lookup(code, state)):
+                    continue
+                if all(
+                    (symbol := self._lookup(code, other)) == 0 or symbol in symbols or is_non_ascii_letter(symbol)
+                    for other in alternates
+                    if other != alternate
+                ):
+                    return code
         return None
 
     def text_keys(self, text: str) -> list[tuple[int, ...]]:

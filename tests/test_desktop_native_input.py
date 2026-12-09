@@ -169,6 +169,32 @@ def test_x11_chord_fallback_does_not_send_an_unrelated_ascii_letter(x11: SimpleN
     x11.xtst.XTestFakeKeyEvent.assert_not_called()
 
 
+@pytest.mark.parametrize("key", ["x", "c"])
+def test_x11_chord_fallback_checks_every_group(
+    x11: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+) -> None:
+    """With Russian active, both US variants must agree on a Latin shortcut."""
+    ctrl = x11.xlib.XStringToKeysym(b"Control_L")
+    # US QWERTY, US Dvorak, Russian, and a fourth group with a non-character keysym (F1).
+    keysyms = {
+        37: (ctrl,) * 4,
+        38: (ord("a"), ord("a"), 0x06C6, 0),
+        53: (ord("x"), ord("q"), 0x06DE, 0),
+        54: (ord("c"), ord("c"), 0x06D3, 0xFFBE),
+        56: (ord("b"), ord("x"), 0x06C9, 0),
+    }
+    codepoints = {0x06C6: 0x0444, 0x06DE: 0x0447, 0x06D3: 0x0441, 0x06C9: 0x0438}
+    x11.xlib.KeySymToUcs4.side_effect = lambda symbol: codepoints.get(symbol, symbol if symbol < 0x100 else 0)
+    with _x11_worker._display() as d:
+        monkeypatch.setattr(d, "_keyboard", lambda: (range(37, 57), 2 << 13))
+        monkeypatch.setattr(d, "_lookup", lambda code, state: keysyms.get(code, (0,) * 4)[state >> 13])
+        assert d.chord(("ctrl", "a")) == [37, 38]
+        with pytest.raises(DesktopGUIError, match="cannot deliver the requested chord"):
+            d.chord(("ctrl", key))
+
+
 @pytest.fixture
 def xvfb(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[str], str]]:
     """Supply a disposable display that is never connected to the user's desktop."""
@@ -222,6 +248,15 @@ def test_x11_disconnect_during_input_leaves_caller_alive(xvfb: tuple[subprocess.
     assert chunks == 2
 
 
+def _lock_x11_group(group: int) -> None:
+    with _x11_worker._display() as d:
+        lock = d.x11.XkbLockGroup
+        lock.argtypes = [c.c_void_p, c.c_uint, c.c_uint]
+        lock.restype = c.c_int
+        assert lock(d.handle, _x11_worker._XKB_USE_CORE_KBD, group)
+        assert d._keyboard()[1] >> 13 == group  # Synchronous read after locking the group.
+
+
 @pytest.mark.parametrize("second_layout", ["us(dvorak)", "ru"])
 def test_x11_chords_prefer_active_layout_and_typing_never_falls_back(
     xvfb: tuple[subprocess.Popen[str], str],
@@ -241,12 +276,7 @@ def test_x11_chords_prefer_active_layout_and_typing_never_falls_back(
     };""".replace("SECOND_LAYOUT", second_layout)
     root = os.getenv("XKB_CONFIG_ROOT", "/usr/share/X11/xkb")
     subprocess.run(["xkbcomp", "-w", "0", f"-I{root}", "-", display], input=keymap, text=True, check=True, timeout=10)
-    with _x11_worker._display() as d:
-        lock = d.x11.XkbLockGroup
-        lock.argtypes = [c.c_void_p, c.c_uint, c.c_uint]
-        lock.restype = c.c_int
-        assert lock(d.handle, _x11_worker._XKB_USE_CORE_KBD, 1)
-        assert d._keyboard()[1] >> 13 == 1  # Synchronous read after locking the group.
+    _lock_x11_group(1)
 
     downs: list[tuple[int, int, int]] = []
     post = _x11_worker._Display._post
@@ -280,6 +310,23 @@ def test_x11_chords_prefer_active_layout_and_typing_never_falls_back(
             (0xFFE1, 0),
             (ord("A"), 1),
         ]
+
+
+def test_x11_chords_reject_conflicting_latin_layouts(xvfb: tuple[subprocess.Popen[str], str]) -> None:
+    """With Russian active, QWERTY and Dvorak disagree on X but agree on A."""
+    if shutil.which("setxkbmap") is None:
+        pytest.skip("requires setxkbmap")
+    _, display = xvfb
+    subprocess.run(
+        ["setxkbmap", "-display", display, "-layout", "us,us,ru", "-variant", ",dvorak,"],
+        check=True,
+        timeout=10,
+    )
+    _lock_x11_group(2)
+
+    with pytest.raises(DesktopGUIError, match="cannot deliver the requested chord"):
+        x11_input.keypress(("ctrl", "x"))
+    x11_input.keypress(("ctrl", "a"))
 
 
 @pytest.mark.usefixtures("xvfb")
