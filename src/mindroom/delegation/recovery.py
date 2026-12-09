@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -46,7 +47,7 @@ from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -147,6 +148,26 @@ def _with_child_evidence(
     return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
 
 
+async def _run_child_storage_operation[Result](
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    operation: Callable[[ConversationStore], Result],
+    *,
+    session_id: str,
+) -> Result:
+    """Distinguish child store failures from primary-owned handle I/O errors."""
+    try:
+        return await run_session_storage_operation(
+            partial(open_child_storage, config, paths, identity),
+            operation,
+            session_id=session_id,
+        )
+    except (OSError, sqlite3.Error) as error:
+        msg = f"Cannot access child conversation storage for {identity.agent_name}: {error}"
+        raise RuntimeError(msg) from error
+
+
 async def read_child_run(
     child: DelegationChild | DirectChildRun,
     config: Config,
@@ -164,7 +185,6 @@ async def read_child_run(
     if session_id is None:
         msg = "Delegation execution identity has no session"
         raise RuntimeError(msg)
-    storage = partial(open_child_storage, delegation_storage_config(config, bindings), paths, identity)
 
     def read(storage: ConversationStore) -> RunRecord | None:
         # Each turn owns its exact run even after later follow-ups reuse the session.
@@ -179,7 +199,13 @@ async def read_child_run(
             raise TypeError(msg)
         return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
-    return await run_session_storage_operation(storage, read, session_id=session_id)
+    return await _run_child_storage_operation(
+        delegation_storage_config(config, bindings),
+        paths,
+        identity,
+        read,
+        session_id=session_id,
+    )
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:
@@ -294,8 +320,10 @@ async def interrupt_child(
 
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
         with receiving_subagent_cost(SubagentCost()):
-            await run_session_storage_operation(
-                partial(open_child_storage, config, runtime_paths, child_execution_identity(child)),
+            await _run_child_storage_operation(
+                config,
+                runtime_paths,
+                child_execution_identity(child),
                 persist,
                 session_id=child.session_id,
             )

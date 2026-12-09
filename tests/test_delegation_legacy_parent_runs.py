@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -74,7 +76,7 @@ from tests.test_plugin_lifecycle import _probe, _write
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
-    from pathlib import Path
+    from os import stat_result
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -1056,10 +1058,49 @@ async def finished(ctx):
             await runtime.stop()
 
 
+def _damage_orphan_storage(
+    child_path: Path,
+    config: Config,
+    paths: RuntimePaths,
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child = DelegationChild.from_dict(json.loads(child_path.read_text())["child"])
+    storage = open_child_storage(config, paths, child_execution_identity(child))
+    if case == "corrupt-sqlite-db":
+        assert storage.path.is_file()
+        storage.path.write_bytes(b"not a sqlite database")
+    elif case == "unsearchable-sessions":
+        lstat = Path.lstat
+
+        def deny_database_stat(path: Path) -> stat_result:
+            # Deny lookup below sessions/ even when the tests run as root.
+            if path == storage.path:
+                raise PermissionError(errno.EACCES, "Cannot search child sessions directory", path)
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", deny_database_stat)
+    else:
+        table = quote_identifier(storage.names.log_runs)
+        with storage.transaction(write=True, session_id=child.session_id) as connection:
+            cursor = connection.execute(
+                f"UPDATE {table} SET metadata = ? WHERE run_id = ?",  # noqa: S608
+                ('["bad"]', child.run_id),
+            )
+            assert cursor.rowcount == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["no-orphan", "clean-orphan", "clean-orphan-with-prior-blocker", "non-object-metadata", "corrupt-sqlite-db"],
+    [
+        "no-orphan",
+        "clean-orphan",
+        "clean-orphan-with-prior-blocker",
+        "non-object-metadata",
+        "corrupt-sqlite-db",
+        "unsearchable-sessions",
+    ],
 )
 async def test_storage_format_stamp_waits_for_legacy_orphan_settlement(
     tmp_path: Path,
@@ -1070,26 +1111,14 @@ async def test_storage_format_stamp_waits_for_legacy_orphan_settlement(
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
-    corrupt = case in {"non-object-metadata", "corrupt-sqlite-db"}
+    unreadable = case in {"non-object-metadata", "corrupt-sqlite-db", "unsearchable-sessions"}
     prior_blockers = ["another startup migration did not finish"] if case == "clean-orphan-with-prior-blocker" else []
     child_path = None
     if case != "no-orphan":
         with registered_report_tool():
             child_path, _ = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
-        if corrupt:
-            child = DelegationChild.from_dict(json.loads(child_path.read_text())["child"])
-            storage = open_child_storage(config, paths, child_execution_identity(child))
-            if case == "corrupt-sqlite-db":
-                assert storage.path.is_file()
-                storage.path.write_bytes(b"not a sqlite database")
-            else:
-                table = quote_identifier(storage.names.log_runs)
-                with storage.transaction(write=True, session_id=child.session_id) as connection:
-                    cursor = connection.execute(
-                        f"UPDATE {table} SET metadata = ? WHERE run_id = ?",  # noqa: S608
-                        ('["bad"]', child.run_id),
-                    )
-                    assert cursor.rowcount == 1
+        if unreadable:
+            _damage_orphan_storage(child_path, config, paths, case, monkeypatch)
 
     async def boot() -> None:
         initial = check_storage_format(paths)
@@ -1106,21 +1135,21 @@ async def test_storage_format_stamp_waits_for_legacy_orphan_settlement(
                 await runtime.initialize(sync_mcp=False)
 
             [volume] = check_storage_format(paths)
-            should_stamp = not corrupt and not prior_blockers
+            should_stamp = not unreadable and not prior_blockers
             assert (volume.status == "current") == should_stamp
             assert volume.stamp_path.exists() == should_stamp
-            assert receipt.exists() == (not corrupt)
+            assert receipt.exists() == (not unreadable)
             assert finalize.call_count == int(child_path is not None)
         finally:
             await runtime.stop()
         if child_path is not None:
-            if corrupt:
+            if unreadable:
                 assert json.loads(child_path.read_text())["child"]["status"] == "paused"
             else:
                 _assert_unbound_failure(child_path)
 
     await boot()
-    if corrupt:
+    if unreadable:
         await boot()
 
 
@@ -1187,7 +1216,7 @@ async def test_a_legacy_pause_without_a_record_does_not_block_the_receipt(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [ValueError, OSError])
 async def test_startup_orphan_settlement_error_withholds_the_receipt(tmp_path: Path, error: type[Exception]) -> None:
-    """Corruption withholds the receipt; operational errors abort startup and allow a retry."""
+    """Malformed handles withhold the receipt; primary-owned session I/O errors abort startup for retry."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     path = await _legacy_audit_wait(config, paths, _leader_identity(), "unrelated-run")
@@ -1195,9 +1224,12 @@ async def test_startup_orphan_settlement_error_withholds_the_receipt(tmp_path: P
     receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
     blockers: list[str] = []
     async with _open_journal(tmp_path / "journal.db") as store:
-        with patch.object(ConversationStore, "get_run", side_effect=error("Child run read failed")):
+        with patch(
+            "mindroom.delegation.recovery.load_retained_subagent_turn",
+            side_effect=error("Retained subagent session read failed"),
+        ):
             if error is OSError:
-                with pytest.raises(OSError, match="Child run read failed"):
+                with pytest.raises(OSError, match="Retained subagent session read failed"):
                     await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
                 assert not blockers
             else:

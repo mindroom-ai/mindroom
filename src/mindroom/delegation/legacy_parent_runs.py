@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import stat
 from collections import defaultdict
 from dataclasses import dataclass
@@ -359,7 +358,7 @@ async def _settle_orphans(
                 else:
                     child.status, child.result = "failed", RESTART_INTERRUPTION_REASON
                     await update_subagent_turn(child, runtime_paths)
-        except (ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as error:
+        except (ValueError, TypeError, KeyError, RuntimeError) as error:
             logger.warning("subagent_parent_run_backfill_orphan_unsettled", path=str(path), error=str(error))
             clean = False
             continue
@@ -384,7 +383,7 @@ def _write_receipt(receipt: Path) -> None:
 # After job runtime initialization and plugin lifespan startup, settle unclaimed waits and their proven descendants
 # on a clean scan, including waits whose parent was settled on a prior boot. Read only their own child runs as needed.
 # Successful deferred settlement allows the storage-format stamp on the same boot if no other migration is blocked.
-# Malformed or conflicting records and child SQLite errors withhold the receipt without aborting startup.
+# Malformed or conflicting records and unreadable child conversation storage withhold the receipt without aborting startup.
 # Primary-owned session file read or write errors abort startup for retry.
 # Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
