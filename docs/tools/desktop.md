@@ -21,6 +21,9 @@ Pair from [MindRoom Chat for macOS on Apple silicon](../installation/macos-app.m
 - **macOS applications**: Accessibility permission is required for state and control, and screenshots require macOS 14 or newer and Screen Recording permission.
   When `mindroom desktop run` starts from a terminal, macOS attributes both permissions to that terminal app and applies a new grant only after the app is quit and reopened, even if it already appears enabled; inside tmux, also restart the tmux server with `tmux kill-server`.
 - **Linux applications**: Only screenshot observation of the `primary-screen` app ID, plus coordinate input during a control lease, is available on an active X11 desktop; Wayland is not supported.
+  X11 observation requires `libX11` and Pillow with XCB support.
+  Coordinate input also requires `libXtst` (`libxtst6` on Debian/Ubuntu).
+  Typing uses the active keyboard layout and rejects text that cannot be entered with the layout’s unshifted or Shift keys.
 - **Windows applications**: The terminal commands offer the same `primary-screen` observation and coordinate input, which have not been verified on a real Windows computer.
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.

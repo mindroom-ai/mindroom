@@ -513,9 +513,9 @@ zoom = [
 ]
 desktop = [
   "pillow>=10.2",
-  "pyautogui>=0.9.54",
   "pyobjc-framework-applicationservices>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-cocoa>=12.2.1; sys_platform=='darwin'",
+  "pyobjc-framework-quartz>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-screencapturekit>=12.2.1; sys_platform=='darwin'",
 ]
 [project.scripts]
@@ -561,10 +561,10 @@ desktop-helper = [
   "mindroom-nio[e2e]",
   "pillow>=10.2",
   "playwright",
-  "pyautogui>=0.9.54",
   "pyinstaller==6.22.3",
   "pyobjc-framework-applicationservices>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-cocoa>=12.2.1; sys_platform=='darwin'",
+  "pyobjc-framework-quartz>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-screencapturekit>=12.2.1; sys_platform=='darwin'",
   "python-dotenv>=1.1.1",
   "pyyaml>=6.0.2",
@@ -594,8 +594,8 @@ override-dependencies = [
 # uv checks no file hashes here, so a file later added to a pinned release on PyPI can still be installed.
 # uv build, uv sync (through uv.lock), and uv pip run with --project all read these.
 # hatchling, hatch-vcs, and their requirements build this project; editable installs add editables.
-# Locked dependencies that publish only sdists build with setuptools; pyscreeze adds wheel,
-# and googlemaps adds requests and its requirements.
+# Locked dependencies that publish only sdists build with setuptools; keep wheel pinned for
+# isolated builds, and pin the requests build requirements used by googlemaps.
 build-constraint-dependencies = [
   "certifi==2026.7.22",
   "charset-normalizer==3.5.2",

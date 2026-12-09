@@ -726,9 +726,11 @@ def test_desktop_dependencies_use_optional_extra_auto_install(monkeypatch: pytes
 
     ensure.assert_called_once_with(
         [
-            "pyautogui",
+            "pillow",
             "pyobjc-framework-applicationservices",
             "pyobjc-framework-cocoa",
+            "pyobjc-framework-quartz",
+            "pyobjc-framework-screencapturekit",
         ],
         "desktop",
         runtime_paths,
