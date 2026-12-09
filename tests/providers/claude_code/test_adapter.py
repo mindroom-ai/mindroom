@@ -251,8 +251,8 @@ async def test_a_tool_turn_parks_the_process_and_its_results_continue_the_same_t
     ]
     assert [event.call for event in events if isinstance(event, ToolCallReady)] == asked.message.tool_calls
     assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
-        StreamProgress(produced_work=True, tool_args='{"key": "a"}', tool_call_key=1),
-        StreamProgress(produced_work=True, tool_args='{"key": "b"}', tool_call_key=2),
+        StreamProgress(produced_work=True, tool_args='{"key": "a"}', tool_call_key="toolu_a"),
+        StreamProgress(produced_work=True, tool_args='{"key": "b"}', tool_call_key="toolu_b"),
     ]
     assert asked.message.metrics.tokens.output_tokens == 20
     assert cli.events("tool_result") == []
@@ -1547,6 +1547,28 @@ async def test_a_call_to_a_tool_mindroom_did_not_offer_is_left_to_claude_code(
         == f"Saw <tool_use_error>Error: No such tool available: {expected}</tool_use_error>"
     )
     assert completed[0].message.tool_calls in (None, [])
+
+
+@pytest.mark.parametrize("start", [{}, {"id": None}], ids=["tool id", "message index"])
+async def test_guard_keeps_arguments_separate_after_an_unoffered_call(tmp_path: Path, start: dict[str, object]) -> None:
+    # Both calls use block index 0, and neither call's JSON fills a guard window on its own.
+    spaces = " " * 8_192
+    unoffered = {
+        "id": "toolu_unoffered",
+        "raw_name": "lookup",
+        "input": {"key": "ignored"},
+        "unknown": True,
+        "start": start,
+        "input_deltas": ['{"key":"ignored"}', spaces],
+    }
+    offered = {**call("toolu_offered", "a"), "start": start, "input_deltas": [spaces, '{"key":"a"}']}
+    cli = fake_cli(tmp_path, {"turns": [[{"tools": [unoffered]}, {"tools": [offered]}]]})
+    request = ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP])
+
+    events = await asyncio.wait_for(drain(pipeline_provider(cli.provider()), request), 10)
+
+    ready = [event.call for event in events if isinstance(event, ToolCallReady)]
+    assert ready == [tool_call("lookup", "toolu_offered", key="a")]
 
 
 async def test_a_mixed_batch_continues_the_parked_process_after_an_unoffered_call_refusal(tmp_path: Path) -> None:
