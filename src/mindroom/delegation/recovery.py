@@ -325,7 +325,11 @@ async def _cancel_delegations(
             continue
         retained, _ = match
         state.children[index] = retained
-        if retained.status not in TERMINAL_CHILD_STATUSES or child.status not in TERMINAL_CHILD_STATUSES:
+        if (
+            retained.status not in TERMINAL_CHILD_STATUSES
+            or not isinstance(child.status, str)
+            or child.status not in TERMINAL_CHILD_STATUSES
+        ):
             await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
         verified[retained.parent_requirement_id] = match
     for pause_id, hook_state in state.hooks.items():

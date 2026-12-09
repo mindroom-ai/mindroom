@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import stat
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import subagent_sessions_dir, tracking_dir
@@ -44,6 +44,10 @@ class _Session:
     @property
     def has_live_wait(self) -> bool:
         return bool(self.child.parent_requirement_id) and self.child.status not in TERMINAL_CHILD_STATUSES
+
+
+type _RootOwners = dict[str, list[tuple[dict[str, object], str]]]
+type _MemberAnchors = dict[tuple[str, str], _Session]
 
 
 def _read_json_object(path: Path) -> dict[str, object]:
@@ -134,14 +138,27 @@ def _claims(
 async def _journal_claims(
     store: EventJournalStore,
     sessions: Mapping[str, _Session],
-    root_owners: dict[str, list[dict[str, object]]],
+    root_owners: _RootOwners,
+    member_anchors: _MemberAnchors,
 ) -> AsyncIterator[tuple[_Session, str]]:
     cursor: str | None = None
     while page := await store.approval_continuations(limit=_PAGE_SIZE, after=cursor):
         for _, continuation in page:
             owners = tuple(subagent_owner(owner) for owner in continuation_owners(continuation))
-            # A team member's audit names its member run, not the continuation's root run.
-            root_owners.setdefault(continuation.run_id, []).append(owners[0])
+            run_id = continuation.run_id
+            root_owners.setdefault(run_id, []).append((owners[0], run_id))
+            if continuation.entity_kind == "team" and (member_owners := owners[1:]):
+                # Earlier cards can identify the member run through its root child, but not bind its descendants.
+                for call in (*continuation.calls, *continuation.earlier_calls):
+                    delegation_id, separator, _ = call.tool_call_id.partition(":")
+                    if (
+                        separator
+                        and (entry := sessions.get(delegation_id)) is not None
+                        and entry.payload.get("owner") in member_owners
+                        and entry.child.record_locator
+                        and ("parent_run_id" not in entry.payload or entry.payload["parent_run_id"] == run_id)
+                    ):
+                        member_anchors[delegation_id, run_id] = entry
             for claim in _claims(continuation, sessions, owners):
                 yield claim
         if len(page) < _PAGE_SIZE:
@@ -149,50 +166,73 @@ async def _journal_claims(
         cursor = page[-1][1].approval_id
 
 
+def _read_primary_run(
+    entry: _Session,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[dict[str, object] | None, bool]:
+    child = entry.child
+    if not child.record_locator:
+        return None, True
+    try:
+        locator = DelegationRecordLocator.from_dict(child.record_locator)
+        owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
+        run = owner.read_primary_run(locator)
+    except FileNotFoundError:
+        # Pre-record waits may still have a journal claim.
+        return None, True
+    except (TypeError, ValueError, KeyError, RuntimeError) as error:
+        logger.warning("subagent_parent_run_backfill_audit_unreadable", path=str(entry.path), error=str(error))
+        return None, False
+    if (run.get("delegation_id"), run.get("subagent_id")) != (child.delegation_id, child.subagent_id):
+        return None, True
+    return run, True
+
+
 def _audit_claims(
     sessions: Mapping[str, _Session],
-    root_owners: Mapping[str, list[dict[str, object]]],
+    root_owners: _RootOwners,
+    member_anchors: _MemberAnchors,
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[list[tuple[_Session, str]], bool]:
     claims: list[tuple[_Session, str]] = []
     clean = True
+    for (_, team_run_id), anchor in member_anchors.items():
+        run, readable = _read_primary_run(anchor, config, runtime_paths)
+        clean = clean and readable
+        if run is None or run.get("parent_delegation_id") is not None:
+            continue
+        member_run_id = run.get("parent_run_id")
+        if isinstance(member_run_id, str) and member_run_id and member_run_id != team_run_id:
+            # The journal scan matched this owner against the continuation's frozen member owners.
+            member_owner = cast("dict[str, object]", anchor.payload["owner"])
+            root_owners.setdefault(member_run_id, []).append((member_owner, team_run_id))
     for entry in sessions.values():
-        child = entry.child
-        if "parent_run_id" in entry.payload or not entry.has_live_wait or not child.record_locator:
+        if "parent_run_id" in entry.payload or not entry.has_live_wait:
             continue
-        try:
-            locator = DelegationRecordLocator.from_dict(child.record_locator)
-            owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
-            run = owner.read_primary_run(locator)
-        except FileNotFoundError:
-            # Pre-record waits may still have a journal claim.
-            continue
-        except (TypeError, ValueError, KeyError, RuntimeError) as error:
-            logger.warning("subagent_parent_run_backfill_audit_unreadable", path=str(entry.path), error=str(error))
-            clean = False
+        run, readable = _read_primary_run(entry, config, runtime_paths)
+        clean = clean and readable
+        if run is None:
             continue
         parent_id, parent_run_id = run.get("parent_delegation_id"), run.get("parent_run_id")
-        if not (
-            run.get("delegation_id") == child.delegation_id
-            and run.get("subagent_id") == child.subagent_id
-            and isinstance(parent_run_id, str)
-            and parent_run_id
-        ):
+        if not isinstance(parent_run_id, str) or not parent_run_id:
             continue
         session_owner = entry.payload.get("owner")
         if parent_id is None:
-            if session_owner not in root_owners.get(parent_run_id, ()):
-                continue
-        elif not (
+            claims.extend(
+                (entry, binding_run_id)
+                for owner, binding_run_id in root_owners.get(parent_run_id, ())
+                if session_owner == owner
+            )
+        elif (
             isinstance(parent_id, str)
             and (parent := sessions.get(parent_id)) is not None
             and parent.child.run_id == parent_run_id
             and parent.child.status not in TERMINAL_CHILD_STATUSES
             and session_owner == parent.child_owner
         ):
-            continue
-        claims.append((entry, parent_run_id))
+            claims.append((entry, parent_run_id))
     return claims, clean
 
 
@@ -226,8 +266,8 @@ def _write_backfills(backfills: Iterable[tuple[_Session, str]], receipt: Path, c
 # Legacy format: `subagent_sessions/<id>.json` stores the owner and child, but no top-level `parent_run_id`.
 # Last legacy release: v2026.12.307; the replacement writes `parent_run_id` at reservation (null for unbound turns).
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
-# primary audit snapshots corroborated by a journaled root owner or live parent handle. Never read workspace exports
-# or conversation DBs.
+# primary audit snapshots corroborated by a journaled root owner, member run proven by a journaled card and its
+# root child's audit, or live parent handle. Never read workspace exports or conversation DBs.
 # Malformed or conflicting records withhold the receipt; operational read errors or failed binding writes abort startup
 # for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
@@ -261,13 +301,15 @@ async def backfill_legacy_subagent_parent_runs(
             clean = False
 
     if any("parent_run_id" not in entry.payload for entry in sessions.values()):
-        root_owners: dict[str, list[dict[str, object]]] = {}
-        async for entry, parent_run_id in _journal_claims(store, sessions, root_owners):
+        root_owners: _RootOwners = {}
+        member_anchors: _MemberAnchors = {}
+        async for entry, parent_run_id in _journal_claims(store, sessions, root_owners, member_anchors):
             claim(entry, parent_run_id)
         audit_claims, audit_clean = await run_blocking_until_complete(
             _audit_claims,
             sessions,
             root_owners,
+            member_anchors,
             config,
             runtime_paths,
         )

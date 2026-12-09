@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -249,7 +249,11 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("parent_status", ["paused", ["completed"]], ids=["stale", "unhashable"])
+async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audit(
+    tmp_path: Path,
+    parent_status: object,
+) -> None:
     """The child completed before a crash left its audit record unfinished and its parent paused."""
     paths, config = test_runtime_paths(tmp_path), _config()
     owner = _identity("leader", "parent-session")
@@ -258,7 +262,7 @@ async def test_cancelling_a_paused_parent_repairs_an_already_settled_childs_audi
     await reserve_subagent_turn(child, owner=owner, runtime_paths=paths, parent_run_id="parent-run")
     parent = RunRecord(
         run_id="parent-run",
-        metadata={DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict()},
+        metadata={DELEGATION_STATE_KEY: {"children": [{**asdict(child), "status": parent_status}]}},
     )
     retained = replace(child, status="completed", result="Child finished")
     await update_subagent_turn(retained, paths)
