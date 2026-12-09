@@ -1,3 +1,10 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "license-expression==30.4.4",
+# ]
+# ///
 """Check the repository's locked dependencies against the SPDX license policy."""
 
 from __future__ import annotations
@@ -9,15 +16,15 @@ import re
 import sys
 import time
 import tomllib
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+import license_expression as le
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -71,7 +78,7 @@ LEGACY_NAMES = {
     "PSF-2.0": r"psfl?|python software foundation license",
     "Unlicense": r"the unlicense(?: \(unlicense\))?",
     "HPND": r"historical permission notice and disclaimer(?: \(hpnd\))?",
-    "BaKoMa-Fonts-Licence": r"bakoma fonts licen[cs]e",
+    "bakoma-fonts-1995": r"bakoma[ -]fonts[ -]licen[cs]e",
     "Public-Domain": r"public domain",
     "Commons-Clause": r"commons clause",
     "OSL": rf"open software license{VERSION}",
@@ -95,34 +102,45 @@ ALIASES = tuple(
 )
 # Neutral terms pass alone, but cannot rescue a disallowed OR branch.
 DISALLOWED, NEUTRAL, ALLOWED = -1, 0, 1
-PLACEHOLDERS = {"UNKNOWN", "NONE", "N/A", "NULL", "OTHER", "UNSPECIFIED", "SEE-LICENSE", "CUSTOM", "UNLICENSED"}
-NEUTRAL_NAMES = {"COMMERCIAL", "PROPRIETARY", "CLOSED", "PRIVATE"}
-# An unknown addendum can add restrictions even to a permissive base.
-ALLOWED_EXCEPTIONS = frozenset(
-    """
-    LLVM-exception Swift-exception Font-exception-2.0 Libtool-exception OpenSSL-exception
-    Universal-FOSS-exception-1.0 Classpath-exception-2.0 GCC-exception-2.0 GCC-exception-3.1
-    LGPL-3.0-linking-exception OCaml-LGPL-linking-exception OpenJDK-assembly-exception-1.0 FLTK-exception
-    Qt-LGPL-exception-1.1 Qwt-exception-1.0 SHL-2.0 SHL-2.1 WxWindows-exception-3.1 mif-exception Fawkes-Runtime-exception
-""".upper().split(),
+PLACEHOLDERS = {"unknown", "none", "n/a", "null", "other", "unspecified", "see-license", "custom", "unlicensed"}
+BENIGN_EXCEPTIONS = {"Permissive", "Copyleft Limited"}
+CATEGORY_RESULT = dict.fromkeys(BENIGN_EXCEPTIONS | {"Public Domain", "Patent License"}, ALLOWED)
+CATEGORY_RESULT.update(dict.fromkeys(("Proprietary Free", "Commercial"), NEUTRAL))
+# Policy distinguishes strong CeCILL from library copyleft CeCILL-C, and restricts PolyForm Strict.
+CATEGORY_OVERRIDES = dict.fromkeys(
+    ("cecill-1.1", "cecill-2.0", "cecill-2.0-fr", "cecill-2.1", "cecill-2.1-fr"),
+    "Copyleft",
 )
-PRECEDENCE = {"OR": 1, "AND": 2}
+CATEGORY_OVERRIDES.update({"cecill-c": "Copyleft Limited", "polyform-strict-1.0.0": "Source-available"})
+LICENSE_INDEX = le.get_license_index()
+SPDX = le.build_spdx_licensing(LICENSE_INDEX)
+# SPDX keys take precedence over ScanCode keys (BSL-1.0 is Boost, not Business Source).
+LICENSES = {row["license_key"]: row for row in LICENSE_INDEX} | {
+    key.lower(): row
+    for row in LICENSE_INDEX
+    for key in (row["spdx_license_key"], *row["other_spdx_license_keys"])
+    if key
+}
+LICENSE_RESULTS = {
+    key: DISALLOWED
+    if row["is_exception"]
+    else CATEGORY_RESULT.get(CATEGORY_OVERRIDES.get(row["license_key"], row["category"]), DISALLOWED)
+    for key, row in LICENSES.items()
+}
+LICENSE_RESULTS.update(dict.fromkeys(("bsd", "mpl", "artistic", "zpl", "lgpl", "upl", "afl"), ALLOWED))
+LICENSE_RESULTS.update(dict.fromkeys(("commercial", "proprietary", "closed", "private"), NEUTRAL))
+REF = re.compile(r"(?:documentref-[a-z0-9.-]+:)?licenseref-([a-z0-9.-]+)")
+LICENSE_ID = re.compile(r"[a-z0-9][a-z0-9.-]*\+?")
+# boolean.py can accept trailing operators or adjacent operands after a closing parenthesis.
+INVALID_OPERATORS = re.compile(r"(?ai)\)\s*(?!(?:AND|OR)(?=\s|\(|$))[^)\s]|(?:^|[\s)])(?:AND|OR)\s*$")
 OPERATOR = r"(?:AND|OR|WITH)\b"
 HEADER_PREFIX = r"(?:license|spdx-license-identifier):[ \t]*"
-HEADER = re.compile(rf"(?im)^[ \t]*{HEADER_PREFIX}([^\n]*(?:\n[ \t]*{OPERATOR}[^\n]*)*)")
+HEADER = re.compile(rf"(?im)^[ \t]*{HEADER_PREFIX}([^\n]*(?:\n[^\S\n]*{OPERATOR}[^\n]*)*)")
 BSD_TEXT = re.compile(
     r"(?im)^\s*(?:copyright [^\n]+(?:\s+all rights reserved\.)?\s+redistribution and use in source and binary forms|"
     r"BSD license \(see license\.[a-z]+ for details\), copyright)",
 )
 MIT_TEXT = re.compile(r"(?is)^(?:MIT\s+)?(?:copyright .{1,400}?\s+)?permission is hereby granted, free of charge")
-TOKENS = re.compile(r"[()]|[^\s()]+")
-IDENTIFIER = re.compile(
-    r"(?ai)(?!(?:AND|OR|WITH)\+?$)(?:N/A|(?:DocumentRef-[a-z0-9.-]+:LicenseRef-[a-z0-9.-]+|[a-z0-9][a-z0-9.-]*)\+?)",
-)
-DENIED = re.compile(
-    r"(?i)(?:A?GPL|SSPL|OSL|CPAL|BUSL|BSL|Commons-Clause|Elastic|PolyForm|FSL|RSAL|Prosperity)(?:[-.\dV].*)?"
-    r"|CECILL(?:[-.]?\d.*)?|CC-BY-NC(?:[-.].*)?",
-)
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
 PYPI_REGISTRY = re.compile(r"https://pypi\.org(?::443)?(?:/simple)?/?", re.IGNORECASE | re.ASCII)
@@ -213,66 +231,86 @@ def _legacy_id(name: str, match: re.Match[str]) -> str:
 
 
 def _normalize(text: str) -> str:
+    if not text.isascii():
+        return text
     text = " ".join(text.split())
     for pattern, name in ALIASES:
         text = pattern.sub(lambda match, name=name: _legacy_id(name, match), text)
     text = re.sub(SPACED_VERSION, lambda match: _legacy_id(match[1], match), text)
     # Legacy “GPLv2 or later” is one declaration, not a choice of GPL or an ID named “later”.
-    return re.sub(rf"(?i)\b((?:a?gpl|lgpl)(?:v|-)?[\d.]*){LATER}", r"\1-or-later", text)
+    return re.sub(rf"(?ai)\b((?:a?gpl|lgpl)(?:v|-)?[\d.]*){LATER}", r"\1-or-later", text)
 
 
-def _family(token: str) -> str:
-    return re.split(r"-(?=\d)|V(?=\d)|(?<=GPL)(?=\d)", token.upper().removesuffix("+"), maxsplit=1)[0]
+def _family(key: str) -> str:
+    return re.split(r"-v?(?=\d)|v(?=\d)|(?<=gpl)(?=\d)", key.lower().removesuffix("+"), maxsplit=1)[0]
 
 
-def _classify(token: str) -> int:
-    identifier = token.removesuffix("+").rsplit(":", 1)[-1]
-    name = identifier.removeprefix("LICENSEREF-")
-    # BSL-1.0 is the permissive Boost Software License, not the Business Source License.
-    if identifier in PLACEHOLDERS or (name != "BSL-1.0" and DENIED.fullmatch(name)):
-        return DISALLOWED
-    if identifier in NEUTRAL_NAMES or identifier.startswith(("LICENSEREF-", "DOCUMENTREF-")):
+# Only infer restrictions from families with no positively classified variant.
+RESTRICTED_FAMILIES = (
+    {_family(key) for key, result in LICENSE_RESULTS.items() if result == DISALLOWED}
+    - {_family(key) for key, result in LICENSE_RESULTS.items() if result != DISALLOWED}
+) | {"bsl", "polyform"}
+
+
+def _classify(key: str) -> int:
+    key = key.lower().removesuffix("+")
+    if key in LICENSE_RESULTS:
+        return LICENSE_RESULTS[key]
+    if re.fullmatch(r"lgplv?[23](?:-or-later)?", key):
+        return ALLOWED
+    if ref := REF.fullmatch(key):
+        # An unregistered reference cannot prove permission, but can name a restriction.
+        name = ref[1]
+        result = LICENSE_RESULTS.get(f"licenseref-{name}", LICENSE_RESULTS.get(name))
+        family = _family(name.removeprefix("scancode-"))
+        if result == DISALLOWED or (result is None and family in RESTRICTED_FAMILIES):
+            return DISALLOWED
         return NEUTRAL
-    return ALLOWED
+    return DISALLOWED
 
 
-def _parse(tokens: deque[str], minimum: int = 1) -> int:
-    base = tokens.popleft()
-    if base == "(":
-        result = _parse(tokens)
-        if tokens.popleft() != ")":
-            raise ValueError
-    elif IDENTIFIER.fullmatch(base):
-        result = _classify(base)
-        if tokens and tokens[0] == "WITH":
-            tokens.popleft()
-            exception = tokens.popleft()
-            if exception.endswith("+") or not IDENTIFIER.fullmatch(exception):
-                raise ValueError
-            if exception not in ALLOWED_EXCEPTIONS:
-                result = DISALLOWED
-    else:
-        raise ValueError
-    # Consume both operands. Only a confirmed allowed OR branch can rescue a denied one.
-    while tokens and (precedence := PRECEDENCE.get(tokens[0], 0)) >= minimum:
-        operator = tokens.popleft()
-        right = _parse(tokens, precedence + 1)
-        result = ALLOWED if operator == "OR" and ALLOWED in (result, right) else min(result, right)
-    return result
+type Expression = le.AND | le.OR | le.LicenseSymbol | le.LicenseWithExceptionSymbol
 
 
-def _evaluate(text: str) -> bool | None:
-    if text.isascii():
-        tokens = deque(TOKENS.findall(text.upper()))
-        with suppress(ValueError, IndexError, RecursionError):
-            result = _parse(tokens)
-            return None if tokens else result >= NEUTRAL
-    return None  # Malformed, not merely prohibited.
+def _expression(text: str) -> Expression | None:
+    if not text.isascii() or INVALID_OPERATORS.search(text):
+        return None
+    # boolean.py may raise IndexError or AssertionError for invalid parenthesized operands.
+    with suppress(le.ExpressionError, IndexError, AssertionError, RecursionError):
+        ast = SPDX.parse(text)
+        for symbol in SPDX.license_symbols(ast, decompose=False):
+            if isinstance(symbol, le.LicenseWithExceptionSymbol) and symbol.exception_symbol.key.endswith("+"):
+                return None
+            for part in symbol.decompose():
+                key = part.key.lower()
+                if key.removesuffix("+") in PLACEHOLDERS | {"and", "or", "with"}:
+                    return None
+                pattern = REF if key.startswith(("licenseref-", "documentref-")) else LICENSE_ID
+                if not pattern.fullmatch(key):
+                    return None
+        return ast
+    return None
+
+
+def _evaluate(ast: Expression) -> int:
+    if isinstance(ast, (le.AND, le.OR)):
+        results = [_evaluate(child) for child in ast.args]
+        # A neutral declaration passes alone but cannot rescue a disallowed alternative.
+        return ALLOWED if isinstance(ast, le.OR) and ALLOWED in results else min(results)
+    if isinstance(ast, le.LicenseWithExceptionSymbol):
+        row = LICENSES.get(ast.exception_symbol.key.lower())
+        if not row or not row["is_exception"] or row["category"] not in BENIGN_EXCEPTIONS:
+            return DISALLOWED
+        ast = ast.license_symbol
+    return _classify(ast.key)
 
 
 def license_allowed(expression: str) -> bool:
     """Parse the whole expression before accepting any permitted branch."""
-    return _evaluate(_normalize(expression)) is True
+    with suppress(RecursionError):
+        ast = _expression(_normalize(expression))
+        return ast is not None and _evaluate(ast) >= NEUTRAL
+    return False
 
 
 def _combined(terms: list[str]) -> str:
@@ -280,11 +318,16 @@ def _combined(terms: list[str]) -> str:
     if len(unique) <= 1:
         return next(iter(unique), "")
     # Preserve every declaration even if one is malformed; braces prevent repairing it by accident.
-    return " AND ".join(f"{{{term}}}" if _evaluate(term) is None else f"({term})" for term in unique)
+    return " AND ".join(f"{{{term}}}" if _expression(term) is None else f"({term})" for term in unique)
 
 
 def _text(value: object) -> str:
-    return value.strip() if isinstance(value, str) else ""
+    return value.strip(" \t\r\n") if isinstance(value, str) else ""
+
+
+def _restrictive_heading(text: str) -> bool:
+    first = text.partition(" ")[0].rstrip(",;").lower()
+    return first in PLACEHOLDERS or LICENSE_RESULTS.get(first) == DISALLOWED or _family(first) in RESTRICTED_FAMILIES
 
 
 def _legacy_declarations(text: str) -> list[str]:
@@ -292,7 +335,7 @@ def _legacy_declarations(text: str) -> list[str]:
         return []
     # Try the whole declaration first, including expressions wrapped across lines.
     declaration = _normalize(re.sub(rf"(?i)^{HEADER_PREFIX}", "", text))
-    if _evaluate(declaration) is not None:
+    if _expression(declaration) is not None:
         return [declaration]
 
     first, _, body = text.partition("\n")
@@ -303,9 +346,7 @@ def _legacy_declarations(text: str) -> list[str]:
     if re.match(rf"(?i)(?:\(|\S+ {OPERATOR})", heading) or re.match(rf"(?i)\s*(?:\(|{OPERATOR})", body):
         return [declaration]  # Don't discard part of an apparent expression.
     # Read recognizable titles and boilerplate, not incidental GPL mentions in their prose.
-    first_token = heading.partition(" ")[0].rstrip(",").upper()
-    named_heading = IDENTIFIER.fullmatch(heading) and heading != first.strip()
-    if _classify(first_token) == DISALLOWED or (body and named_heading):
+    if _restrictive_heading(heading) or (body and _expression(heading) is not None):
         declaration = heading
     elif BSD_TEXT.search(text):
         declaration = "BSD"
@@ -316,17 +357,23 @@ def _legacy_declarations(text: str) -> list[str]:
     return [declaration, *headers]
 
 
-def _families(text: str) -> set[str]:
-    tokens = ["", *TOKENS.findall(text.upper())]
-    return {_family(tok) for prev, tok in pairwise(tokens) if prev != "WITH" and IDENTIFIER.fullmatch(tok)}
+def _families(text: str) -> set[tuple[str, int]]:
+    ast = _expression(text)
+    if ast is not None:
+        return {
+            (_family(next(symbol.decompose()).key), _evaluate(symbol))
+            for symbol in SPDX.license_symbols(ast, decompose=False)
+        }
+    # A legacy grant in prose can still name its base license.
+    return {(_family(match[1]), _classify(match[1]))} if (match := re.match(r"(?i)^(\S+) WITH ", text)) else set()
 
 
 def _classifier_title(title: str) -> str:
     title = _normalize(title)
-    if (match := re.fullmatch(r"(.+) \(([^()]*)\)", title)) and IDENTIFIER.fullmatch(match[2]):
-        # A parenthetical can clarify the title, but cannot erase a disallowed term in it.
-        denied = any(_classify(tok.rstrip(",;")) == DISALLOWED for tok in TOKENS.findall(match[1].upper()))
-        return match[1] if denied else match[2]
+    if (match := re.fullmatch(r"(.+) \(([^()]*)\)", title)) and _expression(match[2]) is not None:
+        # A parenthetical can clarify a prose title, but cannot replace a declared license term.
+        prefix = match[1]
+        return prefix if _restrictive_heading(prefix) or _expression(prefix) is not None else match[2]
     return title
 
 
@@ -340,10 +387,12 @@ def _pypi_license(info: RegistryMetadata) -> str:
     for label in classifiers if isinstance(classifiers, list) else ():
         if isinstance(label, str) and label.startswith("License :: "):
             term = _classifier_title(label.rsplit(" :: ", 1)[-1])
-            if term and term not in {"OSI Approved", "DFSG approved"} and _family(term) not in families:
+            if not term or term in {"OSI Approved", "DFSG approved"}:
+                continue
+            if not (classified := _families(term)) or not classified <= families:
                 terms.append(term)
     # A legacy missing-field marker can defer to actual classifiers, but can't grant permission itself.
-    return _combined(terms) or (legacy if legacy.upper() in PLACEHOLDERS else "")
+    return _combined(terms) or (legacy if legacy.lower() in PLACEHOLDERS else "")
 
 
 def _npm_license(info: RegistryMetadata) -> str:
@@ -458,10 +507,10 @@ def _check_policy(
             if not expression:
                 undeclared += 1
                 continue
-            if _evaluate(expression):
+            if license_allowed(expression):
                 continue
             reviewed = ALLOWLIST.get((package.ecosystem, package.name))
-            if reviewed and TOKENS.findall(reviewed.upper()) == TOKENS.findall(expression.upper()):
+            if reviewed and expression.isascii() and reviewed.lower() == expression.lower():
                 exceptions.append(package)
                 continue
             issue = "license not permitted by policy"

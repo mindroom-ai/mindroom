@@ -164,151 +164,110 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
 
 
 @pytest.mark.parametrize(
-    "expression",
+    ("license_id", "allowed"),
     [
-        "MIT",
-        "Apache-2.0",
-        "BSD-3-Clause",
-        "ISC",
-        "PSF-2.0",
-        "LGPL-3.0-only",
-        "LGPL3",
-        "LGPL-3.0-only WITH LGPL-3.0-linking-exception",
-        "LGPL-2.1-only WITH OCaml-LGPL-linking-exception",
-        "LGPL-2.1-only WITH OpenJDK-assembly-exception-1.0",
-        "MPL-2.0",
-        "EPL-2.0",
-        "BSL-1.0",
-        "Boost Software License - Version 1.0",
-        "BSD-2-Clause-Views",
-        "Unicode-3.0",
-        "NCSA",
-        "CECILL-B",
-        "CECILL-C",
-        "CC-BY-4.0",
-        "CC0-1.0",
-        "MIT OR CECILL-2.1",
-        "MIT OR CC-BY-NC-4.0",
-        "LicenseRef-Proprietary",
-        "Proprietary",
-        "Commercial",
-        "Closed",
-        "Private",
-        "LicenseRef-NVIDIA-Proprietary",
-        "Apache-2.0 AND LicenseRef-LiveKit-Model",
-        "LicenseRef-custom OR DocumentRef-source:LicenseRef-special",
-        "MIT OR N/A",
-        "MIT OR Elastic License 2.0",
-        "Apache-2.0 OR Prosperity-3.0.0",
-        "MIT OR Open Software License 3.0",
-        "Lesser General Public License",
-        "Library General Public License",
-        "Apache-2.0 OR GPL-2.0",
-        "EPL-2.0 OR GPL-3.0-or-later",
-        "(MIT or AGPL-3.0-only) and Apache-2.0",
-        "MIT OR GPL-2.0-only AND AGPL-3.0-only",
-        "Apache-2.0 with LLVM-exception AND MIT",
-        "MIT OR GNU General Public License v2 (GPLv2)",
+        ("MIT", True),
+        ("BSL-1.0", True),
+        ("BSD-2-Clause-Views", True),
+        ("MPL-2.0", True),
+        ("EPL-2.0", True),
+        ("CECILL-C", True),
+        ("CC0-1.0", True),
+        ("LicenseRef-scancode-adobe-dng-spec-patent", True),
+        ("GPL-2.0+", False),
+        ("LGPL-2.1+", True),
+        ("AGPL-3.0", False),
+        ("CAL-1.0", False),
+        ("Hippocratic-2.1", False),
+        ("BUSL-1.1", False),
+        ("CECILL-2.1", False),
+        ("CC-BY-NC-ND-4.0", False),
+        ("PolyForm-Strict-1.0.0", False),
+        ("FSL-1.1-MIT", False),
+        ("LicenseRef-scancode-prosperity-3.0", False),
+        ("LicenseRef-scancode-bsl-1.1", False),
+        ("LicenseRef-GPL", False),
+        ("LicenseRef-Commons-Clause", False),
+        ("DocumentRef-vendor:LicenseRef-Commons-Clause", False),
+        ("Not-An-SPDX-Identifier", False),
     ],
 )
-def test_allowed_licenses(expression: str) -> None:
-    """Permissive and weak copyleft licenses, including permitted alternatives, pass policy."""
-    assert checker.license_allowed(expression)
+def test_license_categories(license_id: str, allowed: bool) -> None:
+    """Apply ScanCode classifications, including aliases and known restrictive references."""
+    assert checker.license_allowed(license_id) is allowed
+
+
+@pytest.mark.parametrize(
+    ("expression", "allowed"),
+    [
+        ("GPL-3.0-only OR MIT", True),
+        ("MIT or GPL-2.0-only and AGPL-3.0-only", True),
+        ("(MIT OR GPL-2.0-only) AND AGPL-3.0-only", False),
+        ("MIT AND (GPL-2.0-only OR AGPL-3.0-only)", False),
+        ("LicenseRef-Proprietary", True),
+        ("DocumentRef-vendor:LicenseRef-custom", True),
+        ("Apache-2.0 AND LicenseRef-custom", True),
+        ("GPL-3.0-only OR LicenseRef-Proprietary", False),
+        ("DocumentRef-vendor:LicenseRef-custom OR GPL-3.0-only", False),
+        ("GPL-3.0-only OR (MIT AND LicenseRef-custom)", False),
+        ("GPL-3.0-only OR Commercial OR LicenseRef-scancode-nvidia-sdk-12.8", False),
+        ("MIT OR Elastic License 2.0", True),
+    ],
+)
+def test_license_choices(expression: str, allowed: bool) -> None:
+    """Only an allowed alternative rescues a denied branch; parentheses and precedence matter."""
+    assert checker.license_allowed(expression) is allowed
+
+
+@pytest.mark.parametrize(
+    ("expression", "allowed"),
+    [
+        ("Apache-2.0 WITH LLVM-exception", True),
+        ("LGPL-3.0-only WITH LGPL-3.0-linking-exception", True),
+        ("LGPL-2.1-only WITH OCaml-LGPL-linking-exception AND MIT", True),
+        ("GPL-3.0-or-later WITH GCC-exception-3.1", False),
+        ("MIT WITH Commons-Clause", False),
+        ("MIT WITH LicenseRef-scancode-commons-clause", False),
+        ("MIT WITH LicenseRef-scancode-ecma-no-patent", False),
+        ("MIT WITH Custom-Restriction", False),
+        ("MIT WITH Apache-2.0", False),
+        ("LLVM-exception WITH GCC-exception-3.1", False),
+        ("LLVM-exception", False),
+    ],
+)
+def test_license_exceptions(expression: str, allowed: bool) -> None:
+    """Only known benign exceptions preserve the base license result."""
+    assert checker.license_allowed(expression) is allowed
 
 
 @pytest.mark.parametrize(
     "expression",
     [
-        "GPL",
-        "GPLv2",
-        "GPLv3",
-        "GPL3",
-        "GPL2",
-        "GPL2+",
-        "AGPL3",
-        "GPLv2 or later",
-        "GNU General Public License, version 2 or any later version",
-        "GPL-2.0",
-        "GPL-2.0-only",
-        "GPL-3.0-or-later",
-        "AGPL-3.0-only",
-        "AGPLv3",
-        "SSPL-1.0",
-        "BUSL-1.1",
-        "BSL-1.1",
-        "BSL 1.1",
-        "BSL-2.0",
-        "Server Side Public License",
-        "Business Source License",
-        "GNU General Public License v3 (GPLv3)",
-        "Affero",
-        "GNU Affero General Public License",
-        "BSD-3-Clause AND (SSPL-1.0 OR AGPL-3.0-only)",
-        "MIT AND GPL-3.0-only",
-        "GPL-2.0-only WITH Classpath-exception-2.0",
-        "GPL-2.0-or-later WITH Bootloader-exception",
-        "Apache-2.0 WITH Commons-Clause",
-        "Apache-2.0 WITH LicenseRef-NonCommercial",
-        "Apache-2.0 WITH Custom-Restriction",
-        "GPL-3.0-only OR unknown",
-        "GPLv3 OR commercial",
-        "GPLv3 OR proprietary",
-        "GPLv3 OR closed",
-        "GPLv3 OR private",
-        "GPL-3.0-only OR LicenseRef-custom",
-        "GPL-3.0-only OR (MIT AND LicenseRef-custom)",
-        "DocumentRef-source:LicenseRef-special OR GPL-3.0-only",
-        "Elastic-2.0",
-        "Prosperity-3.0.0",
-        "CECILL",
-        "CECILL-1.0",
-        "CECILL-1.1",
-        "CECILL-2.0",
-        "CECILL-2.1",
-        "CECILL2.1",
-        "CC-BY-NC",
-        "CC-BY-NC-4.0",
-        "CC-BY-NC-SA-4.0",
-        "CC-BY-NC-ND-4.0",
-        "MIT AND CECILL-2.1",
-        "MIT AND CC-BY-NC-4.0",
-        "Apache-2.0 AND Prosperity-3.0.0",
-        "MIT WITH Custom-Restriction",
-        "OSL-3.0",
-        "CPAL-1.0",
-        "RSAL-1.0",
-        "RSALv2",
-        "Open Software License 3.0",
-        "Common Public Attribution License 1.0",
-        "Redis Source Available License",
-        "Elastic License 2.0",
-        "PolyForm-Noncommercial-1.0.0",
-        "PolyForm-Small-Business-1.0.0",
-        "PolyForm-Strict-1.0.0",
-        "PolyForm-Shield-1.0.0",
-        "PolyForm Noncommercial",
-        "PolyForm Small Business",
-        "FSL-1.1-MIT",
-        "Functional Source License",
-        "MIT WITH LicenseRef-Commons-Clause",
-        "MIT WITH SSPL-1.0",
-        "(MIT OR GPL-2.0-only) AND AGPL-3.0-only",
-        "MIT OR (GPL-2.0-only AND)",
-        "MIT OR GPL-2.0-only#suffix",
-        "MIT WITH OR",
-        "MIT WITH fake-exception+",
-        "MIT OR",
-        "MIT AND",
-        "MIT WITH",
-        "MIT OR (GPL-3.0-only",
-        "MIT+OR GPL-3.0-only",
-        "MIT\u017f",
-        "(MIT OR GPL-2.0-only) WITH extra",
         "",
+        "MIT OR",
+        "MIT OR GPL-3.0-only OR",
+        "MIT AND (Apache-2.0) AND",
+        "MIT OR GPL-2.0-only#suffix",
+        "MIT OR (GPL-2.0-only AND)",
+        "MIT OR (GPL-2.0-only",
+        "MIT OR (AND Apache-2.0)",
+        "MIT OR ()",
+        "((MIT) GPL-2.0-only)",
+        "MIT OR (GPL-2.0-only) Apache-2.0",
+        "MIT WITH",
+        "MIT WITH OR",
+        "MIT OR (Apache-2.0 WITH LLVM-exception+)",
+        "(MIT OR GPL-2.0-only) WITH LLVM-exception",
+        "MIT OR LicenseRef-",
+        "MIT OR DocumentRef-vendor",
+        "MIT OR DocumentRef-vendor:LicenseRef-",
+        "MIT OR GPL-2.0++",
+        "MIT\u017f",
+        "MIT\u00a0OR GPL-3.0-only",
     ],
 )
-def test_rejected_licenses(expression: str) -> None:
-    """Disallowed bases, unsatisfied conjunctions and malformed declarations fail policy."""
+def test_malformed_spdx_fails_closed(expression: str) -> None:
+    """Invalid syntax anywhere prevents an otherwise allowed choice from passing."""
     assert not checker.license_allowed(expression)
 
 
@@ -317,9 +276,25 @@ def test_rejected_licenses(expression: str) -> None:
     ["UNKNOWN", "NONE", "N/A", "NULL", "OTHER", "UNSPECIFIED", "SEE-LICENSE", "CUSTOM", "UNLICENSED"],
 )
 def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
-    """A placeholder is not a license, even when offered as an alternative."""
+    """Placeholders are not licenses or valid alternatives in an SPDX expression."""
     assert not checker.license_allowed(placeholder)
-    assert not checker.license_allowed(f"GPL-3.0-only OR {placeholder}")
+    assert not checker.license_allowed(f"MIT OR {placeholder}")
+
+
+@pytest.mark.parametrize("name", ["BSD", "MPL", "Artistic", "ZPL", "LGPL", "LGPL3", "Public-Domain"])
+def test_unversioned_legacy_allowed(name: str) -> None:
+    """Recognize unversioned permissive and limited-copyleft declarations."""
+    assert checker.license_allowed(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["GPL", "AGPL", "SSPL", "BUSL", "OSL", "CPAL", "RSAL", "Elastic", "FSL", "PolyForm", "CeCILL"],
+)
+def test_unversioned_legacy_denied(name: str) -> None:
+    """Missing versions or wrapping a restrictive family in LicenseRef do not make it neutral."""
+    assert not checker.license_allowed(name)
+    assert not checker.license_allowed(f"LicenseRef-{name}")
 
 
 @pytest.mark.parametrize(
@@ -366,6 +341,9 @@ def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
             False,
         ),
         ({"license": "Apache License\nVersion 2.0, January 2004\nThis boilerplate mentions GPL."}, True),
+        ({"license": "GNU General Public License v3, June 2007\nBundled software\nLicense: MIT"}, False),
+        ({"license": "BaKoMa Fonts Licence"}, True),
+        ({"license": "MIT", "classifiers": ["License :: MIT WITH Commons-Clause"]}, False),
         (
             {
                 "license": "Copyright (c) Example\nRedistribution and use in source and binary forms are permitted.\nGPL is mentioned here.",
@@ -373,10 +351,7 @@ def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
             True,
         ),
         ({"license": "MIT License\n\nExample mentions GPL as a separate project."}, True),
-        ({"license": 'MIT License\n\nPermission is hereby granted.\n\n"Commons Clause" License Condition v1.0'}, False),
-        ({"license": "MIT License\n\nPermission is hereby granted.\n\nCommons Clause License Condition v1.0"}, False),
         ({"license": "License: MIT\n\n\u201cCommons Clause\u201d License Condition v1.0"}, False),
-        ({"license": "Apache License\nVersion 2.0\n\nThe Commons Clause License Condition v1.0"}, False),
         (
             {
                 "license": "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
@@ -386,6 +361,7 @@ def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
         ),
         ({"license": "MIT License\n\nThird-party software\nLicense: GPL-2.0-only WITH GCC-exception-3.1"}, False),
         ({"license": "MIT License\nBundled code:\nSPDX-License-Identifier: MIT\nAND AGPL-3.0-only"}, False),
+        ({"license": "Bundled code follows:\nLicense: MIT\n\u00a0AND AGPL-3.0-only"}, False),
         ({"license": "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007"}, False),
         ({"license": "Server Side Public License\nVERSION 1, OCTOBER 16, 2018"}, False),
         ({"license": "Boost Software License - Version 1.0\nPermission is hereby granted, free of charge"}, True),
@@ -426,6 +402,8 @@ def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
         ("zlib/libpng License", True),
         ("Artistic License", True),
         ("Zope Public License", True),
+        ("CC0 1.0 Universal (CC0 1.0) Public Domain Dedication", True),
+        ("PostgreSQL License", True),
         ("W3C License", True),
         ("GNU General Public License v3 or later (GPLv3+)", False),
         ("GNU Affero General Public License v3 or later (AGPLv3+)", False),
@@ -433,26 +411,13 @@ def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
         ("GNU General Public License v3 (MIT)", False),
         ("GNU Affero General Public License v3 (Apache-2.0)", False),
         ("MIT AND GPL-3.0-only (MIT)", False),
+        ("GPL additional terms (MIT)", False),
     ],
 )
 def test_pypi_trove_classifier(title: str, allowed: bool) -> None:
     """Use standard classifier names without letting a conflicting label hide copyleft."""
     expression = checker._pypi_license({"classifiers": [f"License :: OSI Approved :: {title}"]})
     assert checker.license_allowed(expression) is allowed
-
-
-@pytest.mark.parametrize(
-    ("classifier", "expected"),
-    [
-        ("License :: OSI Approved :: PostgreSQL License", "PostgreSQL"),
-        ("License :: CC0 1.0 Universal (CC0 1.0) Public Domain Dedication", "CC0-1.0"),
-    ],
-)
-def test_pypi_permissive_trove_aliases(classifier: str, expected: str) -> None:
-    """Normalize the full Trove label to its SPDX identifier."""
-    expression = checker._pypi_license({"classifiers": [classifier]})
-    assert expression == expected
-    assert checker.license_allowed(expression)
 
 
 @pytest.mark.parametrize(

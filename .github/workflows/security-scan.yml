@@ -76,4 +76,4 @@ jobs:
           restore-keys: dependency-licenses-v3-
       - name: Check locked dependency licenses
         if: steps.license_changes.outputs.run == 'true'
-        run: python .github/scripts/check_dependency_licenses.py --cache-file "$RUNNER_TEMP/dependency-licenses-cache.json"
+        run: uv run --script .github/scripts/check_dependency_licenses.py --cache-file "$RUNNER_TEMP/dependency-licenses-cache.json"
