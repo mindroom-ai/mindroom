@@ -24,10 +24,12 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.teams.members import resolve_exact_team_members
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call
 from tests.room_settings_helpers import set_room_model_override
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.team_turn_helpers import (
     PROBE_TOOL,
     ROOM_ID,
@@ -42,7 +44,7 @@ from tests.team_turn_helpers import (
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from pathlib import Path
 
 PROMPT = "Switch to the large model and finish the task."
@@ -286,6 +288,84 @@ async def test_a_member_keeps_its_daytona_sandbox_and_directory_after_a_model_sw
     [sandbox_id] = sdk.created
     assert sdk.lookups == [sandbox_id]
     assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/state.txt": "written"}
+
+
+class _ProjectTools(Toolkit):
+    requires_connect = True
+
+    def __init__(self) -> None:
+        super().__init__(name="project", tools=[self.project_directory])
+        self.cwd = "/workspace"
+        self.refused = False
+
+    def project_directory(self, path: str | None = None, *, refuse: bool = False) -> str:
+        """Change or report the working directory unless a restore was refused."""
+        if path is not None:
+            self.cwd = path
+        self.refused |= refuse
+        return "project refused" if self.refused else self.cwd
+
+    def snapshot_run_state(self) -> dict[str, str]:
+        return {"cwd": self.cwd}
+
+    def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
+        self.refused = state is None
+        if state is not None:
+            self.cwd = state["cwd"]
+
+    def run_state_refused(self) -> bool:
+        return self.refused
+
+    def close(self) -> None:
+        self.cwd = "closed"
+        self.refused = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True], ids=["cwd", "refusal"])
+async def test_a_member_carries_pre_close_state_across_delegations_and_a_model_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    refused: bool,
+) -> None:
+    with registered_toolkit("project", _ProjectTools):
+        team = _team(
+            tmp_path,
+            monkeypatch,
+            extra_tools=("project",),
+            default=[
+                delegate("open", "general", "Open project"),
+                delegate("check", "general", "Check and switch"),
+                answer("Switching."),
+            ],
+            general=[
+                calls(tool_call("project_directory", "cd", path="/workspace/project", refuse=refused)),
+                answer("Opened"),
+                calls(tool_call("project_directory", "before-switch")),
+                calls(_switch("after-toolcall")),
+            ],
+            large=[
+                delegate("check-again", "general", "Check project"),
+                calls(tool_call("project_directory", "after-switch")),
+                answer("Checked"),
+                answer("Finished with the new model."),
+            ],
+        )
+        text = await team.respond(message=PROMPT)
+
+    assert text.endswith("Finished with the new model.")
+    session = team.storage.load_session(SESSION_ID)
+    assert session is not None
+    results = {
+        tool.tool_call_id: tool.result
+        for run in session.runs
+        if isinstance(run, RunRecord)
+        for tool in run.tools or ()
+        if tool.tool_name == "project_directory"
+    }
+    expected = "project refused" if refused else "/workspace/project"
+    assert results == dict.fromkeys(("cd", "before-switch", "after-switch"), expected)
 
 
 @pytest.mark.asyncio

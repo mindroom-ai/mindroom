@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopState
     from mindroom.agent_loop.tools import ToolBatch
     from mindroom.event_journal.approval_calls import ApprovalCall
+    from mindroom.tool_system.tool_function import ToolkitClose
     from tests.fakes.scripted_model import ScriptedModel
 
 
@@ -65,8 +66,20 @@ def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated_actio
 
     def build() -> MemberBuild:
         daytona = _DaytonaTools(api_key="test-key", persistent=True, sandbox_id=sandbox_id)
-        adapted = adapt_toolkit(daytona, key="daytona")
-        adapted = replace(adapted, run_state=run_state_checkpoint(daytona, registered_name="daytona"))
+        fresh_state = daytona.snapshot_run_state()
+
+        async def connect() -> ToolkitClose:
+            async def close() -> None:
+                # Simulate a connected plugin that clears its cwd and refusal during cleanup.
+                daytona.restore_run_state(fresh_state)
+
+            return close
+
+        adapted = replace(
+            adapt_toolkit(daytona, key="daytona"),
+            connect=connect,
+            run_state=run_state_checkpoint(daytona, registered_name="daytona"),
+        )
         return MemberBuild(
             spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=(adapted,)),
             new_hooks=lambda: replace(NO_HOOKS, plan_tool_batch=plan_batch) if gated_action is not None else NO_HOOKS,

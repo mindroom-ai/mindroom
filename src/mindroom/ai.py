@@ -137,7 +137,6 @@ from mindroom.tool_system.events import (
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
-from mindroom.tool_system.toolkit_run_state import restore_toolkit_states
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
@@ -734,7 +733,7 @@ async def _start_agent_run(
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
     initial_state = run_context.turn.initial_toolkit_state
     if not minimal and initial_state is not None:
-        restore_toolkit_states(spec.toolkit_checkpoints, initial_state.states)
+        initial_state.restore(spec.toolkit_checkpoints)
     if cli and minimal:
         spec, hooks = await minimal_attempt(
             build,

@@ -5,11 +5,14 @@ from __future__ import annotations
 from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 from mindroom.constants import tracking_dir
 from mindroom.tool_system.toolkit_run_state import (
+    InitialToolkitState,
+    ToolkitRunState,
     adelete_toolkit_run_state,
     aload_toolkit_run_state,
     asave_toolkit_run_state,
@@ -18,6 +21,30 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def test_captured_state_owns_its_nested_json() -> None:
+    """Neither the old toolkit's cleanup nor the next toolkit can mutate the carried state."""
+    live = {"nested": [{"cwd": "project"}]}
+    restore = Mock()
+    checkpoint = ToolkitRunState("project", lambda: live, restore)
+    state = InitialToolkitState.capture((checkpoint,))
+    assert state is not None
+    live["nested"][0]["cwd"] = "closed"
+    live["nested"].append({"cwd": "elsewhere"})
+    expected = {"project": {"nested": [{"cwd": "project"}]}}
+    assert state.states == expected
+    state.restore((checkpoint,))
+    restore.call_args.args[0]["nested"].clear()
+    assert state.states == expected
+
+
+@pytest.mark.parametrize("states", [None, {"project": {"cwd": "project"}}])
+def test_capture_does_not_drop_a_composite_refusal(states: dict | None) -> None:
+    """Even a composite with no snapshot, or a snapshot that looks healthy, can be refused."""
+    checkpoint = ToolkitRunState(None, lambda: states, Mock(), lambda: True)
+    state = InitialToolkitState.capture((checkpoint,))
+    assert state == InitialToolkitState(states, refused=True)
 
 
 @pytest.mark.asyncio

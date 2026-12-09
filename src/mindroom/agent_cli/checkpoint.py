@@ -156,7 +156,7 @@ class BatchCheckpoint:
             raise RuntimeError(msg)
         assert run.session_id is not None
         runtime_paths = self.catalog.runtime_paths
-        if self.catalog.has_stateful_toolkits and not self._approval_handed_off:
+        if (self.catalog.has_stateful_toolkits or self.catalog.has_deferred_toolkits) and not self._approval_handed_off:
             await asave_toolkit_run_state(
                 runtime_paths,
                 session_id=run.session_id,

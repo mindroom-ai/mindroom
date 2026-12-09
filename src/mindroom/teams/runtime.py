@@ -157,8 +157,6 @@ def continue_team(
         prepared = [(plan, await plan.prepare_build()) for plan in plans]
         for plan, build in prepared:
             resumed = await members.resume(plan, build)
-            if resumed.status is not RunStatus.paused and build is not plan.built:
-                plan.member.adopt_resumed_build(build)
             if resumed.status is RunStatus.paused:
                 record.member_responses.append(resumed)
             else:
@@ -321,7 +319,7 @@ def _leader_spec(spec: TeamSpec, record: TeamRunRecord, run_member: MemberRunner
                 member.set_restored_state(InitialToolkitState(dict(state) if isinstance(state, Mapping) else None))
             elif member.id in prior_completed:
                 # A member that already ran cannot assume a missing snapshot means untouched toolkits.
-                member.set_restored_state(InitialToolkitState(None))
+                member.set_restored_state(InitialToolkitState(None, refused=True))
 
     leader = spec.leader
     delegation = delegate_functions(spec.members, spec.mode, record=record, run_member=run_member)
@@ -364,8 +362,16 @@ class _MemberRuns:
     active_members: dict[str, RunRecord] = field(default_factory=dict)
     tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict)
 
-    def _member_hooks(self, build: MemberBuild, run_id: str) -> LoopHooks:
+    def _member_hooks(self, member: TeamMember, build: MemberBuild, run_id: str) -> LoopHooks:
         hooks = build.hooks(run_id)
+        on_toolkit_state = hooks.on_toolkit_state
+
+        def record_toolkit_state(state: InitialToolkitState | None) -> None:
+            member.record_toolkit_state(state)
+            if on_toolkit_state is not None:
+                on_toolkit_state(state)
+
+        hooks = replace(hooks, on_toolkit_state=record_toolkit_state)
         if self.on_usage_updated is None:
             return hooks
         return replace(hooks, on_usage_updated=_compose_usage_hooks(hooks.on_usage_updated, self._note_member_usage))
@@ -379,14 +385,14 @@ class _MemberRuns:
     async def run(self, member: TeamMember, task: str) -> RunRecord:
         """Run ``member`` on the leader's task as a child of the team run; the task text is its whole input.
 
-        The member's first run builds it (``TeamMember.ensure_built``). A member that cannot be built ends the run as
+        The member's first run builds it (``TeamMember.build_for_run``). A member that cannot be built ends the run as
         failed with why (``fail_unbuilt_run``), so the leader reads the reason as it reads a failed run's, and the team
         run goes on. The member's tools read the team run's metadata, which only the team's record stores.
         """
         ctx = self._member_context(str(uuid4()))
         run_input = [Message(role="user", content=task)]
         try:
-            build = await member.ensure_built()
+            build = await member.build_for_run()
         except Exception as error:
             logger.warning(
                 "team_member_build_failed",
@@ -407,7 +413,7 @@ class _MemberRuns:
             build.spec,
             run_input,
             ctx=ctx,
-            hooks=self._member_hooks(build, ctx.run_id),
+            hooks=self._member_hooks(member, build, ctx.run_id),
             persist=self._persist,
             request_template=build.request_template,
         )
@@ -421,7 +427,7 @@ class _MemberRuns:
             planned.plan,
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             context=self._member_context,
-            hooks=self._member_hooks(build, paused.run_id),
+            hooks=self._member_hooks(planned.member, build, paused.run_id),
             persist=self._persist,
             request_template=build.request_template,
         )

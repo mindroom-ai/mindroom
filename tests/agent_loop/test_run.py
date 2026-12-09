@@ -44,6 +44,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.toolkit_run_state import ToolkitRunState
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import add, boom, collect, context, echo, external, gated, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -307,7 +308,7 @@ async def test_a_provider_error_stores_an_error_record_with_the_error_text_and_r
 
 @pytest.mark.asyncio
 async def test_a_failed_run_ends_its_stream_with_its_stored_record_then_raises() -> None:
-    """A failed run's record ends its stream as a finished run's does: stored first, then the failure is raised."""
+    """A broken toolkit snapshot cannot keep the stream from reporting the stored record and original error."""
     log: list[str] = []
 
     async def persist(record: RunRecord) -> None:
@@ -317,10 +318,17 @@ async def test_a_failed_run_ends_its_stream_with_its_stored_record_then_raises()
         msg = "Rate limited"
         raise RateLimited(msg, provider="Synthetic")
 
+    def snapshot() -> dict[str, str]:
+        log.append("snapshot")
+        msg = "Snapshot failed"
+        raise ValueError(msg)
+
+    adapted = replace(toolkit(add), run_state=ToolkitRunState("calculator", snapshot, lambda _state: None))
     events = run_agent(
-        spec(ScriptedModel([[Await(throttle)]])),
+        spec(ScriptedModel([[Await(throttle)]]), adapted),
         _prompt(),
         ctx=context(),
+        hooks=replace(NO_HOOKS, on_toolkit_state=lambda _state: log.append("captured")),
         persist=persist,
         request_template=EMPTY_REQUEST,
     )
@@ -336,7 +344,7 @@ async def test_a_failed_run_ends_its_stream_with_its_stored_record_then_raises()
     with pytest.raises(RateLimited, match="Rate limited"):
         await consume()
 
-    assert log == ["stored ERROR", "finished"]
+    assert log == ["stored ERROR", "snapshot", "finished"]
     [record] = finished
     assert (record.status, record.error) == (RunStatus.error, "Rate limited")
 

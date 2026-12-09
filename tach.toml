@@ -939,7 +939,6 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
-    "mindroom.tool_system.toolkit_run_state",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
     "mindroom.providers.login_notices",
@@ -6575,7 +6574,6 @@ depends_on = [
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.toolkit_run_state",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.resolution",
     "mindroom.turn_model",
@@ -6600,7 +6598,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.teams.spec"
-depends_on = ["mindroom.background_tasks", "mindroom.tool_system.toolkit_run_state"]
+depends_on = ["mindroom.background_tasks"]
 visibility = [
     "mindroom.approval.continuation_runner",
     "mindroom.responder_availability",

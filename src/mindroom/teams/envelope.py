@@ -100,7 +100,6 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
-from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 
@@ -130,6 +129,7 @@ if TYPE_CHECKING:
     from mindroom.teams.runtime import TeamRunEvent, TeamUsageHook
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.owner_tools import OwnerToolOffer
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TeamTurnModelSelection, TurnBudget
 
@@ -914,11 +914,8 @@ class _TeamTurn:
     def _carry_member_toolkit_states(self, attempt: TeamAttempt) -> None:
         """Remember member toolkit state for the next attempt without building unused members."""
         for member in attempt.team.members:
-            if (state := member.snapshot_reusable_state()) is not None:
-                self.member_toolkit_states[member.id] = InitialToolkitState(state)
-            elif member.built is not None and member.built.spec.toolkit_checkpoints:
-                # A refused state must not become a fresh toolkit when the member is rebuilt.
-                self.member_toolkit_states[member.id] = InitialToolkitState(None)
+            if (state := member.capture_continuation_state()) is not None:
+                self.member_toolkit_states[member.id] = state
 
     def run_metadata_builder(
         self,

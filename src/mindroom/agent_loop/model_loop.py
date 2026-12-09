@@ -307,7 +307,7 @@ class LoopHooks:
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
-    - ``on_toolkit_state``: hands off state for a same-reply continuation before an unpaused run's toolkits close.
+    - ``on_toolkit_state``: hands off state before the toolkits close on unpaused completion or failure.
     - ``preserve_cancelled_toolkit_state``: after tool dispatch drains, keep the persisted checkpoint if the cancelled
       run hands an unsettled approval to recovery. Ordinary cancellations leave no toolkit state.
     """

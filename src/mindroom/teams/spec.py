@@ -8,7 +8,6 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.tool_system.toolkit_run_state import restore_toolkit_states, snapshot_toolkit_states
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -69,8 +68,8 @@ class TeamMember:
     ``id`` is the member id the leader delegates to and the stored ``agent_id``, ``name`` the roster name and stored
     ``agent_name``, and ``role`` the member's authored role, which the leader's roster shows; all three come from
     config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking; the
-    member's first run builds it (``ensure_built``); every fresh run reuses that build. A resume uses a separate
-    build when it could restore toolkit state (``build_for_resume``). A member the leader never calls is never built.
+    first delegation builds it (``build_for_run``). Members with stateful toolkits get isolated builds for later
+    runs and resumes; only their captured pre-close state carries over. An unused member is never built.
     """
 
     id: str
@@ -79,39 +78,56 @@ class TeamMember:
     build: Callable[[], MemberBuild] = field(repr=False)
     built: MemberBuild | None = field(default=None, init=False, repr=False)
     _building: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
-    _restored_state: InitialToolkitState | None = field(default=None, init=False, repr=False)
+    _toolkit_state: InitialToolkitState | None = field(default=None, init=False, repr=False)
 
-    def snapshot_reusable_state(self) -> dict[str, Any] | None:
-        """Keep healthy toolkit state for this member's next delegation, even if still unbuilt on this leg."""
-        if self.built is not None:
-            checkpoints = self.built.spec.toolkit_checkpoints
-            if not checkpoints or any(checkpoint.is_refused() for checkpoint in checkpoints):
-                return None
-            return snapshot_toolkit_states(checkpoints)
-        return self._restored_state.states if self._restored_state is not None else None
+    def record_toolkit_state(self, state: InitialToolkitState | None) -> None:
+        """Record pre-close state, letting a refusal win across runs of this member."""
+        if state is None:
+            return
+        if self._toolkit_state is not None and self._toolkit_state.is_refused and not state.is_refused:
+            return
+        self._toolkit_state = state
 
     def set_restored_state(self, state: InitialToolkitState) -> None:
-        """Restore the reusable build now if available, or defer to the member's next delegation."""
-        if self.built is None:
-            self._restored_state = state
-        else:
-            restore_toolkit_states(self.built.spec.toolkit_checkpoints, state.states)
-            self._restored_state = None
+        """Restore saved state now if already built, or defer to the member's next delegation."""
+        self._toolkit_state = state
+        if self.built is not None:
+            state.restore(self.built.spec.toolkit_checkpoints)
+
+    def snapshot_reusable_state(self) -> dict[str, Any] | None:
+        """Return only healthy toolkit state for the team's durable checkpoint."""
+        if self._toolkit_state is None or self._toolkit_state.is_refused:
+            return None
+        return self._toolkit_state.states
+
+    def capture_continuation_state(self) -> InitialToolkitState | None:
+        """Carry the member's state or refusal to the next attempt."""
+        return self._toolkit_state
+
+    async def _build_initial(self) -> MemberBuild:
+        built = await run_blocking_until_complete(self.build)
+        if self._toolkit_state is not None:
+            self._toolkit_state.restore(built.spec.toolkit_checkpoints)
+        self.built = built
+        return built
 
     async def ensure_built(self) -> MemberBuild:
-        """Return the cached build for fresh runs and approval checks, building off the event loop if needed.
-
-        Runs that start together wait for one build. A build that raises leaves the member unbuilt, so the next run
-        tries again.
-        """
+        """Return the cached build, building off the event loop if needed for approval checks."""
         async with self._building:
-            if self.built is None:
-                built = await run_blocking_until_complete(self.build)
-                if self._restored_state is not None:
-                    restore_toolkit_states(built.spec.toolkit_checkpoints, self._restored_state.states)
-                    self._restored_state = None
-                self.built = built
-            return self.built
+            return self.built if self.built is not None else await self._build_initial()
+
+    async def build_for_run(self) -> MemberBuild:
+        """Build for a delegation, never sharing a stateful instance between runs."""
+        async with self._building:
+            built = self.built
+            if built is None:
+                return await self._build_initial()
+        if not built.spec.toolkit_checkpoints:
+            return built
+        fresh = await self.build_for_resume(built)
+        if self._toolkit_state is not None:
+            self._toolkit_state.restore(fresh.spec.toolkit_checkpoints)
+        return fresh
 
     async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
         """Isolate each checkpoint restore from other runs without resetting the resumed run's hooks."""
@@ -121,16 +137,6 @@ class TeamMember:
             resumed = await run_blocking_until_complete(self.build)
         # The per-run hooks hold no toolkit references.
         return replace(resumed, _hooks_by_run=built._hooks_by_run)
-
-    def adopt_resumed_build(self, build: MemberBuild) -> None:
-        """Carry resumed state into later delegations, letting a refusal win across runs of this member."""
-        build_refused = any(checkpoint.is_refused() for checkpoint in build.spec.toolkit_checkpoints)
-        already_refused = self.built is not None and any(
-            checkpoint.is_refused() for checkpoint in self.built.spec.toolkit_checkpoints
-        )
-        if build_refused or not already_refused:
-            self.built = build
-            self._restored_state = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

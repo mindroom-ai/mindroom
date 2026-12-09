@@ -6,6 +6,7 @@ import json
 import os
 from collections.abc import Mapping
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -32,7 +33,6 @@ __all__ = [
     "adelete_toolkit_run_state",
     "aload_toolkit_run_state",
     "asave_toolkit_run_state",
-    "restore_toolkit_states",
     "run_state_checkpoint",
     "snapshot_toolkit_states",
 ]
@@ -43,14 +43,31 @@ class InitialToolkitState:
     """State handed to a fresh build within this reply; None inside the wrapper means restore must fail closed."""
 
     states: dict[str, Any] | None
+    refused: bool = False
+
+    @property
+    def is_refused(self) -> bool:
+        """Whether the next build must fail closed, even if a snapshot exists."""
+        return self.refused or self.states is None
 
     @classmethod
     def capture(cls, checkpoints: tuple[ToolkitRunState, ...]) -> InitialToolkitState | None:
         """Carry the live state only when this build has stateful toolkits."""
         states = snapshot_toolkit_states(checkpoints)
-        if states is None and not any(checkpoint.is_refused() for checkpoint in checkpoints):
+        refused = any(checkpoint.is_refused() for checkpoint in checkpoints)
+        if states is None and not refused:
             return None
-        return cls(states)
+        return cls(_json_states(states) if states is not None else None, refused=refused)
+
+    def restore(self, checkpoints: Iterable[ToolkitRunState]) -> None:
+        """Restore a fresh build without sharing mutable state or losing an existing refusal."""
+        checkpoints = tuple(checkpoints)
+        _restore_toolkit_states(checkpoints, deepcopy(self.states))
+        if self.refused and self.states is not None:
+            # Some toolkits encode an exact refusal reason in their snapshot; preserve it when they do.
+            for checkpoint in checkpoints:
+                if not checkpoint.is_refused():
+                    checkpoint.restore(None)
 
 
 def _not_refused() -> bool:
@@ -86,7 +103,7 @@ class RunToolkitCheckpoint:
                 run_id=self.run_id,
                 agent_id=self.agent_id,
             )
-            restore_toolkit_states(self.toolkits, states)
+            _restore_toolkit_states(self.toolkits, states)
 
     async def finish(self, *, paused: bool, resuming: bool) -> None:
         """Save state before publishing a pause, or discard it for a terminal run."""
@@ -151,7 +168,7 @@ def snapshot_toolkit_states(checkpoints: Iterable[ToolkitRunState]) -> dict[str,
     return states
 
 
-def restore_toolkit_states(checkpoints: Iterable[ToolkitRunState], states: Mapping[str, Any] | None) -> None:
+def _restore_toolkit_states(checkpoints: Iterable[ToolkitRunState], states: Mapping[str, Any] | None) -> None:
     """Restore a resumed run before connecting or executing any tools."""
     for checkpoint in checkpoints:
         if checkpoint.key is None or states is None:

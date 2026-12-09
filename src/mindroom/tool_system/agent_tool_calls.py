@@ -51,7 +51,6 @@ from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkit_run_state import (
     InitialToolkitState,
     ToolkitRunState,
-    restore_toolkit_states,
     snapshot_toolkit_states,
 )
 from mindroom.workers.named import named_workers_refusal
@@ -230,28 +229,33 @@ class PreparedAgentToolCatalog:
 
     def restore_run_state(self, states: Mapping[str, Any] | None) -> None:
         """Restore eager toolkits and hold deferred state until an approved call or a Bash CLI call binds it."""
-        restore_toolkit_states(self._checkpoints.values(), states)
-        self._restored_states = InitialToolkitState(None if states is None else dict(states))
+        self.restore_initial_state(InitialToolkitState(None if states is None else dict(states)))
+
+    def restore_initial_state(self, state: InitialToolkitState) -> None:
+        """Restore a continuation's eager toolkits and carry its state and refusal until deferred binds."""
+        state.restore(self._checkpoints.values())
+        self._restored_states = state
 
     def has_refused_run_state(self) -> bool:
-        """Whether a bound toolkit refused restore or a declared deferred checkpoint is missing."""
+        """Whether a bound toolkit refused restore or deferred toolkits must fail closed on bind."""
         return any(checkpoint.is_refused() for checkpoint in self._checkpoints.values()) or (
-            self._restored_states is not None
-            and self._restored_states.states is None
-            and self._has_deferred_checkpoints
+            self.has_deferred_toolkits and self._restored_states is not None and self._restored_states.is_refused
         )
 
     def capture_initial_state(self) -> InitialToolkitState | None:
-        """Carry state into a new attempt only when this catalog has a stateful toolkit."""
-        return InitialToolkitState(self.snapshot_run_state()) if self.has_stateful_toolkits else None
+        """Carry a checkpoint (even an empty one) if a toolkit could hold state."""
+        if not (self.has_stateful_toolkits or self.has_deferred_toolkits):
+            return None
+        checkpoint = ToolkitRunState(None, self.snapshot_run_state, self.restore_run_state, self.has_refused_run_state)
+        return InitialToolkitState.capture((checkpoint,))
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Carry state of both bound and still-deferred toolkits through a checkpoint."""
-        if not self.has_stateful_toolkits:
+        if not (self.has_stateful_toolkits or self.has_deferred_toolkits):
             return None
         if self._restored_states is not None:
             states = self._restored_states.states
-            if states is None and self._has_deferred_checkpoints:
+            if states is None and self.has_deferred_toolkits:
                 return None
             deferred_states = {name: states[name] for name in self._deferred if states is not None and name in states}
         else:
@@ -514,8 +518,16 @@ class PreparedAgentToolCatalog:
             if deferred is not None:
                 with self.tool_scope():
                     toolkit = await deferred.materialize()
-                if self._restored_states is not None and (checkpoint := toolkit.run_state) is not None:
-                    restore_toolkit_states((checkpoint,), self._restored_states.states)
+                if (state := self._restored_states) is not None and (checkpoint := toolkit.run_state) is not None:
+                    restored = state.states
+                    # A trusted snapshot can omit a flagless toolkit that was not bound in the previous run.
+                    if (
+                        restored is None
+                        or state.is_refused
+                        or deferred.checkpoints_run_state
+                        or deferred.name in restored
+                    ):
+                        state.restore((checkpoint,))
                 with rebind_ai_policy_scope(self._ai_policy_scope):
                     await connect_toolkits((toolkit,), self._closes)
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's

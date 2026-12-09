@@ -334,6 +334,14 @@ def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHo
     return hooks
 
 
+def _capture_failed_toolkit_state(hooks: LoopHooks, checkpoint: RunToolkitCheckpoint) -> None:
+    if hooks.on_toolkit_state is not None:
+        try:
+            hooks.on_toolkit_state(InitialToolkitState.capture(checkpoint.toolkits))
+        except Exception:
+            logger.warning("toolkit_state_capture_failed", run_id=checkpoint.run_id, exc_info=True)
+
+
 async def drive_run[R: AnyRunRecord](
     spec: AgentSpec,
     record: R,
@@ -428,6 +436,7 @@ async def drive_run[R: AnyRunRecord](
             error=error,
             discard_checkpoint=toolkit_checkpoint.discard,
         )
+        _capture_failed_toolkit_state(hooks, toolkit_checkpoint)
         # A failed run's record ends its stream as a finished run's does, so a reader such as a delegated child's
         # observer takes every record it can report from the stream; the failure follows on the next read.
         yield RunFinished(record)

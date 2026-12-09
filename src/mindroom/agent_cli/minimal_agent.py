@@ -306,7 +306,7 @@ async def prepare_minimal_catalog(
             )
             catalog.restore_run_state(states)
         elif initial_toolkit_state is not None:
-            catalog.restore_run_state(initial_toolkit_state.states)
+            catalog.restore_initial_state(initial_toolkit_state)
         if not defer_connect:
             await catalog.connect(build.spec.toolkits)
         try:
