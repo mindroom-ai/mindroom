@@ -216,6 +216,41 @@ def test_session_volume_checks_bind_mount_backing_paths(
         assert resolve_session_state_root(state, paths) == sessions / "agents/code"
 
 
+@pytest.mark.parametrize("nested_under", ["worker", "sessions", "both", "sessions-over-primary"])
+def test_session_volume_checks_descendant_mounts_in_both_trees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nested_under: str,
+) -> None:
+    """A mount nested below either tree may make an otherwise disjoint volume overlap."""
+    root = tmp_path / "storage"
+    worker = root / "agents/code/workspace"
+    project = tmp_path / "projects/code"
+    sessions = project / "session-state"
+    mounts = [LinuxMount("8:1", Path("/"), root), LinuxMount("8:2", Path("/"), project)]
+    if nested_under == "worker":
+        mounts.append(LinuxMount("8:2", Path("/"), worker))
+    elif nested_under == "sessions":
+        mounts.append(LinuxMount("8:1", Path("/agents/code/workspace"), sessions / "nested"))
+    elif nested_under == "both":
+        mounts.extend(
+            [
+                LinuxMount("8:3", Path("/shared"), worker),
+                LinuxMount("8:3", Path("/shared/state"), sessions / "nested"),
+            ],
+        )
+    else:
+        mounts.append(LinuxMount("8:1", Path("/"), sessions / "nested"))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(constants, "linux_mounts", lambda: mounts)
+    paths = _paths(root, sessions)
+
+    with pytest.raises(StorageFormatError, match="overlap a worker mount by filesystem identity"):
+        check_storage_format(paths)
+    with pytest.raises(ValueError, match="overlap a worker mount by filesystem identity"):
+        resolve_session_state_root(root / "agent_state/agents/code", paths)
+
+
 def _set_floor(monkeypatch: pytest.MonkeyPatch, minimum: int = 1, *, current: int = 1) -> None:
     monkeypatch.setattr(storage_format, "CURRENT_STORAGE_FORMAT_VERSION", current)
     monkeypatch.setattr(storage_format, "MIN_SUPPORTED_STORAGE_FORMAT_VERSION", minimum)

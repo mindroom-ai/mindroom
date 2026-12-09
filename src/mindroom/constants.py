@@ -597,28 +597,28 @@ def _mount_backing(path: Path, mounts: list[LinuxMount]) -> tuple[str, Path] | N
     return (mount.device, mount.root / path.relative_to(mount.mountpoint)) if mount else None
 
 
+def _visible_tree_backings(root: Path, mounts: list[LinuxMount]) -> list[tuple[str, Path]]:
+    points = {root, *(mount.mountpoint for mount in mounts if mount.mountpoint.is_relative_to(root))}
+    return [backing for point in points if (backing := _mount_backing(point, mounts)) is not None]
+
+
 def _overlaps_worker_mount_backing(
     path: Path,
     storage_root: Path,
     worker_mounts: tuple[Path, ...],
     mounts: list[LinuxMount],
 ) -> bool:
-    session = _mount_backing(path.resolve(), mounts)
-    if session is None:
-        return False
-    if session == _mount_backing(storage_root, mounts):
+    session_backings = _visible_tree_backings(path.resolve(), mounts)
+    primary_backing = _mount_backing(storage_root, mounts)
+    if primary_backing is not None and primary_backing in session_backings:
         return True
-    device, backing_path = session
-    for mount in worker_mounts:
-        other = _mount_backing(mount, mounts)
-        if other is None:
-            continue
-        other_device, other_path = other
-        if other_device == device and (
-            backing_path.is_relative_to(other_path) or other_path.is_relative_to(backing_path)
-        ):
-            return True
-    return False
+    worker_backings = [backing for mount in worker_mounts for backing in _visible_tree_backings(mount, mounts)]
+    return any(
+        session_device == worker_device
+        and (session_path.is_relative_to(worker_path) or worker_path.is_relative_to(session_path))
+        for session_device, session_path in session_backings
+        for worker_device, worker_path in worker_backings
+    )
 
 
 def _reject_worker_session_alias(

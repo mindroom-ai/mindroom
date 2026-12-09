@@ -896,16 +896,20 @@ def test_read_runs_keeps_healthy_databases_when_one_fails(tmp_path: Path) -> Non
     assert "general.db" not in result.error
 
 
+@pytest.mark.parametrize("inaccessible", [False, True], ids=["overlapping", "inaccessible"])
 def test_debug_report_keeps_journal_and_logs_when_session_volume_is_unsafe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    inaccessible: bool,
 ) -> None:
     """An invalid SQLite path must not hide other sources or silently read a fallback DB."""
     root = tmp_path / "storage"
+    session_parent = tmp_path / "restricted"
+    session_root = session_parent / "sessions" if inaccessible else root
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=root,
-        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(root)},
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(session_root)},
     )
     paths.config_path.write_text("{}", encoding="utf-8")
     _seed_runs(root / "agent_state/agents/general", f"{ROOM}:$root", [("fallback", 1)])
@@ -914,11 +918,22 @@ def test_debug_report_keeps_journal_and_logs_when_session_volume_is_unsafe(
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(json.dumps({"correlation_id": "$user"}) + "\n", encoding="utf-8")
 
+    expected_error = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root"
+    if inaccessible:
+        expected_error = "Cannot inspect session volume parent"
+        original_stat = Path.stat
+
+        def deny_session_parent(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == session_parent:
+                raise PermissionError(expected_error)
+            return original_stat(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", deny_session_parent)
     monkeypatch.setattr(debug_report_module, "_read_sqlite_session_source", lambda *_: pytest.fail("read fallback DB"))
     ids = collect_ids(None, room_id=ROOM, thread_id="$root", event_ids=["$user"])
     sources = build_debug_report(_resolve_sources(paths), ids, generated_at="now")["sources"]
     assert sources["runs"]["status"] == "error"
-    assert "MINDROOM_SESSION_STORAGE_PATH must not be the storage root" in sources["runs"]["error"]
+    assert expected_error in sources["runs"]["error"]
     assert not sources["runs"]["items"]
     assert sources["turns"]["status"] == "ok"
     assert "$user" in [item["anchor_event_id"] for item in sources["turns"]["items"]]

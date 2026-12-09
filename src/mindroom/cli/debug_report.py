@@ -137,7 +137,7 @@ def _resolve_sources(runtime_paths: RuntimePaths, *, require_config: bool = Fals
     if session_error is None and (session_storage is None or session_storage.backend == "sqlite"):
         try:
             session_root = resolve_session_state_root(storage_root, runtime_paths)
-        except ValueError as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             # A rejected SQLite path must not cause the report to read from the primary volume instead.
             session_error = str(exc)
     return DebugReportSources(
