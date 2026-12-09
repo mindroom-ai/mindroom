@@ -561,9 +561,7 @@ def budget_for_child_admission(
             _record_child_spend(budget, observation.child, caller, config)
         return budget, budget.remaining_for_child(observation.child.delegation_id)
     if parent_workflow_id is not None and (binding := lookup_workflow_budget_binding(parent_workflow_id)) is not None:
-        budget = binding.budget
-        if (cap_parent := binding.scope_key or binding.parent_child_id) is not None:
-            return budget, budget.remaining_for_child(cap_parent)
+        return binding.budget, binding.budget.remaining_for_child(binding.scope_key or binding.parent_child_id)
     return budget, inf if budget is None else budget.remaining_child_usd
 
 
