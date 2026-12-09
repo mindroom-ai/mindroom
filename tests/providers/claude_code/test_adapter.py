@@ -11,7 +11,6 @@ import signal
 import stat
 import sys
 import threading
-import time
 from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
@@ -52,6 +51,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
+from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code import adapter as adapter_module
 from mindroom.providers.claude_code import bridge as bridge_module
 from mindroom.providers.claude_code import session as session_module
@@ -60,7 +60,7 @@ from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.names import ROUTE_PROVIDERS
 from tests.fakes.scripted_model import tool_call
 from tests.providers.bare_adapter import completed as completed_turn
-from tests.providers.bare_adapter import drain, drain_into
+from tests.providers.bare_adapter import drain, drain_into, turn_clock_origin
 from tests.providers.claude_code.support import (
     CONVERSATION,
     LOOKUP,
@@ -1754,8 +1754,31 @@ async def test_a_preflight_closes_only_the_process_it_started(tmp_path: Path) ->
 
 @pytest.fixture
 def quarter_second_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = count(time.monotonic() + 1.0, 0.25)
+    clock = count(turn_clock_origin(), 0.25)
     monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+
+
+@pytest.mark.parametrize("now", [126.600000001, 126.750000001])
+async def test_quarter_second_chunks_keep_exact_ticks(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    now: float,
+) -> None:
+    monkeypatch.setattr("tests.providers.bare_adapter.monotonic", lambda: now)
+    # Start the fixture only after patching the origin's clock.
+    request.getfixturevalue("quarter_second_chunks")
+
+    timer = TurnTimer(started=now)
+    timer.output(TextDelta("tick"))
+    previous = timer.first_output_at
+    assert previous is not None
+    assert previous > now
+    for _ in range(2):
+        timer.output(TextDelta("tick"))
+        tick = timer.last_decode_at
+        assert tick is not None
+        assert tick - previous == 0.25
+        previous = tick
 
 
 def _ledger(**counters: int) -> dict[str, int]:
