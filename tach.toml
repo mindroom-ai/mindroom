@@ -7935,7 +7935,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.matrix.device_identity",
 ]
-visibility = ["mindroom.bot"]
+visibility = ["mindroom.orchestration.bot_receivers"]
 
 [[modules]]
 path = "mindroom.desktop.pairing_client"
@@ -8996,7 +8996,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.bot"
 depends_on = [
-    "mindroom.matrix.http_receiver",
     "mindroom.matrix.provenance",
     "mindroom.turn_rerun",
     "mindroom.active_runs",
@@ -9004,13 +9003,11 @@ depends_on = [
     "mindroom.email_invites.receiver",
     "mindroom.agent_cli.cli_approval_waits",
     "mindroom.approval.continuation_runner",
+    "mindroom.orchestration.bot_receivers",
     "mindroom.orchestration.server_state",
     "mindroom.reply_turn.inbox",
     "mindroom.response_lifecycle",
     "mindroom.tool_jobs.client_cancel",
-    "mindroom.command_catalog_receiver",
-    "mindroom.model_catalog_receiver",
-    "mindroom.usage.limits_receiver",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.reply_scope",
     "mindroom.knowledge.utils",
@@ -9025,7 +9022,6 @@ depends_on = [
     "mindroom.conversation_state_writer",
     "mindroom.custom_tools.workflow",
     "mindroom.delivery_gateway",
-    "mindroom.desktop.pairing_receiver",
     "mindroom.edit_regenerator",
     "mindroom.event_journal",
     "mindroom.hooks.ingress",
@@ -14871,7 +14867,7 @@ depends_on = [
     "mindroom.matrix.olm_to_device",
     "mindroom.tool_system.plugins",
 ]
-visibility = ["mindroom.bot"]
+visibility = ["mindroom.orchestration.bot_receivers"]
 
 [[modules]]
 path = "mindroom.model_catalog_receiver"
@@ -20122,6 +20118,18 @@ depends_on = [
 ]
 
 # Orchestration modules.
+
+[[modules]]
+path = "mindroom.orchestration.bot_receivers"
+depends_on = [
+    "mindroom.command_catalog_receiver",
+    "mindroom.desktop.pairing_receiver",
+    "mindroom.email_invites.receiver",
+    "mindroom.matrix.http_receiver",
+    "mindroom.model_catalog_receiver",
+    "mindroom.usage.limits_receiver",
+]
+visibility = ["mindroom.bot"]
 
 [[modules]]
 path = "mindroom.orchestration.config_updates"

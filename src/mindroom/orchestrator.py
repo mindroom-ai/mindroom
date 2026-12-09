@@ -183,7 +183,7 @@ if TYPE_CHECKING:
     from .config.main import Config
     from .constants import RuntimePaths
     from .orchestration.config_updates import ConfigUpdatePlan
-    from .orchestration.services import RuntimeService
+    from .orchestration.services import RuntimeBinder, RuntimeService
     from .workflow_runs.engine import WorkflowEngine
 
 __all__ = ["main"]
@@ -370,6 +370,7 @@ class _MultiAgentOrchestrator:
     _external_trigger_runtime: ExternalTriggerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_heartbeat: ExternalTriggerHeartbeatMonitor = field(init=False, repr=False)
     _call_transcripts_runtime: CallTranscriptsRuntimeCoordinator = field(init=False, repr=False)
+    _runtime_binders: tuple[RuntimeBinder, ...] = field(init=False, repr=False)
     _approval_transport: ApprovalMatrixTransport = field(init=False, repr=False)
     _startup_maintenance: StartupMaintenanceController = field(init=False, repr=False)
     _rooms: RoomSetup = field(init=False, repr=False)
@@ -463,6 +464,11 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
+        )
+        self._runtime_binders = (
+            self._external_trigger_runtime,
+            self._computer_runtime,
+            self._call_transcripts_runtime,
         )
         self._skill_reviews = SkillReviewRunner(self.runtime_paths, lambda agent_name: self.agent_bots.get(agent_name))
         self._automations = AutomationRunner(
@@ -930,9 +936,8 @@ class _MultiAgentOrchestrator:
 
     async def _entities_changing(self, entity_names: set[str]) -> None:
         """Withdraw capabilities bound to these entities before any of them stops."""
-        self._external_trigger_runtime.unbind()
-        self._computer_runtime.unbind()
-        self._call_transcripts_runtime.unbind()
+        for binder in self._runtime_binders:
+            binder.unbind()
         await self.scheduled_tasks.release(entity_names)
 
     async def _reconcile_removed_entities(self, entity_names: set[str]) -> set[str]:
@@ -972,9 +977,8 @@ class _MultiAgentOrchestrator:
         """Bind external-trigger, computer, and call-transcript work once their targets run, never after shutdown began."""
         if not self.running:
             return
-        self._external_trigger_runtime.bind_if_ready(self.config, self.agent_bots)
-        self._computer_runtime.bind_if_ready(self.config, self.agent_bots)
-        self._call_transcripts_runtime.bind_if_ready(self.config, self.agent_bots)
+        for binder in self._runtime_binders:
+            binder.bind_if_ready(self.config, self.agent_bots)
 
     async def _end_entity_replies(self, entity_names: set[str]) -> None:
         """End the journal replies of removed entities; no bot remains to finish them."""
@@ -1786,6 +1790,7 @@ class _MultiAgentOrchestrator:
         self._hook_lifetime.end()
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
+        # Unbind these explicitly; the call transcript runtime unbinds in its own stop().
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
         # Join startup maintenance before tearing down the runtime support it can publish.

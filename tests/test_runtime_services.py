@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
@@ -124,3 +126,31 @@ async def test_orchestrator_syncs_services_in_order_and_stops_them_in_reverse(tm
 
     assert len(names) == len(set(names)) > 1
     assert calls == [*(f"sync:{name}" for name in names), *(f"stop:{name}" for name in reversed(names))]
+
+
+@pytest.mark.asyncio
+async def test_runtime_binders_publish_only_while_running_and_withdraw_before_release(tmp_path: Path) -> None:
+    """The three wired capabilities bind in order and withdraw before schedules release the bots."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    calls = Mock()
+    names = ("external_trigger", "computer", "call_transcripts")
+    with ExitStack() as patches:
+        for name in names:
+            binder = getattr(orchestrator, f"_{name}_runtime")
+            patches.enter_context(patch.object(binder, "bind_if_ready", getattr(calls, f"bind_{name}")))
+            patches.enter_context(patch.object(binder, "unbind", getattr(calls, f"unbind_{name}")))
+        release = patches.enter_context(patch.object(orchestrator.scheduled_tasks, "release", new_callable=AsyncMock))
+        calls.attach_mock(release, "release")
+
+        orchestrator._bind_trigger_runtimes()
+        assert calls.mock_calls == []
+        orchestrator.running = True
+        orchestrator._bind_trigger_runtimes()
+        await orchestrator._entities_changing({"code"})
+
+    assert calls.mock_calls == [
+        *(getattr(call, f"bind_{name}")(orchestrator.config, orchestrator.agent_bots) for name in names),
+        *(getattr(call, f"unbind_{name}")() for name in names),
+        call.release({"code"}),
+    ]
+    release.assert_awaited_once_with({"code"})

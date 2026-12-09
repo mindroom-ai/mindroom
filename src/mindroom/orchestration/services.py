@@ -1,13 +1,16 @@
-"""The lifecycle shared by runtime services that follow the active config."""
+"""Shared host boundaries for runtime service lifecycle and binding."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from mindroom.bot import AgentBot
     from mindroom.config.main import Config
 
-__all__ = ["RuntimeService"]
+__all__ = ["RuntimeBinder", "RuntimeService"]
 
 
 class RuntimeService(Protocol):
@@ -24,4 +27,16 @@ class RuntimeService(Protocol):
 
     async def stop(self) -> None:
         """Stop the service and wait until its work has ended."""
+        ...
+
+
+class RuntimeBinder(Protocol):
+    """A capability bound to the current config and fleet, and withdrawn before replacement."""
+
+    def bind_if_ready(self, config: Config, bots: Mapping[str, AgentBot]) -> None:
+        """Publish the capability if its targets are ready."""
+        ...
+
+    def unbind(self) -> None:
+        """Withdraw the capability before its targets change."""
         ...

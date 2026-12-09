@@ -17,11 +17,9 @@ from nio import AuthenticatedToDeviceEvent
 from mindroom.approval.inbound import handle_tool_approval_response_event
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
-from mindroom.command_catalog_receiver import register_command_catalog_receiver
 from mindroom.config.resolution import entity_timezone
 from mindroom.contacts.turns import contact_room
-from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
-from mindroom.email_invites.receiver import register_email_invite_receiver, revoke_orphaned_sends
+from mindroom.email_invites.receiver import revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
 from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
@@ -38,7 +36,6 @@ from mindroom.matrix.health import (
     mark_matrix_sync_loop_started,
     mark_matrix_sync_success,
 )
-from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
@@ -49,7 +46,7 @@ from mindroom.matrix.sync_loop import bot_ingestion_config, subscribe_sliding_ro
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
 from mindroom.message_target import MessageTarget
-from mindroom.model_catalog_receiver import register_model_catalog_receiver
+from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestration.server_state import publish_server_state, server_state_content
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from mindroom.post_response_effects import PostResponseEffectsSupport
@@ -67,7 +64,6 @@ from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
-from mindroom.usage.limits_receiver import register_provider_usage_receiver
 
 from . import constants
 from .active_runs import ActiveRunPublisher
@@ -1963,50 +1959,10 @@ class AgentBot:
                 nio.PowerLevelsEvent,
             )
             await self._register_call_manager_callbacks(client)
-            callback_wrapper = partial(_create_best_effort_task_wrapper, owner=self._runtime_view)
-
-            def answers_in_room(room_id: str) -> bool:
-                return self.orchestrator.room_poster(room_id) is self
-
-            register_desktop_pairing_receiver(
-                self.config,
-                client=client,
-                agent_name=self.agent_name,
-                runtime_paths=self.runtime_paths,
-                callback_wrapper=callback_wrapper,
-                config_getter=lambda: self.config,
-                membership_index=self._runtime_view.agent_reply_memberships,
-            )
-            register_model_catalog_receiver(
-                client=client,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
-                membership_index=self._runtime_view.agent_reply_memberships,
-                answers_in_room=answers_in_room,
-                callback_wrapper=callback_wrapper,
-            )
-            register_command_catalog_receiver(
-                client=client,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
-                membership_index=self._runtime_view.agent_reply_memberships,
-                answers_in_room=answers_in_room,
-                callback_wrapper=callback_wrapper,
-            )
-            self._register_matrix_http_receiver(client)
-            register_provider_usage_receiver(
-                client=client,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
-                answers_in_room=answers_in_room,
-                callback_wrapper=callback_wrapper,
-            )
-            await register_email_invite_receiver(
-                client=client,
-                agent_name=self.agent_name,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
-                callback_wrapper=callback_wrapper,
+            await register_bot_receivers(
+                self,
+                client,
+                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
             )
             await self.refresh_presence()
             self.running = True
@@ -2021,18 +1977,6 @@ class AgentBot:
         except BaseException:
             await self._close_owned_matrix_after_start_failure()
             raise
-
-    def _register_matrix_http_receiver(self, client: MindRoomAsyncClient) -> None:
-        client.on_matrix_http_event = MatrixHttpReceiver(
-            client=client,
-            runtime_paths=self.runtime_paths,
-            answers_in_room=lambda room_id: self.orchestrator.http_room_steward(room_id) is self,
-            # Addressed RPCs can arrive before the first sync frame settles.
-            target_getter=lambda: (
-                self.orchestrator.matrix_http_target if self.running and self.accepting_work else None
-            ),
-            start_task=partial(self.create_owned_task, name="matrix_http"),
-        ).receive
 
     async def _open_approval_recovery_client(self) -> None:
         """Open only the original Matrix sender needed to recover a frozen FINAL."""

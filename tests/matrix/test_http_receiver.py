@@ -16,6 +16,7 @@ from mindroom.matrix import http_receiver
 from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_HELLO_RESPONSE_TYPE
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN
 from tests.access_schema_support import joined_members_response
@@ -82,7 +83,7 @@ async def test_room_hello_fanout_does_not_let_non_steward_reserve_the_shared_id(
     assert steward.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
 
 
-def _room_http_peers(
+async def _room_http_peers(
     target: MatrixHttpTarget,
     paths: RuntimePaths,
 ) -> tuple[_MultiAgentOrchestrator, tuple[AgentBot, ReceiverBot], tuple[AgentBot, ReceiverBot]]:
@@ -96,7 +97,7 @@ def _room_http_peers(
     runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
     runtime.matrix_http_target = target
 
-    def add_peer(name: str, power: int) -> tuple[AgentBot, ReceiverBot]:
+    async def add_peer(name: str, power: int) -> tuple[AgentBot, ReceiverBot]:
         user_id = f"@mindroom_{name}:example.org"
         peer = make_bot(target, paths, bot_id=user_id)
         peer.client.rooms[ROOM_ID].power_levels.users[user_id] = power
@@ -106,17 +107,17 @@ def _room_http_peers(
         bot.running = True
         bot.mark_sync_loop_started()
         assert runtime.agent_reply_membership_sync.observer_frame_settled(user_id)
-        bot._register_matrix_http_receiver(peer.client)
+        await register_bot_receivers(bot, peer.client, callback_wrapper=lambda callback: callback)
         peer.callback = peer.client.on_matrix_http_event
         return bot, peer
 
-    return runtime, add_peer("high", 100), add_peer("low", 0)
+    return runtime, await add_peer("high", 100), await add_peer("low", 0)
 
 
 @pytest.mark.parametrize("transition", ["quiesce", "restart_backoff", "retire"])
 async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, transition: str) -> None:
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
-    runtime, (high, high_wire), (low, low_wire) = _room_http_peers(target, paths)
+    runtime, (high, high_wire), (low, low_wire) = await _room_http_peers(target, paths)
     assert runtime.http_room_steward(ROOM_ID) is high
     if transition == "quiesce":
         await high.quiesce_matrix_ingestion()
@@ -143,7 +144,7 @@ async def test_first_frame_after_receive_loop_restart_answers_addressed_http(pat
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b""})
 
-    runtime, (high, high_wire), (low, low_wire) = _room_http_peers(MatrixHttpTarget(app, EPOCH), paths)
+    runtime, (high, high_wire), (low, low_wire) = await _room_http_peers(MatrixHttpTarget(app, EPOCH), paths)
     assert runtime.http_room_steward(ROOM_ID) is high
     high.invalidate_agent_reply_memberships(reason="receive_loop_ended")
     high.mark_sync_loop_started()
