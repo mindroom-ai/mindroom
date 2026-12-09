@@ -130,7 +130,6 @@ _PIP_TO_IMPORT: dict[str, str] = {
     "pyobjc-framework-quartz": "Quartz",
     "pyobjc-framework-screencapturekit": "ScreenCaptureKit",
     "py-trello": "trello",
-    "pytelegrambotapi": "telebot",
     "pygithub": "github",
     "python-docx": "docx",
     "pyyaml": "yaml",

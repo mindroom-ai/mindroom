@@ -113,6 +113,7 @@ from mindroom.providers.errors import (
     missing_api_key_error,
     path_tokens,
     provider_failure,
+    quota_display_error,
     retry_after_seconds,
 )
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
@@ -772,9 +773,9 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
 
     The Vertex client mints its Google access token inside the request. An ``error`` event inside the stream arrives
     with the stream's committed 200 status, so it is classified without a status. The body's error type and
-    ``details.error_code`` name the failure for the classifier, and the error keeps the SDK's text, which repeats the
-    whole body. The SDK finds a client's credentials only when it sends, so a client without any fails then, as the
-    missing key it is.
+    ``details.error_code`` name the failure for the classifier, which sees the SDK's text with the whole body.
+    Quota failures use the native message or response body for display, never the SDK wrapper. The SDK finds a
+    client's credentials only when it sends, so a client without any fails then, as the missing key it is.
     """
     if isinstance(error, TypeError) and str(error).startswith(_NO_CREDENTIALS_ERROR):
         return missing_api_key_error(PROVIDER_ENV_KEYS["anthropic"], provider=provider)
@@ -782,7 +783,7 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
         return failure
     if isinstance(error, anthropic.APIStatusError):
         body = _ErrorBody.of(error.body)
-        return classify_provider_error(
+        failure = classify_provider_error(
             error.message,
             provider=provider,
             status_code=None if error.status_code == _COMMITTED_STREAM_STATUS else error.status_code,
@@ -790,6 +791,7 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
             error_type=body.type,
             retry_after_seconds=retry_after_seconds(error.response.headers),
         )
+        return quota_display_error(failure, message=body.message, body=error.body)
     if isinstance(error, anthropic.APIError):
         return ProviderError(str(error), provider=provider)
     raise error
