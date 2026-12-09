@@ -626,7 +626,7 @@ def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:
         return f"{text}\n\n{receipt}" if receipt else text
     budget = current_run_cost_budget()
     status = (
-        budget.format_budget_status(stopped=True)
+        budget.format_budget_status(stopped=True, scope_key=running_child_id())
         if budget is not None
         else {
             "child_spend_usd": child.cost_usd,

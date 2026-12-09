@@ -2305,41 +2305,51 @@ async def test_standalone_workflow_explicit_node_cap_uses_the_full_run_pool(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_host_ledger", [False, True], ids=["workflow-cap", "host-ledger"])
+@pytest.mark.parametrize("wraps", [False, True], ids=["full-run-pool", "explicit-wrap"])
 async def test_standalone_workflow_delegates_under_the_full_run_pool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     use_host_ledger: bool,
+    wraps: bool,
 ) -> None:
-    """A node's delegate with an explicit cap can finish past the generic child reserve."""
+    """A node and its delegate use the workflow's headroom for enforcement and reporting."""
     config = _config("workflow", "shell", delegate_to=["coder"])
     config["models"] = {"default": priced_model(), "worker": priced_model("worker")}
+    cap, tokens = (0.5, 460_000) if wraps else (1, 800_000)
     lead = ScriptedModel(
         [
-            calls(tool_call("run_subagent", "child", task="Find a count", model="worker", max_cost_usd=1)),
+            calls(tool_call("run_subagent", "child", task="Find a count", model="worker", max_cost_usd=cap)),
             answer("Done"),
         ],
         identity=ModelIdentity(id="scripted", provider="OpenAI"),
     )
     worker = ScriptedModel(
-        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(800_000, 0)), answer("Two")],
+        [calls(tool_call("run_shell_command", "work", args="echo 2"), metrics=usage(tokens, 0)), answer("Two")],
         identity=ModelIdentity(id="worker", provider="OpenAI"),
     )
     install_model_providers(monkeypatch, {"default": lead, "worker": worker})
 
+    budget = RunCostBudget(1, child_budget_fraction=0.25) if use_host_ledger else None
     result = await run_workflow(
         config,
         agent="coder",
         storage=tmp_path,
         source='from mindroom.workflow import agent\ndef main(args): return agent("Delegate")',
         max_cost_usd=None if use_host_ledger else 1,
-        cost_budget=RunCostBudget(1) if use_host_ledger else None,
+        cost_budget=budget,
     )
 
     assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "Done"), result.error
     assert len(worker.requests) == 2
-    assert "Two" in _last_tool_result(lead.requests[-1])
-    assert result.usage.cost_usd == pytest.approx(0.8)
+    tool_result = _last_tool_result(lead.requests[-1])
+    assert "Two" in tool_result
+    assert result.usage.cost_usd == pytest.approx(tokens / 1_000_000)
+    if wraps:
+        assert not worker.requests[-1].tools
+        assert json.loads(tool_result)["budget_stopped"]["child_remaining_usd"] == pytest.approx(0.54)
+        if budget is not None:
+            assert budget.format_budget_status()["child_remaining_usd"] == 0
 
 
 @pytest.mark.asyncio

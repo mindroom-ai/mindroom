@@ -1967,7 +1967,11 @@ async def test_queued_config_reload_waits_for_in_flight_response(
 def _entity_edit_config(change: Callable[[dict[str, Any]], object] | None = None) -> Config:
     data: dict[str, Any] = {
         "agents": {
-            "helper": {"display_name": "Helper", "tools": [{"shell": {"enable_run_shell_command": False}}]},
+            "helper": {
+                "display_name": "Helper",
+                "default_subagent_model": "default",
+                "tools": [{"shell": {"enable_run_shell_command": False}}],
+            },
             "other": {"display_name": "Other"},
         },
         "teams": {"crew": {"display_name": "Crew", "role": "Coordinate", "agents": ["helper"]}},
@@ -2030,6 +2034,7 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
         pytest.param(_update_helper(mid_turn={"judgment": "mid-turn"}), "helper", id="mid-turn"),
         pytest.param(_update_helper(contacts={"rules": ["Be brief."]}), "helper", id="contacts"),
         pytest.param(_update_helper(cheap_model="fast"), "helper", id="cheap-model"),
+        pytest.param(_update_helper(default_subagent_model="fast"), "helper", id="default-subagent-model"),
         pytest.param(_update_helper(allow_ai_tags=["local"]), "helper", id="agent-trust-zone"),
         pytest.param(_update_helper(cheap_model="fast", cold_cache={}), "helper", id="cold-cache"),
         pytest.param(_update_helper(access={"users": ["@alice:localhost"]}), "helper", id="access"),

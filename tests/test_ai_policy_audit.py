@@ -409,16 +409,24 @@ def _primary_by_site(report: AIPolicyAuditReport) -> dict[str, dict[str, Any]]:
 
 
 @pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
-def test_strict_checks_default_subagent_model_in_the_workflow_owners_zone(tmp_path: Path, personal: bool) -> None:
-    """A workflow-only owner with an allowed lead still blocks a denied default self-copy model."""
+@pytest.mark.parametrize("grant", [None, "workflow", "delegate"], ids=["no-grant", "workflow", "delegate"])
+def test_strict_checks_default_subagent_model_only_with_a_self_copy_grant(
+    tmp_path: Path,
+    personal: bool,
+    grant: str | None,
+) -> None:
+    """Strict audit blocks a denied self-copy model only when the owner can use it."""
     source = _audit_source()
     source.pop("ai_policy")
-    agent = {
+    agent: dict[str, object] = {
         "display_name": "Mind",
-        "tools": ["workflow"],
         "allow_ai_tags": ["local"],
         "default_subagent_model": "cloud",
     }
+    if grant == "workflow":
+        agent["tools"] = ["workflow"]
+    elif grant == "delegate":
+        agent["delegate_to"] = ["pet" if personal else "mind"]
     if personal:
         source.pop("agents")
         source["personal_agents"] = {"pet": {"agent": agent}}
@@ -426,12 +434,17 @@ def test_strict_checks_default_subagent_model_in_the_workflow_owners_zone(tmp_pa
         source["agents"] = {"mind": agent}
     site = "personal_agents.pet.agent" if personal else "agents.mind"
 
-    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
-    assert report["blocked_primary_count"] == 1
+    blocked = int(grant is not None)
+    report = _strict_report(_write_config(tmp_path, source), exit_code=blocked)
+    assert report["blocked_primary_count"] == blocked
     primary = _primary_by_site(report)
     assert primary[site]["verdict"] == "ALLOW"
-    row = primary[f"{site}.default_subagent_model"]
-    assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
+    row = primary.get(f"{site}.default_subagent_model")
+    if grant is None:
+        assert row is None
+    else:
+        assert row is not None
+        assert (row["purpose"], row["destination"], row["verdict"]) == ("chat", "models.cloud", "BLOCK")
 
 
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:

@@ -259,12 +259,15 @@ class RunCostBudget:
     def _explicit_headroom(self, key: str) -> float:
         return min((remaining_cost_usd(spent, cap) for spent, cap in self._explicit_usage(key)), default=inf)
 
+    def _scoped_remaining(self, run: float, children: float, key: str | None) -> tuple[float, float]:
+        """Return run and scoped child headroom with the ledger lock held."""
+        run_remaining, remaining = self._remaining(run, children, standalone=self._is_standalone_scope(key))
+        return run_remaining, remaining if key is None else min(remaining, self._explicit_headroom(key))
+
     def remaining_for_child(self, key: str | None) -> float:
         """Return headroom for child work under the given scope, or the general reserve without one."""
         with self._lock:
-            _, remaining = self._remaining(*self._totals(), standalone=self._is_standalone_scope(key))
-            if key is not None:
-                remaining = min(remaining, self._explicit_headroom(key))
+            _, remaining = self._scoped_remaining(*self._totals(), key)
         return remaining if self._session is None else min(remaining, self._session.remaining_for_child(key))
 
     def _branch_owner(self, root: _BranchKey, parent: str | None) -> _BranchKey:
@@ -350,15 +353,20 @@ class RunCostBudget:
                 return "wrap_up"
             return "stop" if pool_over else "allow"
 
-    def format_budget_status(self, *, stopped: bool = False) -> dict[str, float | bool | str]:
-        """Return JSON-ready spend diagnostics and, when stopped, guidance for the caller."""
+    def format_budget_status(
+        self,
+        *,
+        stopped: bool = False,
+        scope_key: str | None = None,
+    ) -> dict[str, float | bool | str]:
+        """Return JSON-ready spend diagnostics with child headroom for the caller's scope."""
         with self._lock:
             run, children = self._totals()
-            remaining, child_remaining = self._remaining(run, children)
+            remaining, child_remaining = self._scoped_remaining(run, children, scope_key)
             unknown = self._unknown
         if self._session is not None:
             remaining = min(remaining, self._session.remaining_run_usd)
-            child_remaining = min(child_remaining, self._session.remaining_child_usd)
+            child_remaining = min(child_remaining, self._session.remaining_for_child(scope_key))
         status: dict[str, float | bool | str] = {
             "child_spend_usd": children,
             "run_spend_usd": run,
