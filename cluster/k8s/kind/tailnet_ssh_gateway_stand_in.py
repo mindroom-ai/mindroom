@@ -60,6 +60,7 @@ def main() -> None:
             attempt_timeout=_WORKER_ATTEMPT_TIMEOUT_SECONDS,
             retry_interval=_WORKER_RETRY_INTERVAL_SECONDS,
         )
+        sshd.settimeout(_WORKER_ATTEMPT_TIMEOUT_SECONDS)
         with sshd, sshd.makefile("rb") as stream:
             probe.sendall(stream.read(8))
 

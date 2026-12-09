@@ -87,8 +87,10 @@ def _wait_for_probe(ns: list[str], timeout_seconds: int) -> None:
     pod_name = _PROBE.stem.replace("_", "-")
     command = [*ns, "get", "pod", pod_name, "-o", "jsonpath={.status.phase}"]
     deadline = time.monotonic() + timeout_seconds
-    while True:
-        phase = run_command(command, capture_output=True).stdout.strip()
+    phase = ""
+    # Even with no budget, make one bounded status check.
+    while (remaining := deadline - time.monotonic()) > 0 or timeout_seconds <= 0:
+        phase = run_command(command, capture_output=True, timeout=remaining if remaining > 0 else 1.0).stdout.strip()
         if phase == "Succeeded":
             return
         if phase == "Failed":
@@ -96,9 +98,10 @@ def _wait_for_probe(ns: list[str], timeout_seconds: int) -> None:
             raise RuntimeError(msg)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            msg = f"Timed out waiting for pod/{pod_name} after {timeout_seconds}s (last phase: {phase or 'unknown'})"
-            raise TimeoutError(msg)
+            break
         time.sleep(min(_PROBE_POLL_INTERVAL_SECONDS, remaining))
+    msg = f"Timed out waiting for pod/{pod_name} after {timeout_seconds}s (last phase: {phase or 'unknown'})"
+    raise TimeoutError(msg)
 
 
 def main() -> int:
@@ -126,8 +129,18 @@ def main() -> int:
             check=True,
         )
         _wait_for_probe(ns, getenv_int("TAILNET_SSH_SMOKE_TIMEOUT_SECONDS", 900))
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
-        error(f"[error] tailnet SSH smoke failed: {exc}")
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        yaml.YAMLError,
+    ) as exc:
+        details = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            details = f"{details}: {exc.stderr.strip()}"
+        error(f"[error] tailnet SSH smoke failed: {details}")
         if created:
             run_command([*ns, "describe", "pods"], check=False)
         return 1

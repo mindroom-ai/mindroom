@@ -19,6 +19,7 @@ from cluster.k8s.kind import tailnet_ssh_gateway_stand_in as stand_in
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from typing import BinaryIO, Literal
 
 _KUBECTL = ["kubectl", "--context", "kind-test"]
 _PRIMARY = {
@@ -88,25 +89,35 @@ class _Tools:
         self,
         *,
         provider_ids: tuple[str | None, ...] = ("kind://docker/test/node",),
-        probe_phases: tuple[str | None, ...] = ("Succeeded",),
+        probe_phases: tuple[str | subprocess.TimeoutExpired | None, ...] = ("Succeeded",),
     ) -> None:
         self.commands: list[list[str]] = []
+        self.probe_timeouts: list[float | None] = []
         self.namespace_exists = False
         self.applied: list[dict[str, Any]] = []
         self._provider_ids = provider_ids
         self._probe_phases = iter(probe_phases)
 
-    def run(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(
+        self,
+        command: list[str],
+        *,
+        timeout: float | None = None,
+        **kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
         self.commands.append(command)
         if isinstance(body := kwargs.get("input"), str):
             self.applied.extend(json.loads(body)["items"])
-        return subprocess.CompletedProcess(command, 0, stdout=self._answer(command), stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout=self._answer(command, timeout=timeout), stderr="")
 
-    def _answer(self, command: list[str]) -> str:
+    def _answer(self, command: list[str], *, timeout: float | None) -> str:
         if command[5:8] == ["get", "pod", "tailnet-ssh-worker-probe"]:
+            self.probe_timeouts.append(timeout)
             phase = next(self._probe_phases)
             if phase is None:
-                raise subprocess.CalledProcessError(1, command, stderr="NotFound")
+                raise subprocess.CalledProcessError(1, command, stderr="Error from server (NotFound): pod not found\n")
+            if isinstance(phase, subprocess.TimeoutExpired):
+                raise phase
             return f"{phase}\n"
         match command[3:5]:
             case ["get", "nodes"]:
@@ -126,7 +137,6 @@ class _Tools:
 def _run_smoke(monkeypatch: pytest.MonkeyPatch, tools: _Tools) -> int:
     monkeypatch.setenv("TAILNET_SSH_SMOKE_CONTEXT", "kind-test")
     monkeypatch.setattr(smoke, "_render", lambda _namespace, _image: [_DEPLOYMENT, _GATEWAY])
-    monkeypatch.setattr(smoke, "run_command", tools.run)
     monkeypatch.setattr(smoke.subprocess, "run", tools.run)
     return smoke.main()
 
@@ -165,7 +175,6 @@ def test_a_cluster_that_is_not_kind_is_left_untouched(
 def test_a_context_that_names_nothing_is_refused(monkeypatch: pytest.MonkeyPatch, context: str) -> None:
     """An empty ``--context`` makes kubectl use the kubeconfig's current context, so no command is run with one."""
     tools = _Tools()
-    monkeypatch.setattr(smoke, "run_command", tools.run)
     monkeypatch.setattr(smoke.subprocess, "run", tools.run)
     monkeypatch.setenv("TAILNET_SSH_SMOKE_CONTEXT", context)
 
@@ -208,20 +217,30 @@ def test_the_charts_gateway_is_never_applied(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize(
-    ("phases", "timeout", "sleeps", "error"),
+    ("phases", "timeout", "sleeps", "poll_timeouts", "error"),
     [
-        pytest.param(("Pending", "Running", "Succeeded"), 30, [2.0, 2.0], None, id="succeeded"),
-        pytest.param(("Running", "Failed"), 30, [2.0], "entered phase Failed", id="failed"),
-        pytest.param(("Running", "Running"), 1, [1.0], "after 1s (last phase: Running)", id="timeout"),
-        pytest.param((None,), 30, [], "returned non-zero exit status 1", id="missing"),
+        pytest.param(("Pending", "Running", "Succeeded"), 30, [2.0, 2.0], [30.0, 28.0, 26.0], None, id="succeeded"),
+        pytest.param(("Running", "Failed"), 30, [2.0], [30.0, 28.0], "entered phase Failed", id="failed"),
+        pytest.param(("Running",), 1, [1.0], [1.0], "after 1s (last phase: Running)", id="timeout"),
+        pytest.param(("Running",), 0, [], [1.0], "after 0s (last phase: Running)", id="zero-budget"),
+        pytest.param((None,), 30, [], [30.0], "NotFound", id="missing"),
+        pytest.param(
+            (subprocess.TimeoutExpired("kubectl get pod", 30),),
+            30,
+            [],
+            [30.0],
+            "timed out after",
+            id="kubectl-timeout",
+        ),
     ],
 )
 def test_smoke_polls_until_the_probe_finishes_or_times_out(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    phases: tuple[str | None, ...],
+    phases: tuple[str | subprocess.TimeoutExpired | None, ...],
     timeout: int,
     sleeps: list[float],
+    poll_timeouts: list[float],
     error: str | None,
 ) -> None:
     """Poll through pending phases and capture diagnostics before cleaning up a failed run."""
@@ -238,16 +257,17 @@ def test_smoke_polls_until_the_probe_finishes_or_times_out(
     assert tools.commands.count(poll) == len(phases)
     if error is None:
         assert [*ns, "describe", "pods"] not in tools.commands
-        return
-    stderr = capsys.readouterr().err
-    assert stderr.startswith("[error] tailnet SSH smoke failed: ")
-    assert error in stderr
-    assert tools.commands[-4:] == [
-        [*ns, "describe", "pods"],
-        [*ns, "logs", "tailnet-ssh-worker-probe"],
-        [*ns, "logs", "tailnet-ssh-gateway-stand-in"],
-        [*_KUBECTL, "delete", "namespace", created, "--timeout=300s"],
-    ]
+    else:
+        stderr = capsys.readouterr().err
+        assert stderr.startswith("[error] tailnet SSH smoke failed: ")
+        assert error in stderr
+        assert tools.commands[-4:] == [
+            [*ns, "describe", "pods"],
+            [*ns, "logs", "tailnet-ssh-worker-probe"],
+            [*ns, "logs", "tailnet-ssh-gateway-stand-in"],
+            [*_KUBECTL, "delete", "namespace", created, "--timeout=300s"],
+        ]
+    assert tools.probe_timeouts == poll_timeouts
 
 
 def test_the_probe_runs_in_the_charts_primary_pod_with_only_its_command_replaced() -> None:
@@ -354,14 +374,23 @@ def test_the_stand_in_sends_the_workers_banner_even_after_a_transient_error(
     monkeypatch.setenv("TAILNET_SSH_PRIMARY_URL", f"http://127.0.0.1:{primary_port}")
 
     errors = iter((failure, None))
+    original_makefile = socket.socket.makefile
 
     def dial(address: tuple[str, int], timeout: float) -> socket.socket:
         if address[1] == sshd_port and (error := next(errors)) is not None:
             raise error
         return socket.create_connection(address, timeout)
 
+    def makefile(connection: socket.socket, mode: Literal["rb"]) -> BinaryIO:
+        if connection.getpeername()[1] == sshd_port:
+            assert connection.gettimeout() == stand_in._WORKER_ATTEMPT_TIMEOUT_SECONDS
+        return original_makefile(connection, mode)
+
     monkeypatch.setattr(stand_in, "socket", SimpleNamespace(create_connection=dial))
     monkeypatch.setattr(stand_in, "time", _Clock())
+    # The retry has only a fraction of a second left to connect, but gets the full read timeout.
+    monkeypatch.setattr(stand_in, "_WORKER_TIMEOUT_SECONDS", 0.75)
+    monkeypatch.setattr(socket.socket, "makefile", makefile)
 
     stand_in.main()
 
