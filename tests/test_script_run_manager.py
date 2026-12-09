@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -36,6 +36,7 @@ from mindroom.script_runs.manager import (
     ScriptRunManager,
     ScriptRunManagerError,
     ScriptRunStatus,
+    ScriptRuntimeNotReadyError,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
@@ -866,11 +867,39 @@ async def test_worker_launch_without_a_backend_is_rejected_before_creating_durab
     """A safe unavailable backend must not create a script row that can never launch."""
     manager, _backend, _client = _manager(tmp_path)
     manager.worker_backend = None
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
 
     with pytest.raises(ScriptRunManagerError, match="worker backend is unavailable"):
         await manager.run(_context(tmp_path), source="print('unavailable')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
+
+
+@pytest.mark.asyncio
+async def test_worker_workflow_launch_checks_startup_fence_before_backend(tmp_path: Path) -> None:
+    """A worker-backed workflow can retry while startup has yet to publish the backend."""
+    manager, backend, client = _manager(tmp_path, mode=None, backend="docker")
+    context = _context(tmp_path, mode=None, backend="docker")
+    launch = functools.partial(manager.run, context, source="print('ok')\n", workflow_run_id="workflow-first")
+    manager.worker_backend = None
+    await manager.begin_startup_reconciliation()
+    try:
+        with pytest.raises(ScriptRuntimeNotReadyError, match="reconciliation is in progress"):
+            await launch()
+    finally:
+        await manager.end_startup_reconciliation()
+
+    with pytest.raises(ScriptRunManagerError, match="worker backend is unavailable"):
+        await launch()
+    assert manager.store.list_runs() == []
+    assert client.launched_run_ids == []
+
+    manager.worker_backend = backend
+    run = await launch()
+    assert run.state is ScriptRunState.RUNNING
+    assert client.launched_run_ids == [run.run_id]
 
 
 @pytest.mark.asyncio
@@ -882,10 +911,13 @@ async def test_static_worker_backend_rejects_script_before_creating_any_state(tm
         auth_token="token",  # noqa: S106
     )
     manager.worker_backend = static_backend
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
 
     with pytest.raises(ScriptRunManagerError, match="dedicated Docker or isolated Kubernetes worker backend"):
         await manager.run(_context(tmp_path, backend="static"), source="print('unavailable')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
     assert static_backend.list_workers() == []
     assert client.launched_run_ids == []
@@ -908,10 +940,13 @@ def test_script_backend_must_actually_support_exact_retirement(tmp_path: Path, m
 async def test_kubernetes_worker_rejects_scripts_without_a_gateway_only_listener(tmp_path: Path) -> None:
     """A pod must not receive network access to the primary API's non-gateway routes."""
     manager, backend, client = _manager(tmp_path)
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
 
     with pytest.raises(ScriptRunManagerError, match="gateway-only listener"):
         await manager.run(_context(tmp_path, backend="kubernetes"), source="print('unavailable')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
     assert backend.specs == []
     assert client.launched_run_ids == []
@@ -955,6 +990,8 @@ async def test_kubernetes_worker_requires_an_explicit_gateway_with_isolation_att
         backend="kubernetes",
         isolated_script_gateway=True,
     )
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
     context = _context(
         tmp_path,
         backend="kubernetes",
@@ -975,6 +1012,7 @@ async def test_kubernetes_worker_requires_an_explicit_gateway_with_isolation_att
     with pytest.raises(ScriptRunManagerError, match="gateway-only listener"):
         await manager.run(context, source="print('ok')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
     assert backend.specs == []
     assert client.launched_run_ids == []

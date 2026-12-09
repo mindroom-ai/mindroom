@@ -467,7 +467,7 @@ def test_plugins_check_strict_accepts_a_public_oauth_verifier(tmp_path: Path) ->
     """Plugins can register a typed access verifier using just the documented API."""
     plugin_root = _write_plugin(
         tmp_path / "plugin",
-        manifest={"name": "destination-demo", "oauth_module": "oauth.py", "mindroom_plugin_api": "1.60"},
+        manifest={"name": "destination-demo", "oauth_module": "oauth.py", "mindroom_plugin_api": "1.61"},
         modules={
             "oauth.py": (
                 "from mindroom.plugin_api import OAuthAccessVerificationContext, OAuthAccessVerificationResult, OAuthProvider\n"

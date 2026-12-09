@@ -1,9 +1,33 @@
-"""Process liveness assertions shared by shell and worker cancellation tests."""
+"""Shared test helpers for process liveness and descriptor limits."""
 
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+
+def ensure_high_fd_headroom(request: pytest.FixtureRequest, resource: ModuleType, min_fd: int) -> None:
+    """Make room for a high FD and the other descriptors needed during the test."""
+    soft, hard = limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    desired_soft = max(soft, min_fd) + 16
+    if hard != resource.RLIM_INFINITY:
+        desired_soft = min(desired_soft, hard)
+    if desired_soft <= min_fd:
+        pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
+    if soft != resource.RLIM_INFINITY and soft < desired_soft:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired_soft, hard))
+        except (OSError, ValueError):
+            if soft <= min_fd:
+                pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
+        else:
+            request.addfinalizer(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, limits))
 
 
 def linux_pid_is_running(pid: int) -> bool:

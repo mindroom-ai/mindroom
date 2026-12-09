@@ -2967,7 +2967,11 @@ Before each retry it waits as long as the provider's `Retry-After` or Azure's `r
 SDK retry settings in `client_params`, such as `max_retries` or Gemini's `http_options.retry_options`, have no effect; the Gemini SDK still resends on its own after a dropped connection and during a file upload's transfer.
 A request that still fails ends the turn, if no eligible fallback answers, with "⏱️ Rate limit reached — <model> hit <provider>'s rate limit. Try again shortly." for a rate limit, "⏰ Network error or timeout — The model request failed with a network error or timeout. If this keeps happening, check the MindRoom host's internet connection." when a network error or timeout interrupts the request (a timeout, DNS failure, or refused or dropped connection), or "⚠️ <provider> unavailable — <model> could not complete the reply. Try again shortly." (with the HTTP 5xx status code when known) otherwise.
 A request larger than the account's tokens-per-minute limit, which OpenAI rejects as "Request too large", is not retried, since only a smaller request can pass; if no eligible fallback answers, it ends the turn with "⚠️ Request too large for rate limit — This request exceeded the account's tokens-per-minute limit. Compact the thread or start a new one."
-A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the account has no credit left or reached its monthly spend or usage limit, that Z.ai refuses because the account has no balance or its plan or package expired, that OpenRouter refuses because the key reached its credit limit, or that any provider answers with HTTP `402 Payment Required` is not retried either, and if no eligible fallback answers the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again." The provider's own message is in the `agent_error` log line, which carries `error_code` `quota_exhausted`.
+A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the account has no credit left or reached its monthly spend or usage limit, that Z.ai refuses because the account has no balance or its plan or package expired, or that OpenRouter refuses because the key reached its credit limit is not retried either.
+Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
+If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
+The reply may also include redacted provider details, such as which spending budget was exhausted.
+The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -3022,6 +3026,7 @@ It never moves on an invalid request, a conversation larger than the context win
 A request switches models only before it has streamed any text or tool call, so nothing is written or run twice; a failure after that ends the reply as it would without fallbacks.
 A fallback that has `fallbacks` of its own tries them right after itself, and when every model fails the reply reports the last model's error.
 When a provider says when its limit resets, as Codex and Claude subscriptions do, MindRoom tries that model last until then; an uncommitted unavailability failure without a reset time also moves that model last for 2 minutes.
+If MindRoom stops a stream because the model is repeating itself, the current request can still switch models before any output has been committed, but the next request can try the same model immediately.
 A reply at `name@level` runs each fallback at that level when the fallback lists it, and at the fallback's default level otherwise.
 A fallback whose `context_window` is too small for the conversation is skipped, so give fallbacks at least the first model's window.
 A finished reply answered by a fallback shows the answering model, names the model it stood in for as `fallback_from` in its run metadata, and counts usage and cost under the model that billed them.
@@ -5095,7 +5100,7 @@ agents:
 ```
 
 `agents.<name>.knowledge_graph` (bool, default from `defaults.knowledge_graph`, which defaults to `false`) turns the graph on for one agent and gives it the `knowledge_graph` tool.
-MindRoom installs the optional `knowledge_graph` extra the first time a graph is used; its embedded database ships for macOS and for Linux with glibc 2.39 or newer, and elsewhere it must build from source.
+MindRoom installs the optional `knowledge_graph` extra the first time a graph is used; its embedded database is [RelateDB](https://github.com/relatedb/relate) and needs no separate server.
 Extraction needs a model with reliable structured output; small local models often fail it; a failed extraction is retried later, and a part of a conversation is skipped once its extraction output was unusable five times or it kept failing for three days.
 
 ## Settings
@@ -5116,10 +5121,10 @@ Extraction needs a model with reliable structured output; small local models oft
 With the defaults, new turns reach the graph 2 to 12 minutes after a conversation goes quiet, plus extraction time, and later when many conversations are waiting.
 Up to four agents' graphs are filled at the same time, counting each requester of a private agent separately, so the extraction model can receive requests for four graphs at once; graphs take turns for those places pass by pass, so one graph's long backlog does not hold up the others.
 Facts are embedded with [`memory.embedder`](https://docs.mindroom.chat/memory/#embedder).
-The graph database runs inside MindRoom and keeps every graph in memory, so MindRoom's memory use grows with the graphs.
-Changing the embedder or raising `knowledge_graph.generation` starts new, empty graphs that fill again from conversations active within `backfill_days`, which pays for that extraction again, charged to each conversation's requester.
-Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish, and setting an earlier generation again reads that generation's graphs as they were left.
-The old graphs keep their memory until you stop MindRoom and delete `knowledge_graph/` in the storage directory, which also starts the current graphs over.
+Each agent or private instance has a separate persistent store under `knowledge_graph/relate/` in the storage directory, and MindRoom keeps only a bounded number open at once.
+Changing the embedder, raising `knowledge_graph.generation`, or upgrading from FalkorDB or another incompatible storage format starts empty graphs that rebuild from conversations active within `backfill_days`, which pays for extraction again, charged to each conversation's requester.
+Graph edits are not replayed during a rebuild; old graphs and ingestion progress stay on disk, so rolling back the backend or returning to an earlier generation can still use them.
+Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish.
 
 ## What Goes Into the Graph
 
@@ -11544,8 +11549,11 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-The Computer browser can open a web server that the agent's shell started in the same worker.
-Bind the server to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Run the server in the foreground of the managed call, without `nohup` or `&`.
+Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+The job handle means MindRoom accepted the job, not that the server is ready.
+Before reporting the preview ready, verify the page loads and confirm the job is still running with `job(action="wait", job_id=..., wait_timeout=0)`.
 The user sees the app in the Computer panel without any public port or preview URL.
 
 This works with both `browser` and `browser_mcp` in a Computer, without `allow_private_networks`.
@@ -11796,6 +11804,9 @@ Pair from [MindRoom Chat for macOS on Apple silicon](https://docs.mindroom.chat/
 - **macOS applications**: Accessibility permission is required for state and control, and screenshots require macOS 14 or newer and Screen Recording permission.
   When `mindroom desktop run` starts from a terminal, macOS attributes both permissions to that terminal app and applies a new grant only after the app is quit and reopened, even if it already appears enabled; inside tmux, also restart the tmux server with `tmux kill-server`.
 - **Linux applications**: Only screenshot observation of the `primary-screen` app ID, plus coordinate input during a control lease, is available on an active X11 desktop; Wayland is not supported.
+  X11 observation requires `libX11` and Pillow with XCB support.
+  Coordinate input also requires `libXtst` (`libxtst6` on Debian/Ubuntu).
+  Typing uses the active keyboard layout and rejects text that cannot be entered with the layout’s unshifted or Shift keys.
 - **Windows applications**: The terminal commands offer the same `primary-screen` observation and coordinate input, which have not been verified on a real Windows computer.
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
@@ -12500,7 +12511,7 @@ A managed top-level job still saves `mindroom_output_path` when it completes; a 
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
 A command that exits non-zero or stops at its `kill_after` limit returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <N>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
-A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
+In an unmanaged shell call outside the local sandbox, a process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](https://docs.mindroom.chat/deployment/sandbox-proxy/#stopping-and-background-commands).
 
 Non-interactive commands default to `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, and `GIT_PAGER=cat` unless explicitly overridden.
@@ -12563,7 +12574,12 @@ agents:
 run_shell_command("git status --short", tail=50, workdir="projects/site")
 run_shell_command(["git", "status", "--short"], tail=50)
 run_shell_command(["bash", "-lc", "make test"])
-run_shell_command("nohup npm run dev > dev.log 2>&1 &")
+```
+
+For a development server that should stay running, use a [managed service](https://docs.mindroom.chat/tools/agent-orchestration/#keeping-a-service-running) and run it in the foreground of the call.
+
+```python
+run_shell_command("npm run dev", service=True)
 ```
 
 ### Linux resource isolation
@@ -13087,7 +13103,6 @@ Use it to pick a tool, configure its connection, and understand why a tool is un
 | [`google_drive`](#google_drive) | Listing, searching, reading, downloading, uploading, and organizing Drive files | Google Drive OAuth |
 | [`google_docs`](#google_docs) | Creating, reading, and editing Google Docs | Google Docs OAuth |
 | [`google_sheets`](#google_sheets) | Reading, creating, updating, and formatting spreadsheets | Google Sheets OAuth |
-| [`openbb`](#openbb) | Stock quotes, symbol search, news, profiles, and price targets from switchable providers | Optional OpenBB PAT |
 | [`yfinance`](#yfinance) | Yahoo Finance quotes, fundamentals, statements, news, and history | None |
 | [`financial_datasets_api`](#financial_datasets_api) | Financial statements, filings, ownership, earnings, and crypto prices | API key |
 
@@ -13415,33 +13430,6 @@ agents:
       - google_sheets:
           spreadsheet_id: 1AbCdEfGhIjKlMnOpQrStUvWxYz
           spreadsheet_range: Sheet1!A1:G200
-```
-
-## [`openbb`]
-
-`openbb` provides `openbb_get(action, symbol=None, company_name=None, num_stories=10)` with actions `stock_price`, `search_symbol`, `company_news`, `company_profile`, and `price_targets`.
-Symbols can be comma-separated, such as `AAPL,MSFT`.
-The default `yfinance` provider works out of the box without credentials; credentialed providers are not supported via `openbb_pat` (or `OPENBB_PAT`) in OpenBB 4.7.2 (which removed `obb.account.login`) and fail closed rather than reading host environment variables or `~/.openbb_platform/user_settings.json`.
-Choose `openbb` over [`yfinance`](#yfinance) when you need to switch data providers.
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `provider` | `text` | `yfinance` | One of `yfinance`, `benzinga`, `fmp`, `intrinio`, `polygon`, `tiingo`, or `tmx`. |
-| `openbb_pat` | `password` | `null` | OpenBB personal access token for premium providers. |
-| `enable_get_stock_price` | `boolean` | `true` | Enable the `stock_price` action. |
-| `enable_search_company_symbol` | `boolean` | `false` | Enable the `search_symbol` action. |
-| `enable_get_company_news` | `boolean` | `false` | Enable the `company_news` action. |
-| `enable_get_company_profile` | `boolean` | `false` | Enable the `company_profile` action. |
-| `enable_get_price_targets` | `boolean` | `false` | Enable the `price_targets` action. |
-| `all` | `boolean` | `false` | Enable every action. |
-
-```yaml
-agents:
-  market:
-    tools:
-      - openbb:
-          enable_search_company_symbol: true
-          enable_get_company_news: true
 ```
 
 ## [`yfinance`]
@@ -17830,7 +17818,6 @@ Adding `delegate` excludes both fresh subagent calls and follow-up turns, while 
 
 A shell command that runs as a top-level job has no time limit unless the call sets `kill_after`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `kill_after` would.
 For shell calls in subagent or minimal-mode replies, with `shell` excluded, or with jobs off, see [turn-scoped shell commands](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
-A command that never exits, such as a server, keeps its job running until it is cancelled; start it detached (`nohup cmd > server.log 2>&1 &`) to keep it running after its call.
 Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-proxy/) are not limited by the worker's request timeouts while they run as a job, except browser calls: a `browser` call stops after its own 120-second limit, and a `browser_mcp` call after the worker's request timeouts, 120 seconds by default.
 
 ### When a call becomes a job
@@ -17846,6 +17833,18 @@ A newer human message in the conversation releases the wait without pausing or c
 For an agent with [`mid_turn`](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing), only a message its judge says cannot wait releases the wait; one that can wait gets the `defer_reaction` and the call keeps waiting.
 A `job` wait with no other call of the reply running is the exception: any newer message releases it at once, without a judgment, so the agent answers while the jobs run on.
 Scheduled turns and other agents' messages queued behind the reply wait for it instead.
+
+### Keeping a service running
+
+Use `service=True` on managed `run_shell_command` only when the running process itself is the deliverable, such as a preview or development server.
+Leave it false for tests, builds, migrations, and scripts whose output or exit is the deliverable, even if you set `background_after=0`.
+Run the server in the foreground of the managed call, without `nohup` or `&`; for [Computer previews](https://docs.mindroom.chat/tools/worker-computer/#preview-a-local-web-app), use the default worker rather than a named worker.
+Omitting `background_after` (or passing `null`) returns a service handle immediately unless the command has already finished. An explicit wait budget still applies.
+The handle confirms acceptance, not readiness: check that the server responds with the browser or curl and that `job(action="wait", job_id=..., wait_timeout=0)` still shows it running before reporting it ready.
+
+Services stay visible and cancellable in the jobs bar and `!jobs`, and follow the normal approval, timeout, and cancellation rules.
+They do not keep a thread in Working or suppress the final reply's push, and they do not trigger a follow-up or a `collect` notice on exit.
+An approval wait still shows up and notifies as usual. To check or stop a service, use `job` with its ID.
 
 ### Seeing and cancelling jobs
 
@@ -17882,7 +17881,7 @@ Cancelled jobs get no follow-up, so a cancel never makes the agent speak; the ne
 Work that follow-ups start can chain at most 20 follow-ups without a human message; after that, its results wait for the next human message, whose reply hears of them (a silent schedule's wait for its next silent run instead).
 For non-silent jobs, the agent then posts one notice in the conversation naming each waiting job (its subagent title or tool name and 8-character job ID, up to 5) and explaining that it paused after 20 automatic follow-ups in a row without a human message; outside contact rooms it mentions a human requester so they are notified, and starts no turn of its own.
 Another requester's reply in a shared room never hears of these results.
-A tool's job a restart interrupted is reported as interrupted, with a warning that it may have partly run, and is never run again on its own; a subagent's job [continues instead](#running-subagents).
+A work job a restart interrupted is reported as interrupted, with a warning that it may have partly run, and is never run again on its own; a subagent's job [continues instead](#running-subagents).
 
 ### The `job` function
 
@@ -17894,8 +17893,8 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | --- | --- |
 | `list` | Discover accessible jobs, active first, with their status, saved summaries, the latest progress of running jobs, bounded pagination, and retained terminal outcomes, including collected ones. A call that returned its result before its wait ended never became a job and is not listed, unless its reply could not be saved. |
 | `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. |
-| `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how it ended. |
-| `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
+| `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
+| `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
 `job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
@@ -18240,7 +18239,7 @@ Workflow agents use `workflow_peers` instead.
 
 # Automation & Platforms
 
-Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
+Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes or on boxd cloud machines, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
 
 ## Tools On This Page
 
@@ -18250,7 +18249,8 @@ Use these tools to invoke AWS Lambda functions, send email through Amazon SES, e
 | [`aws_ses`] | AWS credentials and a verified SES sender | Sending plain-text email. |
 | [`airflow`] | Nothing | Reading and writing Airflow DAG source files. |
 | [`e2b`] | E2B API key | A hosted code interpreter with file transfer, commands, and temporary public URLs. |
-| [`daytona`] | Daytona API key | A remote sandbox that keeps state and a working directory across calls. |
+| [`daytona`] | Daytona API key | A remote sandbox that can keep files and installed packages between replies. |
+| [`boxd`] | boxd API key | A persistent cloud machine per worker scope that keeps files and installed packages between replies. |
 | [`composio`] | Composio API key and connected accounts | Calling selected actions from many apps through one Composio account. |
 | [`custom_api`] | Nothing, or the target API's credentials | HTTP requests to public APIs. |
 
@@ -18265,9 +18265,10 @@ The sandbox and platform tools read their key from the environment when none is 
 | --- | --- |
 | `e2b` | `E2B_API_KEY` |
 | `daytona` | `DAYTONA_API_KEY` (and `DAYTONA_API_URL` for `api_url`) |
+| `boxd` | `BOXD_API_KEY` (and `BOXD_ORG` for `org`) |
 | `composio` | `COMPOSIO_API_KEY` |
 
-All these tools run in the primary runtime by default; `e2b`, `daytona`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routed-execution)).
+All these tools run in the primary runtime by default; `e2b`, `daytona`, `boxd`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-routed-execution)).
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation).
 Toolkits with an `all` option enable every function when `all: true`, regardless of the individual `enable_*` flags.
 
@@ -18375,11 +18376,24 @@ agents:
 ## [`daytona`]
 
 `daytona` runs code and shell commands in a remote Daytona sandbox.
-It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
-With `persistent: true`, the same sandbox is reused across calls within one reply, and each new reply creates a new sandbox unless `sandbox_id` is set.
-The working directory persists only within one reply, so later relative paths in that reply resolve from it and the next reply starts in `/home/daytona`.
-Change it with `daytona_files(action="change_directory", ...)` or a standalone `daytona_run(action="shell", command="cd <directory>")` call.
-When no reusable sandbox is found, the tool creates one, even with `auto_create_sandbox: false`.
+It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`).
+Relative file paths resolve from `/home/daytona`, which is also the default directory for `list_files` and shell commands.
+Set `cwd` on `daytona_run(action="shell")` to use a different directory (absolute or relative to `/home/daytona`); the `code` action does not accept `cwd`.
+A shell `cd` affects only that command, not later tool calls.
+
+Without an explicit `sandbox_id`, `persistent: true` (the default) reuses one sandbox per MindRoom worker scope across replies, approval resumes, and voice turns; `persistent: false` creates a fresh sandbox per tool call.
+Like `boxd`, it follows the agent's `worker_scope`: an unscoped or `shared` agent has its own sandbox, `user` shares one across the requester's agents, and `user_agent` uses one per requester and agent.
+Lookup matches the worker, language, configured target (if any), and all configured `sandbox_labels`.
+If multiple MindRoom installations share one Daytona organization, give each a different value for the same `sandbox_labels` key (for example `{"installation": "prod"}` vs `{"installation": "staging"}`) to keep their sandboxes separate.
+For automatically managed persistent sandboxes, MindRoom reserves `created_by`, `mindroom_worker`, `language`, `persistent`, and the SDK-managed `code-toolbox-language` label.
+Ephemeral sandboxes default to `created_by: mindroom_daytona_toolkit` and a `language` label matching `sandbox_language`; both can be overridden in `sandbox_labels`.
+If multiple sandboxes match, remove the duplicates or configure an explicit `sandbox_id` before retrying.
+MindRoom refuses to reuse an automatically managed sandbox if its environment variables, preview visibility, or explicitly configured OS user differ from `sandbox_env_vars`, `sandbox_public` (private by default), or `sandbox_os_user`.
+To replace it, back up any needed files and remove the old sandbox, or configure a distinct `sandbox_labels` value and retire the old sandbox separately.
+Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
+If an auto-managed sandbox becomes unavailable during a reply, the call fails instead of switching sandboxes.
+Retry to select a sandbox. If an unusable sandbox still holds the managed name, recover it in Daytona or back up any needed files and remove it before retrying.
+Use an explicit `sandbox_id` to keep using an existing sandbox or to manage the sandbox's settings in Daytona yourself.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 
 `verify_ssl: false` disables TLS certificate checks for that Daytona toolkit instance, exposing its API key and sandbox traffic to anyone who can intercept the connection.
@@ -18396,13 +18410,13 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `auto_stop_interval` | `number` | `60` | Minutes of inactivity before a created sandbox stops; `0` disables auto-stop. |
 | `sandbox_os_user` | `text` | `null` | OS user in the sandbox. |
 | `sandbox_env_vars` | `password` | `null` | JSON object of string environment-variable names and values. |
-| `sandbox_labels` | `text` | `{}` | JSON object of string label names and values. |
+| `sandbox_labels` | `text` | `{}` | JSON object of string labels for new sandboxes, also matched by persistent lookup. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Create a replacement sandbox when finding, creating, or starting one fails. |
+| `auto_create_sandbox` | `boolean` | `true` | Allow creation when no sandbox matches or when `persistent: false`. Never replaces an explicit `sandbox_id` or a matched sandbox that fails to start. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
-| `persistent` | `boolean` | `true` | Reuse one sandbox across calls within one reply. |
-| `sandbox_public` | `boolean` | `null` | Make created sandboxes public. |
+| `persistent` | `boolean` | `true` | Reuse a sandbox for the same worker instead of creating one per call. |
+| `sandbox_public` | `boolean` | `null` | Make created sandboxes public only when `true`. |
 | `instructions` | `text` | `null` | Custom toolkit instructions replacing the bundled write, run, and show-results guidance. |
 
 ```yaml
@@ -18412,6 +18426,56 @@ agents:
       - daytona:
           api_url: https://api.daytona.io
           auto_stop_interval: 30
+```
+
+## [`boxd`]
+
+`boxd` runs code and shell commands on a [boxd](https://boxd.sh) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
+It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`).
+Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
+Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
+Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
+`created-by` and `mindroom-worker` are reserved by MindRoom and cannot be set in `machine_labels`.
+If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
+Machines created from scratch are isolated from other machines in the boxd organization: they do not join organization networks or receive boot-time credentials.
+In exec and SSH sessions, boxd still injects [organization environment variables and secrets](https://docs.boxd.sh/guides/env-secrets) whose scope matches the machine (`all`, `private` on private machines, or `shared` on shared machines).
+Machines created with `from_snapshot` receive the same matching variables and secrets and can also inherit named networks, files, and credentials from the snapshot itself.
+An explicit `machine_id` uses that existing machine's networking and credentials.
+The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set, otherwise in `fra`.
+The API key stays in MindRoom and is never sent to the machine.
+A machine in standby wakes on the next call; a stopped machine is started.
+The tool never deletes machines, so delete the ones you no longer need in the boxd console.
+Relative file paths resolve from `/home/boxd`, which is also the default for `list_files` and `boxd_run`.
+Set `cwd` on either `boxd_run` action to use a different directory (absolute or relative to `/home/boxd`). A shell `cd` affects only that command, not later tool calls.
+If an auto-managed machine is deleted, the next call returns an error instead of switching machines. Retry to select a machine again.
+Use `action="shell"` to run TypeScript or other runtimes installed on the machine.
+After `timeout` seconds, MindRoom cancels the exec stream so boxd terminates the command's remote process group; detached background processes outside that group may keep running.
+A command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+It fails to load when no API key is available, reporting `boxd API key is required.`
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | boxd API key. |
+| `org` | `text` | `null` | boxd organization; `null` uses the API key's organization. |
+| `region` | `text` | `null` | `fra` or `nyc`; `null` uses `BOXD_REGION` if set, otherwise boxd's home region (`fra`). |
+| `machine_id` | `text` | `null` | Existing machine to use for every reply instead of finding or creating one. |
+| `from_snapshot` | `text` | `null` | Snapshot to create new machines from, such as one with your tools preinstalled. |
+| `size` | `select` | `null` | `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB of memory) for new machines; `null` uses the organization's default. |
+| `auto_suspend_timeout` | `number` | `null` | Seconds without network traffic before a new machine goes to standby; `0` disables standby. |
+| `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for code and commands run in Bash. |
+| `machine_labels` | `text` | `{}` | JSON object of string label names and values used to find machines and label new ones. |
+| `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names that also separates machine lookups. |
+| `language` | `text` | `python` | `python` or `javascript` for the `code` action. |
+| `timeout` | `number` | `300` | Timeout in seconds for each tool call, including preparing the machine. |
+| `instructions` | `text` | `null` | Custom toolkit instructions replacing the default ones. |
+
+```yaml
+agents:
+  remote_dev:
+    tools:
+      - boxd:
+          region: fra
+          size: 4x16
 ```
 
 ## [`composio`]
@@ -20106,7 +20170,8 @@ Of the agents' data, dedicated Docker and Kubernetes workers mount only workspac
 The Kubernetes `static_runner` sidecar still mounts `agents`, `private_instances`, and `shared_directories` read-write, so records the primary treats as authority live below the primary-only `tracking/` directory instead: the invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, the shared-directory membership ledger, the contacts store, and the primary's copy of each private-instance owner record, together with their locks.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
-Agent and private-instance conversation databases stay in those directories, so opening a conversation store refuses a `sessions` directory or database file that is a link; the store's later operations do not check again (see [Known gaps](#known-gaps)).
+Read-only child run inspection (`read_child_run`) probes existing session storage without creating files or registering or promoting private-instance owner records.
+Agent and private-instance conversation databases stay in those directories, so opening a conversation store refuses a `sessions` directory or database file that is a link; a writable store's later operations do not check again (see [Known gaps](#known-gaps)).
 The runtime images link SQLite 3.53.3 or later instead of Debian's 3.46, which plays back a journal file planted beside a database and deletes whatever file the journal names as its super-journal; the newer library deletes only real super-journals, so a journal written beside a database the primary opens through Python's `sqlite3` cannot make the primary delete other files.
 Team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` reads file copies without following links, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
 It merges a team's copies only from its members, the stores each member read, so what any member's copy held, including anything that member's dedicated worker wrote there while releases mounted its state root, becomes the team's memory, which each member reads through its own backend.
@@ -20119,7 +20184,8 @@ The GitHub Copilot model route starts a separate runtime with an allowlisted env
 In both modes, `config_directory` keeps session state in that scratch directory, even while a session is parked; host-login mode still uses the MindRoom user's local Copilot sign-in.
 MindRoom removes the scratch directory on close; an unclean shutdown can leave it behind in primary-only storage, not in `~/.copilot/`.
 The runtime is not an OS sandbox. MindRoom disables tool and configuration discovery, denies runtime permission requests, and verifies the effective tool inventory before sending a prompt. Only MindRoom executes offered tools and applies its approval rules.
-The knowledge graph database lives in the primary-only `knowledge_graph/` storage directory, and its embedded server opens no TCP port and listens on a Unix socket in a private temporary directory of the primary, so no worker can reach it.
+The knowledge graph uses embedded RelateDB with a separate persistent store per scope under the primary-only `knowledge_graph/relate/` directory and no listening socket, so workers cannot reach it.
+A backend or incompatible format change rebuilds the graph from stored sessions rather than migrating it, leaving the previous stores and ingestion progress on disk.
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
@@ -20223,6 +20289,7 @@ Reads of worker-controlled files are capped per surface.
 | Vectors one search loads from a base whose path lies in, or holds, storage that workers write: private knowledge, semantic file memory, and shared bases inside a workspace or shared directory | 256 MiB per base | The search fails before loading them, so memory search falls back to keyword matching and `search_knowledge_base` leaves that base out of its results, or reports the error when no other base answers |
 | Scheduled-run receipts, `filesystem` reads, `airflow` DAG reads | 64 MiB | Refused with a logged error |
 | `e2b` uploads, sandbox files that `e2b` downloads or reads, and `e2b` command and code output | 64 MiB | Refused with a tool error; `stream_command()` returns its first 64 MiB |
+| `boxd` file reads and `boxd` command and code output | 64 MiB | Refused with a tool error |
 | `microsoft_files` uploads | 250 MB, Microsoft Graph's single-request limit | Refused with a tool error before any request |
 | `outlook_mail` attachments | 3 MB per file, Microsoft Graph's inline attachment limit | Refused with a tool error before any request |
 | `slack` uploads | 50 MB, the same as Slack downloads | Refused with a tool error before any request |
@@ -20570,6 +20637,7 @@ Do not report or "fix" these; they are deliberate.
   Such bytes can only come from that tunnel's own upstream, and no other tunnel, host, or requester is affected.
 - A team approval continuation checks only that each approved call keeps the arguments its card showed, not whether the saved team run holds other calls ready to run, because team runs live below `teams/`, which no worker mounts.
 - The Kubernetes `static_runner` sidecar mounts `agents`, `private_instances`, and `shared_directories` read-write as the primary's user, so tool code it runs can read and change every agent's sessions, memory, learning data left on disk from before Learning was retired, shared directories, and private-instance contents; the shared sidecar is not an isolation boundary between agents or requesters, and dedicated Kubernetes workers are the option that is.
+  Agent session databases on those mounts remain runner-writable, including the run metadata used as workflow settlement telemetry.
 - A dedicated worker's runner relays the primary's requests to the servers the worker runs on its loopback, including one through which worker code serves a server of an operator's extra container in a Kubernetes worker pod, because worker code can already reach each of them; it refuses a port that any process outside the runner's process tree and cgroup holds a listening socket on, the runner's own port, and every port when `/proc` cannot say who holds it; a port found to be the worker's stays reachable while the same sockets listen on it, even if worker code hands them to another process, because that code could serve the other process's server itself; and the shared runner relays to none, because its loopback holds every agent's servers and, in the hosted `static_runner` sidecar, the primary's own.
 - The relay reaches a plugin's worker service by name only while the runner runs it for that plugin, and by port too, since worker code can already reach that port; only a request by name carries the service's secret, so the service refuses one by port.
 - The relay lists and reaches MindRoom's own loopback helpers in a dedicated worker, such as the browser tool's SOCKS relay and URL verifier, because the worker's processes hold them; each answers only its own protocol or a request carrying its token.
@@ -20986,7 +21054,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.60 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.
+Plugin API 1.61 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.
+Plugin API 1.60 adds [EventSource delivery receipt lookup](#delivery-receipts).
 Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
@@ -22471,6 +22540,22 @@ Key contracts:
 - **Namespace:** A plugin's `source_id` must match `^[A-Za-z0-9_-]{1,64}$` and equal the plugin's `name` or start with `<name>_` or `<name>-`. Collisions with built-in sources, YAML `triggers.event_sources`, or other plugins raise `ValueError`.
 - **Reload safety:** Registrations are token-fenced. During hot reload, the new lifespan atomically replaces the plugin's registration; when the old lifespan exits, its teardown leaves the replacement intact, and any call to the old `EventSourceEmitter.emit(...)` fails closed with `EventSourceInactiveError`.
 - **Access control & hooks on `EventSource`:** Override `describe_for_user(ctx) -> EventSourceDescriptor | None` to restrict which users can discover or subscribe to your source (returning `None` hides the source; otherwise any user with the `triggers` tool can subscribe). Always authenticate incoming webhook requests in your route before calling `event_source_emitter(...).emit(...)`. You can also override `validate_subscription(ctx, *, kind, match, existing_binding=None) -> ValidatedSubscription`, `matches_rule(rule, event, *, audience=None, has_thread_binding=False) -> bool`, `dry_run_audience(rule)`, `check_delivery_access(ctx, *, rule, event=None) -> EventSourceAccessDenial | None`, and `check_history_access(ctx, *, rule, event=None)` for per-user discovery, OAuth or room-privacy checks, ephemeral audience filtering, and private history gating. `EventSourceDescriptor.private_room_only` controls core listing visibility for non-owners, while plugins must enforce room and user access inside `validate_subscription`, `check_delivery_access` (returning `EventSourceAccessDenial`), and `check_history_access`. Returning `EventSourceAccessDenial(reason=..., retry=True)` retries the firing later, whereas `retry=False` (the default) skips it permanently.
+
+### Delivery receipts
+
+`await emitter.delivery_receipts(owner_user_id=..., event_id=..., dedupe_key=..., trigger_id=..., room_id=...)` reconciles an emitted event against the retained firings for one owner and the emitter's source; `emit` itself returns only the number enqueued.
+Provide `event_id`, `dedupe_key`, or both (both must match when supplied); optional `trigger_id` and `room_id` narrow the results.
+When a custom dedupe key coalesces later events, looking up that key returns the originally enqueued event ID.
+In an HTTP route, use `await event_source_delivery_receipts(request, user, source_id, ...)` from `mindroom.plugin_http` with the `ClientUser` returned by `require_client_user` or another authenticated dependency, not an owner ID supplied by the caller.
+The HTTP helper answers 400 if neither `event_id` nor `dedupe_key` is supplied or if any supplied filter is blank or not a string.
+
+`EventSourceDeliveryReceipts` reports `outcome="found"` with all matches, or `"unknown"` with no receipts; `"unknown"` is not proof that delivery failed or never happened.
+Each `EventSourceDeliveryReceipt` contains the trigger, room, source event and dedupe IDs, timestamps, and firing status, but no event payload or trigger settings.
+Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered`.
+A `not_delivered` receipt means MindRoom reached a terminal firing status (`triaged_no`, `failed`, or `skipped`) without recording a Matrix delivery, but the homeserver may still have accepted the send if its acknowledgment was lost before retries ran out or the rule expired.
+Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
+The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
+An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger raises `EventSourceReceiptReadError`; the HTTP helper answers 503 for either rather than reporting `"unknown"`.
 
 ## Worker services
 
@@ -26927,7 +27012,7 @@ agents:
 
 The tools that default to workers when no list is set are `browser_mcp`, `docker`, `filesystem`, and `shell`.
 Any other registered tool can be listed in `worker_tools`, except tools that need the primary runtime or room context, which stay in the primary runtime even when listed.
-These include the Matrix, scheduling, todo, attachment, and thread tools, `gmail` and the other Google tools, `github`, `atlassian`, `slack`, `spotify`, `homeassistant`, `reasoning`, `daytona`, `e2b`, `mem0`, `claude_agent`, `config_manager`, and `oauth_connections`, plus `browserbase`, `composio`, `duckdb`, `pandas`, `sql`, and `zep`, which keep a session, connection, or other state between calls.
+These include the Matrix, scheduling, todo, attachment, and thread tools, `gmail` and the other Google tools, `github`, `atlassian`, `slack`, `spotify`, `homeassistant`, `reasoning`, `daytona`, `e2b`, `boxd`, `mem0`, `claude_agent`, `config_manager`, and `oauth_connections`, plus `browserbase`, `composio`, `duckdb`, `pandas`, `sql`, and `zep`, which keep a session, connection, or other state between calls.
 The built-in `memory`, `delegate`, `self_config`, `agent_manager`, and `contacts` tools and configured MCP `mcp_<server_id>` tools also always run in the primary runtime.
 The `browser` tool chooses per call: `target: desktop` stays in the primary runtime, while `target: host` follows the worker routing.
 
@@ -29582,20 +29667,21 @@ Each `refresh_rejected` record is one connection that must be connected again, w
 
 ### `provider_request_retried`
 
-Logged each time MindRoom sends a model request again: after a transient provider failure, such as a rate limit, an overload, a server error, or a dropped connection, or after a [stalled stream](https://docs.mindroom.chat/configuration/models/#stalled-streams).
-Each retry delays the reply, and a reply whose request fails every retry logs [`agent_error`](#agent_error).
+Logged each time MindRoom sends a model request again: after a transient provider failure, such as a rate limit, an overload, a server error, or a dropped connection, or after a stream stalls or repeats.
+A reply whose request fails every retry logs [`agent_error`](#agent_error).
 
 | Field | Meaning |
 |-------|---------|
 | `model_id` | Model ID the request was sent to |
-| `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a stream that went silent past its idle limit |
+| `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a [stream that went silent past its idle limit](https://docs.mindroom.chat/configuration/models/#stalled-streams), or `stream_degenerate` for a stream that repeated the same output |
 | `error_type` | `RateLimited` for a throttled request, otherwise `ProviderUnavailable` |
 | `status_code` | HTTP status of the failure, `504` for a stalled stream, or `null` when there is none, as for a dropped connection |
 | `error` | The failure's message, redacted and truncated |
-| `attempt` | Number of this retry for its `reason`, starting at `1` |
-| `max_retries` | Retries allowed for its `reason` |
-| `delay_seconds` | Seconds waited before this retry: the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
+| `attempt` | Number of this retry within its retry budget, starting at `1` |
+| `max_retries` | Retries allowed within that budget |
+| `delay_seconds` | Seconds waited before this retry: `0` for a stalled or repeating stream; for transient errors, the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
 
+`stream_stalled` and `stream_degenerate` share one immediate retry per request.
 Count it grouped by `model_id` and alert when one model is retried far more often than usual.
 `error_type`, `status_code`, and `error` tell throttling apart from an outage or an unresponsive endpoint.
 
@@ -29615,7 +29701,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 These `error_type` values are stable; any other value is the class name of an unexpected error and can change:
 
 - `RateLimited`: the provider throttled the request, after any retries that were safe.
-- `ProviderUnavailable`: the provider or the network failed, or the stream stalled, after any retries that were safe.
+- `ProviderUnavailable`: the provider or the network failed, or the stream stalled or repeated, after any retries that were safe.
 - `AuthenticationFailed`: the provider rejected the credentials, or none are set up.
 - `ContextWindowExceeded`: the conversation no longer fits the model's context window, or one request is larger than the account's tokens-per-minute limit.
 - `InvalidRequest`: the provider rejected the request, such as a malformed or oversized body or an unknown model.
@@ -29627,6 +29713,7 @@ These `error_code` values are stable:
 
 - `quota_exhausted`: the provider refused the request over the account's billing, such as no credit left, a spend or usage limit reached, an expired plan, or any HTTP `402` (`error_type` `ProviderError`). MindRoom does not retry it. OpenRouter also sends a `402` while it settles earlier requests against a low balance, which a wait can let through.
 - `missing_api_key`: the model route has no credential set up (`error_type` `AuthenticationFailed`).
+- `stream_degenerate`: the model repeatedly generated the same output (`error_type` `ProviderUnavailable`); this is not a connectivity failure.
 
 An `AuthenticationFailed` with `error_code` `null` is any other credential failure: a key the provider rejected, such as a revoked key, a key whose environment variable is unset, or a missing or expired CLI login.
 Alert on `quota_exhausted` and on `AuthenticationFailed`: they usually last until someone changes the account, the key, or the login.
@@ -29777,6 +29864,13 @@ Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom 
 - Run Python through a worker-routed [`shell`](https://docs.mindroom.chat/tools/execution-and-coding/#shell), and use [`filesystem`](https://docs.mindroom.chat/tools/execution-and-coding/#filesystem) to read and write files.
 
 Recheck approval rules and any saved scripts that called the old functions.
+
+## Upgrading the knowledge graph store to RelateDB
+
+Upgrading from FalkorDB starts an empty RelateDB store for each scope under `knowledge_graph/relate/`.
+The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
+The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
+See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
 
 ## Upgrading to the `filesystem` toolkit
 

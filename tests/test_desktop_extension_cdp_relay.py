@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -36,6 +37,7 @@ from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
     extension_e2e_harness,
+    find_chromium_binary,
     launch_headless_chromium,
     start_fixture_http_server,
     wait_for_condition,
@@ -52,7 +54,7 @@ from tests.test_desktop_local_browser import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from playwright.async_api import Browser, CDPSession, Frame, Page
 
@@ -83,6 +85,23 @@ _FIXTURE_HTML = """<!doctype html>
   </script>
 </body>
 </html>"""
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _playwright_browser_env() -> Iterator[None]:
+    """Resolve the real browser cache before the function-scoped HOME isolation."""
+    with pytest.MonkeyPatch.context() as patch:
+        if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+            if sys.platform == "darwin":
+                cache = Path.home() / "Library" / "Caches"
+            elif os.name == "nt":
+                cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            else:
+                cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            patch.setenv("PLAYWRIGHT_BROWSERS_PATH", str((cache / "ms-playwright").absolute()))
+        if "MINDROOM_TEST_BROWSER_EXECUTABLE" not in os.environ and (browser := find_chromium_binary()):
+            patch.setenv("MINDROOM_TEST_BROWSER_EXECUTABLE", browser)
+        yield
 
 
 def _listed_tabs(result: BrowserProviderResult) -> list[dict[str, Any]]:

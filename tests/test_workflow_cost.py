@@ -609,6 +609,8 @@ async def test_breakdown_keeps_old_generation_spend_out_of_replacement_model(sta
     assert await stack.result("@0", "agent", _PROMPT | {"model": "second"}, {"phase": "Review"}) == "second"
 
     status = await _read(stack, "all")
+    used = status["usage"]
+    assert (used["cost_usd"], used["attempt_cost_usd"], used["cost_unknown"]) == (0.5, 0.1, True)
     _assert_breakdown_sums(status)
     breakdown = status["breakdown"]
     for dimension, name in (("phase", "Review"), ("model", "second")):
@@ -628,7 +630,36 @@ async def test_breakdown_keeps_old_generation_spend_out_of_replacement_model(sta
     [top] = breakdown["top_nodes"]
     assert (top["model"], top["cost_usd"], top["cost_unknown"]) == ("second", 0.1, False)
     [node] = status["nodes"]
-    assert (node["usage"]["cost_usd"], node["usage"]["cost_unknown"]) == (0.5, True)
+    assert node["generation"] == 2
+    assert (node["usage"]["cost_usd"], node["usage"]["cost_unknown"]) == (0.1, False)
+
+
+@pytest.mark.asyncio
+async def test_get_omits_usage_on_tool_that_replaced_an_agent(stack: WorkflowStack) -> None:
+    """A tool at the same key has no usage of its own, but the run still accounts for the agent's spend."""
+    stack.child_script(answer("first", _usd(0.40)))
+    assert await stack.result("@0", "agent", _PROMPT, {"phase": "Research"}) == "first"
+    [agent] = (await _read(stack, "all"))["nodes"]
+    assert (agent["kind"], agent["generation"], agent["usage"]["cost_usd"]) == ("agent", 1, 0.4)
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id, source="def main(args): return 'edited'")
+    verify_tool = tool_args("counter", "append", line="verify")
+    assert await stack.result("@0", "tool", verify_tool, {"phase": "Verify"}) == "appended"
+
+    status = await _read(stack, "all")
+    used = status["usage"]
+    assert (used["cost_usd"], used["attempt_cost_usd"], used["cost_unknown"]) == (0.4, 0.0, False)
+    _assert_breakdown_sums(status)
+    breakdown = status["breakdown"]
+    past, current = breakdown["by_phase"]
+    assert (past["phase"], past["calls"], past["cost_usd"]) == ("earlier attempts", 0, 0.4)
+    assert (current["phase"], current["calls"], current["cost_usd"]) == ("Verify", 1, 0.0)
+    [model] = breakdown["by_model"]
+    assert (model["model"], model["calls"], model["cost_usd"]) == ("earlier attempts", 0, 0.4)
+    assert breakdown["top_nodes"] == []
+    [node] = status["nodes"]
+    assert (node["kind"], node["generation"]) == ("tool", 2)
+    assert "usage" not in node
 
 
 @pytest.mark.asyncio

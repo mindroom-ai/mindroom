@@ -1,14 +1,18 @@
 """Pin the root test fixtures' import and isolation guarantees."""
 
+import ast
 import os
 import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
 from textwrap import dedent
 from urllib.parse import urlsplit
 
 import pytest
+from _pytest.fixtures import FixtureFunctionDefinition
 
+from scripts.testing import pytest_plan
 from tests import conftest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +22,7 @@ def _run_python(source: str, *args: str) -> None:
     result = subprocess.run(
         [sys.executable, "-c", dedent(source), *args],
         cwd=_REPO_ROOT,
-        env={k: v for k, v in os.environ.items() if k not in {"PYTEST_ADDOPTS", "MINDROOM_TEST_SHARD"}},
+        env={k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"},
         capture_output=True,
         text=True,
         check=False,
@@ -27,31 +31,83 @@ def _run_python(source: str, *args: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_fixture_plugin_registration_matches_directory() -> None:
+    """Every fixture plugin is registered once, with no stale registrations."""
+    expected = sorted(
+        f"tests.pytest_fixtures.{path.stem}"
+        for path in (_REPO_ROOT / "tests/pytest_fixtures").glob("*.py")
+        if path.name != "__init__.py"
+    )
+    assert sorted(conftest.pytest_plugins) == expected
+
+
 def test_conftest_has_no_runtime_imports() -> None:
     """Even transitive imports must not load the runtime, support helpers, or HTTP SDKs."""
     _run_python("""
         import sys
+        from importlib import import_module
+
         import structlog
 
         meta_path = sys.meta_path[:]
         log_config = structlog.get_config()
         configured = structlog.is_configured()
-        import tests.conftest
+        from tests import conftest
+
+        for plugin in conftest.pytest_plugins:
+            import_module(plugin)
 
         assert sys.meta_path == meta_path
         assert structlog.get_config() == log_config
         assert structlog.is_configured() == configured
 
         banned = (
-            "mindroom", "tests.support", "tests.runtime_fixture_helpers", "tests.test_helpers",
-            "openai", "aiohttp", "aioresponses",
+            "mindroom", "openai", "aiohttp", "aioresponses",
         )
+        allowed_tests = {"tests.conftest", "tests.pytest_fixtures", *conftest.pytest_plugins}
         loaded = sorted(
             name for name in sys.modules
             if any(name == root or name.startswith(root + ".") for root in banned)
+            or (name.startswith("tests.") and name not in allowed_tests)
         )
         assert not loaded, loaded
     """)
+
+
+@pytest.mark.parametrize("module_name", ["tests.pytest_fixtures", *conftest.pytest_plugins])
+def test_fixture_plugins_only_run_for_function_consumers(module_name: str) -> None:
+    """Each plugin fixture must execute for its consumers, without collection or lifecycle hooks."""
+    members = vars(import_module(module_name))
+    if module_name in conftest.pytest_plugins:
+        assert any(isinstance(value, FixtureFunctionDefinition) for value in members.values()), module_name
+    for name, value in members.items():
+        assert not (name.startswith("pytest_") and callable(value)), (module_name, name)
+        if isinstance(value, FixtureFunctionDefinition):
+            marker = value._fixture_function_marker
+            assert (marker.autouse, marker.scope) == (False, "function"), (module_name, name)
+
+
+def test_conftest_has_only_audited_static_dependencies() -> None:
+    """Only the Postgres lifecycle and plugin registration can create global repository edges."""
+    path = "tests/conftest.py"
+    tree, _ = pytest_plan._parse_python((_REPO_ROOT / path).read_bytes(), path)
+    tree = pytest_plan._without_passive_refs(tree)
+    # Allow only the literal registration tuple, then check the rest of the module independently.
+    registration = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "pytest_plugins"
+    )
+    assert ast.literal_eval(registration.value) == conftest.pytest_plugins
+    tree.body.remove(registration)
+    facts = pytest_plan._static_facts(tree, pytest_plan._compile_python(tree, path), "tests")
+    roots = {"mindroom", "tests"}
+    imports = {name for name, *_ in facts["imports"] if name.partition(".")[0] in roots}
+    assert imports == {"tests.support.postgres"}
+    assert not {name for name in facts["dotted_strings"] if name.partition(".")[0] in roots}
 
 
 def test_network_guard_uses_the_default_ollama_port() -> None:
@@ -114,6 +170,32 @@ def test_o200k_loads_only_when_tests_run(tmp_path: Path) -> None:
     _run_python(no_lookup, str(test_file), "--collect-only")
     _run_python(no_lookup, str(_REPO_ROOT / "tests/test_token_counting.py"), "--noconftest", "--setup-plan")
     _run_python(probe + '\nget_encoding.assert_called_once_with("o200k_base")\n', str(test_file))
+
+
+def test_o200k_stays_cold_when_all_selected_tests_skip(tmp_path: Path) -> None:
+    """Collecting the tokenizer does not trigger an offline vocabulary load for a skipped test."""
+    test_file = tmp_path / "test_skipped_encoder.py"
+    test_file.write_text(
+        dedent("""
+            import pytest
+            from mindroom.token_counting import families
+
+            assert "o200k_base" not in families._encoders
+
+            @pytest.mark.skip(reason="No live credentials")
+            def test_requires_credentials():
+                pytest.fail("Skipped test ran")
+        """),
+        encoding="utf-8",
+    )
+    offline = dedent("""
+        from unittest.mock import Mock
+
+        import tiktoken
+
+        tiktoken.get_encoding = Mock(side_effect=OSError("offline"))
+    """)
+    _run_python(offline + _CHILD_PYTEST + "\ntiktoken.get_encoding.assert_not_called()\n", str(test_file))
 
 
 def test_stock_avatar_default_starts_after_collection(tmp_path: Path) -> None:
@@ -596,3 +678,110 @@ def test_teardown_resets_state_from_lazy_imports(tmp_path: Path) -> None:
         """),
         str(test_file),
     )
+
+
+def test_matrix_tool_rate_limits_are_reset_between_tests(tmp_path: Path) -> None:
+    """Setup and teardown both clear all Matrix rate limits on the same worker."""
+    test_file = tmp_path / "test_matrix_tool_rate_limits.py"
+    test_file.write_text(
+        dedent("""
+            from collections import deque
+            from time import monotonic
+
+            import pytest
+
+            from mindroom.custom_tools import matrix_user_writes
+            from mindroom.custom_tools.matrix_api import MatrixApiTools
+            from mindroom.custom_tools.matrix_message import MatrixMessageTools
+            from mindroom.custom_tools.matrix_room import MatrixRoomTools
+            from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools
+
+            def record_actions(stores):
+                for store in stores.values():
+                    store[("general", "@user:localhost", "!room:localhost")] = deque([monotonic()])
+
+            @pytest.fixture(scope="module")
+            def rate_limit_stores():
+                stores = {
+                    "matrix_api": MatrixApiTools._recent_write_units,
+                    "matrix_message": MatrixMessageTools._recent_actions,
+                    "matrix_room": MatrixRoomTools._recent_actions,
+                    "matrix_user_writes": matrix_user_writes._RECENT_WRITES,
+                    "matrix_voice_message": MatrixVoiceMessageTools._recent_actions,
+                }
+                # Seed before function-scoped setup; inspect after the last function teardown.
+                record_actions(stores)
+                yield stores
+                assert not any(stores.values()), stores
+
+            @pytest.mark.parametrize("_attempt", [1, 2])
+            def test_each_case_gets_fresh_limits(rate_limit_stores, _attempt):
+                assert not any(rate_limit_stores.values()), rate_limit_stores
+                record_actions(rate_limit_stores)
+        """),
+        encoding="utf-8",
+    )
+    _run_python(_CHILD_PYTEST, str(test_file))
+
+
+def test_teardown_only_unbinds_apps_with_embedded_runtime_state() -> None:
+    """Any binding, including one first imported during the test, is cleared; an untouched app is not rebound."""
+    _run_python("""
+        import sys
+        from contextlib import contextmanager
+        from inspect import unwrap
+        from unittest.mock import patch
+        from tests import conftest
+
+        withdraw = contextmanager(unwrap(conftest._withdraw_embedded_runtime_from_the_shared_api_app))
+        with withdraw():
+            assert "mindroom.api.main" not in sys.modules
+            from mindroom.api import main
+            main.app.state.workflow_engine = object()
+        assert main.app.state.workflow_engine is None
+
+        state = main.app.state
+        embedded = state.mindroom_app_state
+        with patch.object(main, "unbind_embedded_runtime", wraps=main.unbind_embedded_runtime) as unbind:
+            with withdraw():
+                pass
+            unbind.assert_not_called()
+            for owner, attr, value, cleared in (
+                (state, "workflow_engine", object(), None),
+                (state, "script_tool_broker", object(), None),
+                (embedded, "embedded", object(), None),
+                (embedded, "agent_cli_registry", object(), None),
+                (embedded, "agent_cli_gateway", True, False),
+            ):
+                with withdraw():
+                    setattr(owner, attr, value)
+                unbind.assert_called_once_with(main.app)
+                assert getattr(owner, attr) is cleared
+                unbind.reset_mock()
+    """)
+
+
+def test_teardown_scans_for_modules_only_after_loading_a_plugin_package() -> None:
+    """Skip the module scan when no package was loaded, but still unload new package modules."""
+    _run_python("""
+        import sys
+        from contextlib import contextmanager
+        from inspect import unwrap
+        from pathlib import Path
+        from types import ModuleType
+        from unittest.mock import patch
+        from mindroom.tool_system import plugins
+        from tests import conftest
+
+        restore = contextmanager(unwrap(conftest._restore_published_plugins))
+        with patch.object(plugins, "_modules_named", wraps=plugins._modules_named) as modules_named:
+            with restore():
+                pass
+            modules_named.assert_not_called()
+            with restore():
+                plugins._ROOT_PACKAGES["fake_plugin_package"] = Path.cwd()
+                sys.modules["fake_plugin_package"] = ModuleType("fake_plugin_package")
+            modules_named.assert_called_once_with(("fake_plugin_package",))
+            assert "fake_plugin_package" not in sys.modules
+            assert "fake_plugin_package" not in plugins._ROOT_PACKAGES
+    """)

@@ -18,10 +18,11 @@ from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.models import ModelPricing
-from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
+from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY, primary_records_dir
 from mindroom.delegation.background import child_snapshot, delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import SPENT_RUNS_KEY, DelegationChild, DelegationState
+from mindroom.delegation.state import DELEGATION_STATE_KEY, SPENT_RUNS_KEY, DelegationChild, DelegationState
+from mindroom.delegation.storage import delegation_storage_config
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import (
     EVENT_TURN_ENDED,
@@ -34,7 +35,9 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.run_telemetry import workflow_reply_summary
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs import manager
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -569,6 +572,56 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
         evidence={run.run_id: tools},
     )
     assert (entry["tool_calls"], entry["mutating_tool_calls"], entry["tools"]) == (2, 1, 2)
+
+
+@pytest.mark.parametrize("legacy_owner", [False, True], ids=["new-scope", "legacy-owner"])
+@pytest.mark.parametrize("metadata_key", [DIRECT_CHILD_RUNS_KEY, DELEGATION_STATE_KEY])
+async def test_workflow_reads_missing_child_telemetry_without_materializing_it(
+    direct: tuple[_Turn, WorkflowStack],
+    legacy_owner: bool,
+    metadata_key: str,
+) -> None:
+    """Untrusted references in a stored run do not grant authority to create a private instance."""
+    _, stack = direct
+    config, paths = stack.context.config, stack.context.runtime_paths
+    child = replace(job_child(), child_agent_name="unmaterialized")
+    identity = replace(stack.context.execution_identity, agent_name=child.child_agent_name, session_id=child.session_id)
+    child.execution_identity = serialize_tool_execution_identity(identity)
+    child.storage_bindings = {identity.agent_name: {"display_name": "Unmaterialized", "private": {"per": "user"}}}
+    bound = delegation_storage_config(config, child.storage_bindings)
+    resolved = resolve_agent_storage(identity.agent_name, bound, paths, identity)
+    scope = resolved.state_root.parent
+    primary = primary_records_dir(scope, paths) / ".mindroom-private-instance.json"
+    if legacy_owner:
+        assert resolved.execution.worker_key is not None
+        assert identity.requester_id is not None
+        ensure_private_instance_identity(
+            paths.storage_root,
+            worker_key=resolved.execution.worker_key,
+            requester_id=identity.requester_id,
+        )
+        primary.unlink()  # Keep only the pre-tracking-format copy.
+    before = set(paths.storage_root.rglob("*"))
+    ref: DirectChildRun = {
+        "run_id": child.run_id,
+        "storage_bindings": child.storage_bindings,
+        "execution_identity": child.execution_identity,
+    }
+    metadata = (
+        {DIRECT_CHILD_RUNS_KEY: {"call": ref}}
+        if metadata_key == DIRECT_CHILD_RUNS_KEY
+        else {
+            DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict(),
+            RECEIVED_DELEGATIONS_KEY: [child.delegation_id],
+        }
+    )
+    parent = RunRecord(run_id="parent", metadata=metadata)
+    runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
+
+    assert await agent_nodes._received_runs(parent, runtime, {parent.run_id}, {}) == []
+    assert not primary.exists()
+    assert not resolved.state_root.exists()
+    assert set(paths.storage_root.rglob("*")) == before
 
 
 async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn, WorkflowStack]) -> None:
