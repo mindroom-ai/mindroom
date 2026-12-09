@@ -44,9 +44,9 @@ _HEAVY_OPTIONAL_RUNTIME_ROOTS = (
     "google.oauth2",
     # Storage engines.
     "chromadb",
-    "falkordb",
     "graphiti_core",
     "mem0",
+    "relate",
     # ML and data stacks.
     "numpy",
     "pandas",

@@ -27,6 +27,7 @@ from graphiti_core.prompts.dedupe_nodes import NodeResolutions
 from graphiti_core.prompts.extract_edges import ExtractedEdges
 from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
+from graphiti_core.utils.maintenance import edge_operations
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
@@ -34,7 +35,8 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.knowledge_graph import store as store_module
-from mindroom.knowledge_graph.clients import MindRoomLLMClient
+from mindroom.knowledge_graph.async_support import run_on_loop
+from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import KnownEntity
 from mindroom.knowledge_graph.scope import GraphScope, graph_scope
@@ -245,55 +247,77 @@ async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore) -
 
 
 @pytest.mark.asyncio
-async def test_ingestion_invalidates_a_fact_found_only_by_bm25(store: GraphitiStore) -> None:
-    """The resolver sees the old fact even when the new fact's vector is dissimilar."""
+async def test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups(store: GraphitiStore) -> None:
+    """An exact lookup still works while an invalidating episode waits for a missing embedding."""
     scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
     old_fact, new_fact = "Alice runs OpenAI", "Bob now leads OpenAI"
     alice = await _seed_entity(store, scope, "Alice")
     company = await _seed_entity(store, scope, "OpenAI")
     fact_id = await _seed_edge(store, scope, alice, company, old_fact, source_description="conversation: a")
     embed = _HashEmbedder.aembed
+    embed_edges = edge_operations.create_entity_edge_embeddings
+    runtime_loop = asyncio.get_running_loop()
+    embedding_started = asyncio.Event()
+    resume_embedding = asyncio.Event()
+
+    async def pause_embedding() -> None:
+        embedding_started.set()
+        await resume_embedding.wait()
 
     async def embed_dissimilar(self: _HashEmbedder, texts: list[str], *, purpose: str) -> list[list[float]]:
         if texts == [new_fact]:
             return [[-1.0] * 32]
+        if texts == [old_fact]:
+            await run_on_loop(runtime_loop, pause_embedding())
         return await embed(self, texts, purpose=purpose)
+
+    async def leave_old_embedding_missing(embedder: MindRoomEmbedder, edges: list[EntityEdge]) -> None:
+        # Make Graphiti's bulk-save fallback handle the embedding omitted by the search projection.
+        await embed_edges(embedder, [edge for edge in edges if edge.uuid != fact_id])
+
+    responses: dict[type[BaseModel], dict] = {
+        ExtractedEntities: {
+            "extracted_entities": [
+                {"name": name, "entity_type_id": list(ENTITY_TYPES).index(kind) + 1}
+                for name, kind in (("Bob", "Person"), ("OpenAI", "Organization"))
+            ],
+        },
+        ExtractedEdges: {
+            "edges": [
+                {
+                    "source_entity_name": "Bob",
+                    "target_entity_name": "OpenAI",
+                    "relation_type": "LEADS",
+                    "fact": new_fact,
+                    "valid_at": MAR.isoformat(),
+                },
+            ],
+        },
+        EdgeDuplicate: {"duplicate_facts": [], "contradicted_facts": [0]},
+        NodeResolutions: {"entity_resolutions": []},
+        SummarizedEntities: {"summaries": []},
+    }
 
     async def extract(self: MindRoomLLMClient, messages: list[Message], response_model: type[BaseModel] | None) -> dict:
         del self
-        if response_model is ExtractedEntities:
-            return {
-                "extracted_entities": [
-                    {"name": name, "entity_type_id": list(ENTITY_TYPES).index(kind) + 1}
-                    for name, kind in (("Bob", "Person"), ("OpenAI", "Organization"))
-                ],
-            }
-        if response_model is ExtractedEdges:
-            return {
-                "edges": [
-                    {
-                        "source_entity_name": "Bob",
-                        "target_entity_name": "OpenAI",
-                        "relation_type": "LEADS",
-                        "fact": new_fact,
-                        "valid_at": MAR.isoformat(),
-                    },
-                ],
-            }
+        assert response_model is not None
         if response_model is EdgeDuplicate:
             assert any(old_fact in message.content for message in messages)
-            return {"duplicate_facts": [], "contradicted_facts": [0]}
-        if response_model is NodeResolutions:
-            return {"entity_resolutions": []}
-        assert response_model is SummarizedEntities
-        return {"summaries": []}
+        return responses[response_model]
 
     episode = EpisodeInput("conversation", "successor", new_fact, "conversation: a", MAR, ())
     with (
         patch.object(_HashEmbedder, "aembed", embed_dissimilar),
         patch.object(MindRoomLLMClient, "_extract", extract),
+        patch.object(edge_operations, "create_entity_edge_embeddings", leave_old_embedding_missing),
     ):
-        await store.add_episode(scope, episode, UsageTarget("mind", "!r:$t", None))
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(store.add_episode(scope, episode, UsageTarget("mind", "!r:$t", None)))
+            await asyncio.wait_for(embedding_started.wait(), timeout=10)
+            entity = await asyncio.wait_for(store.entity(scope, alice), timeout=5)
+            assert entity is not None
+            assert [(fact.uuid, fact.invalid_at) for fact in entity.facts] == [(fact_id, None)]
+            resume_embedding.set()
 
     async def read(graphiti: Graphiti) -> EntityEdge:
         return await EntityEdge.get_by_uuid(graphiti.driver, fact_id)

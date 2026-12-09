@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Self, cast, override
 from uuid import uuid4
 
+from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.relate import RelateStore, RelateTransaction
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
@@ -36,12 +37,14 @@ from mindroom.tool_system.runtime_context import live_config_context
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
     from contextlib import AbstractAsyncContextManager
+    from datetime import datetime
     from os import PathLike
 
     from graphiti_core.driver.query_executor import QueryExecutor
     from graphiti_core.driver.relate import QueryResult
-    from graphiti_core.edges import EntityEdge
-    from graphiti_core.nodes import EntityNode
+    from graphiti_core.edges import EntityEdge, EpisodicEdge
+    from graphiti_core.graphiti_types import GraphitiClients
+    from graphiti_core.nodes import EntityNode, EpisodicNode, SagaNode
     from graphiti_core.prompts.models import Message
     from graphiti_core.search.search_filters import SearchFilters
 
@@ -49,7 +52,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
 
-__all__ = ["MindRoomEmbedder", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
+__all__ = ["MindRoomEmbedder", "MindRoomGraphiti", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
 
 # Requests in flight at once for an embedder that embeds one text per request.
 _EMBED_CONCURRENCY = 8
@@ -67,6 +70,47 @@ _WITHOUT_EMBEDDINGS = (
     ("properties(n) AS attributes", "n {.*, name_embedding: NULL} AS attributes"),
     ("properties(e) AS attributes", "e {.*, fact_embedding: NULL} AS attributes"),
 )
+
+
+class MindRoomGraphiti(Graphiti):
+    """Keep embedding provider calls outside the Relate write transaction."""
+
+    # Reason: Graphiti's bulk writer generates any missing vectors while holding Relate's exclusive lease,
+    # which blocks even database-only lookups waiting for the embedder. Keep the upstream write atomic.
+    # Upstream: graphiti_core/utils/bulk_utils.py, add_nodes_and_edges_bulk_tx.
+    # Remove when: bulk record preparation runs before acquiring the transaction.
+    # Coverage: tests/test_knowledge_graph_store.py::test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups
+    @override
+    async def _process_episode_data(
+        self,
+        episode: EpisodicNode | list[EpisodicNode],
+        nodes: list[EntityNode],
+        entity_edges: list[EntityEdge],
+        now: datetime,
+        group_id: str,
+        saga: str | SagaNode | None = None,
+        saga_previous_episode_uuid: str | None = None,
+        node_episode_index_map: dict[str, list[int]] | None = None,
+        clients: GraphitiClients | None = None,
+    ) -> tuple[list[EpisodicEdge], EpisodicNode]:
+        embedder = (clients or self.clients).embedder
+        for node in nodes:
+            if node.name_embedding is None:
+                await node.generate_name_embedding(embedder)
+        for edge in entity_edges:
+            if edge.fact_embedding is None:
+                await edge.generate_embedding(embedder)
+        return await super()._process_episode_data(
+            episode,
+            nodes,
+            entity_edges,
+            now,
+            group_id,
+            saga,
+            saga_previous_episode_uuid,
+            node_episode_index_map,
+            clients,
+        )
 
 
 class MindRoomLLMClient(LLMClient):

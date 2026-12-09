@@ -505,9 +505,8 @@ class GraphitiStore:
         return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 
     async def _open_graph(self, name: str, embedder: MindRoomEmbedder) -> _OpenGraph:
-        from graphiti_core import Graphiti  # noqa: PLC0415
-
         from mindroom.knowledge_graph.clients import (  # noqa: PLC0415
+            MindRoomGraphiti,
             MindRoomLLMClient,
             MindRoomRelateDriver,
             UnusedCrossEncoder,
@@ -518,7 +517,7 @@ class GraphitiStore:
         root.mkdir(parents=True, exist_ok=True)
         driver = await MindRoomRelateDriver.open(root / name)
         try:
-            graphiti = Graphiti(
+            graphiti = MindRoomGraphiti(
                 graph_driver=driver,
                 llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
                 embedder=embedder,
