@@ -150,14 +150,23 @@ class LoopState:
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
     # This input warrants the request even if its optional tail is missing or rejected.
-    required_input_id: str | None = None
+    _required_input: tuple[str, Callable[[], Awaitable[None]]] | None = None
     started_monotonic: float | None = None
 
-    def stage_required_input(self, message: Message) -> None:
-        """Size the request with this input but keep it out of replay until the request answers."""
-        self.required_input_id = message.id
+    def stage_required_input(self, message: Message, *, acknowledge: Callable[[], Awaitable[None]]) -> None:
+        """Size the request with this input but keep it out of replay until a provider commits to it."""
+        self._required_input = message.id, acknowledge
         self.staged_message_ids.add(message.id)
         self.messages.append(message)
+
+    async def _commit_required_input(self, request: ModelRequest) -> None:
+        if self._required_input is None:
+            return
+        message_id, acknowledge = self._required_input
+        if any(message.id == message_id for message in request.messages):
+            self._required_input = None
+            self.staged_message_ids.discard(message_id)
+            await acknowledge()
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -429,7 +438,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             request = state.request()
             requires_input = (
-                continuation is not None and continuation.requires_optional_input and state.required_input_id is None
+                continuation is not None and continuation.requires_optional_input and state._required_input is None
             )
             if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                 request = replace(
@@ -471,8 +480,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                         else:
                             turn = streamed
                 if not isinstance(turn, _RetryWithoutOptionalInput):
-                    if isinstance(turn, TurnCompleted) and state.required_input_id is not None:
-                        state.staged_message_ids.discard(state.required_input_id)
                     break
                 if _interrupted(hooks):
                     turn = _StoppedBeforeOutput()
@@ -589,11 +596,12 @@ def _request_input_scope(state: LoopState, notice: Message | None) -> Iterator[N
     try:
         yield
     finally:
-        for message_id in (notice.id if notice is not None else None, state.required_input_id):
+        required_id = state._required_input[0] if state._required_input is not None else None
+        for message_id in (notice.id if notice is not None else None, required_id):
             if message_id is not None and message_id in state.staged_message_ids:
                 state.staged_message_ids.remove(message_id)
                 state.messages[:] = [message for message in state.messages if message.id != message_id]
-        state.required_input_id = None
+        state._required_input = None
 
 
 async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision:
@@ -1196,9 +1204,10 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(event, _StoppedBeforeOutput):
                     steered = event
                     break
-                if request.optional_tail_id is not None:
-                    committed = committed or commits_attempt(event)
                 tracker.observe(event)
+                if not committed and commits_attempt(event):
+                    committed = True
+                    await state._commit_required_input(request)
                 if isinstance(event, UsageReported):
                     if (received := tracker.reported.received) is not None and received.reported:
                         _notify_in_flight_usage(hooks, state, tracker, received)
@@ -1243,6 +1252,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             _notify_usage_updated(hooks, state)
             yield _RetryEmptyOutput(notice)
             return
+        await state._commit_required_input(request)  # Some providers emit only a terminal response.
         await _stamp_request_identity(model, request, turn)
         if retry_notice is not None:
             state.staged_message_ids.discard(retry_notice.id)

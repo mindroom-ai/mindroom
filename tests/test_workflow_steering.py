@@ -199,6 +199,30 @@ def _audited_deliveries(stack: WorkflowStack) -> list[bool]:
 
 
 @pytest.mark.asyncio
+async def test_cancel_after_steered_reply_starts_preserves_delivery_audit(stack: WorkflowStack) -> None:
+    """Only the note in the committed streaming request was delivered when cancellation ends the turn."""
+    release, responding = asyncio.Event(), asyncio.Event()
+
+    async def hold_after_delta() -> None:
+        responding.set()
+        await asyncio.Event().wait()
+
+    delta, *_ = answer(_REVISION)
+    model = stack.child_script(_held(release), [delta, Await(hold_after_delta)])
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: len(model.requests) == 1)
+    try:
+        await _steer(stack)
+    finally:
+        release.set()
+    await asyncio.wait_for(responding.wait(), 10)
+    assert _notes(model.requests[1]) == ["[PARENT STEERING UPDATE from watcher]\nUse green"]
+    await _steer(stack, message="Arrived during the revision")
+    await stack.engine.cancel(stack.run_id, reason="Stop the review")
+    assert _audited_deliveries(stack) == [True, False]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_fits", [True, False])
 async def test_steering_does_not_depend_on_peer_mail_fitting(stack: WorkflowStack, *, retry_fits: bool) -> None:
     """When mail and steering arrive together, rejection of the optional mail must not discard the steer."""
@@ -208,11 +232,9 @@ async def test_steering_does_not_depend_on_peer_mail_fitting(stack: WorkflowStac
         raise ContextWindowExceeded(msg, provider="scripted", status_code=400)
 
     release = asyncio.Event()
-    model = stack.child_script(
-        _held(release),
-        [Await(reject_input)],
-        answer(_REVISION) if retry_fits else [Await(reject_input)],
-    )
+    # A provider may return only a terminal event; that also acknowledges the steer when it answers.
+    accepted = answer(_REVISION)[-1:]
+    model = stack.child_script(_held(release), [Await(reject_input)], accepted if retry_fits else [Await(reject_input)])
     args, meta = _PROMPT | {"name": "editor", "schema": _SCHEMA}, {"name": "editor"}
     await stack.submit("@0", "agent", args, meta)
     await stack.until(lambda: len(model.requests) == 1)

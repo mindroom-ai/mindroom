@@ -652,12 +652,9 @@ def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:
 
 
 def child_steering_hooks() -> tuple[BeforeRequestHook, AfterTurnHook]:
-    """Size requests with parent steering; acknowledge workflow notes only after a response accepts them."""
-    staged: tuple[str, int] | None = None
+    """Size requests with parent steering and retain the latest workflow answer after a continuation."""
 
     async def inject(state: LoopState) -> SendRequest:
-        nonlocal staged
-        staged = None
         observation = _CHILD_RUN.get()
         if observation is None or not observation.owns(state.record) or (mailbox := observation.steering) is None:
             return SendRequest()
@@ -670,17 +667,21 @@ def child_steering_hooks() -> tuple[BeforeRequestHook, AfterTurnHook]:
                 meta=MessageMeta(parent_steering=True),
             )
             if workflow:
-                state.stage_required_input(message)
-                staged = (message.id, len(notes))
+
+                async def acknowledge() -> None:
+                    # A committed stream may be cancelled before it finishes, including during the audit write.
+                    delivered = mailbox.drain(len(notes))
+                    await run_coroutine_until_complete(record_child_steering(observation.audit, delivered))
+
+                state.stage_required_input(message, acknowledge=acknowledge)
             else:
                 state.messages.append(message)
                 await record_child_steering(observation.audit, notes)
         return SendRequest()
 
-    async def accept(state: LoopState, request: ModelRequest, answer: Message) -> None:
-        nonlocal staged
+    async def accept(state: LoopState, _request: ModelRequest, answer: Message) -> None:
         observation = _CHILD_RUN.get()
-        if observation is None or not observation.owns(state.record) or (mailbox := observation.steering) is None:
+        if observation is None or not observation.owns(state.record) or observation.steering is None:
             return
         metadata = state.record.metadata
         if (
@@ -689,11 +690,6 @@ def child_steering_hooks() -> tuple[BeforeRequestHook, AfterTurnHook]:
             and (text := answer.get_content_string()).strip()
         ):
             metadata[WORKFLOW_STEERING_CONTINUED_ANSWER] = text
-        if staged is not None:
-            message_id, count = staged
-            staged = None
-            if any(message.id == message_id for message in request.messages):
-                await record_child_steering(observation.audit, mailbox.drain(count))
 
     return inject, accept
 
