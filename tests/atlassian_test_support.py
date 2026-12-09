@@ -13,8 +13,8 @@ import httpx
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
-from mindroom.custom_tools import atlassian_client
 from mindroom.message_target import MessageTarget
+from mindroom.oauth import atlassian_sites
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.oauth_test_utils import publish_oauth_credentials
@@ -157,15 +157,15 @@ class FakeGateway:
         """Record and answer one request."""
         self.requests.append(request)
         url = str(request.url.copy_with(query=None))
+        handler = self.routes.get((request.method, url))
+        if handler is not None:
+            return handler(request)
         if url == f"{GATEWAY}/oauth/token/accessible-resources":
             token = bearer(request)
             if token not in self.sites_by_token:
                 return httpx.Response(401, json={"message": "Unauthorized"})
             return httpx.Response(200, json=self.sites_by_token[token])
-        handler = self.routes.get((request.method, url))
-        if handler is None:
-            return httpx.Response(404, json={"message": f"no route for {request.method} {url}"})
-        return handler(request)
+        return httpx.Response(404, json={"message": f"no route for {request.method} {url}"})
 
     def product_requests(self) -> list[httpx.Request]:
         """Return requests other than site discovery."""
@@ -174,9 +174,9 @@ class FakeGateway:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeGateway:
         """Route every Atlassian client request through this fake, keeping the production client settings."""
         monkeypatch.setattr(
-            atlassian_client,
-            "_new_http_client",
-            partial(atlassian_client._new_http_client, transport=httpx.MockTransport(self.handle)),
+            atlassian_sites,
+            "new_http_client",
+            partial(atlassian_sites.new_http_client, transport=httpx.MockTransport(self.handle)),
         )
         return self
 

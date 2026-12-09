@@ -27,6 +27,7 @@ from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     AuthenticationFailed,
     ContextWindowExceeded,
@@ -44,6 +45,7 @@ from mindroom.llm.provider import (
     DeferredTools,
     ModelIdentity,
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
     ReportedUsage,
     StopReason,
@@ -64,6 +66,7 @@ from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE, guidance_retry_stream
 from mindroom.providers.pipeline.media import (
     _ANSWERED_AUDIO_MARKER,
@@ -74,6 +77,7 @@ from mindroom.providers.pipeline.media import (
 from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.providers.pipeline.retry import retrying_stream
+from mindroom.providers.pipeline.stream_guard import _detect_period, stream_guard_stream
 from mindroom.providers.pipeline.wrapped import Retry, WrappedProvider, attempts
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import Await, scripted_body
@@ -87,6 +91,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent, TokenCounter
+    from mindroom.llm.usage import ProviderCall
 
 _PROMPT = "Use the attached image."
 _FALLBACK_PROMPT = "Media was not inspected."
@@ -175,7 +180,7 @@ async def test_transient_failure_before_output_is_retried_and_its_usage_carried(
             [TextDelta("done"), UsageReported(final_usage), _turn(usage=final_usage)],
         ],
     )
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     events = await drain(provider, ModelRequest(messages=[_user()]))
 
@@ -200,7 +205,7 @@ async def test_a_retried_turn_keeps_the_answering_attempt_s_context() -> None:
         )
 
     inner = _ScriptedProvider([[UsageReported(usage(40)), _transient()], [TextDelta("done"), _turn(usage=usage(90))]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
@@ -227,7 +232,7 @@ async def test_a_reissue_keeps_a_stripped_requests_budget_after_a_failure_that_c
 async def test_a_transient_failure_is_reissued_after_its_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.2)
     inner = _ScriptedProvider([[_transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
     loop = asyncio.get_running_loop()
     started = loop.time()
 
@@ -242,7 +247,7 @@ async def test_a_retry_after_hint_of_at_most_a_minute_replaces_the_backoff(hint:
     """The provider's ``Retry-After`` decides the wait, as the SDK did when it retried; a longer hint is no hint."""
     throttled = RateLimited("slow down", provider="Scripted", status_code=429, retry_after_seconds=hint)
     inner = _ScriptedProvider([[throttled], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
     loop = asyncio.get_running_loop()
     started = loop.time()
 
@@ -269,7 +274,7 @@ async def test_empty_incomplete_turn_retries_uncommitted_with_carried_usage_and_
             [TextDelta("Recovered."), UsageReported(second_usage), _turn(text="Recovered.", usage=second_usage)],
         ],
     )
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
@@ -291,7 +296,7 @@ async def test_empty_incomplete_turn_retries_uncommitted_with_carried_usage_and_
             [_turn(text="Should not run.")],
         ],
     )
-    committed_provider = WrappedProvider(committed_inner, partial(retrying_stream, idle_timeout_seconds=None))
+    committed_provider = WrappedProvider(committed_inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable) as raised:
         await drain(committed_provider, ModelRequest(messages=[_user()]))
@@ -303,7 +308,7 @@ async def test_empty_incomplete_turn_retries_uncommitted_with_carried_usage_and_
 @pytest.mark.asyncio
 async def test_failure_after_visible_output_is_not_retried() -> None:
     inner = _ScriptedProvider([[TextDelta("partial"), _transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -314,7 +319,7 @@ async def test_failure_after_visible_output_is_not_retried() -> None:
 @pytest.mark.asyncio
 async def test_tool_call_counts_as_visible_output() -> None:
     inner = _ScriptedProvider([[ToolCallReady({"id": "call_1"}), _transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -325,7 +330,7 @@ async def test_tool_call_counts_as_visible_output() -> None:
 @pytest.mark.asyncio
 async def test_progress_events_are_not_visible_output() -> None:
     inner = _ScriptedProvider([[StreamProgress(), _transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     events = await drain(provider, ModelRequest(messages=[_user()]))
 
@@ -341,7 +346,7 @@ async def test_progress_events_are_not_visible_output() -> None:
 async def test_a_failure_after_a_hosted_tool_committed_the_attempt_is_final(failure: Exception | float) -> None:
     """A retry could run the hosted tool again, so the stage reissues nothing, for its own stall too."""
     inner = _ScriptedProvider([[StreamProgress(commits=True), failure, _turn()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=0.05))
+    provider = pipeline_provider(inner, idle_timeout_seconds=0.05)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -376,7 +381,7 @@ def test_only_a_hosted_tool_that_reads_keeps_the_attempt_retryable(name: str, *,
 @pytest.mark.asyncio
 async def test_non_retryable_failure_propagates_at_once() -> None:
     inner = _ScriptedProvider([[InvalidRequest("bad body", provider="Scripted", status_code=400)], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(InvalidRequest):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -387,7 +392,7 @@ async def test_non_retryable_failure_propagates_at_once() -> None:
 @pytest.mark.asyncio
 async def test_transient_retries_are_bounded() -> None:
     inner = _ScriptedProvider([[_transient()] for _ in range(6)])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -398,7 +403,7 @@ async def test_transient_retries_are_bounded() -> None:
 @pytest.mark.asyncio
 async def test_silent_stream_is_retried_once_then_fails_as_stalled() -> None:
     inner = _ScriptedProvider([[1.0, _turn()], [1.0, _turn()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=0.01))
+    provider = pipeline_provider(inner, idle_timeout_seconds=0.01)
 
     with pytest.raises(ProviderUnavailable, match="stalled") as info:
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -500,7 +505,7 @@ async def test_statusless_openrouter_sse_error_only_retries_transient_failures(
 async def test_a_timeout_the_provider_raises_is_not_reported_as_a_stall() -> None:
     """An SDK's own timeout inside the idle limit propagates as raised instead of becoming a retried stall."""
     inner = _ScriptedProvider([[TimeoutError("read timed out")], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=60.0))
+    provider = pipeline_provider(inner, idle_timeout_seconds=60.0)
 
     with pytest.raises(TimeoutError, match="read timed out"):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -518,7 +523,7 @@ async def test_a_failed_attempt_without_tokens_leaves_the_finished_turn_unmarked
             [UsageReported(final_usage), _turn(usage=final_usage)],
         ],
     )
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     events = await drain(provider, ModelRequest(messages=[_user()]))
 
@@ -542,7 +547,7 @@ async def test_a_request_whose_every_attempt_failed_after_billing_input_reports_
     """
     started = MessageMetrics(tokens=TokenCounts(input_tokens=700, total_tokens=700))
     inner = _ScriptedProvider([[UsageReported(started, final=False), _transient()] for _ in range(5)])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
     events: list[StreamEvent] = []
 
     with pytest.raises(ProviderUnavailable):
@@ -669,7 +674,7 @@ async def test_input_specific_rejection_retries_without_learning() -> None:
 @pytest.mark.asyncio
 async def test_a_plain_retry_resends_the_request_and_marks_nothing() -> None:
     inner = _ScriptedProvider([[_transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
@@ -2399,6 +2404,157 @@ def _request() -> ModelRequest:
     return ModelRequest(messages=[_user()])
 
 
+# --- Stream repetition guard ----------------------------------------------------------------------------------
+
+
+# Pin the character limit independently of how the stage is implemented.
+_GUARD_WINDOW = 16_384
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("period", [1, 37, 201, 1024])
+async def test_repetition_is_stopped_at_one_full_window(period: int) -> None:
+    pattern = "λ" + "x" * (period - 1)
+    output = (pattern * (_GUARD_WINDOW // period + 1))[:_GUARD_WINDOW]
+    before = TextDelta(output[:-1])
+    inner = _ScriptedProvider([[before, TextDelta(output[-1:]), _turn()]])
+    seen: list[StreamEvent] = []
+
+    with capture_logs() as logs, pytest.raises(ProviderUnavailable) as raised:
+        await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
+
+    assert seen == [before]
+    assert (inner.closed, raised.value.code) == (1, STREAM_DEGENERATE)
+    assert logs == [
+        {
+            "event": "stream_repetition_detected",
+            "log_level": "warning",
+            "provider": inner.identity.provider,
+            "model_id": inner.identity.id,
+            "channel": "text",
+            "period": period,
+            "chars_streamed": _GUARD_WINDOW,
+            "window_chars": _GUARD_WINDOW,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "x" * (_GUARD_WINDOW - 1),
+        ("x" * 1024 + "y") * 16,  # Exact period, but off by one above the allowed bound.
+        "y" + "x" * (_GUARD_WINDOW - 1),  # The probe matches; the whole window does not.
+        *(
+            "".join(line.format(i=i) for i in range(1000))
+            for line in (
+                "def handler_{i}():\n    return jobs[{i}]\n",
+                '{{"file":"src/job_{i}.py","line":{i}}}\n',
+                "INFO worker completed request {i} in 12 ms\n",
+            )
+        ),
+    ],
+    ids=["short", "period-1025", "probe-only", "code", "json", "logs"],
+)
+def test_exact_period_detector_rejects_near_misses_and_normal_output(tail: str) -> None:
+    assert _detect_period(tail[-_GUARD_WINDOW:]) is None
+
+
+@pytest.mark.asyncio
+async def test_guard_rechecks_a_rolling_window_after_the_check_interval() -> None:
+    first = ReasoningDelta("prefix" * _GUARD_WINDOW + "!" + "x" * (_GUARD_WINDOW - 1))
+    between_checks = ReasoningDelta("x" * 2047)
+    inner = _ScriptedProvider([[first, between_checks, ReasoningDelta("x")]])
+    seen: list[StreamEvent] = []
+
+    with pytest.raises(ProviderUnavailable, match=f"reasoning: period 1, {len(first.text) + 2048} chars streamed"):
+        await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
+
+    assert seen == [first, between_checks]
+
+
+@pytest.mark.asyncio
+async def test_guard_keeps_channels_and_parallel_calls_separate_and_resets_completed_calls() -> None:
+    half = "x" * (_GUARD_WINDOW // 2)
+    indexed = StreamProgress(produced_work=True, tool_args=half, tool_call_key=0)
+    identified = replace(indexed, tool_call_key="call_1")
+    unkeyed = replace(indexed, tool_call_key=None)
+    ready = ToolCallReady({"id": "call_1", "type": "function", "function": {"name": "demo", "arguments": "{}"}})
+    safe: list[_Step] = [
+        TextDelta(half),
+        ReasoningDelta(half),
+        indexed,
+        identified,
+        unkeyed,
+        ready,
+        identified,
+        unkeyed,
+    ]
+    inner = _ScriptedProvider([[*safe, indexed]])
+    seen: list[StreamEvent] = []
+
+    with pytest.raises(ProviderUnavailable, match=r"\('tool_args', 0\): period 1") as raised:
+        await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
+
+    assert raised.value.code == STREAM_DEGENERATE
+    assert seen == safe
+
+
+_REPEATING_ARGS = StreamProgress(produced_work=True, tool_args="x" * (2 * _GUARD_WINDOW + 1), tool_call_key=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_code", [STREAM_DEGENERATE, STREAM_STALLED])
+async def test_uncommitted_argument_loop_shares_the_one_immediate_stall_retry(first_code: str) -> None:
+    repeating: list[_Step] = [_REPEATING_ARGS, _turn()]
+    stalled: list[_Step] = [
+        ProviderUnavailable("Model stream stalled", provider=_IDENTITY.provider, code=STREAM_STALLED),
+    ]
+    inner = _ScriptedProvider([stalled if first_code == STREAM_STALLED else repeating, repeating])
+
+    with capture_logs() as logs, pytest.raises(ProviderUnavailable) as raised:
+        await drain(pipeline_provider(inner), _request())
+
+    assert (raised.value.code, len(inner.requests), inner.closed) == (STREAM_DEGENERATE, 2, 2)
+    [retry] = [entry for entry in logs if entry["event"] == "provider_request_retried"]
+    assert (retry["reason"], retry["delay_seconds"]) == (first_code, 0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta", [TextDelta, ReasoningDelta])
+async def test_committed_repetition_interrupts_without_retry(delta: type[TextDelta | ReasoningDelta]) -> None:
+    piece = delta("x" * (_GUARD_WINDOW // 2))
+    inner = _ScriptedProvider([[piece, piece, _turn()]])
+    calls: list[ProviderCall] = []
+    request = replace(_request(), provider_call_sink=ProviderCallSink(record=calls.append))
+    seen: list[StreamEvent] = []
+
+    with pytest.raises(ProviderUnavailable) as raised:
+        await drain_into(seen, pipeline_provider(inner), request)
+
+    assert (raised.value.code, seen, len(inner.requests), inner.closed) == (STREAM_DEGENERATE, [piece], 1, 1)
+    [call] = calls
+    assert (call.outcome, call.cost_unknown) == ("interrupted", True)
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_repetition_fails_over_but_does_not_cool_down_the_route() -> None:
+    primary = _ScriptedProvider([[_REPEATING_ARGS], [_REPEATING_ARGS], [_turn("primary")]])
+    backup = _ScriptedProvider([[_turn("backup")]])
+    provider = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="primary",
+            chain=(ChainModel("backup", None, lambda: backup, "repetition-backup"),),
+            cooldown_key="repetition-primary",
+        ),
+    )
+
+    assert (await complete(provider, _request())).content == "backup"
+    assert (await complete(provider, _request())).content == "primary"
+
+
 # --- Composition ----------------------------------------------------------------------------------------------
 
 
@@ -2542,7 +2698,7 @@ async def test_a_run_whose_retried_request_fails_again_stores_each_attempts_part
     spec = AgentSpec(
         id="code",
         name="Code",
-        model=WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None)),
+        model=WrappedProvider(inner, retrying_stream),
         system_messages=(),
         toolkits=(),
     )
@@ -2593,7 +2749,7 @@ async def test_a_run_cancelled_during_the_retried_request_keeps_the_failed_attem
     spec = AgentSpec(
         id="code",
         name="Code",
-        model=WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None)),
+        model=WrappedProvider(inner, retrying_stream),
         system_messages=(),
         toolkits=(),
     )

@@ -47,6 +47,7 @@ from mindroom.providers.wire_options import (
     non_secret_routing_headers,
     non_secret_routing_query,
 )
+from tests.providers.bare_adapter import patch_turn_clock
 
 # OpenAI's 429 for a request larger than the account's tokens-per-minute limit.
 _REQUEST_TOO_LARGE = (
@@ -616,6 +617,24 @@ def test_authored_containers_are_copied_and_opaque_values_kept() -> None:
     assert settings.stop == ["x"]
     assert settings.stop is not authored["stop"]
     assert settings_from_extra_kwargs(_Settings, None, provider="test") == _Settings()
+
+
+@pytest.mark.parametrize("now", [126.600000001, 126.750000001, 65_533.875000001])
+def test_patch_turn_clock_keeps_exact_offsets(monkeypatch: pytest.MonkeyPatch, now: float) -> None:
+    """Synthetic ticks are still exact when the spacing between floats doubles."""
+    monkeypatch.setattr("tests.providers.bare_adapter.monotonic", lambda: now)
+    offsets = (0.0, 0.25, 0.5, 0.875, 1.0)
+    patch_turn_clock(monkeypatch, *offsets)
+
+    timer = TurnTimer(started=now)
+    timer.output(TextDelta("tick"))
+    first = timer.first_output_at
+    assert first is not None
+    assert first > now
+    for offset in offsets[1:]:
+        timer.output(TextDelta("tick"))
+        assert timer.last_decode_at is not None
+        assert timer.last_decode_at - first == offset
 
 
 _CALL = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}

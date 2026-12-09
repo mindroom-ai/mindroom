@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
 
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
     child_run_context,
@@ -22,7 +26,7 @@ from mindroom.delegation.records import DelegationRecordLocator, DelegationRecor
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
-from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.storage import freeze_delegation_storage, open_child_storage
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
@@ -30,7 +34,10 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
+from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
@@ -40,6 +47,172 @@ from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.database import ResolvedStoreDatabase
+
+
+@pytest.mark.asyncio
+async def test_read_private_children_in_one_sessions_directory(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
+    """Read each frozen private agent's run even when both named databases share a sessions directory."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    volume = tmp_path / "session-volume"
+    shared_state = volume / "shared"
+    shared_state.mkdir(parents=True)
+    paths = replace(paths, process_env={**paths.process_env, SESSION_STORAGE_PATH_ENV: str(volume)})
+    if conversation_database.database_url is not None:
+        paths = replace(
+            paths,
+            process_env={**paths.process_env, "TEST_DATABASE_URL": conversation_database.database_url},
+        )
+        config.session_storage = StoreDatabaseConfig(
+            backend="postgres",
+            database_url_env="TEST_DATABASE_URL",
+            postgres_schema=conversation_database.postgres_schema,
+        )
+    children = []
+    for agent, spec in config.agents.items():
+        spec.private = AgentPrivateConfig(per="user")
+        child = replace(_child(), child_agent_name=agent)
+        identity = _identity(agent, child.session_id)
+        child.execution_identity = serialize_tool_execution_identity(identity)
+        child.storage_bindings = freeze_delegation_storage(config, (agent,))
+        resolved = resolve_agent_storage(agent, config, paths, identity)
+        assert await read_child_run(child, config, paths) is None
+        assert not resolved.state_root.exists()
+        resolved.session_state_root.parent.mkdir(parents=True, exist_ok=True)
+        resolved.session_state_root.symlink_to(shared_state, target_is_directory=True)
+        store = create_session_storage(agent, config, paths, identity)
+        assert store.path.parent == shared_state.resolve() / "sessions"
+        store.save_run(
+            new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+            RunRecord(run_id=child.run_id, session_id=child.session_id, user_id=identity.requester_id, content=agent),
+            record_usage=False,
+        )
+        children.append(child)
+
+    for child in children:
+        run = await read_child_run(child, config, paths)
+        assert run is not None
+        assert run.content == child.child_agent_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked_agents", [False, True], ids=["plain-agents", "linked-agents"])
+@pytest.mark.parametrize("target", ["direct", "sibling", "outside", "agents"])
+async def test_read_child_in_shared_agents_directory(tmp_path: Path, target: str, linked_agents: bool) -> None:
+    """A read stays under the resolved agents directory, even when the operator links it to another volume."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    agent_name = {"direct": "agent_a", "outside": "escape"}.get(target, "alias_agent")
+    config.agents[agent_name] = AgentConfig(display_name=agent_name)
+    agents_root = paths.storage_root / "agents"
+    agents_root.parent.mkdir(parents=True, exist_ok=True)
+    if linked_agents:
+        volume = tmp_path / "agents-volume"
+        volume.mkdir()
+        agents_root.symlink_to(volume, target_is_directory=True)
+    else:
+        agents_root.mkdir()
+    if target != "direct":
+        alias_targets = {"sibling": agents_root / "agent_a", "outside": tmp_path / "outside", "agents": agents_root}
+        state_root = alias_targets[target]
+        state_root.mkdir(exist_ok=True)
+        (agents_root / agent_name).symlink_to(state_root, target_is_directory=True)
+
+    child = replace(_child(), child_agent_name=agent_name)
+    identity = _identity(agent_name, child.session_id)
+    child.execution_identity = serialize_tool_execution_identity(identity)
+    child.storage_bindings = freeze_delegation_storage(config, (agent_name,))
+    if target in ("outside", "agents"):
+        before = sorted(tmp_path.rglob("*"))
+        with pytest.raises(ValueError, match="Shared state root"):
+            await read_child_run(child, config, paths)
+        assert sorted(tmp_path.rglob("*")) == before
+        return
+
+    store = open_child_storage(config, paths, identity)
+    store.save_run(
+        new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+        RunRecord(run_id=child.run_id, session_id=child.session_id, user_id=identity.requester_id, content="retained"),
+        record_usage=False,
+    )
+
+    run = await read_child_run(child, config, paths)
+    assert run is not None
+    assert (run.run_id, run.content) == (child.run_id, "retained")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "layout",
+    ["empty", "empty-with-wal", "1-byte-with-wal", "older", "missing-meta", "invalid-meta", "corrupt", "wal"],
+)
+async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, layout: str) -> None:
+    """An unusable database and its sidecars stay byte-for-byte unchanged, with no new files."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    path = create_session_storage("child", config, paths, _identity("child", child.session_id)).path
+    raw_databases = {"empty": b"", "empty-with-wal": b"", "1-byte-with-wal": b"\x00", "corrupt": b"Not a database"}
+    if layout in raw_databases:
+        path.write_bytes(raw_databases[layout])
+    else:
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            if layout == "older":
+                connection.execute("UPDATE child_sessions_log_meta SET version = ?", (LOG_VERSION - 1,))
+            elif layout == "missing-meta":
+                connection.execute("DELETE FROM child_sessions_log_meta")
+            elif layout == "invalid-meta":
+                connection.execute("UPDATE child_sessions_log_meta SET version = 'invalid'")
+            else:
+                assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    if layout in ("empty-with-wal", "1-byte-with-wal"):
+        path.with_name(f"{path.name}-wal").write_bytes(b"Existing WAL bytes")
+    before = {entry.name: entry.read_bytes() for entry in path.parent.iterdir()}
+
+    if layout in ("1-byte-with-wal", "corrupt", "wal"):
+        with pytest.raises(sqlite3.DatabaseError):
+            await read_child_run(child, config, paths)
+    else:
+        assert await read_child_run(child, config, paths) is None
+    assert {entry.name: entry.read_bytes() for entry in path.parent.iterdir()} == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["database", "sessions", "state"])
+async def test_read_child_refuses_linked_storage(tmp_path: Path, entry: str) -> None:
+    """A read refuses links at the database, sessions directory, or out of the shared agents namespace."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    path = agent_session_database_path("child", config, paths, _identity("child", child.session_id))
+    link = {"database": path, "sessions": path.parent, "state": path.parents[1]}[entry]
+    link.parent.mkdir(parents=True)
+    link.symlink_to(tmp_path / "missing", target_is_directory=entry != "database")
+
+    with pytest.raises(ValueError, match="link"):
+        await read_child_run(child, config, paths)
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_is_file", [False, True], ids=["dangling", "file"])
+async def test_read_child_in_unusable_linked_agents_directory(tmp_path: Path, target_is_file: bool) -> None:
+    """A broken operator link is not repaired or used to create storage during a read."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    agents_root = paths.storage_root / "agents"
+    target = tmp_path / "agents-volume"
+    if target_is_file:
+        target.write_bytes(b"Not a directory")
+    agents_root.parent.mkdir(parents=True, exist_ok=True)
+    agents_root.symlink_to(target, target_is_directory=True)
+    before = sorted(tmp_path.rglob("*"))
+
+    if target_is_file:
+        with pytest.raises(NotADirectoryError):
+            await read_child_run(child, config, paths)
+        assert target.read_bytes() == b"Not a directory"
+    else:
+        assert await read_child_run(child, config, paths) is None
+    assert sorted(tmp_path.rglob("*")) == before
 
 
 @pytest.mark.asyncio

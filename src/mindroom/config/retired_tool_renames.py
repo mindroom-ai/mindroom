@@ -18,7 +18,7 @@ __all__ = [
 #   serper, youtube), Wave 3b native toolkits (gmail, google_calendar, github, google_drive, google_sheets,
 #   homeassistant), Wave 4 native toolkits (exa, trafilatura, brightdata, oxylabs, browserbase, spider), Wave 5 native
 #   toolkits (file_generation, visualization, unsplash), Wave 6 native toolkits (csv, duckdb, sql, postgres, redshift,
-#   neo4j, yfinance, openbb, financial_datasets_api, openweather, docker, e2b, daytona), Wave 7 comms toolkits (email,
+#   neo4j, yfinance, financial_datasets_api, openweather, docker, e2b, daytona), Wave 7 comms toolkits (email,
 #   twilio, discord, telegram, whatsapp, webex, zoom, x), Wave 8 native toolkits (linear, notion, todoist, clickup,
 #   trello, bitbucket, cal_com, shopify, spotify, reddit, google_maps, brandfetch, mem0, zep), Microsoft 365 toolkits
 #   (outlook_mail, outlook_calendar, microsoft_teams, microsoft_files, microsoft_sharepoint, microsoft_onenote,
@@ -350,13 +350,6 @@ _CONSOLIDATED_TOOLKIT_RENAMES: dict[str, dict[str, str]] = {
         "get_company_news": "yfinance_get",
         "get_technical_indicators": "yfinance_get",
         "get_historical_stock_prices": "yfinance_get",
-    },
-    "openbb": {
-        "get_stock_price": "openbb_get",
-        "search_company_symbol": "openbb_get",
-        "get_company_news": "openbb_get",
-        "get_company_profile": "openbb_get",
-        "get_price_targets": "openbb_get",
     },
     "financial_datasets_api": {
         "get_income_statements": "financial_datasets_financials",

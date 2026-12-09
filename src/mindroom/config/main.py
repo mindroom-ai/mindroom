@@ -1669,9 +1669,19 @@ class Config(BaseModel):
             self._require_mid_turn_backend(mid_turn(self, agent_name), f"agents.{agent_name}.mid_turn")
         return self
 
+    def _validate_default_subagent_models(self) -> None:
+        """Validate the default alias for self-copies on agents and personal templates."""
+        for base, agent in (
+            *((f"agents.{name}", agent) for name, agent in self.agents.items()),
+            *((f"personal_agents.{name}.agent", template.agent) for name, template in self.personal_agents.items()),
+        ):
+            if (model := agent.default_subagent_model) is not None and model not in self.models:
+                raise ValueError(self._unknown_model_message(f"{base}.default_subagent_model", model))
+
     @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:
-        """Validate explicit cheap models and dedicated listen and skill-review model aliases."""
+        """Validate aliases for self-copies, cold-cache turns, listens, and skill reviews."""
+        self._validate_default_subagent_models()
         if self.defaults.cheap_model is not None and self.defaults.cheap_model not in self.models:
             msg = self._unknown_model_message("defaults.cheap_model", self.defaults.cheap_model)
             raise ValueError(msg)

@@ -362,6 +362,22 @@
             "reference": "model"
           }
         },
+        "default_subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model alias for new self-copies when neither the call nor its profile specifies a model",
+          "title": "Default Subagent Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "timezone": {
           "anyOf": [
             {

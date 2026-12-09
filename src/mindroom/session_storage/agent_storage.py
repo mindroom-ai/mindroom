@@ -10,7 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import resolve_session_state_root
+from mindroom.constants import AGENT_NAME_PATTERN, resolve_session_state_root
 from mindroom.database_runtime import effective_store_database
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
@@ -41,6 +41,7 @@ from mindroom.session_storage.store import (
     BUSY_TIMEOUT_SECONDS,
     ConversationStore,
     connect_by_name,
+    connect_read_only_by_name,
     open_prepared_conversation_store,
 )
 from mindroom.sqlite_utils import begun
@@ -215,6 +216,42 @@ def probe_agent_postgres_storage(
     )
 
 
+def probe_agent_storage(
+    agent_name: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity,
+) -> ConversationStore | None:
+    """Find existing session storage without preparing the store or registering its owner."""
+    if not AGENT_NAME_PATTERN.fullmatch(agent_name):
+        msg = "Invalid agent name for session storage inspection"
+        raise ValueError(msg)
+    resolved = resolve_agent_storage(
+        agent_name,
+        config,
+        runtime_paths,
+        execution_identity=execution_identity,
+        confine_shared_state_root=True,
+    )
+    names = TableNames(agent_name)
+    path = names.database_path(resolved.session_state_root)
+    settings = session_database_settings(runtime_paths, config)
+    if settings.backend == "postgres":
+        return postgres_state_storage(path, settings, agent_store_key(agent_name, resolved.execution))
+    connection = connect_read_only_by_name(path, rollback_only=True)
+    if connection is None:
+        return None
+    with closing(connection):
+        try:
+            version = layout_version(connection, names)
+        except ValueError:
+            # A missing or malformed singleton layout marker is not a prepared store.
+            return None
+    if version != LOG_VERSION:
+        return None
+    return ConversationStore(path, read_only=True, sqlite_rollback_only=True, read_timeout=BUSY_TIMEOUT_SECONDS)
+
+
 def postgres_state_storage(
     path: Path,
     settings: ResolvedStoreDatabase,
@@ -356,6 +393,7 @@ __all__ = [
     "prepare_configured_conversation_storage",
     "prepare_conversation_database",
     "probe_agent_postgres_storage",
+    "probe_agent_storage",
     "session_database_settings",
     "state_store_key",
 ]

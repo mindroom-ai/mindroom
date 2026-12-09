@@ -28,6 +28,7 @@ from mindroom.turn_restrictions import (
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,
+    NESTED_CALLER_OWNER_PREFIX,
     SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     DispatchHandle,
@@ -470,6 +471,21 @@ class WorkflowRunStore:
     def child_runs(self, run_id: str) -> list[WorkflowRun]:
         """Return the runs that nodes of *run_id* started."""
         return self._select_runs("parent_run_id = ?", [run_id])
+
+    def live_owned_runs(self, run_id: str) -> list[tuple[str, str]]:
+        """Return IDs and current owners of live runs started or resumed inline by *run_id*."""
+        prefix = f"{NESTED_CALLER_OWNER_PREFIX}{run_id}:"
+        sql = (
+            "SELECT run_id, owner, parent_run_id FROM workflow_runs "  # noqa: S608
+            f"WHERE state NOT IN ({_TERMINAL_STATE_PLACEHOLDERS}) AND (parent_run_id = ? OR substr(owner, 1, ?) = ?)"
+        )
+        with self.read_connection() as connection:
+            rows = connection.execute(sql, (*_TERMINAL_STATE_VALUES, run_id, len(prefix), prefix))
+            return [
+                (row["run_id"], owner)
+                for row in rows
+                if (owner := row["owner"]) is not None and nested_owner_parent(owner, row["parent_run_id"]) == run_id
+            ]
 
     def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
@@ -1207,7 +1223,7 @@ class WorkflowRunStore:
     def read_connection(self) -> Iterator[WorkflowConnection]:
         """Borrow a connection for a read or stream."""
         if (postgres := self._postgres) is not None:
-            with self._using_store(), postgres.transaction() as connection:
+            with self._using_store(), postgres.read_connection() as connection:
                 yield connection
         else:
             with self._sqlite_connection() as connection:
@@ -1215,14 +1231,13 @@ class WorkflowRunStore:
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[WorkflowConnection]:
-        with self.read_connection() as connection:
-            if isinstance(connection, PostgresConnection):
-                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        if (postgres := self._postgres) is not None:
+            with self._using_store(), postgres.read_connection(snapshot=True) as connection:
                 yield connection
-            else:
-                with connection:
-                    connection.execute("BEGIN")
-                    yield connection
+        else:
+            with self._sqlite_connection() as connection, connection:
+                connection.execute("BEGIN")
+                yield connection
 
     @contextmanager
     def _sqlite_transaction(self) -> Iterator[sqlite3.Connection]:
@@ -1239,7 +1254,7 @@ class WorkflowRunStore:
     def write_transaction(self, *, run_id: str | None = None) -> Iterator[WorkflowConnection]:
         """Borrow a write transaction, optionally locking one run before mutations."""
         if (postgres := self._postgres) is not None:
-            with self._using_store(), postgres.transaction(write=True) as connection:
+            with self._using_store(), postgres.transaction() as connection:
                 if run_id is not None:
                     connection.lock_run(run_id)
                 yield connection

@@ -1,7 +1,7 @@
 """Which graph an agent or private instance reads and writes.
 
-Graphiti's ``group_id`` partitions a graph but does not authorize access, so MindRoom derives the graph from the
-caller's resolved identity and never lets a model name one.
+Each scope has its own database because Graphiti's ``group_id`` is not an access boundary. MindRoom derives the
+store name from the caller's resolved identity and never lets a model name one.
 """
 
 from __future__ import annotations
@@ -23,7 +23,19 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["GraphScope", "graph_name_for_state_root", "graph_scope", "graph_scopes"]
+__all__ = [
+    "GRAPH_NAME_PREFIX",
+    "GraphScope",
+    "graph_embedder_signature",
+    "graph_name_for_state_root",
+    "graph_scope",
+    "graph_scopes",
+]
+
+
+_GRAPH_BACKEND = "relate"
+# Namespacing the filenames lets startup skip a previous backend's cursors even for unconfigured scopes.
+GRAPH_NAME_PREFIX = f"kg_{_GRAPH_BACKEND}_"
 
 
 @dataclass(frozen=True)
@@ -33,19 +45,19 @@ class GraphScope:
     agent_name: str
     execution_identity: ToolExecutionIdentity | None
     graph_name: str
+    embedder_signature: tuple[str, ...] = ()
 
 
 def _graph_name(scope_key: str, signature: Sequence[str]) -> str:
     """Return the graph name for a scope and its signature, which reveals neither."""
     digest = hashlib.sha256("|".join((scope_key, *signature)).encode()).hexdigest()
-    return f"kg_{digest[:24]}"
+    return f"{GRAPH_NAME_PREFIX}{digest[:24]}"
 
 
-def _graph_signature(config: Config) -> tuple[str, ...]:
-    """Return what names a graph besides its scope: the embedder its vectors depend on, and the generation."""
+def graph_embedder_signature(config: Config) -> tuple[str, str, str, str]:
+    """Identify the embedder settings that must match a graph's stored vectors."""
     embedder = config.memory.embedder
-    # Graph vectors come from MindRoom's own embedder, like knowledge vectors.
-    signature = effective_knowledge_embedder_signature(
+    return effective_knowledge_embedder_signature(
         embedder.provider,
         embedder.config.model,
         host=embedder.config.host,
@@ -53,19 +65,25 @@ def _graph_signature(config: Config) -> tuple[str, ...]:
         query_prefix=embedder.config.query_prefix,
         document_prefix=embedder.config.document_prefix,
     )
-    generation = config.knowledge_graph.generation
-    # LEGACY_COMPAT: Graph names derived from the scope and embedder alone.
-    # Legacy format: A graph name hashed the scope key and the embedder signature, with no generation.
-    # Last legacy release: v2026.10.380; replacement: v2026.10.381, which adds a nonzero `knowledge_graph.generation`.
-    # Handling: Generation 0 adds nothing to the signature, so every existing graph keeps its name and its progress.
-    # Coverage: tests/test_knowledge_graph_scope.py::test_a_new_generation_names_new_graphs.
-    return (*signature, f"generation {generation}") if generation else signature
 
 
 def graph_name_for_state_root(state_root: Path, config: Config, runtime_paths: RuntimePaths) -> str:
     """Name a graph from its state root, without resolving or trusting its owner."""
+    return _scoped_graph_name(state_root, config, runtime_paths, graph_embedder_signature(config))
+
+
+def _scoped_graph_name(
+    state_root: Path,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    embedder_signature: Sequence[str],
+) -> str:
     scope_key = state_root.relative_to(runtime_paths.storage_root).as_posix()
-    return _graph_name(scope_key, _graph_signature(config))
+    # Rebuild both the graph and its ingestion progress on a backend or incompatible format change.
+    signature = (_GRAPH_BACKEND, *embedder_signature)
+    if generation := config.knowledge_graph.generation:
+        signature = (*signature, f"generation {generation}")
+    return _graph_name(scope_key, signature)
 
 
 def graph_scope(
@@ -77,10 +95,12 @@ def graph_scope(
     """Return the graph of one agent, or of the private instance the identity resolves to."""
     state_root = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity).state_root
     is_private = config.get_agent(agent_name).private is not None
+    embedder_signature = graph_embedder_signature(config)
     return GraphScope(
         agent_name=agent_name,
         execution_identity=execution_identity if is_private else None,
-        graph_name=graph_name_for_state_root(state_root, config, runtime_paths),
+        graph_name=_scoped_graph_name(state_root, config, runtime_paths, embedder_signature),
+        embedder_signature=embedder_signature,
     )
 
 

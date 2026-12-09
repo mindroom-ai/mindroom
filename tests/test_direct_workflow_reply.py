@@ -35,6 +35,7 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
+from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.shell.supervisor import background_script_supervision_supported
@@ -656,3 +657,61 @@ async def test_shutdown_during_workflow_leaves_history_empty_until_replay(
     (answer_record,) = turn.agent_runs()
     assert not is_interrupted_replay_run(answer_record)
     assert answer_record.content == "Saved answer"
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["fence-clears", "user-stop"])
+async def test_replayed_workflow_reply_waits_for_script_launch_fence(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """An open reply can retry its reserved first attempt, or cancel it while launches are fenced."""
+    turn, stack = direct
+    _planner(turn)
+    monkeypatch.setattr(stack.engine, "launch", lambda *_args, **_options: asyncio.Event().wait())
+    request = _plain_request(_target())
+    task = asyncio.create_task(turn.runner.generate_response(request))
+    await stack.until(stack.store.list_runs)
+    (reserved,) = stack.store.list_runs()
+    assert reserved.job_id is None
+    assert (reserved.owner or "").startswith("turn:")
+    assert (reserved.state, reserved.attempt, reserved.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+    request_task_cancel(task, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await turn.pending()
+
+    await stack.restart()
+    _wire(turn, stack)
+    stack.run_id = reserved.run_id
+    assert await stack.maintain(reply_open=turn.bot.orchestrator._workflow_runtime.reply_open) == []
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
+    assert stack.scripts.launched == []
+    stack.scripts.refuse_launch = ScriptRuntimeNotReadyError("Background script runtime reconciliation is in progress.")
+
+    turn.bot._reply_runtime.generation += "-replacement"
+    await turn.bot._reply_runtime.start()
+    replay = asyncio.create_task(turn.runner.generate_response(request))
+    await stack.until(lambda: stack.scripts.refused >= 2 or replay.done())
+    waiting = stack.store.get_run(stack.run_id)
+    assert (waiting.state, waiting.attempt) == (WorkflowRunState.STARTING, 0), turn.homeserver.bodies
+    assert (waiting.script_run_id, waiting.idle_resumes) == (None, 0)
+    assert stack.scripts.refused >= 2
+
+    if stop:
+        assert await _stop(turn)
+    else:
+        stack.scripts.refuse_launch = None
+        await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+        await stack.finish_attempt("Saved answer")
+    await asyncio.wait_for(replay, SETTLE_TIMEOUT_SECONDS)
+    run = stack.store.get_run(stack.run_id)
+    if stop:
+        assert (run.state, run.attempt, run.script_run_id) == (WorkflowRunState.CANCELLED, 0, None)
+        assert (await turn.reply()).state is ReplyState.CANCELLED
+        assert stack.scripts.launched == []
+    else:
+        assert (run.state, run.attempt, run.idle_resumes) == (WorkflowRunState.COMPLETED, 1, 0)
+        assert (await turn.reply()).state is ReplyState.COMPLETED
+        assert turn.homeserver.bodies.count("Saved answer") == 1

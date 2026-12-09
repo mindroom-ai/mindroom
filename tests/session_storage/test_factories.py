@@ -27,7 +27,7 @@ from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.history_helpers import stored_run_ids
-from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.session_storage.agno_layout import replacing_database
 from tests.support.sessions import create_agno_2_sessions_db, delete_runs, seed_session
 
@@ -98,6 +98,33 @@ def test_a_new_database_gets_every_table_when_it_opens(tmp_path: Path) -> None:
         "sqlite_sequence",
     }
     assert sorted(path.name for path in store.path.parent.iterdir()) == ["code.db"]
+
+
+def test_sqlite_read_connections_keep_their_store_settings(tmp_path: Path) -> None:
+    """Child probes wait for a writer without creating sidecars, while prepared progress reads fail fast."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(agents={"code": AgentConfig(display_name="Code")}), runtime_paths)
+    identity = build_requester_execution_identity(
+        agent_name="code",
+        runtime_paths=runtime_paths,
+        requester_id="@alice:example.org",
+    )
+    writable = create_session_storage("code", config, runtime_paths, execution_identity=identity)
+
+    prepared = store_module.open_prepared_conversation_store(writable.path)
+    assert prepared is not None
+    probe = agent_storage.probe_agent_storage("code", config, runtime_paths, identity)
+    assert probe is not None
+
+    cases = ((writable, 30_000, "normal"), (prepared, 1_000, "normal"), (probe, 30_000, "exclusive"))
+    for store, timeout, locking_mode in cases:
+        with store.transaction(write=False) as connection:
+            assert connection.execute("PRAGMA busy_timeout").fetchone() == (timeout,)
+            assert connection.execute("PRAGMA locking_mode").fetchone() == (locking_mode,)
+        with store._recall_snapshot() as connection:
+            assert connection is not None
+            assert connection.execute("PRAGMA busy_timeout").fetchone() == (timeout,)
+            assert connection.execute("PRAGMA locking_mode").fetchone() == (locking_mode,)
 
 
 def test_a_storage_name_that_leaves_the_sessions_directory_opens_nothing(tmp_path: Path) -> None:

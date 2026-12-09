@@ -81,11 +81,22 @@ export interface ConnectionsIdentity {
   dashboard_url: string;
 }
 
+export const CONNECTION_ISSUES = [
+  "temporarily_unavailable",
+  "reauth_required",
+  "destination_mismatch",
+] as const;
+export type ConnectionIssue = (typeof CONNECTION_ISSUES)[number];
+
 export interface ConnectionStatus {
   provider: string;
   connected: boolean;
   can_connect: boolean;
   reset_required: boolean;
+  issue?: ConnectionIssue | null;
+  issue_detail?: string | null;
+  /** A grant remains stored and can be removed by this viewer even if the live check failed. */
+  has_saved_grant?: boolean;
   account_label: string | null;
   /** A shared service account serves this provider, so no personal account can be connected. */
   service_account: boolean;

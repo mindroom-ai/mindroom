@@ -47,6 +47,11 @@ class ContextMeterTelemetry:
     cost_partial: bool = False
     subagents_usd: float | None = None
     subagents_partial: bool = False
+    wall_elapsed_seconds: float | None = None
+    wall_limit_seconds: float | None = None
+    budget_spent_usd: float | None = None
+    budget_limit_usd: float | None = None
+    budget_partial: bool = False
 
 
 def context_gauge(
@@ -80,8 +85,9 @@ def context_gauge(
         _context_part(request_size, warn_trigger, limit, new_tier),
         _cache_part(request, request_size),
         _step_part(snapshot),
-        _elapsed_part(snapshot.elapsed_seconds),
+        _wall_part(snapshot),
         _spend_part(snapshot),
+        _budget_part(snapshot),
     )
     text = _METER_PREFIX + " | ".join(filter(None, parts))
     notice = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text=text, event="notice")
@@ -254,6 +260,21 @@ def _elapsed_part(seconds: float | None) -> str:
 def _format_usd(value: float, *, partial: bool = False) -> str:
     precision = 3 if value < 0.01 else 2 if value < 10 else 1
     return f"${value:.{precision}f}{'+' if partial else ''}"
+
+
+def _wall_part(telemetry: ContextMeterTelemetry) -> str:
+    if (limit := telemetry.wall_limit_seconds) is None:
+        return _elapsed_part(telemetry.elapsed_seconds)
+    elapsed = _elapsed_part(telemetry.wall_elapsed_seconds) or "0s"
+    return f"{elapsed}/{_elapsed_part(limit) or f'{limit:g}s'}"
+
+
+def _budget_part(telemetry: ContextMeterTelemetry) -> str:
+    if (limit := telemetry.budget_limit_usd) is None:
+        return ""
+    spent = telemetry.budget_spent_usd
+    label = "?" if spent is None else _format_usd(spent, partial=telemetry.budget_partial)
+    return f"budget {label}/{_format_usd(limit)}"
 
 
 def _spend_part(telemetry: ContextMeterTelemetry) -> str:

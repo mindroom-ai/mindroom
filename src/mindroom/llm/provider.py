@@ -328,11 +328,14 @@ class StreamProgress:
     once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
     ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
     ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
+    ``tool_args`` carries only the new argument text, keyed by the provider's call ID or index when available.
     """
 
     commits: bool = False
     produced_work: bool = False
     hosted_tool: bool = False
+    tool_args: str = ""
+    tool_call_key: int | str | None = None
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction

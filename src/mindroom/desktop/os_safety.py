@@ -83,6 +83,10 @@ class DesktopGUIError(RuntimeError):
         super().__init__(str(error))
 
 
+class DesktopInputOutcomeUnknownError(DesktopGUIError):
+    """Native input may have been delivered before the operation failed."""
+
+
 class UserInterruptedError(RuntimeError):
     """Raised when physical Esc interrupts an in-flight desktop input action."""
 
@@ -700,6 +704,7 @@ __all__ = [
     "USER_INTERRUPTED_ERROR",
     "AppAccessRefusal",
     "DesktopGUIError",
+    "DesktopInputOutcomeUnknownError",
     "DisplaySleepAssertion",
     "EscapeInterruptMonitor",
     "UserInterruptedError",

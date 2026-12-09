@@ -79,6 +79,7 @@ _AGENT_LIVE_FIELDS = frozenset(
         "created_agents_per_owner",
         "credential_managers",
         "dedicated_subagent_workers",
+        "default_subagent_model",
         "delegate_to",
         "named_workers",
         "file_access",

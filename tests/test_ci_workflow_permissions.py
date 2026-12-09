@@ -30,7 +30,10 @@ _CODE_RUNNING_JOBS = (
     ("platform-backend-tests.yml", "frontend"),
     ("plugin-ci.yml", "check"),
     ("pre-commit.yml", "pre-commit"),
+    ("pytest.yml", "plan"),
     ("pytest.yml", "test"),
+    ("pytest.yml", "test-314"),
+    ("pytest.yml", "save-tia-map"),
     ("release.yml", "build"),
     ("release.yml", "build_macos_helper"),
     ("security-scan.yml", "scan"),
@@ -119,7 +122,10 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
         runs_on = job.get("runs-on")
         job_key = (workflow_path.name, job_name)
         if job_key == ("pytest.yml", "test"):
-            pools = rf"\(matrix\.python-version == '3\.13' && '{blacksmith_runner}' \|\| '{blacksmith_runner}'\)"
+            pools = re.escape(
+                "(matrix.tier == '4vcpu' && 'blacksmith-4vcpu-ubuntu-2404' || "
+                "matrix.tier == '8vcpu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404')",
+            )
             route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
         elif job_key == ("build-mindroom.yml", "build"):
             route = rf"{guards} && matrix\.blacksmith_runner \|\| matrix\.runner"
@@ -291,6 +297,13 @@ def test_pull_request_workflows_cancel_only_superseded_pull_request_runs(name: s
     assert _load_workflow(name).get("concurrency") == PULL_REQUEST_CONCURRENCY
 
 
+def test_pytest_uses_default_pull_request_events_and_always_plans() -> None:
+    """A skipped label-only run must not mask a previous failure of the required check."""
+    workflow = _load_workflow("pytest.yml")
+    assert "types" not in workflow["on"]["pull_request"]
+    assert "if" not in workflow["jobs"]["plan"]
+
+
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))
 def test_serialized_workflows_cancel_only_superseded_pull_request_runs(name: str) -> None:
     """A cancelled in-progress run marks its main commit failed, so only pull request runs may be cancelled."""
@@ -308,3 +321,83 @@ def test_workflow_steps_name_only_test_files_that_exist() -> None:
                 named += [(path.name, base / test) for test in _TEST_PATH.findall(step.get("run", ""))]
     assert named
     assert [(name, str(test.relative_to(ROOT))) for name, test in named if not test.is_file()] == []
+
+
+@pytest.mark.parametrize(
+    ("job", "command"),
+    [
+        ("plan", "scripts/testing/pytest_plan.py"),
+        ("save-tia-map", "scripts.testing.pytest_probe merge"),
+    ],
+)
+def test_pytest_static_analysis_uses_the_suite_python_version(job: str, command: str) -> None:
+    """Live and cached static analysis must both run with the suite's Python syntax and constant folding."""
+    steps = _load_workflow("pytest.yml")["jobs"][job]["steps"]
+    run_analysis = next(index for index, step in enumerate(steps) if command in step.get("run", ""))
+    [setup] = [step for step in steps[:run_analysis] if step.get("uses", "").startswith("actions/setup-python@")]
+    assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
+    assert setup["with"]["python-version"] == "3.13"
+
+
+def test_pytest_restores_only_base_cache_keys_after_blobless_checkout() -> None:
+    """The plan restores computed ancestor keys from the same namespace as saved maps."""
+    jobs = _load_workflow("pytest.yml")["jobs"]
+    plan = jobs["plan"]["steps"]
+    checkout = next(step for step in plan if step.get("uses") == "actions/checkout@v5")
+    keys = next(step for step in plan if step.get("id") == "tia_keys")
+    restore, fallback = [step for step in plan if step.get("uses") == "actions/cache/restore@v5"]
+    save = next(step for step in jobs["save-tia-map"]["steps"] if step.get("uses") == "actions/cache/save@v5")
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0, "filter": "blob:none"}
+    assert plan.index(checkout) < plan.index(keys) < plan.index(restore) < plan.index(fallback)
+    assert restore["with"]["key"] == "${{ steps.tia_keys.outputs.key }}"
+    assert restore["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.restore_keys }}"
+    assert (
+        fallback["if"]
+        == f"steps.tia_keys.outputs.fallback_key != '' && steps.{restore['id']}.outputs.cache-matched-key == ''"
+    )
+    assert fallback["with"]["key"] == "${{ steps.tia_keys.outputs.fallback_key }}"
+    assert fallback["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.fallback_restore_keys }}"
+    assert save["with"]["key"] == "tia-map-v3-${{ github.sha }}"
+    assert restore["with"]["path"] == fallback["with"]["path"] == save["with"]["path"]
+
+
+def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:
+    """The stable required check must reject failed plans, cancelled shards and accidental skips."""
+    gate = _load_workflow("pytest.yml")["jobs"]["pytest"]
+    assert gate["if"] == "always()"
+    assert gate["needs"] == ["plan", "test", "test-314"]
+    [step] = gate["steps"]
+    assert step["env"] == {
+        "PLAN_RESULT": "${{ needs.plan.result }}",
+        "TEST_313_RESULT": "${{ needs.test.result }}",
+        "TEST_314_RESULT": "${{ needs.test-314.result }}",
+        "RUN_313": "${{ needs.plan.outputs.run_313 }}",
+        "RUN_314": "${{ needs.plan.outputs.run_314 }}",
+    }
+    bash = shutil.which("bash")
+    assert bash is not None
+    for plan, py313, py314, run313, run314, expected in (
+        ("success", "success", "success", "true", "true", 0),
+        ("success", "skipped", "skipped", "false", "false", 0),
+        ("failure", "skipped", "skipped", "false", "false", 1),
+        ("cancelled", "skipped", "skipped", "", "", 1),
+        ("success", "cancelled", "success", "true", "true", 1),
+        ("success", "success", "failure", "true", "true", 1),
+        ("success", "skipped", "success", "true", "true", 1),
+        ("success", "success", "skipped", "true", "", 1),
+    ):
+        result = subprocess.run(
+            [bash, "-c", step["run"]],
+            env={
+                **os.environ,
+                "PLAN_RESULT": plan,
+                "TEST_313_RESULT": py313,
+                "TEST_314_RESULT": py314,
+                "RUN_313": run313,
+                "RUN_314": run314,
+            },
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        assert result.returncode == expected, result.stdout

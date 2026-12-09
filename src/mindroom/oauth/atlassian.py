@@ -10,7 +10,9 @@ from urllib.parse import urlsplit
 from mindroom.oauth.providers import OAuthProvider
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
+
+    from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthAccessVerificationResult
 
 __all__ = [
     "ATLASSIAN_PRODUCTS",
@@ -143,6 +145,7 @@ def atlassian_oauth_provider(
     write: bool = True,
     client_config_service: str = _ATLASSIAN_CLIENT_CONFIG_SERVICE,
     requester_scoped: bool = True,
+    access_verifier: Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]] | None = None,
 ) -> OAuthProvider:
     """Return one Atlassian connection's provider.
 
@@ -165,6 +168,7 @@ def atlassian_oauth_provider(
         shared_client_config_services=(client_config_service,),
         extra_auth_params={"audience": "api.atlassian.com", "prompt": "consent"},
         requester_scoped_credentials=requester_scoped,
+        access_verifier=access_verifier,
         status_capabilities=tuple(
             {"jira": "Jira issues", "confluence": "Confluence pages and attachments"}[product]
             for product in ATLASSIAN_PRODUCTS

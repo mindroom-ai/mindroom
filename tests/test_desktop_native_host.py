@@ -790,7 +790,7 @@ def offline_runtime_session(
 
     session = DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "secret-token")
     monkeypatch.setattr("mindroom.desktop.session.load_desktop_session", lambda _path: session)
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", forbidden_gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", forbidden_gui_provider)
     return _OfflineMatrix(owner, offline_session_deps(owner))
 
 
@@ -3039,7 +3039,7 @@ async def test_upsert_rotates_only_target_pairing_id(tmp_path: Path) -> None:
 
 def _enable_primary_screen_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", lambda **_kw: FakeProvider())
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", lambda **_kw: FakeProvider())
     monkeypatch.setattr("mindroom.desktop.bridge._run_macos_application_events", asyncio.Event().wait)
 
 

@@ -42,16 +42,20 @@ if TYPE_CHECKING:
     from mindroom.oauth.credential_store_types import OAuthCredentialStoreContext
 
 __all__ = [
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthCallbackRefusedError",
     "OAuthClaimValidationError",
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
+    "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthLegacyCredentials",
     "OAuthProvider",
     "OAuthProviderError",
     "OAuthRefreshRejectedError",
+    "OAuthRuntimeBootstrapper",
     "OAuthRuntimeEndpoints",
     "OAuthTokenEndpointChangedError",
     "OAuthTokenResponseBodyError",
@@ -390,7 +394,19 @@ _OAuthTokenExchanger = Callable[
 ]
 _OAuthClaimValidator = Callable[[_OAuthClaimValidationContext], None]
 _OAuthAccountClaimsReader = Callable[[Mapping[str, Any]], Mapping[str, Any]]
-_OAuthRuntimeBootstrapper = Callable[["OAuthProvider", "RuntimePaths"], Awaitable[OAuthRuntimeEndpoints]]
+_OAuthRuntimeResolver = Callable[["OAuthProvider", "RuntimePaths"], Awaitable[OAuthRuntimeEndpoints]]
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthRuntimeBootstrapper:
+    """Async endpoint resolver with a local-only check for first-time client setup."""
+
+    resolve: _OAuthRuntimeResolver
+    can_attempt_client_setup: Callable[[RuntimePaths, bool], bool]
+
+    async def __call__(self, provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
+        """Resolve endpoints and provision the client if needed."""
+        return await self.resolve(provider, runtime_paths)
 
 
 def _normalize_env_names(names: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -653,6 +669,41 @@ class OAuthConsentGroup:
             raise ValueError(msg)
 
 
+OAuthConnectionIssue = Literal["temporarily_unavailable", "reauth_required", "destination_mismatch"]
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthAccessVerificationContext:
+    """The access token and its tool settings, or an Agent Keys flow that verifies independently of the tool."""
+
+    access_token: str = field(repr=False)
+    tool_settings: Mapping[str, object] | None = None
+    is_callback: bool = False
+    egress_flow: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthAccessVerificationResult:
+    """Whether destination access was verified, with fixed MindRoom-authored copy only."""
+
+    status: Literal["ok", OAuthConnectionIssue]
+    detail: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject malformed results before they reach a callback or status response."""
+        if not isinstance(self.status, str) or self.status not in {
+            "ok",
+            "temporarily_unavailable",
+            "reauth_required",
+            "destination_mismatch",
+        }:
+            msg = "Invalid OAuth access verification status"
+            raise ValueError(msg)
+        if self.detail is not None and not isinstance(self.detail, str):
+            msg = "OAuth access verification detail must be a string"
+            raise ValueError(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class OAuthProvider:
     """Provider definition registered by core or a plugin."""
@@ -682,7 +733,7 @@ class OAuthProvider:
     token_parser: _OAuthTokenParser | None = None
     token_exchanger: _OAuthTokenExchanger | None = None
     claim_validator: _OAuthClaimValidator | None = None
-    runtime_bootstrapper: _OAuthRuntimeBootstrapper | None = None
+    runtime_bootstrapper: _OAuthRuntimeResolver | None = None
     # Reads verified account claims with the token a standard code exchange just returned, for a provider whose
     # token response carries none (GitHub's login). It runs once per connection and never on refresh, which keeps
     # the claims already stored. It is best effort: it may return no claims or raise, and a failed read (an
@@ -693,6 +744,13 @@ class OAuthProvider:
     consent_group: OAuthConsentGroup | None = None
     # Opt-in scopes, each naming the capability a reconnect would add.
     optional_scopes: Mapping[str, str] = field(default_factory=dict)
+    access_verifier: Callable[[OAuthAccessVerificationContext], Awaitable[OAuthAccessVerificationResult]] | None = (
+        field(
+            default=None,
+            compare=False,
+            repr=False,
+        )
+    )
 
     def __post_init__(self) -> None:
         """Validate provider identifiers and redirect path shape."""

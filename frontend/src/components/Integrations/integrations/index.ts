@@ -14,6 +14,7 @@ import {
   SiGoogletasks,
   SiHomeassistant,
 } from "react-icons/si";
+import { CONNECTION_ISSUES } from "@/connections/types";
 import {
   apiErrorMessageFromResponse,
   withAgentExecutionScope,
@@ -126,11 +127,16 @@ export function oauthIntegrationProvider(
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
         const resetRequired = data.reset_required === true;
+        const issue = !resetRequired
+          ? CONNECTION_ISSUES.find((candidate) => candidate === data.issue)
+          : undefined;
         const status: IntegrationStatus = {
           status:
-            data.connected === true
+            data.connected === true && !issue
               ? "connected"
-              : !resetRequired && hasClientConfig
+              : !resetRequired &&
+                  issue !== "temporarily_unavailable" &&
+                  hasClientConfig
                 ? "available"
                 : "not_connected",
           oauth_client_configured: hasClientConfig,
@@ -139,6 +145,10 @@ export function oauthIntegrationProvider(
           oauth_client_config_service:
             typeof data.client_config_service === "string"
               ? data.client_config_service
+              : undefined,
+          oauth_tool_config_service:
+            typeof data.tool_config_service === "string"
+              ? data.tool_config_service
               : undefined,
           oauth_client_redirect_uri_supported:
             data.client_config_redirect_uri_supported === true,
@@ -149,10 +159,23 @@ export function oauthIntegrationProvider(
           oauth_service_account_configured:
             data.has_service_account_config === true,
           oauth_reset_required: resetRequired,
+          oauth_issue: issue,
+          oauth_has_saved_grant: data.has_saved_grant === true,
         };
         if (resetRequired) {
           status.helper_text =
             "Stored OAuth credentials cannot be read. Reset the OAuth connection to remove them.";
+        } else if (issue) {
+          const temporary = issue === "temporarily_unavailable";
+          const detail: string =
+            typeof data.issue_detail === "string" &&
+            data.issue_detail.trim().length > 0
+              ? data.issue_detail
+              : temporary
+                ? fallback
+                : `Reconnect ${displayName} to restore access.`;
+          status.helper_text = detail;
+          if (temporary) status.status_error = detail;
         }
         return status;
       } catch (error) {

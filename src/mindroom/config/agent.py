@@ -384,6 +384,11 @@ class AgentConfig(BaseModel):
         description="Cheaper model alias this agent may switch to, used by cold_cache",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    default_subagent_model: str | None = Field(
+        default=None,
+        description="Model alias for new self-copies when neither the call nor its profile specifies a model",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
     timezone: TimezoneName | None = Field(
         default=None,
         description="IANA timezone for this agent's dates, times, and schedules; inherits the top-level timezone",

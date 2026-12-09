@@ -23,7 +23,7 @@ register_builtin_tool_metadata(
         icon="Network",
         icon_color="text-teal-500",
         config_fields=[],
-        dependencies=["graphiti-core"],
+        dependencies=["graphiti-core", "relate-db"],
         function_names=("knowledge_graph",),
         action_scoped_grants=("knowledge_graph",),
     ),

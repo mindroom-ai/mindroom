@@ -94,6 +94,34 @@ def test_reported_context_cache_and_usage_share_one_compact_line() -> None:
 
 
 @pytest.mark.parametrize(
+    ("elapsed", "spent", "partial", "expected"),
+    [
+        (0.4, None, True, "0s/2.0h | $0.03 | budget ?/$3.50"),
+        (2520, 3.84, True, "42m/2.0h | $0.03 | budget $3.84+/$3.50"),
+        (300, 2.5, False, "5.0m/2.0h | $0.03 | budget $2.50/$3.50"),
+    ],
+)
+def test_wall_and_budget_windows_leave_turn_spend_separate(
+    elapsed: float,
+    spent: float | None,
+    *,
+    partial: bool,
+    expected: str,
+) -> None:
+    telemetry = ContextMeterTelemetry(
+        step=4,
+        elapsed_seconds=15,
+        cost_usd=0.03,
+        wall_elapsed_seconds=elapsed,
+        wall_limit_seconds=7200,
+        budget_spent_usd=spent,
+        budget_limit_usd=3.5,
+        budget_partial=partial,
+    )
+    _assert_meter_line(_meter(*_PERIODIC, limit=None, snapshot=telemetry), f"[meter] ctx 100 | step 4 | {expected}")
+
+
+@pytest.mark.parametrize(
     ("tokens", "target", "elapsed", "cost", "sub", "expected"),
     [
         (840, None, 0.9, None, None, "ctx ~840 | step 4, 1 tool"),

@@ -35,6 +35,8 @@ QUOTA_EXHAUSTED = "quota_exhausted"
 ENCRYPTED_REPLAY_REJECTED = "encrypted_replay_rejected"
 # The marker of a stream that went silent past the idle timeout and was retried once.
 STREAM_STALLED = "stream_stalled"
+# The marker of a stream stopped because the model kept repeating the same output.
+STREAM_DEGENERATE = "stream_degenerate"
 # The marker of a TLS certificate verification error: never retried on the same route, not a host outage, but
 # another route in a fallback chain can still answer.
 TLS_CERTIFICATE_ERROR = "tls_certificate_error"
@@ -47,8 +49,8 @@ class ProviderError(Exception):
 
     ``retryable`` tells the loop whether the same request may succeed later, and each error class fixes it;
     ``provider`` is the provider name of the adapter that raised. ``code`` is a marker MindRoom sets for a failure
-    its type alone does not tell apart, one of those above or the pipeline's stall marker, and ``provider_code`` is the
-    code the provider sent, such as ``context_length_exceeded``, kept apart so it never reads as a marker.
+    its type alone does not tell apart, one of those above, and ``provider_code`` is the code the provider sent, such
+    as ``context_length_exceeded``, kept apart so it never reads as a marker.
     ``retry_after_seconds`` is how long the provider's ``Retry-After`` header asked to wait before a retry.
     ``rejected_media`` holds the ids of the request's media items the failure points to: an attachment MindRoom could
     not read or download, or the attachments a provider's rejection names. For an ``InvalidRequest`` the media fallback
@@ -222,6 +224,7 @@ __all__ = [
     "PROVIDER_LOGIN_REQUIRED",
     "QUOTA_EXHAUSTED",
     "SAFEGUARD_REFUSAL",
+    "STREAM_DEGENERATE",
     "STREAM_STALLED",
     "TLS_CERTIFICATE_ERROR",
     "TOKENS_PER_MINUTE",

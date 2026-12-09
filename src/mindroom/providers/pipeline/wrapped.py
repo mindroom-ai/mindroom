@@ -164,13 +164,11 @@ async def attempts(
     inner: ModelProvider,
     request: ModelRequest,
     retry: Callable[[ProviderError], Retry | None | Awaitable[Retry | None]],
-    *,
-    next_event: Callable[[AsyncIterator[StreamEvent]], Awaitable[StreamEvent]] = anext,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it as ``retry`` decides after a failure that came before the attempt committed.
 
     ``retry`` sees only the failures of attempts that committed nothing, and returns how to reissue the request, or
-    None to let the failure propagate; ``next_event`` reads each event, so a stage can bound the wait for it. A failed
+    None to let the failure propagate. A failed
     attempt's partial usage is settled before the retry, and the finished turn carries the failed attempts' usage.
     Once an attempt went without provider-encrypted replay state, every reissue goes without it too.
     An attempt whose stream ends without ``TurnCompleted`` ended before the provider finished the turn, on every
@@ -185,11 +183,7 @@ async def attempts(
         try:
             events = inner.stream(request)
             async with closing_async_stream(events):
-                while True:
-                    try:
-                        event = await next_event(events)
-                    except StopAsyncIteration:
-                        break
+                async for event in events:
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
                     finished = finished or isinstance(event, TurnCompleted)

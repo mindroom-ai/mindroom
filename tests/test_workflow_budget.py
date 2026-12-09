@@ -1085,6 +1085,16 @@ async def test_large_notice_fires_when_the_projection_passes_ten_dollars(
 
 
 @pytest.mark.asyncio
+async def test_nested_run_does_not_launch_at_parents_cost_limit(stack: WorkflowStack) -> None:
+    """An already-exhausted parent stops the child before it starts a script."""
+    parent = await stack.start(max_cost_usd=1)
+    stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 1.0}, epoch=parent.epoch)
+    child = await stack.start(parent_run_id=parent.run_id, parent_node_key="@0")
+    assert child.script_run_id is None
+    assert (child.state, child.error) == (WorkflowRunState.INTERRUPTED, "Stopped at the cost limit ($1.00 of $1.00).")
+
+
+@pytest.mark.asyncio
 async def test_nested_run_stops_at_ancestors_cost_limit_and_parent_stops_too(stack: WorkflowStack) -> None:
     """A nested run enforces its ancestors' cost limits: after exceeding parent's $0.10, no second inner agent starts."""
     await stack.start(max_cost_usd=0.10, max_concurrent=1)
