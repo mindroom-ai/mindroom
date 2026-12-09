@@ -487,11 +487,13 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 # Retry the prepared request, not the model step that selected and sized the optional input.
                 request = request.without_optional_tail()
                 retrying_without_tail = True
+            # Scope cleanup clears uncommitted required input too.
+            committed_required_input = not requires_input and state._required_input is None
         if isinstance(turn, _StoppedBeforeOutput):
             break
         if isinstance(turn, _RetryEmptyOutput):
             retry_notice = turn.notice
-            if not requires_input and state._required_input is None:
+            if committed_required_input:
                 # Committed steering justified this continuation even without peer mail.
                 continuation = None
             continue

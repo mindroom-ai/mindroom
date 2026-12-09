@@ -2115,10 +2115,14 @@ async def test_empty_output_limit_correction_uses_the_normal_request_boundary(*,
     assert record.content == "Done"
 
 
-@pytest.mark.parametrize("steered", [True, False], ids=["steering", "mail-only"])
-async def test_post_text_correction_without_peer_mail(*, steered: bool) -> None:
-    """Committed steering makes the correction independent of mail; a mail-only continuation still needs mail."""
-    model = ScriptedModel([answer("Draft"), _empty_output_limit(), answer("Revised")])
+@pytest.mark.parametrize(
+    ("steered", "reasoning"),
+    [(True, True), (True, False), (False, True)],
+    ids=["committed-steering", "uncommitted-steering", "mail-only"],
+)
+async def test_post_text_correction_without_peer_mail(*, steered: bool, reasoning: bool) -> None:
+    """Without new input, only steering already committed by the first attempt warrants a correction."""
+    model = ScriptedModel([answer("Draft"), _empty_output_limit(reasoning=reasoning), answer("Revised")])
     steer = Message(role="user", content="Revise the draft.")
     mail = Message(role="user", content="Peer feedback.")
     acknowledged = False
@@ -2149,11 +2153,12 @@ async def test_post_text_correction_without_peer_mail(*, steered: bool) -> None:
         ),
     )
 
-    assert acknowledged is steered
+    committed = steered and reasoning
+    assert acknowledged is committed
     assert model.requests[1].messages[-1] == (steer if steered else mail)
-    assert len(model.requests) == (3 if steered else 2)
-    assert record.content == ("Draft\n\nRevised" if steered else "Draft")
-    if steered:
+    assert len(model.requests) == (3 if committed else 2)
+    assert record.content == ("Draft\n\nRevised" if committed else "Draft")
+    if committed:
         retry = model.requests[2]
         assert retry.messages[-2] == steer
         assert retry.messages[-1].meta.runtime_event == "notice"
