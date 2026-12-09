@@ -90,14 +90,14 @@ def test_jsonc_preserves_strings_and_resolves_bun_aliases(tmp_path: Path) -> Non
         }, /* final comment */
     }"""
     lock = _lock(tmp_path, "bun.lock", comments)
-    assert list(checker._read_lockfile(lock)) == [
+    assert list(checker._bun_packages(comments, lock)) == [
         checker.Package("npm", "@scope/pkg", "1.2.3"),
         checker.Package("npm", "typescript", "7.0.2"),
         checker.Package("npm", "@typescript/typescript6", "6.0.2"),
     ]
     # The same comment delimiters in entry[0] must not turn an external source into a registry lookup.
     external = _lock(tmp_path, "bun.lock", '{"packages":{"pkg":["pkg@https://ex.org/a,}.tgz"]}}')
-    assert next(checker._read_lockfile(external)).source_issue
+    assert next(checker._bun_packages(external.read_text(encoding="utf-8"), external)).source_issue
 
 
 @pytest.mark.parametrize(
@@ -128,6 +128,10 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         "ISC",
         "PSF-2.0",
         "LGPL-3.0-only",
+        "LGPL3",
+        "LGPL-3.0-only WITH LGPL-3.0-linking-exception",
+        "LGPL-2.1-only WITH OCaml-LGPL-linking-exception",
+        "LGPL-2.1-only WITH OpenJDK-assembly-exception-1.0",
         "MPL-2.0",
         "EPL-2.0",
         "BSL-1.0",
@@ -145,6 +149,7 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         "LicenseRef-custom OR DocumentRef-source:LicenseRef-special",
         "MIT OR N/A",
         "MIT OR Elastic License 2.0",
+        "Apache-2.0 OR Prosperity-3.0.0",
         "MIT OR Open Software License 3.0",
         "Lesser General Public License",
         "Library General Public License",
@@ -167,6 +172,10 @@ def test_allowed_licenses(expression: str) -> None:
         "GPL",
         "GPLv2",
         "GPLv3",
+        "GPL3",
+        "GPL2",
+        "GPL2+",
+        "AGPL3",
         "GPLv2 or later",
         "GNU General Public License, version 2 or any later version",
         "GPL-2.0",
@@ -200,6 +209,9 @@ def test_allowed_licenses(expression: str) -> None:
         "GPL-3.0-only OR (MIT AND LicenseRef-custom)",
         "DocumentRef-source:LicenseRef-special OR GPL-3.0-only",
         "Elastic-2.0",
+        "Prosperity-3.0.0",
+        "Apache-2.0 AND Prosperity-3.0.0",
+        "MIT WITH Custom-Restriction",
         "OSL-3.0",
         "CPAL-1.0",
         "RSAL-1.0",
@@ -330,10 +342,65 @@ def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    ("title", "allowed"),
+    [
+        ("GNU Lesser General Public License v2 or later (LGPLv2+)", True),
+        ("GNU Lesser General Public License v3 or later (LGPLv3+)", True),
+        ("Eclipse Public License 1.0 (EPL-1.0)", True),
+        ("Eclipse Public License 2.0 (EPL-2.0)", True),
+        ("Mozilla Public License 1.0 (MPL)", True),
+        ("Mozilla Public License 1.1 (MPL 1.1)", True),
+        ("Mozilla Public License 2.0 (MPL 2.0)", True),
+        ("MIT No Attribution License (MIT-0)", True),
+        ("Zero-Clause BSD (0BSD)", True),
+        ("Common Development and Distribution License 1.0 (CDDL-1.0)", True),
+        ("Boost Software License 1.0 (BSL-1.0)", True),
+        ("Universal Permissive License (UPL)", True),
+        ("Academic Free License (AFL)", True),
+        ("zlib/libpng License", True),
+        ("Artistic License", True),
+        ("Zope Public License", True),
+        ("W3C License", True),
+        ("GNU General Public License v3 or later (GPLv3+)", False),
+        ("GNU Affero General Public License v3 or later (AGPLv3+)", False),
+        ("Open Software License 3.0 (OSL-3.0)", False),
+        ("GNU General Public License v3 (MIT)", False),
+        ("GNU Affero General Public License v3 (Apache-2.0)", False),
+        ("MIT AND GPL-3.0-only (MIT)", False),
+    ],
+)
+def test_pypi_trove_classifier(title: str, allowed: bool) -> None:
+    """Use standard classifier names without letting a conflicting label hide copyleft."""
+    expression = checker._pypi_license({"classifiers": [f"License :: OSI Approved :: {title}"]})
+    assert checker.license_allowed(expression) is allowed
+
+
+@pytest.mark.parametrize(
+    ("license_value", "title", "expected"),
+    [
+        ("EPL-2.0", "Eclipse Public License 2.0 (EPL-2.0)", "EPL-2.0"),
+        ("MPL 1.1", "Mozilla Public License 1.1 (MPL 1.1)", "MPL-1.1"),
+        ("LGPL v3", "GNU Lesser General Public License v3 or later (LGPLv3+)", "LGPL-3.0"),
+    ],
+)
+def test_pypi_classifier_repeating_declared_family(license_value: str, title: str, expected: str) -> None:
+    """A normalized classifier needn't be repeated alongside the declared license."""
+    assert (
+        checker._pypi_license({"license": license_value, "classifiers": [f"License :: OSI Approved :: {title}"]})
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     ("info", "expected", "allowed"),
     [
         ({"license": "MIT OR GPL-2.0-only"}, "MIT OR GPL-2.0-only", True),
         ({"license": {"type": "BSD License"}}, "BSD", True),
+        ({"license": "LGPL v3"}, "LGPL-3.0", True),
+        ({"license": "GPL v3"}, "GPL-3.0", False),
+        ({"license": "AGPL v3"}, "AGPL-3.0", False),
+        ({"license": "MPL 1.1"}, "MPL-1.1", True),
+        ({"license": "EPL 2.0"}, "EPL-2.0", True),
         ({"licenses": [{"type": "MIT"}, {"type": "Apache-2.0"}]}, "(MIT) AND (Apache-2.0)", True),
         ({"licenses": [{"type": "MIT"}, {"type": "GPL-3.0-only"}]}, "(MIT) AND (GPL-3.0-only)", False),
         ({"licenses": None}, "", False),
@@ -390,6 +457,8 @@ def test_cli_warm_cache_reextracts_raw_metadata(
     # Version 2 contains raw fields but did not verify the registry response identity.
     cache.write_text(json.dumps({"schema": 2, "entries": {"pypi:example-lib@1.2.3": {}}}), encoding="utf-8")
     assert checker._read_cache(cache) == {}
+    cache.write_text('{"schema":3,"entries":', encoding="utf-8")
+    assert checker._read_cache(cache) == {}
 
 
 def test_cli_explicit_relative_lockfiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -433,6 +502,29 @@ def test_cli_unversioned_allowlist_and_lookup_failure(
     assert "registry lookup failed" in errors[2]
 
 
+@pytest.mark.parametrize("extra_classifier", [None, "License :: GNU Affero General Public License v3 (AGPLv3)"])
+def test_allowlist_matches_exact_non_spdx_declaration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_classifier: str | None,
+) -> None:
+    """Review a stable legacy declaration without waiving a newly reported license."""
+    declaration = "GPLv2 with permission to distribute the tool's output"
+    lock = _lock(tmp_path, "uv.lock", _uv("build-tool"))
+    monkeypatch.setattr(checker, "ALLOWLIST", {("pypi", "build-tool"): declaration})
+    classifiers = ["License :: GNU General Public License v2 (GPLv2)"]
+    if extra_classifier:
+        classifiers.append(extra_classifier)
+    monkeypatch.setattr(checker, "fetch_metadata", lambda _: {"license": declaration, "classifiers": classifiers})
+    assert checker.main([str(lock)]) == int(extra_classifier is not None)
+    captured = capsys.readouterr()
+    if extra_classifier:
+        assert "AGPL-3.0" in captured.err
+    else:
+        assert "Allowlist: pypi:build-tool@1.2.3" in captured.out
+
+
 def test_cli_empty_registry_metadata_is_reported(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -460,11 +552,11 @@ def test_cli_empty_registry_metadata_is_reported(
     }
 
 
-def test_cache_write_failure_is_nonfatal_and_cleans_temporary_file(
+def test_cache_write_failure_is_nonfatal(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Failure to atomically replace the destination doesn't invalidate a clean check."""
+    """Failure to write the cache does not invalidate a clean check."""
     lock = _lock(tmp_path, "uv.lock", _uv("mine", 'editable = "."'))
     cache = tmp_path / "cache"
     cache.mkdir()
