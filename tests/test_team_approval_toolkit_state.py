@@ -13,6 +13,7 @@ from mindroom.agent_loop.spec import AgentSpec, RunContext
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.schema import TableNames
@@ -28,7 +29,7 @@ from mindroom.tool_system.toolkit_run_state import (
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.daytona import _DaytonaTools
 from tests.daytona_helpers import FakeDaytona
-from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.teams.squad import (
     REQUESTER,
@@ -47,26 +48,29 @@ from tests.teams.squad import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopState
+    from mindroom.agent_loop.tools import ToolBatch
     from tests.fakes.scripted_model import ScriptedModel
 
 
-def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated: bool = False) -> TeamMember:
+def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated_action: str | None = None) -> TeamMember:
+    async def plan_batch(_state: LoopState, batch: ToolBatch) -> ToolBatch:
+        for call in batch.planned:
+            execution = call.execution
+            if execution.tool_name == "daytona_files" and (execution.tool_args or {}).get("action") == gated_action:
+                gated = replace(call.function, gate=ToolGate.POLICY)
+                call.execution = gated.planned_execution(execution.tool_call_id, execution.tool_args)
+        return batch
+
     def build() -> MemberBuild:
         daytona = _DaytonaTools(api_key="test-key", persistent=True, sandbox_id=sandbox_id)
         adapted = adapt_toolkit(daytona, key="daytona")
-        adapted = replace(
-            adapted,
-            functions=tuple(
-                replace(fn, gate=ToolGate.POLICY) if gated and fn.name == "daytona_files" else fn
-                for fn in adapted.functions
-            ),
-            run_state=run_state_checkpoint(daytona, registered_name="daytona"),
-        )
+        adapted = replace(adapted, run_state=run_state_checkpoint(daytona, registered_name="daytona"))
         return MemberBuild(
             spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=(adapted,)),
-            new_hooks=lambda: NO_HOOKS,
+            new_hooks=lambda: replace(NO_HOOKS, plan_tool_batch=plan_batch) if gated_action is not None else NO_HOOKS,
             request_template=EMPTY_REQUEST,
-            toolkit_owners={("checker", fn.name): "daytona" for fn in adapted.functions} if gated else {},
+            toolkit_owners={("checker", fn.name): "daytona" for fn in adapted.functions},
         )
 
     return TeamMember(id="checker", name="Checker", role="Check files", build=build)
@@ -96,7 +100,7 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
         answer("Read."),
     )
 
-    checker_member = _checker(checker, sandbox_id=sandbox.id, gated=True)
+    checker_member = _checker(checker, sandbox_id=sandbox.id, gated_action="create_file")
     team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
     scope = HistoryScope(kind="team", scope_id="squad")
     store = create_state_storage(TableNames.of_team(scope).storage_name, tmp_path, scope)
@@ -285,7 +289,7 @@ async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
         calls(tool_call("daytona_inspect", "read", action="read_file", path="state.txt")),
         answer("Read."),
     )
-    checker_member = _checker(checker, gated=True)
+    checker_member = _checker(checker, gated_action="create_file")
     team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
     session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
     paths = test_runtime_paths(tmp_path)
@@ -312,3 +316,60 @@ async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
     assert sdk.lookups == [sandbox_id]
     _, fresh = completed.ended_member_runs
     assert [tool.result for tool in fresh.tools or ()] == ["from-approved"]
+
+
+@pytest.mark.asyncio
+async def test_member_retry_keeps_daytona_directory_after_resumed_model_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model error after the approved cd does not undo it for the leader's next delegation."""
+    sdk = FakeDaytona(monkeypatch)
+    sandbox = sdk.add_sandbox("checker-sandbox")
+    cd = {"action": "change_directory", "path": "project"}
+    leader = scripted(
+        "leader",
+        calls(tool_call("delegate_task_to_member", "open", member_id="checker", task="Open the project.")),
+        calls(tool_call("delegate_task_to_member", "retry", member_id="checker", task="Write in the project.")),
+        answer("Done."),
+    )
+
+    async def fail_model_request() -> None:
+        msg = "checker provider unavailable"
+        raise ProviderError(msg, provider="Synthetic")
+
+    checker = scripted(
+        "checker",
+        calls(tool_call("daytona_files", "cd", **cd)),
+        [Await(fail_model_request)],
+        calls(tool_call("daytona_files", "write", action="create_file", path="state.txt", content="written")),
+        answer("Written."),
+    )
+    checker_member = _checker(checker, sandbox_id=sandbox.id, gated_action="change_directory")
+    team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
+    session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
+    paths = test_runtime_paths(tmp_path)
+
+    def context(run_id: str) -> RunContext:
+        return RunContext(run_id=run_id, session=session, user_id=REQUESTER, runtime_paths=paths)
+
+    _, paused = await collect(start_team(team, prompt("Go"), ctx=context("team-run")))
+    assert paused.status is RunStatus.paused
+    approved = replace(approval("cd", "daytona_files", cd, agent="checker"), toolkit_name="daytona")
+    _, completed = await collect(
+        resume_team(
+            replace(team, members=(replace(checker_member),)),
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            context=context,
+            approved={("checker", "cd"): approved},
+        ),
+    )
+
+    assert completed.status is RunStatus.completed
+    failed, fresh = completed.ended_member_runs
+    assert (failed.status, fresh.status) == (RunStatus.error, RunStatus.completed)
+    [changed_directory] = failed.tools or ()
+    assert changed_directory.result == "Changed directory to: /home/daytona/project"
+    assert sandbox.files == {"/home/daytona/project/state.txt": "written"}
+    assert not sdk.created
