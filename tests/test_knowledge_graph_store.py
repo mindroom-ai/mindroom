@@ -27,6 +27,7 @@ from graphiti_core.prompts.dedupe_nodes import NodeResolutions
 from graphiti_core.prompts.extract_edges import ExtractedEdges
 from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
+from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
 from graphiti_core.utils.maintenance import edge_operations
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
@@ -36,7 +37,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.async_support import run_on_loop
-from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient
+from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, MindRoomRelateDriver
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import KnownEntity
 from mindroom.knowledge_graph.scope import GraphScope, graph_scope
@@ -844,6 +845,58 @@ def _holds_embedding(value: object) -> bool:
             return True
         return any(_holds_embedding(item) for item in value)
     return False
+
+
+@pytest.mark.asyncio
+async def test_edge_fulltext_search_uses_index_hits_directly() -> None:
+    """Return matching entity facts without scanning for each indexed edge or reading its vector."""
+    driver = await MindRoomRelateDriver.open()
+    try:
+        await driver.build_indices_and_constraints()
+        await driver.execute_query(
+            """
+            CREATE (n:Entity:Project {uuid: 'source'}), (m:Entity:Project {uuid: 'target'}),
+                   (other:Entity), (external:Project),
+                   (n)-[:RELATES_TO {uuid: 'hit', name: 'LEADS'}]->(m),
+                   (n)-[:RELATES_TO {uuid: 'wrong-name', name: 'KNOWS'}]->(m),
+                   (n)-[:RELATES_TO {uuid: 'invalid', name: 'LEADS', invalid_at: $invalid_at}]->(m),
+                   (n)-[:RELATES_TO {uuid: 'wrong-label', name: 'LEADS'}]->(other),
+                   (n)-[:RELATES_TO {uuid: 'non-entity', name: 'LEADS'}]->(external)
+            """,
+            invalid_at=MAR,
+        )
+        await driver.execute_query(
+            "MATCH ()-[e:RELATES_TO]->() "
+            "SET e.fact = 'OpenAI project', e.group_id = 'test', e.episodes = [], "
+            "e.created_at = $created_at, e.fact_embedding = $embedding",
+            created_at=JAN,
+            embedding=[1.0] * 32,
+        )
+        filters = SearchFilters(
+            node_labels=["Project"],
+            edge_types=["LEADS"],
+            invalid_at=[[DateFilter(comparison_operator=ComparisonOperator.is_null)]],
+        )
+        execute = RelateStore.execute
+
+        async def check_query(
+            graph: RelateStore,
+            cypher: str,
+            parameters: Mapping[str, object] | None = None,
+        ) -> QueryResult:
+            assert "MATCH (n:Entity)-[e:RELATES_TO {uuid:" not in cypher
+            result = await execute(graph, cypher, parameters)
+            assert not _holds_embedding(result.rows)
+            return result
+
+        with patch.object(RelateStore, "execute", check_query):
+            hits = await driver.search_ops.edge_fulltext_search(driver, "OpenAI", filters, group_ids=["unused"])
+
+        assert [(edge.uuid, edge.source_node_uuid, edge.target_node_uuid) for edge in hits] == [
+            ("hit", "source", "target"),
+        ]
+    finally:
+        await driver.close()
 
 
 @pytest.mark.asyncio

@@ -14,14 +14,19 @@ from uuid import uuid4
 
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
+from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.driver.relate import RelateStore, RelateTransaction
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
 from graphiti_core.driver.relate._session._store import StoreState
 from graphiti_core.driver.relate.operations.search_ops import RelateSearchOperations
 from graphiti_core.driver.relate_driver import RelateDriver
 from graphiti_core.embedder.client import EmbedderClient
+from graphiti_core.graph_queries import get_relationships_query
 from graphiti_core.llm_client.client import LLMClient
 from graphiti_core.llm_client.config import DEFAULT_MAX_TOKENS, ModelSize
+from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
+from graphiti_core.search.search_filters import edge_search_filter_query_constructor
 from pydantic import BaseModel
 
 from mindroom.agent_loop.helper import complete_prompt
@@ -311,7 +316,7 @@ class _GuardedRelateStore(RelateStore):
 
 
 class _ScopedRelateSearchOperations(RelateSearchOperations):
-    """Normalize entity and fact BM25 terms before Graphiti builds the lexical query."""
+    """Run BM25 in a physically scoped store without re-matching fact edges."""
 
     # Graphiti 0.32.1 escapes individual uppercase letters (e.g. OpenAI becomes \Open\AI),
     # splitting words in RelateDB 1.0.1. Lowercase only BM25 input, not embedding input.
@@ -328,6 +333,10 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         del group_ids
         return await super().node_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
 
+    # Reason: the UUID re-match scans the graph for each BM25 hit before LIMIT. Use the hit's endpoints directly.
+    # Upstream: graphiti_core/driver/relate/operations/search_ops.py, RelateSearchOperations.edge_fulltext_search.
+    # Remove when: Graphiti reads the yielded edge and its endpoints without a re-match.
+    # Coverage: tests/test_knowledge_graph_store.py::test_edge_fulltext_search_uses_index_hits_directly
     @override
     async def edge_fulltext_search(
         self,
@@ -338,7 +347,26 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
         limit: int = 10,
     ) -> list[EntityEdge]:
         del group_ids
-        return await super().edge_fulltext_search(executor, query.lower(), search_filter, group_ids=None, limit=limit)
+        fuzzy_query = self.build_fulltext_query(query.lower(), None)
+        if not fuzzy_query:
+            return []
+
+        filter_queries, filter_params = edge_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
+        filter_queries.insert(0, "type(e) = 'RELATES_TO' AND 'Entity' IN labels(n) AND 'Entity' IN labels(m)")
+        where = " AND ".join(filter_queries)
+        cypher = (
+            get_relationships_query("edge_name_and_fact", limit=limit, provider=GraphProvider.RELATE)
+            + f"""
+            YIELD relationship AS e, score
+            WITH e, score, startNode(e) AS n, endNode(e) AS m
+            WHERE {where}
+            RETURN
+            """
+            + get_entity_edge_return_query(GraphProvider.RELATE)
+            + " ORDER BY score DESC LIMIT $limit"
+        )
+        records, _, _ = await executor.execute_query(cypher, query=fuzzy_query, limit=limit, **filter_params)
+        return [entity_edge_from_record(record) for record in records]
 
 
 class MindRoomRelateDriver(RelateDriver):
