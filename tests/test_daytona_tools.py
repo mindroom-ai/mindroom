@@ -407,6 +407,27 @@ def test_daytona_ephemeral_cache_does_not_cross_replies(identity: str) -> None:
     assert client.create.call_count == 2
 
 
+def test_daytona_ephemeral_realtime_replies_do_not_share_a_sandbox() -> None:
+    """Direct Realtime tools have no turn ID and bind the same run context on every reply."""
+    client = Mock(spec=Daytona)
+    first, second = _sandbox("first"), _sandbox("second")
+    client.create.side_effect = [first, second]
+    client.get.return_value = first
+    tool = _tool(client, persistent=False)
+    runtime = Mock(spec=ToolRuntimeContext, turn_id=None)
+    context = ToolCallContext(run_id="same-session:voice", session_id="same-session", user_id=None)
+    call = Mock(spec=ToolCall, context=context)
+
+    with tool_runtime_context(runtime), bind_current_tool_call(call):
+        assert tool.daytona_run("shell", command="pwd") == "first"
+    with tool_runtime_context(runtime), bind_current_tool_call(call):
+        assert tool.daytona_run("shell", command="pwd") == "second"
+
+    client.get.assert_not_called()
+    client.list.assert_not_called()
+    assert client.create.call_count == 2
+
+
 def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

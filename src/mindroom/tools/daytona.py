@@ -69,14 +69,6 @@ def _resolve_sandbox_path(raw_path: str) -> str:
     return posixpath.normpath(posixpath.join(_HOME, raw_path))
 
 
-def _current_turn_id() -> str | None:
-    runtime = get_tool_runtime_context()
-    if runtime is not None and runtime.turn_id is not None:
-        return runtime.turn_id
-    call = current_tool_call()
-    return call.context.run_id if call is not None else None
-
-
 class _DaytonaTools(Toolkit):
     """Execute code, shell commands, and file operations in a remote Daytona sandbox."""
 
@@ -278,28 +270,40 @@ class _DaytonaTools(Toolkit):
         msg = f"daytona sandbox {sandbox_id} is no longer available. Retry to use a fresh sandbox."
         raise RuntimeError(msg)
 
-    def _get_or_create_sandbox(self) -> Sandbox:
-        if self.sandbox_id is not None:
-            return self._get_existing_sandbox(self.sandbox_id)
-        turn_id = _current_turn_id()
-        if self._cached_sandbox is not None and self._cached_sandbox[0] == turn_id:
-            return self._get_existing_sandbox(self._cached_sandbox[1])
-
+    def _select_sandbox(self) -> Sandbox:
         labels = self._labels()
         client = self._get_client()
         sandbox = self._find_sandbox(client, labels) if self.persistent else None
-        if sandbox is None and self.persistent and not self.auto_create_sandbox:
-            msg = "No matching daytona sandbox found and auto_create_sandbox is disabled."
-            raise RuntimeError(msg)
-        if sandbox is not None and sandbox.state != "started":
+        if sandbox is not None:
             try:
-                client.start(sandbox, timeout=self.timeout)
+                if sandbox.state != "started":
+                    client.start(sandbox, timeout=self.timeout)
             except Exception:
                 if not self.auto_create_sandbox:
                     raise
-                sandbox = None
-        if sandbox is None:
-            sandbox = self._create_sandbox(client, labels)
+            else:
+                return sandbox
+        elif self.persistent and not self.auto_create_sandbox:
+            msg = "No matching daytona sandbox found and auto_create_sandbox is disabled."
+            raise RuntimeError(msg)
+        return self._create_sandbox(client, labels)
+
+    def _get_or_create_sandbox(self) -> Sandbox:
+        if self.sandbox_id is not None:
+            return self._get_existing_sandbox(self.sandbox_id)
+
+        runtime = get_tool_runtime_context()
+        turn_id = runtime.turn_id if runtime is not None else None
+        if turn_id is None:
+            # Direct Realtime tools have no turn ID, and their run ID spans the entire call.
+            if runtime is not None and not self.persistent:
+                return self._select_sandbox()
+            if (call := current_tool_call()) is not None:
+                turn_id = call.context.run_id
+        if self._cached_sandbox is not None and self._cached_sandbox[0] == turn_id:
+            return self._get_existing_sandbox(self._cached_sandbox[1])
+
+        sandbox = self._select_sandbox()
         self._cached_sandbox = (turn_id, sandbox.id)
         return sandbox
 

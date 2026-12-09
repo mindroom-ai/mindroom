@@ -150,6 +150,7 @@ MindRoom reserves the `created_by`, `mindroom_namespace`, `mindroom_worker`, `la
 If no sandbox matches or the selected sandbox fails to start, the tool creates one only when `auto_create_sandbox` is enabled.
 MindRoom refuses to reuse an automatically managed sandbox if its environment variables or preview visibility differ from `sandbox_env_vars` or `sandbox_public` (private by default). To replace it, back up any needed files and remove the old sandbox, or change `sandbox_namespace` and retire the old sandbox separately. Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
 With `persistent: false` and no `sandbox_id`, the tool creates a fresh sandbox for each reply without looking up a worker.
+When Realtime voice dispatches tools directly, it does not give the tool a reply ID, so each tool call gets a fresh sandbox instead.
 If an auto-managed sandbox disappears during a reply, the call fails instead of switching sandboxes. Retry to select a sandbox again.
 Use an explicit `sandbox_id` to keep using a sandbox created before namespaced reuse or to manage the sandbox's settings in Daytona yourself. An explicit sandbox is never replaced, even if it cannot be found or started.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
