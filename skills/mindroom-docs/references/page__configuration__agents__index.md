@@ -62,6 +62,7 @@ agents:
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
+| `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` or workflow `agent()` when neither the call nor its profile specifies a model. Requires the agent to list itself in `delegate_to`; delegations to other named agents are unaffected. `continue_subagent` keeps the child's saved model. Changes apply only to new self-copies and do not interrupt running turns |
 | `tools` | list | `[]` | Tool names or single-key dicts with per-agent overrides; see [Tools](https://docs.mindroom.chat/tools/) and [Per-Agent Tool Configuration](https://docs.mindroom.chat/tools/#per-agent-tool-configuration). The agent gets these plus `defaults.tools`, without duplicates |
 | `include_default_tools` | bool | `true` | Set `false` to leave out `defaults.tools` and its overrides for this agent |
 | `skills` | list | `[]` | Skill names the agent can use; see [Skills](https://docs.mindroom.chat/skills/) |

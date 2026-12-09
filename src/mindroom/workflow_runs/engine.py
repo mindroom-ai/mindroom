@@ -922,10 +922,14 @@ class WorkflowEngine:
             # An attempt that follows one an interruption ended counts toward the idle limit; a first attempt, or
             # one a person's resume asked for, follows none.
             state, refusal, replay = WorkflowRunState.INTERRUPTED, admitted, run.script_run_id is not None
+            needs_binding = run_id not in self._budget_bindings
+            budget_reason = None
             if isinstance(admitted, tuple):
-                context, limits = admitted
-                needs_binding = run_id not in self._budget_bindings
                 await self.ensure_run_budget(run)
+                # Recovery can replay cached nodes and return a clean report even at the cap.
+                budget_reason = None if replay else await asyncio.to_thread(budget_exceeded, self.store, run)
+            if isinstance(admitted, tuple) and budget_reason is None:
+                context, limits = admitted
                 try:
                     with entity_ai_policy_scope(context.current_config, run.agent_name):
                         attempt = await self.scripts.run(
@@ -959,6 +963,8 @@ class WorkflowEngine:
                 else:
                     return await self._begin(run, attempt, limits.max_runtime_hours)
         # The gate is free again, which ending a run takes.
+        if budget_reason is not None:
+            return await self.end_run(run, WorkflowRunState.INTERRUPTED, budget_reason, budget_stop=True)
         return await self.end_run(run, state, cast("str", refusal))
 
     async def _begin(self, run: WorkflowRun, attempt: ScriptRunRecord, hours: float) -> WorkflowRun:

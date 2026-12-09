@@ -2234,6 +2234,26 @@ async def test_standalone_workflow_uses_the_host_ledger_without_charging_its_spe
 
 
 @pytest.mark.asyncio
+async def test_standalone_workflow_does_not_launch_at_the_cost_limit(tmp_path: Path) -> None:
+    """A pre-exhausted host ledger prevents even a workflow with no nodes from starting a script."""
+    budget = RunCostBudget(1)
+    budget.record_observed_total_usd(1)
+    result = await run_workflow(
+        _config("workflow"),
+        agent="coder",
+        storage=tmp_path,
+        cost_budget=budget,
+        source='def main(args): return "done"',
+    )
+
+    assert (result.state, result.error) == (WorkflowRunState.INTERRUPTED, "Stopped at the cost limit ($1.00 of $1.00).")
+    assert result.result is None
+    assert result.usage.cost_usd == 0.0
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    assert not ScriptRunStore(paths).list_runs()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("advisory", [False, True])
 async def test_time_only_workflow_shares_its_wall_window_over_loopback(
     tmp_path: Path,
