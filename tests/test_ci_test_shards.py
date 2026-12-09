@@ -879,7 +879,7 @@ def test_root_conftest_cached_fixture_owners_include_dynamic_requests(tmp_path: 
     )
     report = _probe_serial(tmp_path, first, second, other)
     assert {target, f"{fixture}::_value", f"{fixture}::_cached_value"} <= set(report[first]["executed"])
-    assert report[second]["executed"] == [f"{fixture}::_cached_value"]
+    assert set(report[second]["executed"]) == {target, f"{fixture}::_value", f"{fixture}::_cached_value"}
     assert report[other]["executed"] == []
     assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
 
@@ -917,8 +917,48 @@ def test_root_conftest_cached_fixture_replays_its_own_dynamic_requests(tmp_path:
         },
     )
     report = _probe_serial(tmp_path, first, second, other)
-    assert report[second]["executed"] == [f"{conftest}::{name}" for name in ("cached", "limit", "middle")]
+    assert set(report[second]["executed"]) == {
+        target,
+        *(f"{conftest}::{name}" for name in ("cached", "limit", "middle")),
+    }
     assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
+
+
+@pytest.mark.parametrize("preload", [False, True], ids=["cold", "helper-already-called"])
+def test_subdirectory_cached_fixture_replays_executed_dependencies(tmp_path: Path, preload: bool) -> None:
+    """Both users of a cached fixture depend on its ordinary root-conftest helper."""
+    target, conftest = "src/pkg/flags.py", "tests/conftest.py"
+    positive, exact = "tests/sub/test_positive.py", "tests/sub/test_exact.py"
+    other = "tests/sub/test_unrelated.py"
+    warmup = "from tests.conftest import get_limit\ndef test_warm_helper(): assert get_limit() > 0\n" if preload else ""
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            "tests/__init__.py": "",
+            target: "LIMIT = 5\n",
+            conftest: "def get_limit():\n    from pkg.flags import LIMIT\n    return LIMIT\n",
+            "tests/sub/conftest.py": """
+            import pytest
+            from tests.conftest import get_limit
+
+            @pytest.fixture(scope="session")
+            def limit():
+                return get_limit()
+            """,
+            positive: warmup + "def test_positive(limit): assert limit > 0\n",
+            exact: "def test_exact(limit): assert limit == 5\n",
+            other: "def test_unrelated(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, positive, exact, other)
+    owner = f"{conftest}::get_limit"
+    assert {target, owner} <= set(report[positive]["executed"])
+
+    _write(tmp_path, target, "LIMIT = 6\n")
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {positive, exact}
+    assert owner in report[exact]["executed"]
+    assert report[other]["executed"] == []
 
 
 @pytest.mark.parametrize("dynamic", [False, True], ids=["setup", "call"])

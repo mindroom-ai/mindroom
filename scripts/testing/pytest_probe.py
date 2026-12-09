@@ -129,6 +129,7 @@ class _Probe:
         self.active: _Entry | None = None
         self.conftest_lines = _conftest_lines(root)
         self.fixture_dependencies: dict[pytest.FixtureDef[object], set[str]] = {}
+        self.fixture_stack: list[set[str]] = []
         self.prefix = f"{root}/"
         prefix = self.prefix
         self.relative = cache(lambda filename: filename.removeprefix(prefix))
@@ -153,8 +154,11 @@ class _Probe:
             return None  # multiprocessing spawn bypasses the subprocess audit events.
         path = self.relative(code.co_filename)
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
-            row["executed"].add(self._conftest_key(code) if path == _CONFTEST else path)
-        return sys.monitoring.DISABLE
+            key = self._conftest_key(code) if path == _CONFTEST else path
+            row["executed"].add(key)
+            for dependencies in self.fixture_stack:
+                dependencies.add(key)
+        return None if self.fixture_stack else sys.monitoring.DISABLE
 
     def _conftest_key(self, code: CodeType) -> str:
         if code.co_name == _MODULE:
@@ -180,8 +184,8 @@ class _Probe:
 
         from pytest import MonkeyPatch  # noqa: PLC0415, PT013 - the merge CLI is stdlib-only.
 
-        # A cache hit does not repeat dynamic requests. Capture resolved fixtures even if
-        # already active, and carry forward any dependencies of their own cached values.
+        # Cache hits repeat neither setup code nor dynamic requests. Cached dynamic fixtures
+        # contribute their recorded dependencies even when they execute no code here.
         dependencies: set[str] = set()
         getfixturevalue = request.getfixturevalue
 
@@ -193,13 +197,19 @@ class _Probe:
 
         with MonkeyPatch.context() as patch:
             patch.setitem(vars(request), "getfixturevalue", record)  # Shadow only this SubRequest.
-            yield
-        if dependencies:
-            self.fixture_dependencies[fixturedef] = dependencies
+            if not self.fixture_stack and self.tool is not None:
+                sys.monitoring.restart_events()  # A helper may already have run in this test file.
+            self.fixture_stack.append(dependencies)
+            try:
+                yield
+            finally:
+                self.fixture_stack.pop()
+                if dependencies:
+                    self.fixture_dependencies[fixturedef] = dependencies
 
     def _record_fixtures(self, item: pytest.Item) -> None:
-        if (row := self.active) is not None:
-            for fd in getattr(getattr(item, "_request", None), "_fixture_defs", {}).values():
+        if (row := self.active) is not None and (request := getattr(item, "_request", None)) is not None:
+            for fd in request._fixture_defs.values():
                 row["executed"].update(self._fixture_keys(fd))
 
     def _activate(self, path: str) -> None:

@@ -182,12 +182,21 @@ class _ImportWatch:
 _IMPORT_WATCH = pytest.StashKey[_ImportWatch]()
 
 
-@pytest.fixture(autouse=True, scope="session")
-def _loaded_o200k(pytestconfig: pytest.Config) -> Iterator[None]:
-    """Warm the tokenizer only in real test runs, including on lazy import and reload."""
-    # A cold vocabulary load may download data; never do this during collection or a setup plan.
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtestloop(session: pytest.Session) -> Iterator[None]:
+    """Warm the tokenizer for real runs without attaching the warmup to cached fixture values."""
+    config = session.config
+    # A cold vocabulary load may download data; leave collection and setup planning offline.
+    if (
+        not session.items
+        or config.option.collectonly
+        or config.getoption("setupplan", default=False)
+        or (session.testsfailed and not config.option.continue_on_collection_errors)
+    ):
+        yield
+        return
     with ExitStack() as subscriptions:
-        watch = pytestconfig.stash[_IMPORT_WATCH]
+        watch = config.stash[_IMPORT_WATCH]
         watch.when_loaded(subscriptions, "mindroom.token_counting.families", lambda module: module.load_o200k())
         yield
 
