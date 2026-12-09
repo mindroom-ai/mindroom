@@ -361,9 +361,11 @@ class _TelegramTools(Toolkit):
                 if action == "audio" and title is not None:
                     data["title"] = title
                 result = self._request(f"send{action.title()}", data, files={action: (safe_name, media)})
-            if not _is_message_result(result):
-                return self._error_json(_INVALID_RESPONSE)
-            return json.dumps({"status": "success", "message_id": result["message_id"]})
+            return (
+                json.dumps({"status": "success", "message_id": result["message_id"]})
+                if _is_message_result(result)
+                else self._error_json(_INVALID_RESPONSE)
+            )
         except _MissingChatIDError:
             raise
         except Exception as exc:
