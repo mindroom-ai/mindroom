@@ -3656,6 +3656,7 @@ depends_on = [
     "mindroom.agent_policy",
     "mindroom.api.config_lifecycle",
     "mindroom.api.dashboard_credential_scope",
+    "mindroom.config.legacy_fields",
     "mindroom.config.tool_aliases",
     "mindroom.credentials.policy",
     "mindroom.tool_system.placement",

@@ -7,9 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import Depends, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from mindroom.api.auth_user import AuthSource, SignedMatrixUser, bind_request_auth_user
 from mindroom.api.credentials import router as credentials_router
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
@@ -23,8 +25,9 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
-from tests.api.conftest import make_api_app
+from tests.api.conftest import make_api_app, publish_api_config
 from tests.api.test_plugin_room_agents import ALICE, _room
+from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_script_run_manager import _context as make_script_context
 from tests.test_script_run_manager import _manager as make_script_manager
@@ -136,6 +139,46 @@ def test_retired_openbb_is_rejected_in_tool_restrictions_and_templates(
 
     with pytest.raises(error, match=rf"(?s){location}.*{_OPENBB_GUIDANCE}"):
         validate_config_with_runtime(data, paths)
+
+
+def test_dashboard_lists_and_deletes_retired_tool_settings_for_a_shared_worker_agent(tmp_path: Path) -> None:
+    """Settings left by the previous release can be removed without touching other scopes."""
+
+    async def authenticate(request: Request) -> None:
+        bind_request_auth_user(request, SignedMatrixUser(ALICE, None, AuthSource.MATRIX_OPENID, ALICE))
+
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={},
+    )
+    api_app = make_api_app(paths)
+    api_app.include_router(credentials_router, dependencies=[Depends(authenticate)])
+    bind_test_embedded_runtime(api_app)
+    config = Config.model_validate(
+        {
+            "administrators": [ALICE],
+            "models": {"default": {"provider": "openai", "id": "fake-model"}},
+            "agents": {"helper": {"display_name": "Helper", "worker_scope": "shared", "tools": ["calculator"]}},
+        },
+    )
+    publish_api_config(api_app, config)
+    manager = get_runtime_credentials_manager(paths)
+    primary_store = manager.for_primary_runtime_agent_scope("helper")
+    service = "openbb"
+    primary_store.save_credentials(service, {"configured": True})
+    manager.save_credentials(service, {"configured": True})
+    client = TestClient(api_app)
+    params = {"agent_name": "helper"}
+
+    listing = client.get("/api/credentials/list", params=params)
+    assert listing.status_code == 200
+    response = client.delete(f"/api/credentials/{service}", params=params)
+    assert response.status_code == 200, response.json()
+    assert not primary_store.get_credentials_path(service).exists()
+    assert service in listing.json()
+    assert service not in client.get("/api/credentials/list", params=params).json()
+    assert manager.get_credentials_path(service).is_file()
 
 
 def test_authored_script_allowlist_accepts_comma_separated_text(tmp_path: Path) -> None:

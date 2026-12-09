@@ -48,6 +48,7 @@ __all__ = [
     "RETIRED_DEFAULTS_FIELDS",
     "RETIRED_IDLE_SWEEP_FIELDS",
     "RETIRED_MEMORY_FIELDS",
+    "RETIRED_PRIMARY_TOOL_SETTINGS",
     "RETIRED_PROMPT_NAMES",
     "approval_rule_a_file_rename_escapes",
     "drop_retired_fields",
@@ -311,6 +312,14 @@ _RETIRED_TOOL_REPLACEMENTS = {
         "The legacy `allowed_tools` no longer applies because `workflow` inherits its caller's tools"
     ),
 }
+
+
+# LEGACY_COMPAT: Scoped credentials for the retired financial data toolkit.
+# Legacy format: The primary stored its settings in the agent's primary-runtime store for a shared worker agent.
+# Last legacy release: v2026.12.307; replacement: unreleased; the toolkit is no longer registered.
+# Handling: Preserve credential routing so authorized dashboard users can still find and delete old documents.
+# Coverage: tests/test_retired_tools.py::test_dashboard_lists_and_deletes_retired_tool_settings_for_a_shared_worker_agent.
+RETIRED_PRIMARY_TOOL_SETTINGS = frozenset({"openbb"})
 
 
 def retired_tool_message(name: str) -> str | None:
