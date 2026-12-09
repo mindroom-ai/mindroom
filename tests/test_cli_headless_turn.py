@@ -6,11 +6,14 @@ import asyncio
 import json
 import os
 import signal
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom import _headless_gateway
 from mindroom import headless as sdk
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cli.headless_turn import _result_fields
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.providers import registry
@@ -25,8 +28,10 @@ from tests.headless_cli_helpers import (
 from tests.minimal_agent_fixtures import ScriptedProvider
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+
+    from starlette.types import ASGIApp
 
     from mindroom._headless_config import ValidatedConfig
     from mindroom.config.main import Config
@@ -140,13 +145,16 @@ def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytes
     assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed answer", 1)
 
 
-def test_signal_during_team_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The team result survives cancellation delivered during session stack cleanup."""
-    config = configured_agent()
+@pytest.mark.parametrize("close", ["session", "listener"])
+def test_signal_during_team_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch, close: str) -> None:
+    """The team result survives cancellation during either cleanup scope."""
+    config = configured_agent(delegate_to=["helper"])
+    config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell"], "include_default_tools": False}
     config["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
     cli.config(config)
     ScriptedProvider(["completed team answer"]).install(monkeypatch)
     open_session = sdk._open_session
+    listener = _headless_gateway.headless_listener
     closed = []
 
     async def signal_during_close() -> None:
@@ -164,8 +172,19 @@ def test_signal_during_team_close_keeps_completed_result(cli: Cli, monkeypatch: 
         opened.stack.push_async_callback(signal_during_close)
         return opened
 
-    monkeypatch.setattr(sdk, "_open_session", with_interrupting_close)
-    run = run_state(cli.invoke("run", "hello", "-t", "crew"))
+    @asynccontextmanager
+    async def with_interrupting_listener(app: ASGIApp, name: str) -> AsyncIterator[int]:
+        async with listener(app, name) as port:
+            try:
+                yield port
+            finally:
+                await run_coroutine_until_complete(signal_during_close())
+
+    if close == "listener":
+        monkeypatch.setattr(_headless_gateway, "headless_listener", with_interrupting_listener)
+    else:
+        monkeypatch.setattr(sdk, "_open_session", with_interrupting_close)
+    run = run_state(cli.invoke("run", "hello", "-t", "crew", "--local-tools"))
     assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed team answer", 1)
     assert closed == [True]
 

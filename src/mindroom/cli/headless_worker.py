@@ -63,6 +63,10 @@ def _interrupted_run(directory: Path, turn: int) -> Run:
             with lock:
                 path = directory / "run.json"
                 if read_json(path)["turn"] == turn:
+                    if events_path := run["events_path"]:
+                        fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(fd, "a", encoding="utf-8") as events:
+                            print(json.dumps({"type": "result", **run}, allow_nan=False), file=events)
                     write_json(path, run)
     return run
 

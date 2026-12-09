@@ -1533,21 +1533,21 @@ async def run_team(
                 inline_tool_approval=opened.approval_plan(on_approval, approval_timeout, None),
                 owner_run=owner_run,
             )
-        result = HeadlessResult(
-            text=turn.text,
-            completed=turn.error is None,
-            failed=turn.error is not None,
-            tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
-            run_metadata=turn.metadata,
-            stop_reason=turn.stop_reason,
-            model_calls=turn.model_calls,
-            error=HeadlessError(*turn.error) if turn.error is not None else None,
-        )
-        if structured is not None:
-            result = structured.validate(result)
-        if on_result is not None:
-            on_result(result)
-        return result
+            settled = HeadlessResult(
+                text=turn.text,
+                completed=turn.error is None,
+                failed=turn.error is not None,
+                tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                run_metadata=turn.metadata,
+                stop_reason=turn.stop_reason,
+                model_calls=turn.model_calls,
+                error=HeadlessError(*turn.error) if turn.error is not None else None,
+            )
+            if structured is not None:
+                settled = structured.validate(settled)
+            if on_result is not None:
+                on_result(settled)
+        return settled
     finally:
         await run_coroutine_until_complete(opened.stack.aclose())
 

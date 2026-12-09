@@ -338,25 +338,29 @@ def test_worker_aborts_if_launcher_is_interrupted_before_ready(
 import os
 import signal
 import socket
+import sys
 import time
 from pathlib import Path
 
 site = Path(__file__).parent
 create_server = socket.create_server
 
+def pause_startup():
+    (site / "paused").touch()
+    deadline = time.monotonic() + 10
+    while not (site / "release").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("test did not release paused startup")
+        time.sleep(0.02)
+
 def pause_cli_listener(address, *args, **kwargs):
     if address == ("127.0.0.1", 0):
-        if (site / "exit_without_result").exists():
-            # Mimic a worker exiting in setup before it can publish its terminal state.
-            signal.signal(signal.SIGINT, lambda *_: os._exit(130))
-        (site / "binding").touch()
-        deadline = time.monotonic() + 10
-        while not (site / "release").exists():
-            if time.monotonic() >= deadline:
-                raise TimeoutError("test did not release paused bind")
-            time.sleep(0.02)
+        pause_startup()
     return create_server(address, *args, **kwargs)
 
+if "--ready-fd" in sys.argv and (site / "exit_without_result").exists():
+    signal.signal(signal.SIGINT, lambda *_: os._exit(130))
+    pause_startup()
 socket.create_server = pause_cli_listener
 """)
     monkeypatch.setenv("PYTHONPATH", str(site), prepend=os.pathsep)
@@ -365,25 +369,20 @@ socket.create_server = pause_cli_listener
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
         try:
             deadline = time.monotonic() + 10
-            while not (site / "binding").exists():
+            while not (site / "paused").exists():
                 assert launcher.poll() is None
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
             (directory,) = (terminal.root / "sessions").iterdir()
             state = json.loads((directory / "run.json").read_bytes())
             assert state["status"] == "starting"
-            terminal.workers[state["pid"]] = directory
+            if signum == signal.SIGTERM:
+                assert not Path(state["events_path"]).exists()
+            else:
+                terminal.workers[state["pid"]] = directory
             launcher.send_signal(signum)
             stdout, stderr = launcher.communicate(timeout=8)
-            if signum == signal.SIGTERM:
-                assert launcher.returncode == 130, stderr
-                reported = json.loads(stdout)
-                assert reported["status"] == "finished"
-                assert reported["stop_reason"] == "interrupted"
-                assert reported["session_id"] == state["session_id"]
-                assert reported["error"] == {"type": "interrupted", "message": "Turn interrupted."}
-            else:
-                assert launcher.returncode == -signal.SIGKILL
+            assert launcher.returncode == (130 if signum == signal.SIGTERM else -signal.SIGKILL), stderr
         finally:
             (site / "release").touch()
             if launcher.poll() is None:
@@ -391,7 +390,13 @@ socket.create_server = pause_cli_listener
     done = terminal.invoke("wait", state["session_id"], "--timeout", "5", code=130)
     assert (done["status"], done["stop_reason"], done["model_calls"]) == ("finished", "interrupted", 0)
     if signum == signal.SIGTERM:
+        reported = json.loads(stdout)
         assert done == reported
+        assert reported["session_id"] == state["session_id"]
+        assert reported["error"] == {"type": "interrupted", "message": "Turn interrupted."}
+        events = Path(reported["events_path"])
+        assert events.is_file()
+        assert [json.loads(line) for line in events.read_text().splitlines()] == [{"type": "result", **reported}]
     assert not model_server.requests
 
 
