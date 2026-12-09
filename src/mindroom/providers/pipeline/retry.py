@@ -21,7 +21,13 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.llm.errors import STREAM_STALLED, ProviderError, ProviderUnavailable, incomplete_turn_error
+from mindroom.llm.errors import (
+    STREAM_DEGENERATE,
+    STREAM_STALLED,
+    ProviderError,
+    ProviderUnavailable,
+    incomplete_turn_error,
+)
 from mindroom.llm.provider import TurnCompleted
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline.wrapped import Retry, WrappedProvider, attempts
@@ -46,7 +52,7 @@ _RETRY_BASE_DELAY_SECONDS = 1.0
 # A provider's ``Retry-After`` hint up to this long replaces the backoff, as the SDKs honored it; a longer one is
 # treated as no hint, so one header cannot hold a reply for minutes.
 _MAX_RETRY_AFTER_SECONDS = 60.0
-# A silent attempt already waited out the idle limit, so one immediate fresh request is enough.
+# A stalled or repeating attempt gets just one immediate fresh request.
 _MAX_STALL_RETRIES = 1
 
 
@@ -85,14 +91,14 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
     """Return how to reissue ``request`` after ``error``, or None when the error must propagate."""
     if not error.retryable:
         return None
-    if error.code == STREAM_STALLED:
+    if error.code in {STREAM_STALLED, STREAM_DEGENERATE}:
         if budget.stalls >= _MAX_STALL_RETRIES:
             return None
         budget.stalls += 1
         _log_retry(
             error,
             model_id=model_id,
-            reason=STREAM_STALLED,
+            reason=error.code,
             attempt=budget.stalls,
             max_retries=_MAX_STALL_RETRIES,
             delay_seconds=0.0,

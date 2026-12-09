@@ -76,6 +76,7 @@ from mindroom.llm.provider import (
     RequestOverrides,
     StreamProgress,
     TextDelta,
+    ToolCallReady,
     ToolSpec,
     TurnCompleted,
     UsageReported,
@@ -105,7 +106,7 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
-from tests.providers.bare_adapter import patch_turn_clock
+from tests.providers.bare_adapter import completed, drain, patch_turn_clock
 from tests.providers.golden_support import (
     PacedBytes,
     Wire,
@@ -545,9 +546,17 @@ async def test_chat_stream_places_calls_streamed_without_an_index_by_their_posit
     reply = _chat_reply(_chunk({"tool_calls": calls}), _chunk(more, finish_reason="tool_calls"))
     built = _Built(tmp_path, _OPENAI_CHAT, reply)
 
-    turn = await _turn(built, ModelRequest(messages=[_user()]))
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
 
-    assert [(call["id"], call["function"]["arguments"]) for call in turn.tool_calls] == [
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(produced_work=True, tool_args='{"city": ', tool_call_key=0),
+        StreamProgress(produced_work=True, tool_args='{"city": ', tool_call_key=1),
+        StreamProgress(produced_work=True, tool_args='"Paris"}', tool_call_key=0),
+        StreamProgress(produced_work=True, tool_args='"Rome"}', tool_call_key=1),
+    ]
+    tool_calls = completed(events).message.tool_calls
+    assert tool_calls is not None
+    assert [(call["id"], call["function"]["arguments"]) for call in tool_calls] == [
         ("call_paris", '{"city": "Paris"}'),
         ("call_rome", '{"city": "Rome"}'),
     ]
@@ -1171,9 +1180,13 @@ async def test_a_chat_call_id_may_arrive_after_its_name_and_arguments(tmp_path: 
         ),
     )
 
-    turn = await _turn(built, ModelRequest(messages=[_user()]))
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
 
-    assert turn.tool_calls == [_CALL]
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(produced_work=True, tool_args='{"city": "Paris"}', tool_call_key=0),
+        StreamProgress(produced_work=True),
+    ]
+    assert completed(events).message.tool_calls == [_CALL]
 
 
 @pytest.mark.asyncio
@@ -2505,6 +2518,29 @@ def _argument_delta(delta: str) -> dict[str, Any]:
         "output_index": 0,
         "delta": delta,
     }
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_emits_only_new_tool_arguments_and_assembles_them_exactly(tmp_path: Path) -> None:
+    opening, *deltas = ('{"city": ', '"Pa', 'ris"}')
+    finished = {**_FUNCTION_CALL, "arguments": '{"city": "Paris"}', "status": "completed"}
+    reply = _responses_reply(
+        _text_events("")[0],
+        _item_event("added", {**_FUNCTION_CALL, "arguments": opening}),
+        *map(_argument_delta, deltas),
+        _item_event("done", finished),
+        _completed([finished]),
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    events = await drain(built.provider, ModelRequest(messages=[_user()]))
+
+    assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
+        StreamProgress(produced_work=True, tool_args=part, tool_call_key="fc_1") for part in [opening, *deltas]
+    ]
+    [ready] = [event.call for event in events if isinstance(event, ToolCallReady)]
+    assert ready["function"]["arguments"] == '{"city": "Paris"}'
+    assert completed(events).message.tool_calls == [ready]
 
 
 @pytest.mark.asyncio

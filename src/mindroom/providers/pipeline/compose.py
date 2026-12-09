@@ -1,8 +1,9 @@
 """Compose the request pipeline around one provider adapter.
 
 Outermost first: the conversation's held system prompt, portable deferred tool search, media fallback, remote media
-downloads, the malformed tool-call guidance retry, stream retry with the idle limit, the safeguard refusal, and request
-logging. Stages close their inner streams so request logging sees each dispatch end even on early close or cancellation.
+downloads, the malformed tool-call guidance retry, stream retry with the idle limit, the safeguard refusal, the stream
+repetition guard, and request logging. Stages close their inner streams so request logging sees each dispatch end even on
+early close, repetition, or cancellation.
 Refused attempts are logged too. A URL that cannot be downloaded fails inside the media fallback, which sends its
 note instead. Retries never resend media a route rejected or download media again, since the guidance retry resends
 the request the downloads produced. Every attempt sends the system prompt its conversation held when the request began.
@@ -21,6 +22,7 @@ from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.remote_media import remote_media_stream
 from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.providers.pipeline.retry import retrying_stream
+from mindroom.providers.pipeline.stream_guard import stream_guard_stream
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 
 if TYPE_CHECKING:
@@ -38,6 +40,7 @@ def wrap_provider(
 ) -> ModelProvider:
     """Return ``adapter`` with the full request pipeline around its ``stream``."""
     provider = WrappedProvider(adapter, partial(logged_stream, log=request_log))
+    provider = WrappedProvider(provider, stream_guard_stream)
     provider = WrappedProvider(provider, refusal_stream)
     provider = WrappedProvider(provider, partial(retrying_stream, idle_timeout_seconds=idle_timeout_seconds))
     provider = WrappedProvider(provider, guidance_retry_stream)

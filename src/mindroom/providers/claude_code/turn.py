@@ -23,7 +23,7 @@ from claude_agent_sdk import (
 
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import stored_tool_call
-from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported
+from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.wire import parse_claude_usage, stop_reason_of
@@ -192,6 +192,8 @@ class _Step:
             piece_type = piece.get("type")
             if piece_type in {"text", "text_delta"} and piece.get("text"):
                 return self._say(piece["text"], self.streaming)
+            if piece_type == "input_json_delta" and (partial_json := piece.get("partial_json")):
+                return [StreamProgress(produced_work=True, tool_args=partial_json, tool_call_key=event.get("index"))]
             if piece_type in {"thinking", "thinking_delta", "redacted_thinking"}:
                 self.saw_thinking = True
                 if piece_type != "redacted_thinking" and piece.get("thinking"):

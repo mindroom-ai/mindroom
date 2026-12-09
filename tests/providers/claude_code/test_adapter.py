@@ -45,6 +45,7 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -249,6 +250,10 @@ async def test_a_tool_turn_parks_the_process_and_its_results_continue_the_same_t
         tool_call("lookup", "toolu_b", key="b"),
     ]
     assert [event.call for event in events if isinstance(event, ToolCallReady)] == asked.message.tool_calls
+    assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
+        StreamProgress(produced_work=True, tool_args='{"key": "a"}', tool_call_key=1),
+        StreamProgress(produced_work=True, tool_args='{"key": "b"}', tool_call_key=2),
+    ]
     assert asked.message.metrics.tokens.output_tokens == 20
     assert cli.events("tool_result") == []
 

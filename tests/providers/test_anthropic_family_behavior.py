@@ -442,15 +442,21 @@ async def test_usage_keeps_the_token_counts_and_context_but_not_the_service_tier
 @pytest.mark.asyncio
 async def test_cut_off_response_keeps_its_tool_calls_and_stops_at_the_output_limit(tmp_path: Path) -> None:
     """A call the output limit cut off is kept with the arguments that parsed, so the loop can answer it."""
+    partial_json = '{"name": "notes.md", "content": "# Not'
     truncated = {
         "type": "tool_use",
         "id": "toolu_1",
         "name": "save_file",
         "input": {},
-        "partial_json": '{"name": "notes.md", "content": "# Not',
+        "partial_json": partial_json,
     }
     wire = Wire(sse_reply([truncated], stop_reason="max_tokens"))
-    completed = await claude_turn(route_provider("anthropic", tmp_path, wire), ModelRequest(messages=_user()))
+    events = await claude_events(route_provider("anthropic", tmp_path, wire), ModelRequest(messages=_user()))
+    assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
+        StreamProgress(produced_work=True, tool_args=partial_json, tool_call_key=0),
+    ]
+    completed = events[-1]
+    assert isinstance(completed, TurnCompleted)
     assert (completed.stop_reason, completed.raw_stop_reason) == ("output_limit", "max_tokens")
     assert completed.message.tool_calls == [
         {"id": "toolu_1", "type": "function", "function": {"name": "save_file", "arguments": '{"name": "notes.md"}'}},

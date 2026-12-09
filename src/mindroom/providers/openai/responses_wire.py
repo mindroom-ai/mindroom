@@ -643,6 +643,7 @@ class ResponsesStream:
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
     _tool_use: dict[str, Any] = field(default_factory=dict)
+    _tool_arg_parts: list[str] = field(default_factory=list)
     _items: dict[int, dict[str, Any]] = field(default_factory=dict)
     _reasoning_started_at: float | None = None
     _summary_part: tuple[str, int] | None = None
@@ -688,11 +689,17 @@ class ResponsesStream:
             self._reasoning.append(text)
             events.append(ReasoningDelta(text, started_at=self._reasoning_started_at))
         elif event.type == "response.output_item.added" and current.item.type == "function_call":
-            self._tool_use = _function_call(current.item)
-            events.append(StreamProgress(produced_work=True))
+            item = current.item
+            self._tool_use = _function_call(item)
+            arguments = item.arguments
+            self._tool_arg_parts = [arguments] if arguments else []
+            key = self._tool_use.get("id") if arguments else None
+            events.append(StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=key))
         elif event.type == "response.function_call_arguments.delta" and self._tool_use and current.delta:
-            self._tool_use["function"]["arguments"] += current.delta
-            events.append(StreamProgress(produced_work=True))
+            self._tool_arg_parts.append(current.delta)
+            events.append(
+                StreamProgress(produced_work=True, tool_args=current.delta, tool_call_key=self._tool_use.get("id")),
+            )
         elif event.type == "response.output_item.done":
             ready = self._ready_call()
             events.extend(ready or ([StreamProgress(produced_work=True)] if current.item.type == "reasoning" else []))
@@ -708,6 +715,8 @@ class ResponsesStream:
         if not self._tool_use:
             return []
         call, self._tool_use = self._tool_use, {}
+        call["function"]["arguments"] = "".join(self._tool_arg_parts)
+        self._tool_arg_parts.clear()
         self.parts.tool_calls.append(call)
         return [ToolCallReady(call)]
 

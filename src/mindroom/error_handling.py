@@ -14,6 +14,7 @@ from mindroom.llm.errors import (
     MISSING_API_KEY,
     PROVIDER_LOGIN_REQUIRED,
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
@@ -296,7 +297,7 @@ def _missing_provider_key_message(runtime_paths: RuntimePaths | None, safe_error
     )
 
 
-def _classify_provider_error(  # noqa: PLR0911 - one return per provider error kind
+def _classify_provider_error(  # noqa: C901, PLR0911 - one return per provider error kind
     error: ProviderError,
     *,
     raw_error: str,
@@ -345,6 +346,14 @@ def _classify_provider_error(  # noqa: PLR0911 - one return per provider error k
             "retry",
         )
     if isinstance(error, ProviderUnavailable):
+        if error.code == STREAM_DEGENERATE:
+            return (
+                "provider_unavailable",
+                f"{model_text} got stuck repeating itself",
+                "MindRoom stopped the reply because the model kept repeating the same output.",
+                True,
+                "continue",
+            )
         if error.code == STREAM_STALLED:
             duration = _stall_duration_label(raw_error)
             summary = (
