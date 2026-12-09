@@ -8,8 +8,10 @@ error reply see one rule with one precedence.
 
 from __future__ import annotations
 
+import json
 import re
 import ssl
+from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -51,6 +53,7 @@ __all__ = [
     "part_at",
     "path_tokens",
     "provider_failure",
+    "quota_display_error",
     "retry_after_seconds",
 ]
 
@@ -353,6 +356,26 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
         return typed(InvalidRequest)
     return typed(
         ProviderUnavailable if "upstream_error" in names and status not in _HTTP_CLIENT_ERROR_RANGE else ProviderError,
+    )
+
+
+def quota_display_error(failure: ProviderError, *, message: str | None = None, body: object = None) -> ProviderError:
+    """Keep quota classification, but use the native message or body instead of the SDK wrapper for display."""
+    if failure.code != QUOTA_EXHAUSTED:
+        return failure
+    if not isinstance(message, str) or not message.strip():
+        message = body if isinstance(body, str) else ""
+        if isinstance(body, dict | list):
+            with suppress(TypeError):
+                message = json.dumps(body)
+    return ProviderError(
+        message,
+        provider=failure.provider,
+        status_code=failure.status_code,
+        code=QUOTA_EXHAUSTED,
+        provider_code=failure.provider_code,
+        retry_after_seconds=failure.retry_after_seconds,
+        explicit_rejection=failure.explicit_rejection,
     )
 
 

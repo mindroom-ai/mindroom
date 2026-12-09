@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -39,7 +38,7 @@ from anthropic.types.beta import (
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, WarmCacheUnavailableError
+from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     Capabilities,
@@ -114,6 +113,7 @@ from mindroom.providers.errors import (
     missing_api_key_error,
     path_tokens,
     provider_failure,
+    quota_display_error,
     retry_after_seconds,
 )
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
@@ -791,28 +791,7 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
             error_type=body.type,
             retry_after_seconds=retry_after_seconds(error.response.headers),
         )
-        if failure.code == QUOTA_EXHAUSTED:
-            if body.message and body.message.strip():
-                quota_message = body.message
-            elif isinstance(error.body, str):
-                quota_message = error.body
-            elif isinstance(error.body, dict | list):
-                try:
-                    quota_message = json.dumps(error.body)
-                except TypeError:
-                    quota_message = ""
-            else:
-                quota_message = ""
-            return ProviderError(
-                quota_message,
-                provider=provider,
-                status_code=failure.status_code,
-                code=QUOTA_EXHAUSTED,
-                provider_code=failure.provider_code,
-                retry_after_seconds=failure.retry_after_seconds,
-                explicit_rejection=failure.explicit_rejection,
-            )
-        return failure
+        return quota_display_error(failure, message=body.message, body=error.body)
     if isinstance(error, anthropic.APIError):
         return ProviderError(str(error), provider=provider)
     raise error

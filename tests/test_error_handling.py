@@ -5,8 +5,11 @@ from pathlib import Path
 
 import anthropic
 import httpx
+import httpx2
 import openai
 import pytest
+from google.genai import errors as genai_errors
+from ollama import ResponseError
 from structlog.testing import capture_logs
 
 from mindroom import constants
@@ -43,6 +46,8 @@ from mindroom.llm.errors import (
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.anthropic import messages as anthropic_messages
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error
+from mindroom.providers.gemini import adapter as gemini_adapter
+from mindroom.providers.ollama import errors as ollama_errors
 from mindroom.providers.openai.errors import provider_error
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
@@ -540,6 +545,63 @@ def test_anthropic_compatible_proxy_quota_replies_only_show_supported_detail(
     for text in (info.plain_text, json.dumps(wire)):
         for fragment in ("Error code:", "custom", "diagnostics", "internal-value"):
             assert fragment not in text
+
+
+@pytest.mark.parametrize("provider", ["gemini", "ollama", "openai"])
+def test_proxy_quota_replies_keep_detail_without_sdk_wrappers(provider: str) -> None:
+    """Keep only the public message and code from a budget refusal after SDK normalization."""
+    body = {
+        "detail": {"message": "Agent budget has been exceeded.", "code": "proxy_budget_exceeded"},
+        "diagnostics": {"upstream": "internal-host"},
+    }
+    if provider == "gemini":
+        with pytest.raises(genai_errors.APIError) as raised:
+            genai_errors.APIError.raise_for_response(httpx.Response(400, json=body))
+        error = gemini_adapter._provider_error(raised.value, provider=provider)
+    elif provider == "ollama":
+        error = ollama_errors.provider_error(ResponseError(json.dumps(body), status_code=400), provider=provider)
+    else:
+        request = httpx2.Request("POST", "https://proxy.test/v1/chat/completions")
+        response = httpx2.Response(400, request=request, headers={"Retry-After": "7"})
+        sdk_error = openai.APIStatusError(f"Error code: 400 - {body}", response=response, body=body)
+        error = provider_error(sdk_error, provider=provider)
+        assert error.retry_after_seconds == 7
+
+    assert error is not None
+    assert error.code == QUOTA_EXHAUSTED
+    assert error.status_code == 400
+    assert error.explicit_rejection is True
+    assert error.retryable is False
+
+    info = describe_reply_error(error)
+    wire = info.to_wire()
+    expected_detail = "proxy_budget_exceeded: Agent budget has been exceeded."
+    assert info.detail == wire["detail"] == expected_detail
+    assert info.summary.endswith(f" Details: {expected_detail}")
+    assert info.plain_text == wire["fallback"] == f"💳 Account quota reached — {info.summary}"
+    for text in (info.plain_text, info.summary, wire["detail"]):
+        for fragment in ("diagnostics", "internal-host", "400 None.", "(status code: 400)", "Error code: 400"):
+            assert fragment not in text
+
+
+@pytest.mark.parametrize("from_response", [False, True], ids=["raw-details", "http-response"])
+def test_gemini_proxy_quota_replies_keep_plain_text(from_response: bool) -> None:
+    """Gemini carries plain text in its message or in its details, not just in its exception text."""
+    message = "Agent budget has been exceeded."
+    if from_response:
+        with pytest.raises(genai_errors.APIError) as raised:
+            genai_errors.APIError.raise_for_response(httpx.Response(400, text=message))
+        sdk_error = raised.value
+    else:
+        sdk_error = genai_errors.APIError(400, message)
+
+    error = gemini_adapter._provider_error(sdk_error, provider="gemini")
+    assert error.code == QUOTA_EXHAUSTED
+    assert error.explicit_rejection is True
+    info = describe_reply_error(error)
+    assert info.detail == info.to_wire()["detail"] == message
+    assert info.summary.endswith(f" Details: {message}")
+    assert "400" not in info.plain_text
 
 
 @pytest.mark.parametrize(
