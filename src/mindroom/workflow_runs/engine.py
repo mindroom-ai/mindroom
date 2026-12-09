@@ -849,8 +849,9 @@ class WorkflowEngine:
 
         The engine owns a launch once it began: a caller that goes away leaves no process its run does not name, and
         only the engine's stop ends a launch, which leaves the run starting for the next primary. The run also stays
-        as it is, for whoever launches it to try again, while `admit` cannot answer, when the script runtime refuses
-        a replay, and when a script runtime that is still starting refuses an attempt of a job's run.
+        as it is, for whoever launches it to try again, while `admit` cannot answer or the script runtime refuses
+        a replay. A `ScriptRuntimeNotReadyError` also leaves job runs and `turn:` direct-reply runs in `STARTING`
+        for their waiter to retry.
         """
         if self.closed:
             return await run_blocking_until_complete(self.store.get_run, run_id)
@@ -906,7 +907,8 @@ class WorkflowEngine:
                     if not run_state.refused:
                         logger.warning("workflow_launch_refused", run_id=run_id, error=str(exc))
                     run_state.refused = True
-                    if replay or (run.job_id is not None and isinstance(exc, ScriptRuntimeNotReadyError)):
+                    durable_waiter = run.job_id is not None or (run.owner or "").startswith("turn:")
+                    if replay or (durable_waiter and isinstance(exc, ScriptRuntimeNotReadyError)):
                         if needs_binding:
                             self.unbind_run_budget(run_id)
                         return run
