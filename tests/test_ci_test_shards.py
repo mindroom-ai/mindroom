@@ -548,11 +548,11 @@ def test_cache_restore_keys_follow_first_parent_history(tmp_path: Path) -> None:
         output.unlink(missing_ok=True)
         _git(repo, "switch", "-q", "--detach", checkout)
         subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+            ["/bin/bash", "-euo", "pipefail", "-c", step["run"]],
             cwd=repo,
             check=True,
             timeout=10,
-            env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
+            env={**os.environ, "BASH_ENV": "", "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
         )
         primary = [
             f"key=tia-map-v3-{key_base}",
@@ -925,6 +925,27 @@ def test_fixture_plugin_top_level_import_fails_closed(tmp_path: Path) -> None:
     tests = {"tests/test_consumer.py", "tests/test_other.py"}
     reverse = {plugin: {"tests/test_consumer.py"}}
     assert pytest_plan._python_tests(tmp_path, {target}, tests, reverse)[target] == tests
+
+
+def test_module_level_skip_selects_file_for_python_changes(tmp_path: Path) -> None:
+    """A collection skip must not hide potential dependencies of an uncollected test."""
+    skipped, consumer, other = (f"tests/test_{name}.py" for name in ("skipped", "consumer", "other"))
+    target = "src/availability.py"
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            target: "ENABLED = False\n",
+            skipped: 'import pytest\npytest.skip("disabled", allow_module_level=True)\n',
+            consumer: "from availability import ENABLED\ndef test_flag(): assert not ENABLED\n",
+            other: "def test_ok(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, skipped, consumer, other)
+    assert report[skipped]["skipped"] is True
+    _write(tmp_path, target, "ENABLED = True\n")
+    selected, _ = pytest_plan._select(tmp_path, {target}, pytest_plan.discover_tests(tmp_path), report)
+    assert selected == {skipped, consumer}
 
 
 def test_cached_fixture_skips_do_not_hide_consumers(tmp_path: Path) -> None:

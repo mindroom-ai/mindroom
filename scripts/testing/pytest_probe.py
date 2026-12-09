@@ -163,6 +163,11 @@ class _Probe:
         if report.skipped:
             self.files[report.nodeid.split("::", 1)[0]]["skipped"] = True
 
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        path = report.nodeid.split("::", 1)[0]
+        if report.skipped and path.startswith("tests/") and path.endswith(".py"):
+            self.files[path]["skipped"] = True
+
     def close(self) -> None:
         self.active = None
         global _ACTIVE_PROBE
