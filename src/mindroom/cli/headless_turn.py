@@ -9,6 +9,7 @@ import signal
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
 
     from mindroom.headless import EventHandler, HeadlessResult
 
-__all__ = ["Emit", "Request", "execute_turn", "load_config"]
+__all__ = ["Emit", "Request", "execute_turn", "load_config", "provider_model"]
 
 type Emit = Callable[[Run], None]
 
@@ -78,29 +79,39 @@ def _section(raw: Run, key: str) -> Run:
     return section
 
 
+def provider_model(reference: str) -> dict[str, str] | None:
+    """Parse a supported provider ID without interpreting config aliases."""
+    from mindroom.providers.names import PROVIDER_ROUTES, provider_route  # noqa: PLC0415
+
+    provider, _, model_id = reference.partition(":")
+    if model_id.strip() and provider_route(provider) in PROVIDER_ROUTES:
+        return {"provider": provider, "id": model_id}
+    return None
+
+
 def _turn_config(launch: Launch, raw: Run) -> Run:
     from mindroom._headless_config import build_ad_hoc_agent_config  # noqa: PLC0415
+    from mindroom.config.models import split_model_reference  # noqa: PLC0415
     from mindroom.config.tool_aliases import canonical_tool_names  # noqa: PLC0415
-    from mindroom.providers.names import PROVIDER_ROUTES, provider_route  # noqa: PLC0415
 
     tools = canonical_tool_names(list(launch.tools))
     if launch.kind == "ad_hoc" or launch.model is not None:
         models = _section(raw, "models")
         alias = "default" if launch.model is None else launch.model
-        if alias in models:
-            model = _section(models, alias)
-        else:
-            provider, _, model_id = alias.partition(":")
-            if provider_route(provider) not in PROVIDER_ROUTES or not model_id.strip():
-                msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
-                raise RunError(msg, "model_error")
+        name, level = split_model_reference(alias)
+        if alias in models or (level is not None and name in models):
+            name = alias if alias in models else name
+            model = _section(models, name)
+        elif (model := provider_model(alias)) is not None:
             alias = None
-            model = {"provider": provider, "id": model_id}
+        else:
+            msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
+            raise RunError(msg, "model_error")
         if launch.kind == "ad_hoc":
             raw = build_ad_hoc_agent_config(model, "", launch.instructions, tools, requester_id=None)
             if alias is not None:
                 raw["models"] = models
-                raw["router"] = {"model": alias}
+                raw["router"] = {"model": name}
         elif alias is None:
             alias = "headless_cli"
             while alias in models:
@@ -126,22 +137,24 @@ def _enable_local_tools(raw: Run) -> None:
 @asynccontextmanager
 async def _session_storage(store: Path) -> AsyncIterator[None]:
     from mindroom.providers.live_sessions import temporary_storage_live_sessions  # noqa: PLC0415
-    from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV  # noqa: PLC0415
+    from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV, SESSION_STORAGE_PATH_ENV  # noqa: PLC0415
 
     if store.is_symlink():
         msg = "Headless session store must not be a symbolic link."
         raise RunError(msg)
     store.mkdir(mode=0o700, exist_ok=True)
-    previous = os.environ.get(SESSION_STORAGE_PATH_ENV)
-    os.environ[SESSION_STORAGE_PATH_ENV] = str(store)
+    overrides = {SESSION_STORAGE_PATH_ENV: str(store), CONTROL_STATE_PATH_ENV: str(store / "control_state")}
+    previous = {key: os.environ.get(key) for key in overrides}
+    os.environ.update(overrides)
     try:
         async with temporary_storage_live_sessions(store):
             yield
     finally:
-        if previous is None:
-            os.environ.pop(SESSION_STORAGE_PATH_ENV, None)
-        else:
-            os.environ[SESSION_STORAGE_PATH_ENV] = previous
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _result_fields(result: HeadlessResult) -> Run:
@@ -149,7 +162,8 @@ def _result_fields(result: HeadlessResult) -> Run:
 
     metadata = result.run_metadata.get(AI_RUN_METADATA_KEY, {})
     model = metadata.get("model", {})
-    cost = metadata.get("cost", {}).get("usd")
+    cost = metadata.get("cost", {})
+    billed = [Decimal(str(cost[key])) for key in ("usd", "subagents_usd", "workflows_usd") if key in cost]
     return {
         "ok": result.completed and not result.failed and result.stop_reason == "completed",
         "stop_reason": result.stop_reason,
@@ -157,7 +171,7 @@ def _result_fields(result: HeadlessResult) -> Run:
         "parsed": result.parsed,
         "model": model.get("display_name") or model.get("id") or model.get("config"),
         "usage": metadata.get("usage"),
-        "cost_usd": None if cost is None else float(cost),
+        "cost_usd": float(sum(billed)) if billed else None,
         "cost_unknown": metadata.get("cost_unknown", False),
         "model_calls": result.model_calls,
         "tool_calls": result.tool_calls,
@@ -205,7 +219,9 @@ def _error_fields(exc: Exception, *, starting: bool) -> Run:
     from mindroom.mcp.errors import MCPConnectionError  # noqa: PLC0415
     from mindroom.redaction import redact_sensitive_text  # noqa: PLC0415
 
-    rejected = isinstance(exc, ValueError) or (starting and isinstance(exc, (MCPConnectionError, OSError)))
+    rejected = isinstance(exc, (RunError, HeadlessConfigError, ValidationError)) or (
+        starting and isinstance(exc, (ValueError, MCPConnectionError, OSError))
+    )
     if isinstance(exc, ValidationError):
         message = "; ".join(
             f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
@@ -241,6 +257,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
 
     start = time.monotonic()
     session: sdk.HeadlessSession | None = None
+    result: HeadlessResult | None = None
     partial: list[str] = []
     event_types = {
         sdk.HeadlessTextDelta: "text_delta",
@@ -309,10 +326,15 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                             result = await session.send(request.prompt, max_cost_usd=request.max_cost_usd, **turn)
                 run.update(_result_fields(result), status="finished")
             except (asyncio.CancelledError, KeyboardInterrupt):
-                run.update(status="finished", text="".join(partial), stop_reason="interrupted")
+                fields = (
+                    _result_fields(result)
+                    if result is not None and result.stop_reason == "completed"
+                    else {"text": "".join(partial), "stop_reason": "interrupted"}
+                )
+                run.update(fields, status="finished")
             except Exception as exc:  # Turn failures must settle the journal before releasing ownership.
                 run.update(_error_fields(exc, starting=run["status"] == "starting"))
-            if (why := stop_reason()) or run["stop_reason"] == "interrupted":
+            if run["stop_reason"] != "completed" and ((why := stop_reason()) or run["stop_reason"] == "interrupted"):
                 why = why or "interrupted"
                 run.update(ok=False, stop_reason=why, error={"type": why, "message": f"Turn {why}."})
             run["duration_seconds"] = round(time.monotonic() - start, 3)

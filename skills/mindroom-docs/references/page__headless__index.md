@@ -7,10 +7,13 @@ The agent runs with its configured instructions, model, tools, memory, and subag
 ## Terminal and CI
 
 Use [`mindroom headless`](https://docs.mindroom.chat/cli/#headless) to run an agent or team from the terminal with JSON output and optional session continuation.
+The CLI requires POSIX (Linux or macOS).
 For example, `mindroom headless run -a reviewer --timeout 60 'Review the release notes.'` runs a configured agent and reports a turn timeout as `stop_reason: "timeout"` with exit `130`.
-On POSIX, add `--detach` to run in the background, then use `status`, `wait`, or `cancel` with the returned session ID.
+Add `--detach` to run in the background, then use `status`, `wait`, or `cancel` with the returned session ID.
 `cancel` returns the settled turn's exit code (`0` for success, `130` for interruption or timeout, `1` for failure or loss), or `3` with the current snapshot if the turn is still active after a bounded wait.
 `--local-tools` opts a configured agent or team into executing tools on the host instead of in a worker, but does not remove [features that require a running daemon](#what-headless-runs-refuse).
+Ad-hoc agents run shell commands locally when given `-T shell`.
+The CLI's `cost_usd` includes recorded spend from delegated subagents and workflows.
 Teams accept structured schemas and model-call limits, but do not accept `--model`, `--minimal`, or `--max-cost-usd`.
 
 ## Example

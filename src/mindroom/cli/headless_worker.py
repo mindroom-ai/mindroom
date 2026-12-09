@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 import os
-import shutil
+import signal
 import subprocess
 import sys
 from contextlib import suppress
@@ -15,7 +15,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.cli.headless_runs import Launch, Run, read_json, run_exit_code, status_run, write_json
+from mindroom.cli.headless_runs import (
+    Launch,
+    Run,
+    discard_rejected_session,
+    read_json,
+    run_exit_code,
+    status_run,
+    write_json,
+)
 from mindroom.cli.headless_turn import Request, execute_turn
 from mindroom.file_locks import try_exclusive_file_lock
 from mindroom.logging_config import use_library_logging
@@ -24,6 +32,10 @@ if TYPE_CHECKING:
     from typing import TextIO
 
 __all__ = ["detach_run"]
+
+
+def _interrupt_startup(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
 
 
 def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) -> tuple[Run, int]:
@@ -39,6 +51,7 @@ def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) ->
                 worker = subprocess.Popen(
                     [
                         sys.executable,
+                        "-P",
                         "-m",
                         "mindroom.cli.headless_worker",
                         str(directory),
@@ -62,11 +75,24 @@ def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) ->
             lock.close()
         if worker is None:
             return status_run(directory), 1
+        previous = signal.signal(signal.SIGTERM, _interrupt_startup)
         try:
-            message = json.load(ready)
-        except (ValueError, OSError):
-            worker.wait()
-            return status_run(directory), 1
+            try:
+                message = json.load(ready)
+            except (ValueError, OSError):
+                worker.wait()
+                return status_run(directory), 1
+            except BaseException:
+                ready.close()
+                worker.send_signal(signal.SIGINT)
+                try:
+                    worker.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    worker.terminate()
+                    worker.wait()
+                raise
+        finally:
+            signal.signal(signal.SIGTERM, previous)
     if message["ok"]:
         worker.poll()
         return read_json(directory / "run.json"), 0
@@ -75,7 +101,7 @@ def detach_run(directory: Path, lock: TextIO, request: Request, *, new: bool) ->
     if new and run["status"] == "rejected" and (cleanup := try_exclusive_file_lock(directory / "lock")) is not None:
         with cleanup:
             if read_json(directory / "run.json")["turn"] == run["turn"]:
-                shutil.rmtree(directory)
+                discard_rejected_session(directory, run)
     return run, run_exit_code(run)
 
 
@@ -97,18 +123,18 @@ def _main() -> int:
         use_library_logging()
         logging.basicConfig(level=request.log_level)
 
-        def ready(state: Run) -> None:
-            if not pipe.closed:
-                accepted = state["status"] == "running"
-                message = {"ok": accepted, "status": state["status"], "pid": state["pid"], "error": state["error"]}
-                if not accepted:
-                    message["result"] = state
-                # A disconnected launcher must not interrupt a turn that it handed off.
-                with suppress(BrokenPipeError), pipe:
-                    json.dump(message, pipe)
+        def ready(_state: Run) -> None:
+            try:
+                with pipe:
+                    json.dump({"ok": True}, pipe)
+            except OSError as exc:
+                # No one received the handoff. Unwind startup before dispatching any model work.
+                raise asyncio.CancelledError from exc
 
         run = asyncio.run(execute_turn(args.directory, run, launch, request, emit=lambda _: None, ready=ready))
-        ready(run)
+        if not pipe.closed:
+            with suppress(BrokenPipeError), pipe:
+                json.dump({"ok": False, "result": run}, pipe)
         return run_exit_code(run)
 
 

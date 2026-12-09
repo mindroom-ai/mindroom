@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Detached workers require inherited POSIX file descriptors.")
-_COMMAND = (sys.executable, "-m", "mindroom.cli.main", "headless")
+_COMMAND = (sys.executable, "-P", "-m", "mindroom.cli.main", "headless")
 
 
 @dataclass(frozen=True)
@@ -245,14 +245,20 @@ def test_team_worker_applies_turn_timeout(terminal: Terminal) -> None:
 
 
 @pytest.mark.parametrize("target", [("-a", "unknown"), ("-t", "unknown")])
-def test_detached_preflight_rejects_without_orphan(
+@pytest.mark.parametrize("detach", [True, False])
+def test_preflight_rejects_without_orphan(
     terminal: Terminal,
     model_server: ModelServer,
     target: tuple[str, str],
+    *,
+    detach: bool,
 ) -> None:
     """Success is not acknowledged until the actual worker's setup has passed preflight."""
-    failed = terminal.invoke("run", "hello", "-d", "-c", str(terminal.config), *target, code=2)
+    mode = ("-d",) if detach else ()
+    failed = terminal.invoke("run", "hello", "-c", str(terminal.config), *target, *mode, code=2)
     assert failed["status"] == "rejected"
+    assert failed["session_id"] is None
+    assert failed["events_path"] is None
     assert "no " in failed["error"]["problems"][0]
     assert list((terminal.root / "sessions").iterdir()) == []
     assert not model_server.requests
@@ -312,6 +318,86 @@ socket.create_server = refuse_cli_listener
     assert "test agent CLI listener bind failure" in failed["error"]["message"]
     assert list((terminal.root / "sessions").iterdir()) == []
     assert not model_server.requests
+
+
+def test_worker_aborts_if_launcher_dies_before_ready(
+    terminal: Terminal,
+    model_server: ModelServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost readiness pipe must unwind startup before sending even one model request."""
+    data = yaml.safe_load(terminal.config.read_text())
+    data["agents"]["coder"]["tools"] = ["shell"]
+    terminal.config.write_text(yaml.safe_dump(data))
+    site = terminal.config.parent
+    (site / "sitecustomize.py").write_text("""\
+import socket
+import time
+from pathlib import Path
+
+site = Path(__file__).parent
+create_server = socket.create_server
+
+def pause_cli_listener(address, *args, **kwargs):
+    if address == ("127.0.0.1", 0):
+        (site / "binding").touch()
+        deadline = time.monotonic() + 10
+        while not (site / "release").exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("test did not release paused bind")
+            time.sleep(0.02)
+    return create_server(address, *args, **kwargs)
+
+socket.create_server = pause_cli_listener
+""")
+    monkeypatch.setenv("PYTHONPATH", str(site), prepend=os.pathsep)
+    options = ("-d", "-a", "coder", "-c", str(terminal.config), "--minimal", "--local-tools")
+    args = terminal.command("run", "hello", *options)
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
+        try:
+            deadline = time.monotonic() + 10
+            while not (site / "binding").exists():
+                assert launcher.poll() is None
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            (directory,) = (terminal.root / "sessions").iterdir()
+            state = json.loads((directory / "run.json").read_bytes())
+            assert state["status"] == "starting"
+            terminal.workers[state["pid"]] = directory
+            launcher.kill()
+            assert launcher.wait(timeout=5) == -signal.SIGKILL
+        finally:
+            (site / "release").touch()
+            if launcher.poll() is None:
+                launcher.kill()
+    done = terminal.invoke("wait", state["session_id"], "--timeout", "5", code=130)
+    assert (done["status"], done["stop_reason"], done["model_calls"]) == ("finished", "interrupted", 0)
+    assert not model_server.requests
+
+
+def test_detached_worker_ignores_cwd_module_shadowing(
+    terminal: Terminal,
+    model_server: ModelServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both the launcher used by the test and its new interpreter exclude the cwd from Python's search path."""
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    (Path.cwd() / "mindroom.py").write_text('raise RuntimeError("must not import from the cwd")\n')
+    model_server.release.set()
+    run = terminal.launch()
+    assert terminal.invoke("wait", run["session_id"])["text"] == "answer"
+
+
+def test_closed_stdout_exits_without_retrying_output(terminal: Terminal, model_server: ModelServer) -> None:
+    """No error JSON or traceback is written when the output reader disconnects."""
+    model_server.release.set()
+    args = terminal.command("run", "hello", "-a", "coder", "-c", str(terminal.config), "--ephemeral")
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        assert process.stdout is not None
+        assert process.stderr is not None
+        process.stdout.close()
+        assert process.wait(timeout=10) == 1
+        assert b"BrokenPipeError" not in process.stderr.read()
 
 
 @pytest.mark.parametrize(("settled", "code"), [(True, 0), (False, 3)])

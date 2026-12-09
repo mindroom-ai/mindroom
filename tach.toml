@@ -9351,7 +9351,7 @@ visibility = ["mindroom.cli.main"]
 
 [[modules]]
 path = "mindroom.cli.headless_runs"
-depends_on = ["mindroom.atomic_file", "mindroom.file_locks", "mindroom.yaml_io"]
+depends_on = ["mindroom.atomic_file", "mindroom.file_locks"]
 visibility = ["mindroom.cli.headless", "mindroom.cli.headless_turn", "mindroom.cli.headless_worker"]
 
 [[modules]]
@@ -9360,6 +9360,7 @@ depends_on = [
     "mindroom._headless_config",
     "mindroom._headless_gateway",
     "mindroom.cli.headless_runs",
+    "mindroom.config.models",
     "mindroom.config.tool_aliases",
     "mindroom.config.yaml_includes",
     "mindroom.constants",

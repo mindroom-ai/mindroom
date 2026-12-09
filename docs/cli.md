@@ -1493,6 +1493,7 @@ mindroom debug-report --room '!room:example.com' --thread '$thread_root' --confi
 ## headless
 
 Run a MindRoom agent or team from a script or terminal without Matrix or a running daemon.
+`mindroom headless` requires POSIX (Linux or macOS).
 The commands never prompt interactively, and stdout defaults to JSON even on a terminal.
 
 ```bash
@@ -1504,13 +1505,14 @@ mindroom headless run -a reviewer --local-tools -C ./project 'Summarize the proj
 ```
 
 Use `-a NAME` for a configured agent or `-t NAME` for a configured team.
-Without a target, `-m` takes a config model alias or `provider:id`; omit `-m` to use a discovered `models.default`.
+Without a target, `-m` takes a config model alias, `name@level`, or `provider:id`; omit `-m` to use a discovered `models.default`.
 For an ad-hoc agent, `-T` accepts repeated or comma-separated tool names, and `--instructions` sets its instructions.
-Config discovery checks `MINDROOM_CONFIG_PATH`, `./config.yaml`, then `~/.mindroom/config.yaml`; `-c PATH` overrides discovery.
+`-c PATH` or a nonempty `MINDROOM_CONFIG_PATH` selects a file and fails if it is missing; `-c` takes precedence.
+Otherwise the CLI checks `./config.yaml` and then `~/.mindroom/config.yaml`, unless an ad-hoc run uses `-m provider:id`, which skips implicit discovery.
 `--resume` keeps the original target, workdir, and other session settings, and warns when the saved config or an included file has changed.
 `--schema` accepts a JSON Schema object inline or a file path and returns the validated value in `parsed`.
 
-Each turn normally blocks until done; on POSIX, `--detach` returns the session ID after the worker passes startup checks.
+Each turn normally blocks until done; `--detach` returns the session ID after the worker passes startup checks.
 
 ```bash
 session_id=$(mindroom headless run -a reviewer --detach 'Review the release notes.' | jq -r .session_id)
@@ -1532,12 +1534,13 @@ JSON snapshots use `schema: "mindroom.headless/v1"`; the NDJSON `result` adds `t
 | `session_id`, `events_path`, `turn`, `target`, `pid` | Session and event file, turn number, target `{kind, name}`, and owner PID once known. | Same fields; session and event file are `null` for ephemeral runs or errors without a session, and target and PID are `null` if not known. |
 | `ok`, `stop_reason`, `error`, `started_at`, `duration_seconds` | Start timestamp only; the other fields are `null`. | `ok` is a boolean and `stop_reason` explains the outcome; `error` is `null` or an object with `type` and `message`, and duration is `null` if not recorded. |
 | `text`, `parsed`, `model`, `model_calls`, `tool_calls` | Empty text, `null` parsed output and model, and zero counters; use events for live output. | Final or partial text, parsed JSON if validated, model name if recorded, and recorded counters. |
-| `usage`, `cost_usd`, `cost_unknown` | `null`, `null`, and `false`. | Usage is `null` if no metrics were recorded; cost is `null` if no price or billable usage was recorded, not zero. `cost_unknown: true` means a reported cost may be incomplete. |
+| `usage`, `cost_usd`, `cost_unknown` | `null`, `null`, and `false`. | Usage is `null` if no metrics were recorded. Cost includes recorded delegated subagent and workflow spend, or is `null` when no cost was recorded. `cost_unknown: true` means a reported cost may be incomplete. |
 | `warnings` | Array of warnings, possibly empty. | Same field. |
 
 Use `-s DIR` or `MINDROOM_HEADLESS_STORAGE_PATH` on all four commands to override `~/.mindroom/headless/`.
 Headless sessions use private SQLite storage, never the live runtime's storage or configured PostgreSQL databases.
 `--local-tools` opts configured agents and teams into running their tools directly on this machine, without a sandbox worker; `-C DIR` selects their working directory.
+For an ad-hoc agent, `-T shell` opts into running shell commands locally.
 Only use local tools with code and inputs you trust.
 See [Headless Runs](headless.md#terminal-and-ci) for feature limits.
 

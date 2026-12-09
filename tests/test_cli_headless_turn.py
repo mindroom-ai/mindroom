@@ -1,0 +1,150 @@
+"""Regression tests for headless CLI config selection and turn settlement."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom import headless as sdk
+from mindroom.cli.headless_turn import _result_fields
+from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.providers import registry
+from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
+from tests.budget_helpers import priced_model
+from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.headless_cli_helpers import (
+    cli_fixture,  # noqa: F401 - pytest fixture.
+    configured_agent,
+    run_state,
+)
+from tests.minimal_agent_fixtures import ScriptedProvider
+
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from tests.headless_cli_helpers import Cli
+
+
+def test_missing_explicit_env_config_does_not_fall_back(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing MINDROOM_CONFIG_PATH is reported even when the cwd config would work."""
+    cli.config(configured_agent())
+    missing = cli.home / "missing.yaml"
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", f"  {missing}  ")
+    model = ScriptedProvider(["must not run"])
+    model.install(monkeypatch)
+    result = run_state(cli.invoke("run", "hello", "-a", "coder"), 2)
+    assert result["error"]["type"] == "config_error"
+    assert str(missing) in result["error"]["message"]
+    assert not model.requests
+
+
+def test_ad_hoc_provider_id_skips_unrelated_config(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A standalone provider model neither loads implicit YAML nor attaches it to the session."""
+    (cli.home / "config.yaml").write_text("unclosed: [\n")
+    ScriptedProvider(["standalone"]).install(monkeypatch)
+    run = run_state(cli.invoke("run", "hello", "-m", "openai:scripted"))
+    assert run["text"] == "standalone"
+    assert json.loads((cli.directory(run) / "session.json").read_bytes())["config_path"] is None
+
+
+@pytest.mark.parametrize("target", [(), ("-a", "coder")])
+@pytest.mark.parametrize("level", ["xhigh", "invalid"])
+def test_configured_model_reasoning_level(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    target: tuple[str, ...],
+    level: str,
+) -> None:
+    """Both configured and ad-hoc agents use the requested alias variant."""
+    data = configured_agent()
+    data["models"]["sol"] = priced_model() | {"reasoning": {"levels": ["low", "xhigh"], "default": "low"}}
+    cli.config(data)
+
+    def model(config: Config, _paths: RuntimePaths, name: str, **_kwargs: object) -> ScriptedModel:
+        assert name == "sol@xhigh"
+        reasoning = config.models[name].reasoning
+        assert reasoning is not None
+        assert reasoning.default == "xhigh"
+        return ScriptedModel([answer("resolved")])
+
+    monkeypatch.setattr(registry, "build_model_provider", model)
+    result = cli.invoke("run", "hello", "-m", f"sol@{level}", *target)
+    if level == "invalid":
+        error = run_state(result, 2)["error"]
+        assert error["type"] == "config_error"
+        assert "unsupported level" in error["message"]
+    else:
+        assert run_state(result)["text"] == "resolved"
+
+
+@pytest.mark.parametrize("with_env", [True, False])
+def test_control_state_stays_private(cli: Cli, monkeypatch: pytest.MonkeyPatch, *, with_env: bool) -> None:
+    """Neither the process environment nor the config's .env can redirect control state."""
+    cli.config(configured_agent())
+    external = str(cli.home / "live-control")
+    monkeypatch.delenv(CONTROL_STATE_PATH_ENV, raising=False)
+    if with_env:
+        monkeypatch.setenv(CONTROL_STATE_PATH_ENV, external)
+    (cli.home / ".env").write_text(f"{CONTROL_STATE_PATH_ENV}={external}\n")
+    seen = []
+
+    def model(_config: Config, paths: RuntimePaths, _name: str, **_kwargs: object) -> ScriptedModel:
+        seen.append(paths.control_state_root)
+        return ScriptedModel([answer("private")])
+
+    monkeypatch.setattr(registry, "build_model_provider", model)
+    run = run_state(cli.invoke("run", "hello", "-a", "coder"))
+    assert seen == [cli.directory(run) / "store" / "control_state"]
+    assert os.getenv(CONTROL_STATE_PATH_ENV) == (external if with_env else None)
+
+
+def test_runtime_value_error_is_not_a_rejection(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ValueError raised after readiness is an ordinary turn failure."""
+    cli.config(configured_agent())
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        msg = "mid-turn failure"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(sdk, "ai_response", fail)
+    run = run_state(cli.invoke("run", "hello", "-a", "coder"), 1)
+    assert run["status"] == "finished"
+    assert run["error"] == {"type": "run_error", "message": "mid-turn failure"}
+    assert cli.directory(run).is_dir()
+
+
+def test_signal_during_close_keeps_completed_result(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An interrupt during awaited teardown cannot erase an already completed answer."""
+    cli.config(configured_agent())
+    ScriptedProvider(["completed answer"]).install(monkeypatch)
+    close = sdk.HeadlessSession.close
+
+    async def signal_then_close(session: sdk.HeadlessSession) -> None:
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.Future()
+        finally:
+            await close(session)
+
+    monkeypatch.setattr(sdk.HeadlessSession, "close", signal_then_close)
+    run = run_state(cli.invoke("run", "hello", "-a", "coder"))
+    assert (run["stop_reason"], run["text"], run["model_calls"]) == ("completed", "completed answer", 1)
+
+
+@pytest.mark.parametrize(
+    ("cost", "expected"),
+    [
+        ({}, None),
+        ({"workflows_usd": "0.00"}, 0.0),
+        ({"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, 0.6),
+    ],
+)
+def test_total_turn_cost(cost: dict[str, str], expected: float | None) -> None:
+    """Reported spend sums owned model, delegated, and workflow costs without float drift."""
+    result = sdk.HeadlessResult("done", True, False, 0, {AI_RUN_METADATA_KEY: {"cost": cost}})
+    assert _result_fields(result)["cost_usd"] == expected

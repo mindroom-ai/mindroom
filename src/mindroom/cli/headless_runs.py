@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import time
 from contextlib import suppress
@@ -23,6 +24,7 @@ __all__ = [
     "Run",
     "RunError",
     "cancel_run",
+    "discard_rejected_session",
     "new_run",
     "read_json",
     "run_exit_code",
@@ -103,16 +105,17 @@ def read_json(path: Path) -> Run:
 def write_json(path: Path, document: Run) -> None:
     """Publish a private document atomically."""
     payload = json.dumps(document, allow_nan=False)
-    if os.name == "nt":
-        from mindroom.yaml_io import write_text_atomic  # noqa: PLC0415
-
-        write_text_atomic(path, payload)
-        return
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         atomic_write_bytes_at(fd, path.name, payload.encode(), file_mode=0o600)
     finally:
         os.close(fd)
+
+
+def discard_rejected_session(directory: Path, run: Run) -> None:
+    """Remove a rejected new session while its caller holds the lock."""
+    shutil.rmtree(directory)
+    run.update(session_id=None, events_path=None)
 
 
 def new_run(directory: Path | None = None, launch: Launch | None = None, turn: int = 1) -> Run:

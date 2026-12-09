@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import typer
 
 from mindroom.cli import headless_runs as runs
-from mindroom.cli.headless_turn import Emit, Request, execute_turn, load_config
+from mindroom.cli.headless_turn import Emit, Request, execute_turn, load_config, provider_model
 from mindroom.file_locks import try_exclusive_file_lock
 
 if TYPE_CHECKING:
@@ -96,31 +96,39 @@ def _emit(output: TextIO, format_: _Format | _RunFormat, run: runs.Run) -> None:
 
 @contextmanager
 def _command(format_: _Format | _RunFormat, log_level: str = "WARNING") -> Iterator[TextIO]:
-    with _isolated_stdout() as output:
-        from mindroom.logging_config import use_library_logging  # noqa: PLC0415
+    try:
+        with _isolated_stdout() as output:
+            from mindroom.logging_config import use_library_logging  # noqa: PLC0415
 
-        use_library_logging()
-        root = logging.getLogger()
-        previous = root.level
-        handler = logging.StreamHandler(sys.stderr)
-        root.addHandler(handler)
-        try:
-            root.setLevel(log_level.upper())
-            yield output
-        except (ValueError, OSError) as exc:
-            code = exc.code if isinstance(exc, runs.RunError) else 2
-            run = runs.new_run()
-            run.update(
-                status="rejected",
-                ok=False,
-                stop_reason="error",
-                error={"type": exc.kind if isinstance(exc, runs.RunError) else "usage_error", "message": str(exc)},
-            )
-            _emit(output, format_, run)
-            raise typer.Exit(code) from None
-        finally:
-            root.removeHandler(handler)
-            root.setLevel(previous)
+            use_library_logging()
+            root = logging.getLogger()
+            previous = root.level
+            handler = logging.StreamHandler(sys.stderr)
+            root.addHandler(handler)
+            try:
+                if os.name != "posix":
+                    msg = "mindroom headless requires POSIX (Linux or macOS)."
+                    raise runs.RunError(msg, "unsupported_platform", 2)
+                root.setLevel(log_level.upper())
+                yield output
+            except BrokenPipeError:
+                raise
+            except (ValueError, OSError) as exc:
+                code = exc.code if isinstance(exc, runs.RunError) else 2
+                run = runs.new_run()
+                run.update(
+                    status="rejected",
+                    ok=False,
+                    stop_reason="error",
+                    error={"type": exc.kind if isinstance(exc, runs.RunError) else "usage_error", "message": str(exc)},
+                )
+                _emit(output, format_, run)
+                raise typer.Exit(code) from None
+            finally:
+                root.removeHandler(handler)
+                root.setLevel(previous)
+    except BrokenPipeError:
+        raise typer.Exit(1) from None
 
 
 def _positive(value: float | None, flag: str) -> None:
@@ -158,21 +166,24 @@ def _schema(value: str | None) -> dict[str, Any] | None:
     return schema
 
 
-def _config_path(explicit: Path | None) -> Path | None:
+def _config_path(explicit: Path | None, launch: runs.Launch) -> Path | None:
+    configured = (os.getenv("MINDROOM_CONFIG_PATH") or "").strip()
+    if explicit is None and configured:
+        explicit = Path(configured)
     if explicit is not None:
         resolved = explicit.expanduser().resolve()
         if not resolved.is_file():
             msg = f"Config file not found: {resolved}"
             raise runs.RunError(msg, "config_error")
         return resolved
-    configured = os.getenv("MINDROOM_CONFIG_PATH")
-    candidates = [Path(configured).expanduser()] if configured else []
-    candidates.extend((Path.cwd() / "config.yaml", Path.home() / ".mindroom" / "config.yaml"))
+    if launch.kind == "ad_hoc" and launch.model is not None and provider_model(launch.model) is not None:
+        return None
+    candidates = (Path.cwd() / "config.yaml", Path.home() / ".mindroom" / "config.yaml")
     return next((path.resolve() for path in candidates if path.is_file()), None)
 
 
 def _prepare_launch(launch: runs.Launch, explicit: Path | None) -> runs.Launch:
-    path = _config_path(explicit)
+    path = _config_path(explicit, launch)
     if launch.kind != "ad_hoc" and path is None:
         msg = "Configured agents and teams require a config file; pass --config PATH."
         raise runs.RunError(msg, "config_error")
@@ -209,6 +220,8 @@ def _start(
             assert lock is not None
             return detach_run(directory, lock, request, new=not resume)
         run = asyncio.run(execute_turn(directory, run, launch, request, emit=emit))
+        if not ephemeral and not resume and run["status"] == "rejected":
+            runs.discard_rejected_session(directory, run)
         return run, runs.run_exit_code(run)
 
 
@@ -266,8 +279,8 @@ def _run(  # noqa: C901 - flat flag validation followed by one dispatch.
                 "--minimal, --local-tools, or --ephemeral."
             )
             raise runs.RunError(msg)
-        if detach and (ephemeral or format_ == _RunFormat.ndjson or os.name != "posix"):
-            msg = "--detach requires POSIX and persistent storage, and supports only json or text output."
+        if detach and (ephemeral or format_ == _RunFormat.ndjson):
+            msg = "--detach requires persistent storage, and supports only json or text output."
             raise runs.RunError(msg)
         for value, flag in (
             (timeout, "--timeout"),
@@ -353,7 +366,7 @@ def _wait(
 
 @app.command("cancel")
 def _cancel(session_id: _SessionID, *, storage_path: _Storage = None, format_: _InspectFormat = _Format.json) -> None:
-    """Interrupt the active turn, or return the result of an already finished turn."""
+    """Interrupt the active turn or return the finished turn's result."""
     with _command(format_) as output:
         state, code = runs.cancel_run(runs.session_dir(runs.storage_root(storage_path), session_id))
         _emit(output, format_, state)

@@ -8,15 +8,13 @@ import logging
 import os
 import stat
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
-from mindroom import logging_config
 from mindroom.cli.main import app
 from mindroom.file_locks import file_lock_is_held
 from mindroom.llm.provider import ModelIdentity
@@ -25,66 +23,15 @@ from mindroom.providers.live_sessions import LiveProcess, SessionRegistry
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.headless_cli_helpers import cli_fixture  # noqa: F401 - pytest fixture.
+from tests.headless_cli_helpers import configured_agent as _config
+from tests.headless_cli_helpers import run_state as _run
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from click.testing import Result
-
     from mindroom.config.main import Config
-
-
-@dataclass(frozen=True)
-class Cli:
-    """An empty directory with a default config path and isolated headless storage."""
-
-    home: Path
-
-    @property
-    def root(self) -> Path:
-        """Return default storage under this test's home."""
-        return self.home / ".mindroom" / "headless"
-
-    def invoke(self, *args: str, input_: str | None = None) -> Result:
-        """Invoke the real app with captured streams."""
-        return CliRunner().invoke(app, ["headless", *args], input=input_)
-
-    def config(self, data: dict[str, Any]) -> Path:
-        """Write the config discovered in the working directory."""
-        path = self.home / "config.yaml"
-        path.write_text(yaml.safe_dump(data))
-        return path
-
-    def directory(self, run: dict[str, Any]) -> Path:
-        """Locate the persistent session from public state."""
-        return self.root / "sessions" / run["session_id"].removeprefix("headless:")
-
-
-@pytest.fixture
-def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cli:
-    """No discovery from the developer's cwd, home or runtime storage."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("MINDROOM_CONFIG_PATH", raising=False)
-    monkeypatch.delenv("MINDROOM_HEADLESS_STORAGE_PATH", raising=False)
-    monkeypatch.setattr(logging_config, "_library_logging", False)
-    return Cli(tmp_path)
-
-
-def _config(**agent: object) -> dict[str, Any]:
-    return {
-        "administrators": ["@local:localhost"],
-        "memory": "none",
-        "models": {"default": priced_model()},
-        "agents": {"coder": {"display_name": "Coder", "include_default_tools": False, **agent}},
-    }
-
-
-def _run(result: Result, code: int = 0) -> dict[str, Any]:
-    assert result.exit_code == code, (result.stdout, result.stderr, result.exception)
-    run = json.loads(result.stdout)
-    assert run["schema"] == "mindroom.headless/v1"
-    return run
+    from tests.headless_cli_helpers import Cli
 
 
 @pytest.mark.parametrize(
@@ -210,7 +157,9 @@ def test_model_resolution(
         data["models"] = {"fast": priced_model("speedy") | {"fallbacks": ["backup"]}, "backup": priced_model()}
         data["agents"]["coder"]["model"] = "fast"
         data["router"] = {"model": "fast"}
-    cli.config(data)
+    path = cli.config(data)
+    if options == ["-m", "ollama:alias"]:
+        options = [*options, "-c", str(path)]
 
     def model(config: Config, _paths: object, name: str, **_kwargs: object) -> ScriptedModel:
         chosen = config.models[name]
@@ -302,7 +251,11 @@ def test_resume_keeps_history_config_identity_and_private_sqlite(cli: Cli, monke
     assert list(live.iterdir()) == [live / "matrix_state.yaml"]
     assert os.getenv(SESSION_STORAGE_PATH_ENV) == str(outside_db)
     path.unlink()
-    assert _run(cli.invoke("run", "missing config", "-r", first["session_id"]), 2)["error"]["type"] == "config_error"
+    rejected = _run(cli.invoke("run", "missing config", "-r", first["session_id"]), 2)
+    assert rejected["error"]["type"] == "config_error"
+    assert rejected["session_id"] == first["session_id"]
+    assert Path(rejected["events_path"]).is_file()
+    assert _run(cli.invoke("status", first["session_id"])) == rejected
     assert len(model.requests) == 2
 
 
