@@ -61,6 +61,7 @@ _QUOTA_MARKDOWN_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTA_URL_RE = re.compile(rf"""(?:https?|{re.escape(_USER_REDACTED)})://[^\s<>"'`]*""", re.IGNORECASE)
+_SYMBOLIC_PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9._:/-]+")
 # Bound exception-derived fields in ``io.mindroom.ai_run.error`` so oversized provider errors
 # cannot push Matrix edit payloads (duplicated into top-level and ``m.new_content``) over the 64 KiB limit.
 _MAX_ERROR_SUMMARY_CHARS = 1_000
@@ -232,6 +233,10 @@ def _extract_quota_json_detail(raw_error: str) -> tuple[bool, str, str | None]:
 def _quota_error_detail(error: ProviderError, safe_error: str, *, raw_error: str) -> str:
     """Keep the redacted quota reason and symbolic provider code without billing links or raw JSON."""
     is_json, extracted_text, extracted_code = _extract_quota_json_detail(raw_error)
+    if not is_json and raw_error.startswith("Provider returned error: "):
+        is_json, extracted_text, extracted_code = _extract_quota_json_detail(
+            raw_error.removeprefix("Provider returned error: "),
+        )
     if is_json:
         detail = (
             _redact_user_error_text(extracted_text, max_length=_MAX_ERROR_DETAIL_CHARS).strip()
@@ -244,13 +249,17 @@ def _quota_error_detail(error: ProviderError, safe_error: str, *, raw_error: str
     if _QUOTA_URL_RE.search(detail):
         detail = " ".join(_QUOTA_URL_RE.sub("", detail).split())
 
-    raw_code = error.provider_code or extracted_code
+    raw_code = error.provider_code
+    if not raw_code or raw_code.strip().isdecimal():
+        # An outer HTTP code does not displace a symbolic code from the quota envelope.
+        raw_code = extracted_code
     if raw_code:
         code = _redact_user_error_text(raw_code, max_length=_MAX_ERROR_CODE_CHARS).strip()
         if (
             code
             and not code.isdecimal()
             and not _QUOTA_URL_RE.search(code)
+            and _SYMBOLIC_PROVIDER_CODE_RE.fullmatch(code)
             and code.casefold() not in detail.casefold()
         ):
             detail = f"{code}: {detail}" if detail else code
@@ -491,13 +500,6 @@ def describe_reply_error(
     )
 
 
-def _safe_error_repr(error: Exception) -> str:
-    """Redact single-string exception args before ``repr`` escapes backslashes."""
-    if len(error.args) == 1 and isinstance(error.args[0], str):
-        return f"{type(error).__name__}({redact_sensitive_text(error.args[0])!r})"
-    return redact_sensitive_text(repr(error))
-
-
 def log_reply_error(
     error: Exception,
     agent_name: str | None = None,
@@ -516,7 +518,7 @@ def log_reply_error(
         "agent_error",
         agent=agent_name or "agent",
         error_type=type(error).__name__,
-        error=_safe_error_repr(error),
+        error=repr(error),
         error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,

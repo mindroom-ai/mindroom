@@ -62,17 +62,9 @@ _BEARER_TOKEN_PATTERN = re.compile(
     r"(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
-# Don't backtrack into the label and mask "provided" instead of the value. A quoted value ends at
-# its matching unescaped delimiter or at the end of that line, even after a trailing backslash.
-# Compare a backtick delimiter only once per run, and stop escaped quotes at a raw envelope's closing quote.
 _API_KEY_MESSAGE_PATTERN = re.compile(
-    r"(?P<prefix>(?:(?:incorrect|invalid)\s++)?api\s++key(?:\s++provided(?=[:=\s]))?+"
-    r"(?:[^\S\r\n]*+[:=]\s*+|\s++))"
-    r"""(?:(?P<quote>["'])(?P<quoted>(?:\\[^\r\n]?+|(?!(?P=quote))[^\\\r\n])*+)(?P=quote)?+"""
-    r"|(?P<ticks>`++)(?P<ticked>(?:\\[^\r\n]?+|[^`\\\r\n]++|(?!(?P=ticks)(?!`))`++)*+)(?P=ticks)?+"
-    r"""|(?P<esc_quote>\\(?P<esc_char>["']))(?P<esc_quoted>(?:\\\\|(?!(?P=esc_quote)|(?P=esc_char))[^\r\n])*+)"""
-    r"(?P=esc_quote)?+"
-    r"|(?P<token>[A-Za-z0-9._~+/=-]++))",
+    r"(?P<prefix>(?:(?:incorrect|invalid)\s+api\s+key(?:\s+provided)?|api\s+key(?:\s+provided)?)"
+    r"(?::\s*|\s+))(?P<token>[A-Za-z0-9._~+/=-]+)",
     re.IGNORECASE,
 )
 _ASSIGNMENT_PREFIX_PATTERN = re.compile(
@@ -823,20 +815,11 @@ def _redact_prose_token(match: re.Match[str]) -> str:
 
 def _redact_phrase_token(match: re.Match[str]) -> str:
     """Keep a prose word after a bare "API key" or "bearer"; a labeled value is hidden whatever it looks like."""
-    if _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match["prefix"]) and _PROSE_WORD_PATTERN.fullmatch(match["token"]):
+    if _BARE_CREDENTIAL_PHRASE_PATTERN.fullmatch(match.group("prefix")) and _PROSE_WORD_PATTERN.fullmatch(
+        match.group("token"),
+    ):
         return match.group(0)
     return _redact_matched_token(match)
-
-
-def _redact_api_key_message(match: re.Match[str], *, prose: bool, document: bool) -> str:
-    """Mask quoted values in diagnostic text, not references in authored text."""
-    if match["token"] is not None:
-        return _redact_prose_token(match) if prose else _redact_phrase_token(match)
-    if not (prose or document):
-        for group_name in ("quoted", "ticked", "esc_quoted"):
-            if match[group_name] is not None:
-                return _redact_matched_token(match, group_name)
-    return match[0]
 
 
 def redact_private_keys(value: str) -> str:
@@ -880,7 +863,7 @@ def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[st
     has_url = "://" in value
     lowered_value = value.lower()
     has_bearer = "bearer" in lowered_value
-    has_api_key_message = "api" in lowered_value and "key" in lowered_value
+    has_api_key_message = "api key" in lowered_value
     has_token = any(marker in value for marker in _TOKEN_LIKE_MARKERS)
     has_password_option = any(program in value for program in ("curl", "mysql", "mariadb"))
     # Keys go first, so the patterns below never see a key's body.
@@ -894,16 +877,15 @@ def _redact_text(value: str, *, prose: bool, document: bool = False) -> tuple[st
 
         redacted = _PRIVATE_KEY_PATTERN.sub(mask_key, redacted)
     redacted = URL_PATTERN.sub(_redact_url_match, redacted) if has_url else redacted
+    redact_token = _redact_prose_token if prose else _redact_matched_token
+    redact_phrase_token = _redact_prose_token if prose else _redact_phrase_token
     if has_bearer:
-        redacted = _BEARER_TOKEN_PATTERN.sub(_redact_prose_token if prose else _redact_phrase_token, redacted)
+        redacted = _BEARER_TOKEN_PATTERN.sub(redact_phrase_token, redacted)
     if has_api_key_message:
-        redacted = _API_KEY_MESSAGE_PATTERN.sub(
-            lambda match: _redact_api_key_message(match, prose=prose, document=document),
-            redacted,
-        )
+        redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
     redacted = redact_issued_tokens(redacted)
     if has_token:
-        redacted = _TOKEN_LIKE_PATTERN.sub(_redact_prose_token if prose else _redact_matched_token, redacted)
+        redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
     redacted, assignments_incomplete = _redact_secret_assignments(redacted, document=document)
     incomplete |= assignments_incomplete
     if has_password_option:
@@ -986,8 +968,8 @@ def redact_document_text(value: str, *, max_input_chars: int = 1_000_000) -> tup
 def redact_config_text(value: str) -> str:
     """Redact credential patterns in authored config text, showing the prose words log patterns would mask.
 
-    An ordinary word after "API key" or "bearer", a quoted API-key reference, and a kebab-case name such as
-    ``sk-learn`` stay visible; URL credentials, secret assignments, and generated tokens are masked as in logs.
+    An ordinary word after "API key" or "bearer" and a kebab-case name such as ``sk-learn`` stay
+    visible; URL credentials, secret assignments, and generated tokens are masked as in logs.
     """
     if len(value) > REDACTION_MAX_TEXT_INPUT_CHARS:
         return REDACTION_FAILED

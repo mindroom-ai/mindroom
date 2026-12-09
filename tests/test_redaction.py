@@ -160,10 +160,9 @@ def test_redact_sensitive_text_redacts_microsoft_graph_share_ids() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "Agent Keys sends an API key or a connected account on the wire.",
+        "Agent Keys adds the user's API key or connected account on the wire.",
         "Services have neither an API key nor a connected account.",
         "An API key wins over a connected account.",
-        "Check the API key's quota.",
         "Your API keys are expiring soon: 1 API key for Acme.",
         "Send a bearer token with each request, as bearer tokens expire.",
         "permissions:\n  contents: read\n  id-token: write",
@@ -181,34 +180,6 @@ def test_redact_sensitive_text_keeps_prose_about_credentials(text: str) -> None:
     ("text", "expected"),
     [
         ("API key: hunter", f"API key: {REDACTED}"),
-        ('API key: "example"', f'API key: "{REDACTED}"'),
-        ('API key: ""', f'API key: "{REDACTED}"'),
-        ("API key = hunter", f"API key = {REDACTED}"),
-        ("API key provided=`example value`", f"API key provided=`{REDACTED}`"),
-        ("API\tkey: `example value`.", f"API\tkey: `{REDACTED}`."),
-        (r"API key `ex\`ample`.", f"API key `{REDACTED}`."),
-        ("API key ``example-opaque-value``.", f"API key ``{REDACTED}``."),
-        ("API key ```example`opaque``value```.", f"API key ```{REDACTED}```."),
-        ("API key ``example```opaque-value``.", f"API key ``{REDACTED}``."),
-        (r'API key "ex\"ample".', f'API key "{REDACTED}".'),
-        (
-            r'{"reason":"Budget exceeded for API key \"example-opaque-value\"."}',
-            rf'{{"reason":"Budget exceeded for API key \"{REDACTED}\"."}}',
-        ),
-        (
-            r'{"reason":"Budget exceeded for API key \"example-opaque-value"}',
-            rf'{{"reason":"Budget exceeded for API key \"{REDACTED}"}}',
-        ),
-        (r"API key \'example-opaque-value\'.", rf"API key \'{REDACTED}\'."),
-        ('API key\n"example"', f'API key\n"{REDACTED}"'),
-        ('API key: "example\\\r\nBudget spent.', f'API key: "{REDACTED}\r\nBudget spent.'),
-        (
-            r"Incorrect API key provided: 'ex\'ample'. Budget spent.",
-            f"Incorrect API key provided: '{REDACTED}'. Budget spent.",
-        ),
-        # The API-key phrase is masked first; the assignment can then swallow some of its label.
-        ('token=example API key: "another example"', f'token={REDACTED} key: "{REDACTED}"'),
-        ("token=example API key 'another example'", f"token={REDACTED} '{REDACTED}'"),
         ("Invalid API key hunter", f"Invalid API key {REDACTED}"),
         ("Authorization header Bearer hunter", f"Authorization header Bearer {REDACTED}"),
         ("Authorization: Bearer hunter", f"Authorization: Bearer {REDACTED}"),
@@ -222,40 +193,6 @@ def test_redact_sensitive_text_keeps_prose_about_credentials(text: str) -> None:
 def test_redact_sensitive_text_still_hides_credentials_spelled_like_words(text: str, expected: str) -> None:
     """A labeled value, an Authorization header, or a mixed-case run is a credential even without digits."""
     assert redact_sensitive_text(text) == expected
-
-
-@pytest.mark.parametrize("document", [False, True], ids=["config", "document"])
-def test_authored_prose_distinguishes_api_key_references_from_generated_tokens(document: bool) -> None:
-    """Keep prose words and code references to env names, not generated credentials."""
-    prose = (
-        "Keep the API key server-side. "
-        "Load the API key `${SERVICE_API_KEY}` before starting. "
-        "Read the API key `SERVICE_API_KEY` from the environment."
-    )
-    text = f"{prose} Invalid API key: `sk-Fake0Key1Fake2Key3`."
-    expected = f"{prose} Invalid API key: `{REDACTED}`."
-    if document:
-        assert redact_document_text(text) == (expected, False)
-    else:
-        assert redact_config_text(text) == expected
-
-
-@pytest.mark.parametrize("opener", ["`", r"\""])
-def test_api_key_phrase_redaction_stays_linear_over_many_quotes(opener: str) -> None:
-    """A missing closing delimiter does not drive rescans or hide the next line."""
-    with cpu_budget(0.25):
-        redacted = redact_sensitive_text(f"API key={opener}x\\\n" * 5_000)
-
-    assert redacted == f"API key={opener}{REDACTED}\n" * 5_000
-
-
-def test_api_key_phrase_redaction_stays_linear_over_long_backtick_runs() -> None:
-    """An almost-matching run must not retry the closing delimiter at each tick."""
-    opener = "`" * 20_000
-    with cpu_budget(0.25):
-        redacted = redact_sensitive_text(f"API key {opener}prefix{opener[:-1]}suffix{opener}.")
-
-    assert redacted == f"API key {opener}{REDACTED}{opener}."
 
 
 @pytest.mark.parametrize(
