@@ -29,7 +29,6 @@ from mindroom.config.contacts import ContactsConfig  # noqa: TC001
 from mindroom.config.knowledge import KnowledgeGitConfig  # noqa: TC001
 from mindroom.config.legacy_fields import reject_legacy_agent_fields
 from mindroom.config.listening import ListenConfig  # noqa: TC001
-from mindroom.config.live_reload import LiveReload  # noqa: TC001 - Pydantic reads the field metadata at runtime
 from mindroom.config.memory import AgentMemorySearchConfig, MemoryBackend  # noqa: TC001
 from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.models import (
@@ -266,9 +265,7 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
-    # The Matrix profile name is set at login.
     display_name: str = Field(description="Human-readable name for the agent")
-    # Reload checks the localpart against the persisted account; a change after provisioning is rejected.
     matrix_username: str | None = Field(
         default=None,
         description=(
@@ -276,73 +273,73 @@ class AgentConfig(BaseModel):
             "set it before the agent's first start"
         ),
     )
-    role: LiveReload[str] = Field(
+    role: str = Field(
         default="",
         description="Description of the agent's purpose",
         json_schema_extra=dashboard_hint(multiline=True),
     )
-    tools: LiveReload[list[ToolConfigEntry]] = Field(
+    tools: list[ToolConfigEntry] = Field(
         default_factory=list,
         description="List of tool entries with optional inline per-agent overrides",
         json_schema_extra=dashboard_hint(reference="tool"),
     )
-    include_default_tools: LiveReload[bool] = Field(
+    include_default_tools: bool = Field(
         default=True,
         description="Whether to merge defaults.tools into this agent's tools",
     )
-    skills: LiveReload[list[str]] = Field(default_factory=list, description="List of skill names")
-    instructions: LiveReload[list[str]] = Field(default_factory=list, description="Agent instructions")
-    minimal_instructions: LiveReload[list[str]] = Field(
+    skills: list[str] = Field(default_factory=list, description="List of skill names")
+    instructions: list[str] = Field(default_factory=list, description="Agent instructions")
+    minimal_instructions: list[str] = Field(
         default_factory=list,
         description="Always-present minimal mode instructions",
     )
-    rooms: LiveReload[list[str]] = Field(
+    rooms: list[str] = Field(
         default_factory=list,
         description="Room keys or Matrix room IDs to join",
         json_schema_extra=dashboard_hint(reference="room"),
     )
-    participation: LiveReload[ParticipationConfig | None] = Field(
+    participation: ParticipationConfig | None = Field(
         default=None,
         description=(
             "Adaptive participation in existing multi-human threads across all rooms; "
             "inherits defaults.participation, or set enabled: false to opt out"
         ),
     )
-    listen: LiveReload[ListenConfig | None] = Field(
+    listen: ListenConfig | None = Field(
         default=None,
         description="Opt-in listening: hear chosen rooms and act silently, through an allowlist of tools, after a quiet period",
     )
-    contacts: LiveReload[ContactsConfig | None] = Field(
+    contacts: ContactsConfig | None = Field(
         default=None,
         description="Opt-in contacts: approved relationships with other personal agents and people",
     )
-    mid_turn: LiveReload[MidTurnConfig | None] = Field(
+    mid_turn: MidTurnConfig | None = Field(
         default=None,
         description=(
             "Judgments for messages queued during this agent's response across all rooms; "
             "inherits defaults.mid_turn, or set enabled: false to opt out"
         ),
     )
-    cold_cache: LiveReload[ColdCacheConfig | None] = Field(
+    cold_cache: ColdCacheConfig | None = Field(
         default=None,
         description=(
             "Switch an idle thread to cheap_model for the rest of the thread; "
             "inherits defaults.cold_cache, or set enabled: false to opt out"
         ),
     )
-    room_activity: LiveReload[AgentRoomActivityConfig | None] = Field(
+    room_activity: AgentRoomActivityConfig | None = Field(
         default=None,
         description="Per-agent override of defaults.room_activity; omitted fields inherit it",
     )
-    access: LiveReload[ResponderAccessConfig | None] = Field(
+    access: ResponderAccessConfig | None = Field(
         default=None,
         description="Optional membership-based conversation access policy",
     )
-    credential_managers: LiveReload[list[str]] = Field(
+    credential_managers: list[str] = Field(
         default_factory=list,
         description="Concrete Matrix user IDs allowed to manage this agent's credentials",
     )
-    mcp_gateway_shared_credentials: LiveReload[bool] = Field(
+    mcp_gateway_shared_credentials: bool = Field(
         default=False,
         description=(
             "Let users who may use this agent call its tools through the MCP gateway even though its worker scope "
@@ -350,7 +347,6 @@ class AgentConfig(BaseModel):
             "without the agent's instructions; agents with per-user scopes are available without it"
         ),
     )
-    # The policy determines which pending room invites the bot loads at startup.
     accept_invites: InviteAcceptancePolicy = Field(
         default=True,
         description=(
@@ -358,172 +354,171 @@ class AgentConfig(BaseModel):
             "invites from matching inviter Matrix IDs or glob patterns"
         ),
     )
-    markdown: LiveReload[bool | None] = Field(
+    markdown: bool | None = Field(
         default=None,
         description="Whether the system prompt tells the agent its replies are shown as Markdown",
     )
-    knowledge_graph: LiveReload[bool | None] = Field(
+    knowledge_graph: bool | None = Field(
         default=None,
         description="Build a knowledge graph from this agent's conversations and give it the knowledge_graph tool",
     )
-    knowledge_graph_edits: LiveReload[bool | None] = Field(
+    knowledge_graph_edits: bool | None = Field(
         default=None,
         description=(
             "Let this agent delete wrong facts and entities from its knowledge graph, merge duplicate entities, and "
             "rewrite entity summaries"
         ),
     )
-    model: LiveReload[str] = Field(
+    model: str = Field(
         default="default",
         description="Configured model alias used for this agent's replies",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    allow_ai_tags: LiveReload[AITagAllowlist | None] = Field(
+    allow_ai_tags: AITagAllowlist | None = Field(
         default=None,
         description="Further restrict AI destinations by tag (null or 'any' inherits; [] denies all)",
         json_schema_extra=dashboard_hint(explicit_empty=True),
     )
-    cheap_model: LiveReload[str | None] = Field(
+    cheap_model: str | None = Field(
         default=None,
         description="Cheaper model alias this agent may switch to, used by cold_cache",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    default_subagent_model: LiveReload[str | None] = Field(
+    default_subagent_model: str | None = Field(
         default=None,
         description="Model alias for new self-copies when neither the call nor its profile specifies a model",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    timezone: LiveReload[TimezoneName | None] = Field(
+    timezone: TimezoneName | None = Field(
         default=None,
         description="IANA timezone for this agent's dates, times, and schedules; inherits the top-level timezone",
     )
-    memory_backend: LiveReload[MemoryBackend | None] = Field(
+    memory_backend: MemoryBackend | None = Field(
         default=None,
         description=(
             "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted"
         ),
     )
-    memory_search: LiveReload[AgentMemorySearchConfig | None] = Field(
+    memory_search: AgentMemorySearchConfig | None = Field(
         default=None,
         description="Optional per-agent file-memory search override; omitted fields inherit memory.search",
     )
-    compaction: LiveReload[CompactionOverrideConfig | None] = Field(
+    compaction: CompactionOverrideConfig | None = Field(
         default=None,
         description="Per-agent required-compaction overrides",
     )
-    # Requester-private storage and session identity are set when the bot is built.
     private: AgentPrivateConfig | None = Field(
         default=None,
         description="Optional requester-private state materialized per private.per partition",
     )
-    thread_exports: LiveReload[AgentThreadExportConfig | None] = Field(
+    thread_exports: AgentThreadExportConfig | None = Field(
         default=None,
         description=(
             "Keep <workspace>/thread_exports/ current with YAML exports of every thread in rooms this agent is "
             "joined to; true enables the defaults"
         ),
     )
-    knowledge_bases: LiveReload[list[str]] = Field(
+    knowledge_bases: list[str] = Field(
         default_factory=list,
         description="Knowledge base IDs assigned to this agent",
     )
-    context_files: LiveReload[list[str]] = Field(
+    context_files: list[str] = Field(
         default_factory=list,
         description="Workspace-relative file paths loaded into each freshly built agent instance and prepended to role context",
     )
-    thread_mode: LiveReload[Literal["thread", "room"]] = Field(
+    thread_mode: Literal["thread", "room"] = Field(
         default="thread",
         description="Conversation threading mode: 'thread' creates Matrix threads per conversation, 'room' uses a single continuous conversation per room (ideal for bridges/mobile)",
     )
-    room_thread_modes: LiveReload[dict[str, Literal["thread", "room"]]] = Field(
+    room_thread_modes: dict[str, Literal["thread", "room"]] = Field(
         default_factory=dict,
         description="Per-room thread mode overrides keyed by room key or Matrix room ID",
         json_schema_extra=dashboard_hint(key_reference="room"),
     )
-    num_history_runs: LiveReload[int | None] = Field(
+    num_history_runs: int | None = Field(
         default=None,
         ge=1,
         description="Number of prior runs to include as history context (per-agent override)",
     )
-    num_history_messages: LiveReload[int | None] = Field(
+    num_history_messages: int | None = Field(
         default=None,
         ge=1,
         description="Max messages from history (mutually exclusive with num_history_runs)",
     )
-    max_tool_calls_from_history: LiveReload[int | None] = Field(
+    max_tool_calls_from_history: int | None = Field(
         default=None,
         ge=0,
         description="Max tool call messages replayed from history (per-agent override)",
     )
-    max_tool_calls_per_turn: LiveReload[int | None] = Field(
+    max_tool_calls_per_turn: int | None = Field(
         default=None,
         ge=1,
         description="Maximum tool calls one turn may execute (per-agent override)",
     )
-    max_model_calls_per_turn: LiveReload[int | None] = Field(
+    max_model_calls_per_turn: int | None = Field(
         default=None,
         ge=1,
         strict=True,
         description="Maximum logical model requests started per turn (per-agent override)",
     )
-    show_tool_calls: LiveReload[bool | None] = Field(
+    show_tool_calls: bool | None = Field(
         default=None,
         description="Whether to show tool call details inline in responses (per-agent override)",
     )
-    show_reasoning: LiveReload[bool | None] = Field(
+    show_reasoning: bool | None = Field(
         default=None,
         description="Whether streamed replies show the model's reasoning to the room (per-agent override)",
     )
-    worker_tools: LiveReload[ToolNames | None] = Field(
+    worker_tools: ToolNames | None = Field(
         default=None,
         description="Tool names to route through scoped workers (overrides defaults; None = use the built-in default routing policy)",
         json_schema_extra=dashboard_hint(reference="tool"),
     )
-    worker_scope: LiveReload[WorkerScope | None] = Field(
+    worker_scope: WorkerScope | None = Field(
         default=None,
         description="Worker runtime reuse mode for routed tools: shared, user, or user_agent. user reuses one runtime per requester across agents and is not an agent-level filesystem isolation boundary",
     )
-    file_access: LiveReload[FileAccess | None] = Field(
+    file_access: FileAccess | None = Field(
         default=None,
         description="Per-agent override of defaults.file_access (None = inherit the default)",
     )
-    terminals: LiveReload[Literal["none", "watch", "type"]] = Field(
+    terminals: Literal["none", "watch", "type"] = Field(
         default="none",
         description="What people in the agent's rooms may do with its terminals: none, watch, or type",
     )
-    allow_self_config: LiveReload[bool | None] = Field(
+    allow_self_config: bool | None = Field(
         default=None,
         description="Allow this agent to modify its own configuration via a tool",
     )
-    created_agents_per_owner: LiveReload[int] = Field(
+    created_agents_per_owner: int = Field(
         default=0,
         ge=0,
         description='How many agents each person may create through this agent with agent_manager_write(action="create", ...); 0 turns agent creation off',
     )
-    automations: LiveReload[AutomationList | None] = Field(
+    automations: AutomationList | None = Field(
         default=None,
         description="Automations for this agent, built-in such as prompt_curation or from a plugin; omitted inherits defaults.automations",
     )
-    skill_learning: LiveReload[SkillLearningConfig] = Field(
+    skill_learning: SkillLearningConfig = Field(
         default_factory=SkillLearningConfig,
         description="Opt-in background reviews that create and maintain learned skills in this agent's workspace",
     )
-    delegate_to: LiveReload[list[str]] = Field(
+    delegate_to: list[str] = Field(
         default_factory=list,
         description="Allowed agents for run_subagent and continue_subagent, including this agent when explicitly listed",
         json_schema_extra=dashboard_hint(reference="agent"),
     )
-    dedicated_subagent_workers: LiveReload[bool] = Field(
+    dedicated_subagent_workers: bool = Field(
         default=False,
         description="Allow run_subagent to run a subagent in its own dedicated worker on the docker or kubernetes worker backend",
     )
-    tailnet_ssh: LiveReload[bool] = Field(
+    tailnet_ssh: bool = Field(
         default=False,
         description=(
             "Let authorized users SSH from the operator's tailnet to the dedicated worker this agent's shell uses"
         ),
     )
-    named_workers: LiveReload[int] = Field(
+    named_workers: int = Field(
         default=0,
         ge=0,
         description="How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",
@@ -600,23 +595,22 @@ class TeamConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Like agents, teams apply their Matrix profile name and invite policy at startup.
     display_name: str = Field(description="Human-readable name for the team")
-    role: LiveReload[str] = Field(
+    role: str = Field(
         description="Description of the team's purpose",
         json_schema_extra=dashboard_hint(multiline=True),
     )
-    agents: LiveReload[list[str]] = Field(
+    agents: list[str] = Field(
         min_length=1,
         description="List of agent names that compose this team",
         json_schema_extra=dashboard_hint(reference="agent"),
     )
-    rooms: LiveReload[list[str]] = Field(
+    rooms: list[str] = Field(
         default_factory=list,
         description="Room keys or Matrix room IDs to join",
         json_schema_extra=dashboard_hint(reference="room"),
     )
-    access: LiveReload[ResponderAccessConfig | None] = Field(
+    access: ResponderAccessConfig | None = Field(
         default=None,
         description="Optional membership-based conversation access policy",
     )
@@ -627,40 +621,40 @@ class TeamConfig(BaseModel):
             "invites from matching inviter Matrix IDs or glob patterns"
         ),
     )
-    model: LiveReload[str] = Field(
+    model: str = Field(
         default="default",
         description="Configured model alias used for this team's replies",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    mode: LiveReload[Literal["coordinate", "collaborate"]] = Field(
+    mode: Literal["coordinate", "collaborate"] = Field(
         default="coordinate",
         description="Team collaboration mode: coordinate or collaborate",
     )
-    compaction: LiveReload[CompactionOverrideConfig | None] = Field(
+    compaction: CompactionOverrideConfig | None = Field(
         default=None,
         description="Per-team required-compaction overrides",
     )
-    num_history_runs: LiveReload[int | None] = Field(
+    num_history_runs: int | None = Field(
         default=None,
         ge=1,
         description="Number of prior scoped runs to include as team history context",
     )
-    num_history_messages: LiveReload[int | None] = Field(
+    num_history_messages: int | None = Field(
         default=None,
         ge=1,
         description="Max messages from team-scoped history (mutually exclusive with num_history_runs)",
     )
-    max_tool_calls_from_history: LiveReload[int | None] = Field(
+    max_tool_calls_from_history: int | None = Field(
         default=None,
         ge=0,
         description="Max tool call messages replayed from team history",
     )
-    max_tool_calls_per_turn: LiveReload[int | None] = Field(
+    max_tool_calls_per_turn: int | None = Field(
         default=None,
         ge=1,
         description="Maximum tool calls the team coordinator may execute in one turn, delegations included (per-team override)",
     )
-    max_model_calls_per_turn: LiveReload[int | None] = Field(
+    max_model_calls_per_turn: int | None = Field(
         default=None,
         ge=1,
         strict=True,

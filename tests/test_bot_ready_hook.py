@@ -944,7 +944,7 @@ async def test_room_activity_tracks_fresh_receipts_and_ignores_unsettled_replay(
     bot = _agent_bot(tmp_path)
     room_id = "!room:localhost"
     activity = MagicMock()
-    cast("ReadyRuntime", bot.orchestrator).room_observers = MagicMock(on_admitted_room_activity=activity)
+    cast("ReadyRuntime", bot.orchestrator).observe_room_activity = activity
     admission = _validated_timeline_admission(
         bot,
         room_id,

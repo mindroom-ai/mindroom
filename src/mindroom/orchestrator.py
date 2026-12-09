@@ -139,7 +139,6 @@ from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordi
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
-from .orchestration.room_observers import RoomObservers
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
     is_permanent_startup_error,
@@ -324,7 +323,6 @@ class _MultiAgentOrchestrator:
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
     thread_auto_reopen: ThreadAutoReopenCoordinator = field(init=False)
     reactive_triggers: ReactiveTriggerService = field(init=False)
-    room_observers: RoomObservers = field(init=False, repr=False)
     # The one journal every bot in this process borrows a store from, opened on
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
@@ -510,13 +508,6 @@ class _MultiAgentOrchestrator:
                 response_admission_gate=self.response_admission_gate,
                 agent_reply_memberships=self.agent_reply_memberships,
             ),
-        )
-        self.room_observers = RoomObservers(
-            scheduled_tasks=self.scheduled_tasks,
-            thread_snooze=self.thread_snooze,
-            reactive_triggers=self.reactive_triggers,
-            thread_export_runner=self._thread_export_runner,
-            thread_auto_reopen=self.thread_auto_reopen,
         )
         self._memory_auto_flush = MemoryAutoFlushService(
             runtime_paths=self.runtime_paths,
@@ -930,6 +921,10 @@ class _MultiAgentOrchestrator:
             return bot
         user = await prepare_owner_account(self.config, self.runtime_paths)
         return self._create_managed_bot(ROUTER_AGENT_NAME, user)
+
+    def observe_room_activity(self, room_id: str) -> None:
+        """Let thread exports know that a bot admitted a conversation event in one room."""
+        self._thread_export_runner.mark_room_activity(room_id)
 
     def _handle_session_poisoned(self, bot: AgentBot) -> None:
         """Report poisoning only for a bot still owned by the live runtime."""

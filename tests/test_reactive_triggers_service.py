@@ -1793,8 +1793,11 @@ async def test_drain_serializes_concurrent_firings_per_trigger_id(tmp_path: Path
     assert dispatched_keys.count("o1") == 1
 
 
-def test_orchestrator_and_external_trigger_runtime_wiring(tmp_path: Path) -> None:
-    """The orchestrator runs the reactive service and external triggers can wake it."""
+@pytest.mark.asyncio
+async def test_orchestrator_bot_and_external_trigger_runtime_wiring(tmp_path: Path) -> None:
+    """Orchestrator, AgentBot, and ExternalTriggerRuntimeCoordinator wire ReactiveTriggerService cleanly."""
+    from mindroom.bot import AgentBot  # noqa: PLC0415
+
     orchestrator = _MultiAgentOrchestrator(
         runtime_paths=orchestrator_runtime_paths(tmp_path),
         config=Config(),
@@ -1811,6 +1814,27 @@ def test_orchestrator_and_external_trigger_runtime_wiring(tmp_path: Path) -> Non
         coordinator.bind_if_ready(Config(), {"research": bot})  # type: ignore[arg-type]
     bind_mock.assert_called_once()
     assert bind_mock.call_args.kwargs["on_reactive_event"] is cb
+
+    # AgentBot._restore_joined_room forwards restore_room
+    fake_bot = MagicMock()
+    fake_bot.orchestrator.scheduled_tasks.restore_room = AsyncMock()
+    fake_bot.orchestrator.thread_snooze.restore_room = AsyncMock()
+    fake_bot.orchestrator.reactive_triggers.restore_room = AsyncMock()
+    await AgentBot._restore_joined_room(fake_bot, _ROOM_A)
+    fake_bot.orchestrator.reactive_triggers.restore_room.assert_awaited_once_with(fake_bot, _ROOM_A)
+
+    # AgentBot._on_room_state_event forwards tag state events and never raises
+    source = _tag_state_source(event_id="$live_wire")
+    event = nio.Event.parse_event(source)
+    event.decrypted = False
+    room = nio.MatrixRoom(_ROOM_A, "@mindroom_router:localhost")
+    fake_bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
+    await AgentBot._on_room_state_event(fake_bot, room, event)
+    fake_bot.orchestrator.reactive_triggers.observe_state_event.assert_awaited_once_with(_ROOM_A, source)
+
+    fake_bot.orchestrator.reactive_triggers.observe_state_event.side_effect = RuntimeError("boom")
+    await AgentBot._on_room_state_event(fake_bot, room, event)
+    fake_bot.logger.exception.assert_called_once()
 
 
 @pytest.mark.asyncio

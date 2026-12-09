@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.matrix.http_receiver import MatrixHttpTarget
     from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle
-    from mindroom.orchestration.room_observers import RoomObservers
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
+    from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
     from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
     from mindroom.reactive_triggers.service import ReactiveTriggerService
     from mindroom.response_admission import ResponseAdmissionGate
@@ -94,7 +94,7 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
     def thread_snooze(self) -> ThreadSnoozeRuntimeCoordinator: ...  # noqa: D102
 
     @property
-    def room_observers(self) -> RoomObservers: ...  # noqa: D102
+    def thread_auto_reopen(self) -> ThreadAutoReopenCoordinator: ...  # noqa: D102
 
     @property
     def reactive_triggers(self) -> ReactiveTriggerService: ...  # noqa: D102
@@ -122,6 +122,10 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
 
     def event_journal_store(self) -> EventJournalStore:
         """Return the one event-journal store every bot of this runtime borrows."""
+        ...
+
+    def observe_room_activity(self, room_id: str) -> None:
+        """Note that a bot admitted a conversation event in one room."""
         ...
 
     def service_hook_bindings(self) -> HookBindings:

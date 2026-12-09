@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MethodType
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
@@ -12,6 +13,7 @@ from mindroom.bot import AgentBot
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.email_invites import store
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -51,7 +53,10 @@ async def test_register_bot_receivers_revokes_abandoned_sends_before_registering
 
     revoke.assert_called_once_with(paths, agent_name="code")
 
-    assert callable(client.on_matrix_http_event)
+    http_callback = client.on_matrix_http_event
+    assert isinstance(http_callback, MethodType)
+    assert http_callback.__func__ is MatrixHttpReceiver.receive
+    assert http_callback.__self__.client is client
     assert registrations == [
         *([nio.AuthenticatedToDeviceEvent] * 4),  # pairing, model catalog, command catalog and provider usage
         sentinel.revoked_sends,

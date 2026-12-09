@@ -12,7 +12,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from mindroom.config.main import Config, dashboard_config_schema
-from mindroom.config.schema_hints import DashboardJsonSchema, dashboard_hint
+from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.worker_projection import worker_config_data
 
 if TYPE_CHECKING:
@@ -253,14 +253,6 @@ def test_dashboard_schema_snapshot_is_current() -> None:
     )
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
     assert snapshot == dashboard_config_schema(), "Run .venv/bin/python .github/scripts/generate_config_schema.py"
-
-    # Check the raw Pydantic definitions too: reload metadata must not add keys or refs.
-    raw_defs = Config.model_json_schema(schema_generator=DashboardJsonSchema)["$defs"]
-    agent = snapshot["$defs"]["AgentConfig"]
-    # The dashboard adds the discriminator after generation, not as field metadata.
-    del agent["properties"]["automations"]["anyOf"][0]["items"]["discriminator"]
-    assert raw_defs["AgentConfig"] == agent
-    assert raw_defs["TeamConfig"] == snapshot["$defs"]["TeamConfig"]
 
 
 def test_voice_transcript_schema_title() -> None:

@@ -1269,8 +1269,10 @@ class AgentBot:
         await self.steward_duties.room_joined(room_id)
 
     async def _restore_joined_room(self, room_id: str) -> None:
-        """Hand a joined room to the runtime to restore its state."""
-        await self.orchestrator.room_observers.restore_joined_room(self, room_id)
+        """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
+        await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
+        await self.orchestrator.thread_snooze.restore_room(self, room_id)
+        await self.orchestrator.reactive_triggers.restore_room(self, room_id)
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.
@@ -1327,11 +1329,14 @@ class AgentBot:
             )
         if event.type != THREAD_TAGS_EVENT_TYPE:
             return
-        await self.orchestrator.room_observers.on_thread_tag_state(
-            room.room_id,
-            event.source,
-            agent_name=self.agent_name,
-        )
+        try:
+            self.orchestrator.thread_snooze.observe_state_event(room.room_id, event.source)
+        except Exception:
+            self.logger.exception("thread_snooze_observe_failed", room_id=room.room_id)
+        try:
+            await self.orchestrator.reactive_triggers.observe_state_event(room.room_id, event.source)
+        except Exception:
+            self.logger.exception("reactive_triggers_observe_failed", room_id=room.room_id)
 
     async def change_local_membership(
         self,
@@ -1669,7 +1674,10 @@ class AgentBot:
         if record.room_id is None:
             return
         source = record.clear if record.clear is not None else record.source
-        self.orchestrator.room_observers.on_live_timeline_event(record.room_id, source, agent_name=self.agent_name)
+        try:
+            self.orchestrator.thread_auto_reopen.observe_timeline_event(record.room_id, source)
+        except Exception:
+            self.logger.exception("thread_auto_reopen_observe_failed", room_id=record.room_id)
 
     def _before_ingestion_admission(
         self,
@@ -1703,7 +1711,7 @@ class AgentBot:
             nio.TimelineEventProvenance.RECOVERED,
         }
         if facts.receipt_new and (admission.projected is not None or member_activity):
-            self.orchestrator.room_observers.on_admitted_room_activity(event.room_id)
+            self.orchestrator.observe_room_activity(event.room_id)
         if live_member:
             parsed = nio.RoomMemberEvent.from_dict(dict(event.source))
             assert isinstance(parsed, nio.RoomMemberEvent)

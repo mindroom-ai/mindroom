@@ -6204,7 +6204,6 @@ depends_on = [
     "mindroom.reactive_triggers.service",
     "mindroom.matrix.health",
     "mindroom.orchestration.config_updates",
-    "mindroom.orchestration.room_observers",
     "mindroom.orchestration.config_warnings",
     "mindroom.orchestration.entity_fleet",
     "mindroom.orchestration.plugin_watch",
@@ -16263,11 +16262,6 @@ path = "mindroom.file_access"
 depends_on = ["mindroom.path_confinement", "mindroom.config.resolution", "mindroom.path_safety"]
 
 [[modules]]
-path = "mindroom.config.live_reload"
-depends_on = []
-visibility = ["mindroom.config.agent", "mindroom.orchestration.config_updates"]
-
-[[modules]]
 path = "mindroom.config.mid_turn"
 depends_on = ["mindroom.config.judgment", "mindroom.config.schema_hints"]
 
@@ -20087,7 +20081,6 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.orchestration.config_updates"
 depends_on = [
-    "mindroom.config.live_reload",
     "mindroom.constants",
     "mindroom.mcp.registry",
     "mindroom.access_policy",
@@ -20124,11 +20117,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.plugin_watch"
 depends_on = ["mindroom.tool_system.plugins", "mindroom.file_watcher", "mindroom.logging_config"]
-
-[[modules]]
-path = "mindroom.orchestration.room_observers"
-depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.orchestration.services"
@@ -20185,7 +20173,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.agent"
 depends_on = [
-    "mindroom.config.live_reload",
     "mindroom.config.ai_policy",
     "mindroom.config.access",
     "mindroom.config.automations",

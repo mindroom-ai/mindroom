@@ -4,17 +4,13 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
-from nio.durable import RecordKind, SyncRecord
-from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations.runner import AutomationRunner
-from mindroom.bot import AgentBot
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -158,53 +154,3 @@ async def test_runtime_binders_publish_only_while_running_and_withdraw_before_re
         call.release({"code"}),
     ]
     release.assert_awaited_once_with({"code"})
-
-
-@pytest.mark.asyncio
-async def test_joined_room_restores_each_service_in_order(tmp_path: Path) -> None:
-    """A joining bot awaits schedules, snoozes and reactive triggers in sequence."""
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
-    bot = Mock(spec=AgentBot, orchestrator=orchestrator)
-    room_id = "!room:localhost"
-    order = []
-
-    async def restore(bot_arg: AgentBot, room_arg: str, *, service: str) -> None:
-        assert bot_arg is bot
-        assert room_arg == room_id
-        order.append(service)
-
-    with ExitStack() as patches:
-        for name in ("scheduled_tasks", "thread_snooze", "reactive_triggers"):
-            patches.enter_context(
-                patch.object(getattr(orchestrator, name), "restore_room", side_effect=partial(restore, service=name)),
-            )
-        await AgentBot._restore_joined_room(bot, room_id)
-
-    assert order == ["scheduled_tasks", "thread_snooze", "reactive_triggers"]
-
-
-def test_room_observers_route_activity_and_isolate_an_auto_reopen_failure(tmp_path: Path) -> None:
-    """The two timeline boundaries are distinct, and a broken auto-reopen does not abort ingestion."""
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
-    bot = Mock(spec=AgentBot, orchestrator=orchestrator, agent_name="code")
-    room_id = "!room:localhost"
-    source = {"type": "m.room.message"}
-    with (
-        patch.object(
-            orchestrator.thread_auto_reopen,
-            "observe_timeline_event",
-            side_effect=RuntimeError("reopen"),
-        ) as reopen,
-        patch.object(orchestrator._thread_export_runner, "mark_room_activity") as mark,
-        capture_logs() as logs,
-    ):
-        AgentBot._observe_timeline_record(bot, SyncRecord(RecordKind.TIMELINE, room_id, source))
-        reopen.assert_called_once_with(room_id, source)
-        mark.assert_not_called()
-        orchestrator.room_observers.on_admitted_room_activity(room_id)
-        mark.assert_called_once_with(room_id)
-        assert reopen.call_count == 1
-
-    assert [(log["event"], log["room_id"], log["agent"]) for log in logs] == [
-        ("thread_auto_reopen_observe_failed", room_id, "code"),
-    ]
