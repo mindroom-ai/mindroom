@@ -321,7 +321,11 @@ class ConversationStore:
             with self.transaction(write=False) as connection:
                 yield connection
             return
-        sqlite = connect_read_only_by_name(self.path)
+        sqlite = connect_read_only_by_name(
+            self.path,
+            timeout=self.read_timeout if self.read_only else BUSY_TIMEOUT_SECONDS,
+            rollback_only=self.sqlite_rollback_only,
+        )
         if sqlite is None:
             yield None
             return

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 
-from mindroom.config.agent import AgentPrivateConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
@@ -26,7 +26,7 @@ from mindroom.delegation.records import DelegationRecordLocator, DelegationRecor
 from mindroom.delegation.recovery import _cancel_delegations, interrupt_child, read_child_run
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_scope
-from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.storage import freeze_delegation_storage, open_child_storage
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session
@@ -100,6 +100,39 @@ async def test_read_private_children_in_one_sessions_directory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["sibling", "outside", "agents"])
+async def test_read_child_through_shared_agent_alias(tmp_path: Path, target: str) -> None:
+    """A stored run is readable through an agent alias only when the target stays in the agents namespace."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    alias = "alias_agent"
+    config.agents.update({name: AgentConfig(display_name=name) for name in ("agent_a", alias)})
+    agents_root = paths.storage_root / "agents"
+    agents_root.mkdir(parents=True)
+    workspace = {"sibling": agents_root / "agent_a", "outside": tmp_path / "outside", "agents": agents_root}[target]
+    workspace.mkdir(exist_ok=True)
+    (agents_root / alias).symlink_to(workspace, target_is_directory=True)
+
+    child = replace(_child(), child_agent_name=alias)
+    identity = _identity(alias, child.session_id)
+    child.execution_identity = serialize_tool_execution_identity(identity)
+    child.storage_bindings = freeze_delegation_storage(config, (alias,))
+    store = open_child_storage(config, paths, identity)
+    store.save_run(
+        new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+        RunRecord(run_id=child.run_id, session_id=child.session_id, user_id=identity.requester_id, content="retained"),
+        record_usage=False,
+    )
+
+    if target != "sibling":
+        with pytest.raises(ValueError, match="Shared state root"):
+            await read_child_run(child, config, paths)
+    else:
+        run = await read_child_run(child, config, paths)
+        assert run is not None
+        assert (run.run_id, run.content) == (child.run_id, "retained")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("layout", ["empty", "older", "missing-meta", "corrupt", "wal"])
 async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, layout: str) -> None:
     """An unusable file stays byte-for-byte unchanged and gets no journal or other sibling files."""
@@ -127,12 +160,12 @@ async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["database", "sessions", "state"])
+@pytest.mark.parametrize("entry", ["database", "sessions", "state", "agents"])
 async def test_read_child_refuses_linked_storage(tmp_path: Path, entry: str) -> None:
-    """A read cannot follow a link at the database, sessions directory, or shared agent root."""
+    """A read refuses links at the database, sessions directory, or out of the shared agents namespace."""
     config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
     path = agent_session_database_path("child", config, paths, _identity("child", child.session_id))
-    link = {"database": path, "sessions": path.parent, "state": path.parent.parent}[entry]
+    link = {"database": path, "sessions": path.parent, "state": path.parents[1], "agents": path.parents[2]}[entry]
     link.parent.mkdir(parents=True)
     link.symlink_to(tmp_path / "missing", target_is_directory=entry != "database")
 

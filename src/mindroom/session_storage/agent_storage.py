@@ -222,7 +222,7 @@ def probe_agent_storage(
         config,
         runtime_paths,
         execution_identity=execution_identity,
-        reject_shared_state_links=True,
+        confine_shared_state_root=True,
     )
     names = TableNames(agent_name)
     path = names.database_path(resolved.session_state_root)
