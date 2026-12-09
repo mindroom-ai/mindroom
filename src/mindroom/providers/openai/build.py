@@ -63,6 +63,7 @@ from mindroom.providers.openai.codex_auth import (
     resolve_shared_codex_home,
     shared_login_required_error,
     user_codex_home,
+    uses_dashboard_shared_codex,
     uses_official_codex_endpoint,
     without_codex_auth_headers,
 )
@@ -601,7 +602,12 @@ def _validate_codex_scope(extra: Mapping[str, object]) -> None:
         raise ValueError(msg)
 
 
-def _populate_codex_settings(extra_kwargs: dict[str, Any], runtime: ProviderRuntime) -> Callable[[], CodexClientAuth]:
+def _populate_codex_settings(
+    extra_kwargs: dict[str, Any],
+    runtime: ProviderRuntime,
+    *,
+    allow_dashboard: bool,
+) -> Callable[[], CodexClientAuth]:
     _validate_codex_scope(extra_kwargs)
     personal = extra_kwargs.get("auth_scope") == "user"
     paths = runtime.runtime_paths
@@ -613,13 +619,15 @@ def _populate_codex_settings(extra_kwargs: dict[str, Any], runtime: ProviderRunt
     ):
         extra_kwargs["codex_home"] = str(user_codex_home(paths.storage_root, runtime.codex_requester_id))
     configured_home = extra_kwargs.get("codex_home")
-    official = uses_official_codex_endpoint(extra_kwargs)
+    if configured_home is not None and not isinstance(configured_home, str):
+        msg = "codex_home must be a path string"
+        raise ValueError(msg)
 
     def resolve() -> CodexClientAuth:
         # Adapters can be retained by fallback chains. Resolve again for every request, not just at build time.
         if personal:
             return CodexClientAuth(configured_home, get_runtime_credentials_manager(paths))
-        login = resolve_shared_codex_home(paths, configured_home, allow_dashboard=official)
+        login = resolve_shared_codex_home(paths, configured_home, allow_dashboard=allow_dashboard)
         if not login.managed:
             return CodexClientAuth(login.codex_home)
         try:
@@ -700,7 +708,11 @@ def _build_responses(
     runtime: ProviderRuntime,
 ) -> ResponsesAdapter:
     extra_kwargs = dict(model_config.extra_kwargs or {})
-    codex_auth = _populate_codex_settings(extra_kwargs, runtime) if route_key == "codex" else None
+    codex_auth = (
+        _populate_codex_settings(extra_kwargs, runtime, allow_dashboard=uses_dashboard_shared_codex(model_config))
+        if route_key == "codex"
+        else None
+    )
     settings = settings_from_extra_kwargs(
         ResponsesSettings,
         extra_kwargs,

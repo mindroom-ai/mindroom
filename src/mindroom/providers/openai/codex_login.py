@@ -33,6 +33,7 @@ from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -96,9 +97,13 @@ class CodexLoginChallenge:
 @dataclass(slots=True)
 class _Login:
     ready: asyncio.Future[CodexLoginChallenge | None]
+    can_publish: Callable[[], bool] | None = None
     task: asyncio.Task[_Status] = field(init=False)
     saving: bool = False
     start_error: str = _START_ERROR
+
+    def may_publish(self) -> bool:
+        return self.can_publish is None or self.can_publish()
 
 
 def _credentials_changed(owner: _LoginOwner) -> None:
@@ -132,11 +137,8 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
     try:
         client = _http_client(paths)
         try:
-            try:
-                async with asyncio.timeout(_START_TIMEOUT):
-                    response = await client.post(f"{_DEVICE_AUTH_URL}/usercode", json={"client_id": CODEX_CLIENT_ID})
-            except TimeoutError:
-                return "failed"
+            async with asyncio.timeout(_START_TIMEOUT):
+                response = await client.post(f"{_DEVICE_AUTH_URL}/usercode", json={"client_id": CODEX_CLIENT_ID})
             if response.status_code == 404:
                 login.start_error = "Device code sign-in is not enabled on the OpenAI auth server."
                 return "failed"
@@ -163,6 +165,8 @@ async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> 
             finally:
                 await close
         # Cancellation must wait for the atomic write once publication begins.
+        if not login.may_publish():
+            return "failed"
         login.saving = True
         if owner.scope == "shared":
             payload["mindroom_shared_login"] = True
@@ -187,7 +191,7 @@ class _CodexLoginManager:
 
     def _challenge(self, owner: _LoginOwner) -> CodexLoginChallenge | None:
         if (login := self._active.get(owner)) is not None:
-            return login.ready.result() if login.ready.done() else None
+            return login.ready.result() if login.ready.done() and login.may_publish() else None
         if (recent := self._recent.get(owner)) is not None:
             result, deadline = recent
             if deadline > time.time():
@@ -215,8 +219,11 @@ class _CodexLoginManager:
         home = owner.codex_home
         manager = get_runtime_credentials_manager(runtime_paths)
         while True:
+            await self._cancel_revoked_login(owner)
             challenge = self._challenge(owner)
             status = await asyncio.to_thread(codex_login_status, codex_home=home, credentials_manager=manager)
+            if await self._cancel_revoked_login(owner):
+                continue
             if (login := self._active.get(owner)) is not None and login.saving:
                 await asyncio.shield(login.task)
             elif challenge is self._challenge(owner):
@@ -229,11 +236,27 @@ class _CodexLoginManager:
             _LoginOwner(runtime_paths.storage_root.resolve(), "user", user_id),
         )
 
-    async def start_shared_login(self, runtime_paths: RuntimePaths) -> CodexLoginChallenge:
+    async def start_shared_login(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> CodexLoginChallenge:
         """Start or reuse the dashboard's shared device sign-in."""
-        return await self._start_login(runtime_paths, _LoginOwner(runtime_paths.storage_root.resolve(), "shared"))
+        return await self._start_login(
+            runtime_paths,
+            _LoginOwner(runtime_paths.storage_root.resolve(), "shared"),
+            can_publish=can_publish,
+        )
 
-    async def _start_login(self, runtime_paths: RuntimePaths, owner: _LoginOwner) -> CodexLoginChallenge:
+    async def _start_login(
+        self,
+        runtime_paths: RuntimePaths,
+        owner: _LoginOwner,
+        *,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> CodexLoginChallenge:
+        await self._cancel_revoked_login(owner)
         login = self._active.get(owner)
         if login is None:
             if owner.scope == "user" and sum(key.scope == "user" for key in self._active) >= _MAX_ACTIVE_LOGINS:
@@ -242,11 +265,16 @@ class _CodexLoginManager:
             now = time.time()
             self._recent = {key: item for key, item in self._recent.items() if item[1] > now}
             self._recent.pop(owner, None)
-            login = _Login(asyncio.get_running_loop().create_future())
+            login = _Login(asyncio.get_running_loop().create_future(), can_publish=can_publish)
             self._active[owner] = login
             login.task = asyncio.create_task(_run_login(owner, login, runtime_paths))
             login.task.add_done_callback(lambda task: self._settled(owner, task))
-        if (challenge := await asyncio.shield(login.ready)) is None:
+        challenge = await asyncio.shield(login.ready)
+        if not login.may_publish():
+            if self._active.get(owner) is login:
+                await self._cancel_login(owner)
+            challenge = None
+        if challenge is None:
             raise CodexLoginUnavailableError(login.start_error)
         return challenge
 
@@ -254,7 +282,9 @@ class _CodexLoginManager:
         login = self._active.pop(owner)
         if not login.ready.done():
             login.ready.set_result(None)
-        if not task.cancelled() and task.exception() is None and (challenge := login.ready.result()) is not None:
+        if task.cancelled() or task.exception() is not None or not login.may_publish():
+            return
+        if (challenge := login.ready.result()) is not None:
             status = task.result()
             error = _LOGIN_ERROR if status == "failed" else None
             result = replace(challenge, status=status, error=error, user_code="", verification_url="")
@@ -267,6 +297,12 @@ class _CodexLoginManager:
     async def cancel_shared_login(self, runtime_paths: RuntimePaths) -> None:
         """Cancel the shared sign-in, leaving the saved credentials alone."""
         await self._cancel_login(_LoginOwner(runtime_paths.storage_root.resolve(), "shared"))
+
+    async def _cancel_revoked_login(self, owner: _LoginOwner) -> bool:
+        if (login := self._active.get(owner)) is None or login.may_publish():
+            return False
+        await self._cancel_login(owner)
+        return True
 
     async def _cancel_login(self, owner: _LoginOwner) -> None:
         if (login := self._active.get(owner)) is not None:

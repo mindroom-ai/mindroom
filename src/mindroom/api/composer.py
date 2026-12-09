@@ -38,7 +38,7 @@ from mindroom.providers.openai.codex_auth import (
     is_shared_codex_model,
     is_user_scoped_codex_model,
     resolve_shared_codex_home,
-    uses_official_codex_endpoint,
+    uses_dashboard_shared_codex,
 )
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.requester_identity import canonical_human_requester_id
@@ -275,8 +275,10 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
             resolved = resolve_shared_codex_home(
                 paths,
                 extra.get("codex_home"),
-                allow_dashboard=uses_official_codex_endpoint(extra),
+                allow_dashboard=uses_dashboard_shared_codex(model),
             )
+            if resolved.source == "explicit" and resolved.codex_home is None:
+                return False
             status = await asyncio.to_thread(
                 codex_login_status,
                 codex_home=resolved.codex_home,

@@ -410,14 +410,17 @@ def _print_config_init_next_steps(
     """Print post-init guidance for the selected Matrix server and provider."""
     provider_ready = model_selection is not None and model_selection.ready
     uses_detected_ollama = model_selection is not None and model_selection.uses_detected_ollama_models
+    setup_hint = model_selection.setup_hint if model_selection is not None else None
     console.print("\nNext steps:")
     if env_changed:
-        if provider_ready:
+        if provider_ready or setup_hint:
             if not matrix_selection.configured:
                 print_literal("  [cyan]Edit[/cyan] ", env_path, "  Set your Matrix homeserver")
         else:
             env_hint = _config_init_env_hint(matrix_selection, selected_preset)
             print_literal("  [cyan]Edit[/cyan] ", env_path, f"  {env_hint}")
+    if setup_hint:
+        print_literal("  ", setup_hint)
     if not provider_ready and not uses_detected_ollama:
         _print_local_model_commands(selected_preset)
     console.print("  [cyan]mindroom config edit[/cyan]      Customize your config")
@@ -786,7 +789,7 @@ def create_first_run_config(
     print_setup_summary(selection, io=wizard_io, matrix_label=matrix_selection.summary_label)
     if not selection.ready and (setup := _PROVIDER_PRESETS[selection.primary_preset].setup) is not None:
         console.print("\nMindRoom keeps starting; your agents can answer once you:")
-        print_literal("  ", setup.first_run.format(env_path=runtime_paths.env_path))
+        print_literal("  ", selection.setup_hint or setup.first_run.format(env_path=runtime_paths.env_path))
         if not selection.uses_detected_ollama_models:
             _print_local_model_commands(selection.primary_preset)
 

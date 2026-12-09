@@ -277,11 +277,6 @@ class ResponsesSettings(_WireSettings):
     session_id: str | None = None
     default_instructions: str | None = None
 
-    @property
-    def has_codex_home(self) -> bool:
-        """Shared Codex can use the default home; user-scoped Codex needs an explicit runtime home."""
-        return self.auth_scope == "shared" or self.codex_home is not None
-
     def request_fields(self) -> dict[str, Any]:
         """Return the request fields the Responses wire sends as configured, unset ones as None.
 

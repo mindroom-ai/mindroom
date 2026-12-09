@@ -237,8 +237,10 @@ def run_inline_cli_login(preset: str, cli_path: str, *, runtime_paths: RuntimePa
     env: dict[str, str] | None = None
     if preset == "claude_code":
         env = _scrubbed_claude_env()
-    elif preset == "codex" and runtime_paths is not None and (codex_home := _resolved_codex_home(runtime_paths)):
-        env = {**os.environ, "CODEX_HOME": codex_home}
+    elif preset == "codex" and runtime_paths is not None:
+        host = resolve_shared_codex_home(runtime_paths, allow_dashboard=False)
+        if host.codex_home:
+            env = {**os.environ, "CODEX_HOME": str(Path(host.codex_home).expanduser())}
     elif preset == "github_copilot":
         # Use the same home and keychain as the SDK runtime, not a shell-specific login or token override.
         overrides = {"COPILOT_HOME", COPILOT_GITHUB_TOKEN_ENV, "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_DISABLE_KEYTAR"}
@@ -315,13 +317,6 @@ def _custom_endpoint_variables(preset: str, env_key: str, runtime_paths: Runtime
     ]
 
 
-def _resolved_codex_home(runtime_paths: RuntimePaths) -> str | None:
-    raw = get_secret_from_env("CODEX_HOME", runtime_paths)
-    if not raw or not (cleaned := raw.strip()):
-        return None
-    return str(Path(cleaned).expanduser())
-
-
 def _probe_codex(runtime_paths: RuntimePaths) -> DetectedProvider | None:
     resolved = resolve_shared_codex_home(runtime_paths)
     cli_path = _resolve_cli_path("codex")
@@ -331,6 +326,8 @@ def _probe_codex(runtime_paths: RuntimePaths) -> DetectedProvider | None:
     )
     if status.signed_in:
         return DetectedProvider("codex", True, _format_codex_plan(status.plan_type), cli_path=cli_path)
+    if resolved.managed:
+        return DetectedProvider("codex", False, "Reconnect or disconnect shared Codex in the Admin Dashboard")
     return DetectedProvider("codex", False, "CLI installed", cli_path=cli_path) if cli_path else None
 
 

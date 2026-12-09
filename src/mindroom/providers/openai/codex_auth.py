@@ -58,6 +58,7 @@ __all__ = [
     "shared_login_required_error",
     "user_codex_home",
     "user_codex_scope_key",
+    "uses_dashboard_shared_codex",
     "uses_official_codex_endpoint",
     "without_codex_auth_headers",
     "write_codex_auth",
@@ -119,22 +120,34 @@ class ResolvedCodexHome:
     managed: bool
 
 
+def _auth_file_present(auth_path: Path) -> bool:
+    try:
+        auth_path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Inaccessible credentials still shadow lower-priority logins.
+        pass
+    return True
+
+
+def _has_explicit_codex_home(value: object) -> bool:
+    return bool(value.strip()) if isinstance(value, str) else value is not None
+
+
 def resolve_shared_codex_home(
     runtime_paths: RuntimePaths,
-    configured_codex_home: str | None = None,
+    configured_codex_home: object = None,
     *,
     allow_dashboard: bool = True,
 ) -> ResolvedCodexHome:
     """Select shared credentials by presence, never by whether their contents can be read."""
-    if configured_codex_home and configured_codex_home.strip():
-        return ResolvedCodexHome(configured_codex_home.strip(), "explicit", False)
+    if _has_explicit_codex_home(configured_codex_home):
+        configured = configured_codex_home.strip() if isinstance(configured_codex_home, str) else None
+        return ResolvedCodexHome(configured, "explicit", False)
     if allow_dashboard:
         home = shared_codex_home(runtime_paths.storage_root)
-        try:
-            stored = (home / "auth.json").exists()
-        except OSError:
-            stored = True  # We cannot establish that the dashboard login is absent.
-        if stored:
+        if _auth_file_present(home / "auth.json"):
             return ResolvedCodexHome(str(home), "dashboard", True)
     return ResolvedCodexHome(get_secret_from_env("CODEX_HOME", runtime_paths), "host", False)
 
@@ -149,6 +162,16 @@ def uses_official_codex_endpoint(extra: Mapping[str, object]) -> bool:
 def is_shared_codex_model(model: ModelConfig) -> bool:
     """Return whether the model uses shared, rather than requester-owned, credentials."""
     return provider_route(model.provider) == "codex" and not is_user_scoped_codex_model(model)
+
+
+def uses_dashboard_shared_codex(model: ModelConfig) -> bool:
+    """Return whether a model can use shared credentials managed by the dashboard."""
+    extra = model.extra_kwargs or {}
+    return (
+        is_shared_codex_model(model)
+        and not _has_explicit_codex_home(extra.get("codex_home"))
+        and uses_official_codex_endpoint(extra)
+    )
 
 
 def is_user_scoped_codex_model(model_config: ModelConfig) -> bool:
@@ -305,7 +328,7 @@ def codex_login_status(
             plan_type = _id_token_claim(tokens, "chatgpt_plan_type")
             return CodexLoginStatus(signed_in=True, plan_type=plan_type, has_credentials=True)
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
-    return CodexLoginStatus(signed_in=False, has_credentials=auth_path.exists())
+    return CodexLoginStatus(signed_in=False, has_credentials=_auth_file_present(auth_path))
 
 
 def codex_account_id(

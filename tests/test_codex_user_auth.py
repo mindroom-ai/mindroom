@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ from mindroom.providers.openai.codex_auth import (
     codex_login_owner,
     codex_login_status,
     delete_codex_auth,
+    resolve_shared_codex_home,
     shared_codex_home,
     user_codex_home,
     write_codex_auth,
@@ -1131,14 +1133,17 @@ async def test_retained_shared_adapter_switches_sources_but_never_sends_dashboar
     host, explicit = tmp_path / "host", tmp_path / "explicit"
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
     shared = shared_codex_home(tmp_path)
-    model = ModelConfig(provider="openai_codex", id="gpt-6.2-sol")
+    model = ModelConfig(provider="openai_codex", id="gpt-6.2-sol", extra_kwargs={"prompt_cache_key": "shared-cache"})
     config = Config(models={"default": model})
     _save_account(paths, "host", shared_home=host)
     _save_account(paths, "explicit", shared_home=explicit)
+    (host / "installation_id").write_text("host-installation\n", encoding="utf-8")
     sent: list[tuple[str, str | None]] = []
+    installation_ids: list[str | None] = []
 
     def upstream(request: httpx2.Request) -> httpx.Response:
         sent.append((request.url.host, request.headers.get("ChatGPT-Account-ID")))
+        installation_ids.append(json.loads(request.content).get("client_metadata", {}).get("x-codex-installation-id"))
         response = encoded_response(_responses_reply(*_text_events("Answer"), _completed()))
         response.headers["X-Codex-Primary-Used-Percent"] = "20"
         return response
@@ -1149,6 +1154,7 @@ async def test_retained_shared_adapter_switches_sources_but_never_sends_dashboar
         first = await complete(adapter, _REQUEST)
         assert _OWNER_KEY not in (first.message.provider_data or {})
         _save_account(paths, "dashboard", shared_home=shared, managed=True)
+        (shared / "installation_id").write_text("dashboard-installation\n", encoding="utf-8")
         dashboard = await complete(adapter, _REQUEST)
         assert _OWNER_KEY in (dashboard.message.provider_data or {})
         [account] = discover_accounts(config, paths)
@@ -1190,3 +1196,50 @@ async def test_retained_shared_adapter_switches_sources_but_never_sends_dashboar
         ("chatgpt.com", "explicit"),
         ("chatgpt.com", "host"),
     ]
+    assert installation_ids == [
+        "host-installation",
+        "dashboard-installation",
+        "host-installation",
+        "host-installation",
+        None,  # The explicit override has no installation ID.
+        "host-installation",
+    ]
+
+
+def test_unstatable_dashboard_auth_still_shadows_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = tmp_path / "host"
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    _save_account(paths, "host", shared_home=host)
+    home = shared_codex_home(tmp_path)
+    stat_path = Path.stat
+
+    def denied(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == home / "auth.json":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return stat_path(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    resolved = resolve_shared_codex_home(paths)
+    assert resolved.source == "dashboard"
+    assert resolved.managed
+    assert resolved.codex_home == str(home)
+    status = codex_login_status(
+        codex_home=resolved.codex_home,
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    assert status.has_credentials
+    assert not status.signed_in
+
+
+@pytest.mark.parametrize("invalid_home", [123, False])
+def test_malformed_codex_home_is_not_dashboard_eligible(tmp_path: Path, invalid_home: object) -> None:
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
+    default = ModelConfig(provider="codex", id="gpt-6.2-sol")
+    malformed = default.model_copy(update={"extra_kwargs": {"codex_home": invalid_home}})
+    config = Config(models={"default": default, "malformed": malformed})
+    _save_account(paths, "shared", shared_home=shared_codex_home(tmp_path), managed=True)
+    assert resolve_shared_codex_home(paths, invalid_home).source == "explicit"
+    [account] = discover_accounts(config, paths)
+    assert account.managed_credentials
+    assert account.model_keys == ("default",)
+    assert not registry._cooldown_key(config, "malformed", runtime_paths=paths).endswith(":codex:shared")

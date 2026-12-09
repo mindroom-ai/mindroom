@@ -51,9 +51,9 @@ from mindroom.providers.openai.build import build_provider as build_openai_provi
 from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
 from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
-    is_shared_codex_model,
     is_user_scoped_codex_model,
     user_codex_scope_key,
+    uses_dashboard_shared_codex,
 )
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
@@ -401,7 +401,7 @@ def _cooldown_key(
     if is_user_scoped_codex_model(model):
         owner = _codex_owner(config, runtime_paths, execution_identity)
         key += f":user:{user_codex_scope_key(owner) if owner is not None else 'anonymous'}"
-    elif is_shared_codex_model(model) and not ((model.extra_kwargs or {}).get("codex_home") or "").strip():
+    elif uses_dashboard_shared_codex(model):
         key += SHARED_CODEX_COOLDOWN_SCOPE
     return key
 

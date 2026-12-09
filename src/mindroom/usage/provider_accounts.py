@@ -29,7 +29,7 @@ from mindroom.providers.openai.codex_auth import (
     codex_login_owner,
     is_user_scoped_codex_model,
     resolve_shared_codex_home,
-    uses_official_codex_endpoint,
+    uses_dashboard_shared_codex,
 )
 from mindroom.usage.limit_store import normalize_codex_scope_key
 
@@ -252,12 +252,13 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
             continue
         route, identity, extra = provider_route(mc.provider), model_identity(mc), mc.extra_kwargs or {}
         if route == "codex":
-            raw_home = extra.get("codex_home")
             codex = (
                 shared
-                if uses_official_codex_endpoint(extra) and not (raw_home or "").strip()
-                else resolve_shared_codex_home(runtime_paths, raw_home, allow_dashboard=False)
+                if uses_dashboard_shared_codex(mc)
+                else resolve_shared_codex_home(runtime_paths, extra.get("codex_home"), allow_dashboard=False)
             )
+            if codex.source == "explicit" and codex.codex_home is None:
+                continue  # An invalid override has no login to probe or attribute usage to.
             scope = shared_scope if codex.managed else normalize_codex_scope_key(codex.codex_home)
             _, keys, ukeys = grouped["codex"].setdefault(scope, (codex.codex_home, [], set()))
         elif route == "claude_code":

@@ -43,8 +43,8 @@ if TYPE_CHECKING:
 runner = CliRunner()
 
 
-def test_setup_detects_the_shared_dashboard_login_without_targeting_it_for_cli_login(tmp_path: Path) -> None:
-    """Detection follows runtime precedence, while inline Codex login always targets the host home."""
+def test_setup_detects_the_shared_dashboard_login(tmp_path: Path) -> None:
+    """Detection recognizes an encrypted dashboard login without requiring the Codex CLI."""
     paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"x" * 32).decode()})
     shared = shared_codex_home(paths.storage_root)
     write_codex_auth(
@@ -55,7 +55,35 @@ def test_setup_detects_the_shared_dashboard_login_without_targeting_it_for_cli_l
     detected = detect_single_provider("codex", runtime_paths=paths)
     assert detected is not None
     assert detected.ready
-    assert setup_detection._resolved_codex_home(paths) == str(tmp_path / "codex-home")
+
+
+def test_setup_points_to_dashboard_when_shared_codex_blocks_host_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Even when host Codex works, its CLI cannot fix an unusable dashboard login."""
+    paths = _runtime(tmp_path)
+    write_codex_auth(
+        tmp_path / "codex-home",
+        {"auth_mode": "chatgpt", "tokens": {"access_token": _make_jwt({"exp": 4102444800})}},
+    )
+    monkeypatch.setattr(setup_detection, "_resolve_cli_path", lambda _: "/usr/bin/codex")
+    home = shared_codex_home(paths.storage_root)
+    home.mkdir(parents=True)
+    (home / "auth.json").write_text("unreadable login", encoding="utf-8")
+    detected = detect_single_provider("codex", runtime_paths=paths)
+    assert detected == DetectedProvider("codex", False, "Reconnect or disconnect shared Codex in the Admin Dashboard")
+
+    with (
+        patch.object(config_cli, "select", return_value="mindroom.chat"),
+        patch.object(setup_detection, "run_inline_cli_login") as login,
+    ):
+        config_cli.create_first_run_config(paths, provider="codex", interactive=True)
+    login.assert_not_called()
+    output = " ".join(capsys.readouterr().out.split())
+    assert detected.status_detail in output
+    assert "codex login" not in output
 
 
 def _make_jwt(payload: dict[str, Any]) -> str:

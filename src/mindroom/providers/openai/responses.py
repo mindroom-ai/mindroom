@@ -194,6 +194,12 @@ class ResponsesAdapter:
             return None
         return codex_login_owner(codex_home=auth.home, credentials_manager=auth.manager)
 
+    def _codex_home(self, auth: CodexClientAuth | None) -> str | None:
+        if self.wire.route != "codex":
+            return None
+        home = auth.home if auth is not None else self.settings.codex_home
+        return home or ("~/.codex" if self.settings.auth_scope == "shared" else None)
+
     @property
     def native_history_route(self) -> NativeHistoryRoute:
         """Responses keeps provider-side state, so every request carries its replay policy and compaction settings."""
@@ -225,11 +231,11 @@ class ResponsesAdapter:
                 session = codex_session_headers(settings.session_id)
             if (
                 defaults is None
-                and settings.has_codex_home
+                and (home := self._codex_home(auth)) is not None
                 and (managed or "default_headers" not in (settings.client_params or {}))
             ):
                 account = codex_account_id(
-                    codex_home=auth.home if auth is not None else settings.codex_home,
+                    codex_home=home,
                     credentials_manager=auth.manager if auth is not None else None,
                 )
                 if account is not None:
@@ -423,11 +429,20 @@ class ResponsesAdapter:
         route: str | None = None,
         *,
         encrypted_owner: str | None,
+        auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
-        return self._request_kwargs(request, replay), replay
+        return self._request_kwargs(request, replay, auth=auth), replay
 
-    def _request_kwargs(self, request: ModelRequest, replay: ResponsesReplay | None = None) -> dict[str, Any]:
+    def _request_kwargs(
+        self,
+        request: ModelRequest,
+        replay: ResponsesReplay | None = None,
+        *,
+        auth: CodexClientAuth | None = None,
+    ) -> dict[str, Any]:
+        if auth is None and self.codex_auth is not None:
+            auth = self.codex_auth()
         return responses_request_kwargs(
             model_id=self.identity.id,
             request=request,
@@ -435,6 +450,7 @@ class ResponsesAdapter:
             wire=self.wire,
             provider=self.identity.provider,
             replay=replay,
+            codex_home=self._codex_home(auth),
         )
 
     async def _streamed(
@@ -450,8 +466,8 @@ class ResponsesAdapter:
             headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
             if isinstance(headers, Mapping):
                 with suppress(Exception):
-                    home = auth.home if auth is not None else self.settings.codex_home
-                    record_codex_headers(normalize_codex_scope_key(home, auth.owner if auth else None), headers)
+                    store_key = normalize_codex_scope_key(self._codex_home(auth), auth.owner if auth else None)
+                    record_codex_headers(store_key, headers)
         try:
             async for event in sdk_stream:
                 if is_heartbeat_event(event):
@@ -525,6 +541,7 @@ class ResponsesAdapter:
                 request,
                 dispatched,
                 encrypted_owner=encrypted_owner,
+                auth=auth,
             )
             if self.wire.reset_scope is not None:
                 reject_native_tools(

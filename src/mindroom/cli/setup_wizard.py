@@ -103,6 +103,7 @@ class StarterModelSelection:
     claude_cli_path: str | None = None
     uses_detected_ollama_models: bool = False
     ready: bool = False
+    setup_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -245,6 +246,7 @@ def default_model_selection(
     *,
     claude_cli_path: str | None = None,
     ready: bool = False,
+    setup_hint: str | None = None,
 ) -> StarterModelSelection:
     """Build the standard single-provider starter model selection."""
     return StarterModelSelection(
@@ -255,6 +257,7 @@ def default_model_selection(
         commented_alternatives_preset=preset,
         claude_cli_path=claude_cli_path if preset == "claude_code" else None,
         ready=ready,
+        setup_hint=setup_hint,
     )
 
 
@@ -574,8 +577,19 @@ def _finalize_interactive_choice(
         if choice == "github_copilot":
             _warn_unusable_copilot_token(detected, io=io)
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
+        # A Codex detection without a usable login or an inline CLI reports the dashboard recovery action.
+        setup_hint = (
+            detected.status_detail
+            if choice == "codex" and detected and not detected.ready and not detected.cli_path
+            else None
+        )
         return (
-            default_model_selection(choice, claude_cli_path=claude_cli_path, ready=bool(detected and detected.ready)),
+            default_model_selection(
+                choice,
+                claude_cli_path=claude_cli_path,
+                ready=bool(detected and detected.ready),
+                setup_hint=setup_hint,
+            ),
             None,
         )
 

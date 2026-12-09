@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from mindroom.api import main
+from mindroom.api import config_lifecycle, main
 from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.messages import Message
@@ -39,6 +39,7 @@ _PATH = "/api/connections/model-accounts"
 _SHARED_PATH = "/api/model-accounts"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
+_CAROL = "@carol:example.org"
 _CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}
 _SHARED_CODEX = {"provider": "codex", "id": "gpt-6.2-sol"}
 
@@ -60,7 +61,7 @@ def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
     headers = {
         name: trusted_upstream_headers(user_id=name, email=f"{name}@example.org", matrix_user_id=f"@{name}:example.org")
         | {"Origin": _ORIGIN}
-        for name in ("alice", "alicealias", "bob")
+        for name in ("alice", "alicealias", "bob", "carol")
     }
     return paths, headers
 
@@ -403,12 +404,14 @@ async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldow
         "default": _SHARED_CODEX | {"provider": "openai_codex"},
         "personal": _CODEX,
         "override": _SHARED_CODEX | {"extra_kwargs": {"codex_home": str(host)}},
+        "invalid": _SHARED_CODEX | {"extra_kwargs": {"codex_home": 123}},
         "proxy": _SHARED_CODEX | {"extra_kwargs": {"client_params": {"base_url": "https://proxy.example/codex"}}},
     }
     config = Config.model_validate({"models": models})
     scopes = {name: _cooldown_key(config, name, runtime_paths=paths) for name in models}
     assert scopes["default"].endswith(":codex:shared")
-    assert scopes["proxy"].endswith(":codex:shared")
+    assert not scopes["proxy"].endswith(":codex:shared")
+    assert not scopes["invalid"].endswith(":codex:shared")
     for key in scopes.values():
         monkeypatch.setitem(fallback._COOLDOWN_UNTIL, key, 3.0)
 
@@ -469,11 +472,13 @@ async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldow
             assert entry["active_source"] == "dashboard"
             assert auth_file.read_bytes().startswith(b"MINDROOM-CREDENTIALS-V1\n")
             assert scopes["default"] not in fallback._COOLDOWN_UNTIL
-            assert scopes["proxy"] not in fallback._COOLDOWN_UNTIL
+            assert scopes["proxy"] in fallback._COOLDOWN_UNTIL
             monkeypatch.setitem(fallback._COOLDOWN_UNTIL, scopes["default"], 3.0)
             assert (await mutate("disconnect")).status_code == 204
             assert scopes["default"] not in fallback._COOLDOWN_UNTIL
-            assert all(scopes[name] in fallback._COOLDOWN_UNTIL for name in ("personal", "override"))
+            assert all(
+                scopes[name] in fallback._COOLDOWN_UNTIL for name in ("personal", "override", "invalid", "proxy")
+            )
             assert (await read())["active_source"] == "host"
             assert not auth_file.exists()
             assert host.joinpath("auth.json").read_bytes() == host_saved
@@ -481,3 +486,74 @@ async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldow
             assert disconnected_notice_sent(root, _ALICE, "codex")
         finally:
             await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.parametrize("next_step", ["complete", "snapshot", "connect"])
+@pytest.mark.asyncio
+async def test_shared_challenge_is_invalidated_when_its_admin_is_revoked(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    device_auth: tuple[asyncio.Event, list[httpx.AsyncClient]],
+    next_step: str,
+) -> None:
+    paths, headers = portal
+    root = paths.storage_root
+    connect = f"{_SHARED_PATH}/codex/connect"
+    publish_api_payload(main.app, {"administrators": [_ALICE, _CAROL]})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        try:
+            old = await client.post(connect, headers=headers["alice"])
+            assert old.status_code == 200
+            [login] = CODEX_LOGINS._active.values()
+            paths.config_path.write_text(f"administrators: ['{_CAROL}']\n", encoding="utf-8")
+            assert config_lifecycle.load_config_into_app(paths, main.app).loaded
+            assert (await client.get(_SHARED_PATH, headers=headers["alice"])).status_code == 403
+            assert (await client.post(connect, headers=headers["alice"])).status_code == 403
+
+            if next_step == "complete":
+                # Let the exchange finish untouched, so a GET cannot hide a missing publication check.
+                device_auth[0].set()
+                assert await asyncio.wait_for(login.task, timeout=5) == "failed"
+            if next_step != "connect":
+                response = await client.get(_SHARED_PATH, headers=headers["carol"])
+                assert response.status_code == 200
+                assert response.json()["accounts"][0]["challenge"] is None
+                assert not (shared_codex_home(root) / "auth.json").exists()
+
+            fresh = await client.post(connect, headers=headers["carol"])
+            assert fresh.status_code == 200
+            assert fresh.json()["login_id"] != old.json()["login_id"]
+            if next_step != "complete":
+                assert login.task.cancelled()
+                assert not (shared_codex_home(root) / "auth.json").exists()
+        finally:
+            await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.parametrize(
+    ("connections_agent", "matrix_user_id", "expected"),
+    [("", None, 200), ("personal", None, 403), ("", _BOB, 403), ("personal", _ALICE, 200)],
+)
+@pytest.mark.asyncio
+async def test_trusted_upstream_dashboard_operator_policy(
+    tmp_path: Path,
+    connections_agent: str,
+    matrix_user_id: str | None,
+    expected: int,
+) -> None:
+    paths = _runtime_paths(
+        tmp_path,
+        {
+            **trusted_upstream_env(
+                matrix_user_id_claim="matrix_user_id" if matrix_user_id else None,
+                user_id_claim=None,
+            ),
+            "MINDROOM_CONNECTIONS_AGENT": connections_agent,
+            "CODEX_HOME": str(tmp_path / "host-codex"),
+        },
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    publish_api_payload(main.app, {"administrators": [_ALICE]})
+    headers = trusted_upstream_headers(email="operator@example.org", matrix_user_id=matrix_user_id)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        assert (await client.get(_SHARED_PATH, headers=headers)).status_code == expected

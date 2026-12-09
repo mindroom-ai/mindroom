@@ -9,14 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from mindroom.api import config_lifecycle
 from mindroom.api.auth import is_administrator, verify_user
-from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
+from mindroom.api.auth_user import AuthUser
 from mindroom.api.connection_agents import EmptyMutation  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.connections_model_accounts import ModelAccountEntry
 from mindroom.providers.openai.codex_auth import (
     codex_login_status,
-    is_shared_codex_model,
     resolve_shared_codex_home,
-    uses_official_codex_endpoint,
+    uses_dashboard_shared_codex,
 )
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 
@@ -32,10 +31,15 @@ class _SharedCodexAccount(ModelAccountEntry):
     host_fallback_plan_type: str | None
 
 
-def _snapshot(request: Request, user: Annotated[AuthUser, Depends(verify_user)]) -> config_lifecycle.ApiSnapshot:
+_DashboardUser = Annotated[AuthUser, Depends(verify_user)]
+
+
+def _snapshot(request: Request, user: _DashboardUser) -> config_lifecycle.ApiSnapshot:
     if request.query_params:
         raise HTTPException(400, "Connection target overrides are not accepted")
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
+    # A gateway-authenticated email-only operator can use the dashboard when verify_user allows it.
+    # With MINDROOM_CONNECTIONS_AGENT, verify_user already requires a mapped administrator for trusted upstream auth.
     if user.matrix_user_id is not None and not is_administrator(user.matrix_user_id, snapshot):
         raise HTTPException(403, "Administrator access required.")
     return snapshot
@@ -58,13 +62,7 @@ async def model_accounts(snapshot: _CurrentSnapshot) -> dict[str, list[_SharedCo
     return {
         "accounts": [
             _SharedCodexAccount(
-                models=[
-                    name
-                    for name, model in models.items()
-                    if is_shared_codex_model(model)
-                    and not ((model.extra_kwargs or {}).get("codex_home") or "").strip()
-                    and uses_official_codex_endpoint(model.extra_kwargs or {})
-                ],
+                models=[name for name, model in models.items() if uses_dashboard_shared_codex(model)],
                 connected=status.signed_in,
                 has_credentials=status.has_credentials,
                 plan_type=status.plan_type,
@@ -78,10 +76,24 @@ async def model_accounts(snapshot: _CurrentSnapshot) -> dict[str, list[_SharedCo
 
 
 @router.post("/codex/connect")
-async def connect(snapshot: _CurrentSnapshot, _body: EmptyMutation | None = None) -> CodexLoginChallenge:
+async def connect(
+    request: Request,
+    user: _DashboardUser,
+    snapshot: _CurrentSnapshot,
+    _body: EmptyMutation | None = None,
+) -> CodexLoginChallenge:
     """Start or reuse shared device sign-in without changing the saved login yet."""
+    state = config_lifecycle.require_api_state(request.app)
+    uid = user.matrix_user_id
+
+    def can_publish() -> bool:
+        return is_administrator(uid, state.snapshot)
+
     try:
-        return await CODEX_LOGINS.start_shared_login(snapshot.runtime_paths)
+        return await CODEX_LOGINS.start_shared_login(
+            snapshot.runtime_paths,
+            can_publish=can_publish if uid is not None else None,
+        )
     except CodexLoginUnavailableError as error:
         raise HTTPException(503, str(error)) from None
 
