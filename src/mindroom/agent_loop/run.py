@@ -386,9 +386,10 @@ async def drive_run[R: AnyRunRecord](
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
     runtime = get_tool_runtime_context()
+    checkpoint_paths = ctx.runtime_paths or (runtime.runtime_paths if runtime is not None else None)
     toolkit_checkpoint = (
         RunToolkitCheckpoint(
-            runtime_paths=ctx.runtime_paths or (runtime.runtime_paths if runtime is not None else None),
+            runtime_paths=checkpoint_paths if hooks.allow_toolkit_checkpoint_io else None,
             session_id=ctx.session_id,
             run_id=ctx.run_id,
             agent_id=spec.id if isinstance(record, RunRecord) else None,

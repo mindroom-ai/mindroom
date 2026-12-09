@@ -310,6 +310,7 @@ class LoopHooks:
     - ``on_toolkit_state``: hands off state before the toolkits close on completion, pause, or failure.
     - ``persist_toolkit_state``: own this run's durable checkpoint. If False, the caller must persist the state from
       ``on_toolkit_state`` (teams do this via ``team:members``).
+    - ``allow_toolkit_checkpoint_io``: if False, restore as if no checkpoint exists and never write or delete one.
     - ``preserve_cancelled_toolkit_state``: after tool dispatch drains, keep the persisted checkpoint if the cancelled
       run hands an unsettled approval to recovery. Ordinary cancellations leave no toolkit state.
     """
@@ -331,6 +332,7 @@ class LoopHooks:
     on_login_fallback: Callable[[ModelSelected], None] | None = None
     on_toolkit_state: Callable[[InitialToolkitState | None], None] | None = None
     persist_toolkit_state: bool = True
+    allow_toolkit_checkpoint_io: bool = True
     preserve_cancelled_toolkit_state: Callable[[], bool] | None = None
     model_call_budget: ModelCallBudget | None = None
     turn_control: TurnLoopControl | None = None

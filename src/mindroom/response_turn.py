@@ -455,6 +455,7 @@ class ResponseTurnContext:
     reusable_build: AgentBuild | None = None
     # Primary-process state carried across builds in this reply, not conversation history.
     initial_toolkit_state: InitialToolkitState | None = None
+    allow_toolkit_checkpoint_io: bool = True
     owner_run: OwnerRun | None = None
     goal_start_invocation: str | None = None
 

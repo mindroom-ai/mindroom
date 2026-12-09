@@ -728,6 +728,7 @@ async def _start_agent_run(
     hooks = replace(
         _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated, on_login_fallback=on_login_fallback),
         on_toolkit_state=capture_toolkit_state,
+        allow_toolkit_checkpoint_io=run_context.turn.allow_toolkit_checkpoint_io,
     )
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
@@ -1434,6 +1435,7 @@ async def run_delegated_child_response(
         requester_id=identity.requester_id,
         matrix_run_metadata=None,
         initial_toolkit_state=initial_toolkit_state,
+        allow_toolkit_checkpoint_io=observation is None or observation.allow_toolkit_checkpoint_io,
         active_model_name=child.model_name,
         transient_enrichment_items=(
             () if knowledge is None else tuple(append_knowledge_availability_enrichment((), knowledge.unavailable))

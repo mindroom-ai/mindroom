@@ -304,32 +304,42 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
     [
         ("absent", "no retained turn to resume"),
         ("other-parent", "Delegation child no longer matches its parent run"),
-        ("legacy-handle", "Delegation child no longer matches its parent run"),
+        ("parentless", "Delegation child no longer matches its parent run"),
+        ("legacy-handle", None),
         ("wrong-session", "session no longer matches its retained session"),
         ("wrong-target", "target no longer matches its retained session"),
         ("terminal-session", "session no longer matches its retained session"),
         ("wrong-run", None),
     ],
 )
-async def test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io(  # noqa: PLR0915
+async def test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io(  # noqa: C901, PLR0912, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tamper: str,
     reason: str | None,
 ) -> None:
-    """Only the child of the approved parent may resume; a victim's real Daytona checkpoint is not even opened."""
+    """A retained child needs a verified parent binding before touching any toolkit checkpoint."""
     paths = _runtime_paths(tmp_path)
-    config = _config(paths, child_tools=("daytona", "report"))
+    config = _config(paths, child_tools=("daytona", "report", "thread_model"))
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
     identity = _leader_identity()
     sdk = FakeDaytona(monkeypatch)
     get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "fixture-key"})
     delegate = calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report"))
     cd = calls(tool_call("daytona_run", "cd", action="shell", command="cd project"))
     gated = calls(tool_call("write_report", "same-call"))
+    continuation = [answer("Child done")]
+    if tamper == "legacy-handle":
+        continuation = [
+            calls(tool_call("daytona_run", "probe", action="shell", command="cd project")),
+            calls(tool_call("write_report", "same-run-pause")),
+            calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+            calls(tool_call("write_report", "next-call")),
+        ]
     ScriptedAgents(
         {
             "leader": ScriptedModel([delegate, delegate, answer("Parent done")]),
-            "code": ScriptedModel([cd, gated, cd, gated, answer("Child done")]),
+            "code": ScriptedModel([cd, gated, cd, gated, *continuation]),
         },
     ).install(monkeypatch)
 
@@ -347,13 +357,16 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
 
     with registered_report_tool() as report:
         paused, original = await pause("parent-run")
-        _, other = await pause("victim-parent-run")
+        victim_paused, other = await pause("victim-parent-run")
         [child], [victim] = original.children, other.children
         checkpoint = {"session_id": victim.session_id, "run_id": victim.run_id, "agent_id": "code"}
         expected = await aload_toolkit_run_state(paths, **checkpoint)
         assert expected is not None
         assert expected["daytona"]["working_directory"] == "/home/daytona/project"
-        if tamper in {"other-parent", "legacy-handle"}:
+        checkpoint_path = toolkit_run_state._checkpoint_path(paths, victim.session_id, victim.run_id)
+        checkpoint_bytes = checkpoint_path.read_bytes()
+        creations_before_resume = sdk.created.copy()
+        if tamper in {"other-parent", "legacy-handle", "parentless"}:
             forged = replace(victim, parent_requirement_id=child.parent_requirement_id)
         elif tamper == "wrong-target":
             forged = replace(child, child_agent_name="leader")
@@ -372,9 +385,11 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
                 forged.subagent_id = "0" * 32
         handles = paths.storage_root / "subagent_sessions"
         handle = handles / f"{forged.subagent_id}.json"
-        if tamper == "legacy-handle":
+        if tamper in {"legacy-handle", "parentless"}:
             payload = json.loads(handle.read_bytes())
             assert payload.pop("parent_run_id") == "victim-parent-run"
+            if tamper == "parentless":
+                payload["parent_run_id"] = None
             handle.write_text(json.dumps(payload))
         saved_handle = handle.read_bytes() if handle.exists() else None
         victim_handle = handles / f"{victim.subagent_id}.json"
@@ -388,7 +403,32 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         assert storage.patch_run_metadata(paused.session_id, paused.run_id, {DELEGATION_STATE_KEY: tampered.to_dict()})
 
         with patch.object(toolkit_run_state, "_checkpoint_path", wraps=toolkit_run_state._checkpoint_path) as access:
-            if reason is None:
+            if tamper == "legacy-handle":
+                # The original card cannot authorize the other child's tool.
+                presented = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+                assert isinstance(presented, PausedAttempt)
+                assert report.written == []
+                # Exercise the I/O guard with the genuinely issued card for the same legacy handle.
+                paused_again = await _approve_the_child_s_pending_call(config, paths, victim_paused, "card-1")
+                assert isinstance(paused_again, PausedAttempt)
+                effect = _child_record(victim, config, paths)
+                [probe] = [tool for tool in effect.tools or () if tool.tool_call_id == "probe"]
+                assert "no valid sandbox state checkpoint" in str(probe.result)
+                result = await _approve_the_child_s_pending_call(config, paths, paused_again, "card-2")
+                assert isinstance(result, PausedAttempt)
+                assert [tool.tool_call_id.rsplit(":", 1)[-1] for tool in result.tools] == ["next-call"]
+                [replacement] = DelegationState.from_metadata(
+                    _parent_record(config, paths, identity, victim_paused.run_id).metadata,
+                ).children
+                assert replacement.model_name == "alternate"
+                assert replacement.run_id != victim.run_id
+                accessed = {entry.args[1:] for entry in access.call_args_list}
+                assert accessed <= {
+                    (paused.session_id, paused.run_id),
+                    (victim_paused.session_id, victim_paused.run_id),
+                }
+                assert report.written == ["written", "written"]
+            elif reason is None:
                 result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
                 assert isinstance(result, CompletedApprovalRun)
                 assert result.response_text.endswith("Parent done")
@@ -403,9 +443,50 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
                 assert (handle.read_bytes() if handle.exists() else None) == saved_handle
 
     assert not sdk.lookups
-    assert await aload_toolkit_run_state(paths, **checkpoint) == expected
-    assert victim_handle.read_bytes() == saved_victim_handle
-    assert _child_record(victim, config, paths).to_dict() == saved_victim_run
+    assert sdk.created == creations_before_resume
+    assert checkpoint_path.read_bytes() == checkpoint_bytes
+    if tamper != "legacy-handle":
+        assert victim_handle.read_bytes() == saved_victim_handle
+        assert _child_record(victim, config, paths).to_dict() == saved_victim_run
+
+
+@pytest.mark.asyncio
+async def test_legacy_stateless_child_approval_survives_reconstruction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-upgrade approval with no parent binding can still complete without stateful toolkits."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel([calls(tool_call("write_report", "same-call")), answer("Child done")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        [child] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
+        handle = paths.storage_root / "subagent_sessions" / f"{child.subagent_id}.json"
+        payload = json.loads(handle.read_bytes())
+        assert payload.pop("parent_run_id") == "parent-run"
+        handle.write_text(json.dumps(payload))
+
+        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Parent done")
+    assert _child_record(child, config, paths).status is RunStatus.completed
+    assert report.written == ["written"]
 
 
 @pytest.mark.asyncio
@@ -2535,7 +2616,7 @@ async def _approve_the_child_s_pending_call(
     The executor reads the leader's and the child's paused runs from storage alone.
     """
     identity = _leader_identity()
-    state = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata)
+    state = DelegationState.from_metadata(_parent_record(config, paths, identity, paused.run_id).metadata)
     [tool] = state.pending_tools
     call_id = str(tool["tool_call_id"])
     return await resume(

@@ -283,6 +283,7 @@ class ResumeRunner:
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
     on_login_fallback: Callable[[ModelSelected], None] | None = None
     on_toolkit_state: Callable[[InitialToolkitState | None], None] | None = None
+    allow_toolkit_checkpoint_io: bool = True
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
@@ -327,7 +328,11 @@ class ResumeRunner:
             ),
             steering=self.steering,
         )
-        return replace(hooks, on_toolkit_state=self.on_toolkit_state) if self.on_toolkit_state is not None else hooks
+        return replace(
+            hooks,
+            on_toolkit_state=self.on_toolkit_state,
+            allow_toolkit_checkpoint_io=self.allow_toolkit_checkpoint_io,
+        )
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""

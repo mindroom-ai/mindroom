@@ -182,6 +182,7 @@ class ChildRunObservation:
     # What the subagent turns whose results the child's run received cost, which its settlement adds to its own.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     budget_hard_stop: bool = False
+    allow_toolkit_checkpoint_io: bool = True
 
     def restore_approval_spend(self, carried_cost: SubagentCost | None) -> None:
         """Charge settled descendants of this paused run, excluding receipts already deducted at restart."""
@@ -325,9 +326,9 @@ async def reserve_child_turn(
     runtime_paths: RuntimePaths,
     allow_create: bool = True,
     parent_run_id: str | None = None,
-) -> None:
-    """Claim a turn and adopt an exact retained attempt if its parent snapshot is stale."""
-    retained = await reserve_subagent_turn(
+) -> bool:
+    """Claim the exact turn, adopt any retained attempt, and report whether it can access checkpoints."""
+    retained, parent_verified = await reserve_subagent_turn(
         child,
         owner=owner,
         runtime_paths=runtime_paths,
@@ -336,6 +337,7 @@ async def reserve_child_turn(
     )
     if retained is not None:
         child.adopt_retained_attempt(retained)
+    return parent_verified
 
 
 def note_child_run_id(
@@ -780,6 +782,7 @@ async def child_run_context(
     carried_cost: SubagentCost | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
+    allow_toolkit_checkpoint_io: bool = True,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -814,6 +817,7 @@ async def child_run_context(
         subagent_cost=received,
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
+        allow_toolkit_checkpoint_io=allow_toolkit_checkpoint_io,
     )
     _open_feed(observation, context)
     budget = _register_child_budget(child, parent)

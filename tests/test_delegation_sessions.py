@@ -95,14 +95,14 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
         *(reserve_subagent_turn(turn, owner=owner, runtime_paths=paths) for turn in turns),
         return_exceptions=True,
     )
-    assert sum(result is None for result in results) == 1
+    assert results.count((None, True)) == 1
     assert sum(isinstance(result, SubagentSessionError) for result in results) == 1
-    winner = turns[results.index(None)]
+    winner_index = results.index((None, True))
+    winner = turns[winner_index]
     winner.status = "paused"
     await update_subagent_turn(winner, paths)
     stale = replace(winner, run_id="older-attempt", model_name="older-model")
-    retained = await reserve_subagent_turn(stale, owner=owner, runtime_paths=paths)
-    assert retained == winner
+    assert await reserve_subagent_turn(stale, owner=owner, runtime_paths=paths) == (winner, True)
     assert stale.run_id == "older-attempt"
     assert stale.model_name == "older-model"
     await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
@@ -114,7 +114,7 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
     assert retained.delegation_id == winner.delegation_id
     assert retained.status == "paused"
     with pytest.raises(SubagentSessionError, match="busy or awaiting approval"):
-        await reserve_subagent_turn(turns[1 - results.index(None)], owner=owner, runtime_paths=paths)
+        await reserve_subagent_turn(turns[1 - winner_index], owner=owner, runtime_paths=paths)
     config.agents["leader"].worker_scope = "user"
     with pytest.raises(SubagentSessionError, match="storage scope changed"):
         await load_subagent(subagent_id, owner=owner, **options)

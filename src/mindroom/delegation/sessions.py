@@ -291,11 +291,11 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
     runtime_paths: RuntimePaths,
     allow_create: bool = True,
     parent_run_id: str | None = None,
-) -> DelegationChild | None:
-    """Reserve a fresh turn or recover an exact retained turn without creating one on resume."""
+) -> tuple[DelegationChild | None, bool]:
+    """Reserve a fresh turn or return the retained turn, and report whether its parent binding is verified."""
     path = _path(child.subagent_id, runtime_paths)
 
-    def reserve() -> DelegationChild | None:  # noqa: C901 - all checks share the reservation lock
+    def reserve() -> tuple[DelegationChild | None, bool]:  # noqa: C901 - checks share the reservation lock
         create_directory_durable(path.parent, mode=0o700)
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
@@ -321,11 +321,18 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                     if previous.child_agent_name != child.child_agent_name:
                         msg = "Delegation child target no longer matches its retained session"
                         raise RuntimeError(msg)
-                    if parent_run_id is not None and payload.get("parent_run_id") != parent_run_id:
+                    # LEGACY_COMPAT: retained subagent handles without a parent binding.
+                    # Legacy format: subagent_sessions/<handle>.json omitted parent_run_id.
+                    # Last legacy release: v2026.12.315; the new writer always includes the binding.
+                    # Handling: resume without checkpoint I/O so stateful toolkits fail closed. Reject null/mismatch.
+                    # Coverage: tests/test_delegation_execution.py::test_legacy_stateless_child_approval_survives_reconstruction
+                    # and test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io.
+                    has_parent_binding = "parent_run_id" in payload
+                    if parent_run_id is not None and has_parent_binding and payload["parent_run_id"] != parent_run_id:
                         msg = "Delegation child no longer matches its parent run"
                         raise RuntimeError(msg)
                     # The retained attempt supplies the run ID; the parent's snapshot may be stale.
-                    return previous
+                    return previous, parent_run_id is None or has_parent_binding
                 if not allow_create:
                     msg = "Delegation child no longer matches its retained turn"
                     raise RuntimeError(msg)
@@ -347,7 +354,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                 {"owner": _owner(owner), "parent_run_id": parent_run_id, "child": asdict(child)},
                 strict_atomic_replace=True,
             )
-        return None
+        return None, True
 
     return await run_blocking_until_complete(reserve)
 

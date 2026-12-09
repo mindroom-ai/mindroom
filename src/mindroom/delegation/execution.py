@@ -284,6 +284,7 @@ async def _run_child(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
+    allow_toolkit_checkpoint_io: bool,
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
@@ -302,6 +303,7 @@ async def _run_child(
         carried_cost=carried_cost,
         resume=not fresh,
         steering=steering,
+        allow_toolkit_checkpoint_io=allow_toolkit_checkpoint_io,
     ) as observation:
         with approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
             response = await _execute_child(
@@ -483,6 +485,7 @@ async def _execute_child(  # noqa: C901 - resume a paused child and settle its p
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
         on_toolkit_state=capture_toolkit_state,
+        allow_toolkit_checkpoint_io=observation.allow_toolkit_checkpoint_io,
     )
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
@@ -872,7 +875,7 @@ async def _run_job_child(  # noqa: C901
                 # From here on, recovery after a crash settles the child's audit record from the job's saved child.
                 await runtime.save_adapter(job_id, child=child_snapshot(child))
             # Publish only after reserving the turn, so a competing follow-up cannot replace its mailbox.
-            await reserve_child_turn(
+            allow_checkpoint_io = await reserve_child_turn(
                 child,
                 owner=owner,
                 runtime_paths=runtime_paths,
@@ -900,6 +903,7 @@ async def _run_job_child(  # noqa: C901
                 config=config,
                 approval_calls=None,
                 fresh=True,
+                allow_toolkit_checkpoint_io=allow_checkpoint_io,
                 prompt=prompt,
                 steering=steering,
             )
@@ -921,6 +925,7 @@ async def _run_job_child(  # noqa: C901
                     config=live_delegation_config(config),
                     approval_calls=calls,
                     fresh=False,
+                    allow_toolkit_checkpoint_io=allow_checkpoint_io,
                     steering=steering,
                 )
         except asyncio.CancelledError:
@@ -1356,8 +1361,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             parent_run_id=caller_run_id,
         )
         # Validate the primary-owned handle before either running or settling a retained child.
-        if not fresh:
-            await reserve(allow_create=False)
+        allow_checkpoint_io = fresh or await reserve(allow_create=False)
         if child.result is None:
             # Scope violations must propagate; they are not ordinary child failures.
             _validate_child_scope(child, target, caller_identity=caller_identity, config=config, depth=delegation_depth)
@@ -1372,7 +1376,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
-                    await reserve()
+                    allow_checkpoint_io = await reserve()
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,
@@ -1381,6 +1385,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     refresh_scheduler=refresh_scheduler,
                     approval_calls=child_calls,
                     fresh=fresh,
+                    allow_toolkit_checkpoint_io=allow_checkpoint_io,
                 )
                 channel = child_outcome.parent_channel
                 if child_calls is not None and on_event is not None:
