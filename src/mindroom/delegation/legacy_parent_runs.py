@@ -268,9 +268,7 @@ async def _settle_orphans(orphans: Iterable[_Session], config: Config, runtime_p
     for entry in orphans:
         child = replace(entry.child)
         try:
-            if child.child_agent_name in config.agents and all(
-                name in config.agents for name in child.storage_bindings
-            ):
+            if child.child_agent_name in config.agents or child.child_agent_name in child.storage_bindings:
                 await interrupt_child(
                     child,
                     config=config,

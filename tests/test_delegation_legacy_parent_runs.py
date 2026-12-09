@@ -823,17 +823,66 @@ async def test_failed_binding_write_aborts_startup_with_ready_approval_intact(
 
 
 @pytest.mark.asyncio
+async def test_startup_cancels_an_orphans_grandchild_when_its_caller_was_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A removed caller's orphan still has frozen storage for recovering its paused descendant."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    ScriptedAgents(
+        {
+            "leader": ScriptedModel([calls(tool_call("run_subagent", "delegate", agent_name="code", task="Report"))]),
+            "code": ScriptedModel(_child_script(nested=True, retry=False, siblings=1)),
+        },
+    ).install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "Delegate",
+            run_id="parent-run",
+            config=config,
+            runtime_paths=paths,
+            identity=_leader_identity(),
+        )
+        assert isinstance(paused, PausedAttempt)
+        [card] = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
+        child_id, grandchild_id, _ = card.tool_call_id.split(":")
+        root = subagent_sessions_dir(paths)
+        child_path, grandchild_path = root / f"{child_id}.json", root / f"{grandchild_id}.json"
+        child = strip_parent_run_binding(child_path)["child"]
+        grandchild = strip_parent_run_binding(grandchild_path)["child"]
+        assert child["status"] == grandchild["status"] == "paused"
+        assert "leader" in child["storage_bindings"]
+        del config.agents["leader"]
+
+        async with _open_journal(tmp_path / "journal.db") as store:
+            with _without_parent_reads(paused.run_id):
+                await backfill_legacy_subagent_parent_runs(store, config, paths)
+
+        _assert_unbound_failure(child_path)
+        retained = json.loads(grandchild_path.read_text())
+        assert retained["parent_run_id"] == child["run_id"]
+        assert retained["child"]["status"] == "cancelled"
+        assert retained["child"]["result"] == RESTART_INTERRUPTION_REASON
+        assert (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
+        assert report.written == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "removed_agent",
-    [None, "code", "leader"],
-    ids=["configured", "removed-target", "removed-caller"],
+    ("remove_target", "frozen_target"),
+    [(False, True), (True, True), (True, False)],
+    ids=["configured", "removed-with-binding", "removed-without-binding"],
 )
 async def test_a_legacy_pause_without_a_record_does_not_block_the_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    removed_agent: str | None,
+    *,
+    remove_target: bool,
+    frozen_target: bool,
 ) -> None:
-    """A pre-record wait is settled without a binding, even after its caller or target is removed."""
+    """A pre-record wait is settled without a parent binding, even after its target is removed."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     options = {"config": config, "runtime_paths": paths, "identity": _leader_identity()}
@@ -850,12 +899,16 @@ async def test_a_legacy_pause_without_a_record_does_not_block_the_receipt(
         legacy = strip_parent_run_binding(path)
         del legacy["parent_run_id"]
         legacy["child"]["record_locator"] = {}
+        if not frozen_target:
+            del legacy["child"]["storage_bindings"]["code"]
         path.write_text(json.dumps(legacy))
-        boot_config = config.model_copy(
-            update={"agents": {k: v for k, v in config.agents.items() if k != removed_agent}},
+        boot_config = (
+            config.model_copy(update={"agents": {"leader": config.agents["leader"]}}) if remove_target else config
         )
         blockers: list[str] = []
-        unread_runs = [paused.run_id, legacy["child"]["run_id"]] if removed_agent else [paused.run_id]
+        unread_runs = [paused.run_id]
+        if remove_target and not frozen_target:
+            unread_runs.append(legacy["child"]["run_id"])
         async with _open_journal(tmp_path / "journal.db") as store:
             with _without_parent_reads(*unread_runs):
                 await backfill_legacy_subagent_parent_runs(store, boot_config, paths, blockers=blockers)
