@@ -22557,6 +22557,19 @@ Key contracts:
 - **Reload safety:** Registrations are token-fenced. During hot reload, the new lifespan atomically replaces the plugin's registration; when the old lifespan exits, its teardown leaves the replacement intact, and any call to the old `EventSourceEmitter.emit(...)` fails closed with `EventSourceInactiveError`.
 - **Access control & hooks on `EventSource`:** Override `describe_for_user(ctx) -> EventSourceDescriptor | None` to restrict which users can discover or subscribe to your source (returning `None` hides the source; otherwise any user with the `triggers` tool can subscribe). Always authenticate incoming webhook requests in your route before calling `event_source_emitter(...).emit(...)`. You can also override `validate_subscription(ctx, *, kind, match, existing_binding=None) -> ValidatedSubscription`, `matches_rule(rule, event, *, audience=None, has_thread_binding=False) -> bool`, `dry_run_audience(rule)`, `check_delivery_access(ctx, *, rule, event=None) -> EventSourceAccessDenial | None`, and `check_history_access(ctx, *, rule, event=None)` for per-user discovery, OAuth or room-privacy checks, ephemeral audience filtering, and private history gating. `EventSourceDescriptor.private_room_only` controls core listing visibility for non-owners, while plugins must enforce room and user access inside `validate_subscription`, `check_delivery_access` (returning `EventSourceAccessDenial`), and `check_history_access`. Returning `EventSourceAccessDenial(reason=..., retry=True)` retries the firing later, whereas `retry=False` (the default) skips it permanently.
 
+### Wake-message limits
+
+When MindRoom renders `<untrusted_event_data>` in a reactive wake message, it limits `title`, `summary`, and `text` to 8,000 characters each.
+Longer values keep the first 8,000 characters followed by `[... <N> characters truncated ...]`, where `<N>` is the number omitted.
+
+The same 8,000-character limit applies to the unindented JSON serialization of `data`.
+If that JSON exceeds the limit, `data` becomes a string containing the first 8,000 characters of the JSON and the same truncation marker, so putting a long document in `data` does not preserve it verbatim.
+
+When cheap triage (`triage_instructions`) is enabled, it evaluates a smaller excerpt: up to 2,000 UTF-8 bytes each for `title`, `summary`, `text`, and the unindented JSON serialization of `data`, and up to 10,000 UTF-8 bytes for the full pretty-printed payload inside `<untrusted_event_data>`.
+
+If your agent needs a long document verbatim (such as an email or incident report), give it a separate way to read the original.
+For example, emit an identifier or summary and let the agent retrieve the full document through a plugin tool or an external reference.
+
 ### Delivery receipts
 
 `await emitter.delivery_receipts(owner_user_id=..., event_id=..., dedupe_key=..., trigger_id=..., room_id=...)` reconciles an emitted event against the retained firings for one owner and the emitter's source; `emit` itself returns only the number enqueued.
@@ -22568,6 +22581,7 @@ The HTTP helper answers 400 if neither `event_id` nor `dedupe_key` is supplied o
 `EventSourceDeliveryReceipts` reports `outcome="found"` with all matches, or `"unknown"` with no receipts; `"unknown"` is not proof that delivery failed or never happened.
 Each `EventSourceDeliveryReceipt` contains the trigger, room, source event and dedupe IDs, timestamps, and firing status, but no event payload or trigger settings.
 Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered`.
+A `delivered` receipt confirms delivery of the rendered wake message, including any truncation applied at dispatch (see [wake-message limits](#wake-message-limits)).
 A `not_delivered` receipt means MindRoom reached a terminal firing status (`triaged_no`, `failed`, or `skipped`) without recording a Matrix delivery, but the homeserver may still have accepted the send if its acknowledgment was lost before retries ran out or the rule expired.
 Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
 The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
