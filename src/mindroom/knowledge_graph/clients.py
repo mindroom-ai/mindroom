@@ -287,16 +287,17 @@ class UnusedCrossEncoder(CrossEncoderClient):
 
 
 class _GuardedRelateTransaction(RelateTransaction):
-    # Reason: Graphiti 0.32.1 leaves the transaction lease held on an indeterminate commit, so close
-    # either raises LeaseOwnershipError (in the owner) or waits forever. Release it in the owning task
-    # and quarantine the handle, as for an ordinary (implicit) commit failure. Never retry the write here.
+    # Reason: Graphiti 0.32.1 leaves the lease held on an indeterminate commit and can leave the
+    # native transaction open when a queued commit is cancelled. Release the lease in the owning task
+    # and quarantine the handle so closing it discards uncommitted work. Never retry the write here.
     # Upstream: graphiti_core/driver/relate/_session/_transaction.py, RelateTransaction.commit.
-    # Remove when: Graphiti marks the store failed and releases the lease on an indeterminate commit.
+    # Remove when: Graphiti releases the lease and discards uncommitted work or marks the store failed on both paths.
     # Coverage: tests/test_knowledge_graph_store.py::test_indeterminate_commit_disposes_the_handle
+    #           tests/test_knowledge_graph_store.py::test_cancelled_queued_commit_disposes_the_handle
     async def commit(self) -> str | None:
         try:
             return await super().commit()
-        except TransactionOutcomeIndeterminateError:
+        except (TransactionOutcomeIndeterminateError, asyncio.CancelledError):
             self._store._state = StoreState.FAILED
             await self._release()
             raise

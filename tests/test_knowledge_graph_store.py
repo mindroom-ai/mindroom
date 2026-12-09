@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Mapping
+from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -53,7 +54,7 @@ from mindroom.knowledge_graph.store import (
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from contextlib import AbstractAsyncContextManager
 
     from graphiti_core.driver.driver import GraphDriver, GraphDriverSession
@@ -1276,6 +1277,49 @@ async def test_indeterminate_commit_disposes_the_handle(store: GraphitiStore) ->
     assert entity is not None
     assert entity.name == "Alice"
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_commit_disposes_the_handle(store: GraphitiStore) -> None:
+    """A commit cancelled before reaching RelateDB must not leave its write on a reusable handle."""
+
+    async def cancel_then_write() -> None:
+        async with store._graphiti_client(ALPHA) as graphiti:
+            driver = graphiti.driver
+            assert isinstance(driver, MindRoomRelateDriver)
+            native = _native(graphiti)
+            executor = native._worker._executor
+            submit = executor.submit
+            queued_commit: Future[object] = Future()
+
+            def submit_with_queued_commit(function: Callable[..., object], *args: object) -> Future[object]:
+                if function != native._commit_native:
+                    return submit(function, *args)
+                # Leave the commit pending so the owner worker cancels it before it runs.
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+                return queued_commit
+
+            with (
+                patch.object(executor, "submit", submit_with_queued_commit),
+                pytest.raises(asyncio.CancelledError) as raised,
+            ):
+                async with native.transaction() as tx:
+                    await tx.execute("CREATE (:Entity {name: 'cancelled'})")
+            assert raised.value.__cause__ is None
+            assert queued_commit.cancelled()
+            assert native._gate.owner is None
+            assert driver.failed
+
+        assert native.state is StoreState.CLOSED
+        async with store._graphiti_client(ALPHA) as fresh:
+            assert _native(fresh) is not native
+            await fresh.driver.execute_query("CREATE (:Entity {name: 'kept'})")
+            records, _, _ = await fresh.driver.execute_query("MATCH (n:Entity) RETURN n.name AS name")
+            assert records == [{"name": "kept"}]
+
+    await asyncio.wait_for(store._run(cancel_then_write()), timeout=10)
 
 
 @pytest.mark.asyncio
