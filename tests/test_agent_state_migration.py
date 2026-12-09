@@ -15,6 +15,7 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools, _profile_dir
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.memory.config import _get_memory_config
 from mindroom.orchestration import agent_state_migration
@@ -29,8 +30,10 @@ from mindroom.private_storage.private_instance_identity_store import (
 from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.session_storage import legacy_agno3_conversion, preflight
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.storage_format import StorageFormatError, check_storage_format, finalize_storage_format
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -250,33 +253,61 @@ def test_bridge_refuses_unverified_namespace_symlinks(tmp_path: Path, relative: 
     assert not (tmp_path / "agent_state").exists()
 
 
-@pytest.mark.parametrize("target_kind", ["missing", "file", "primary", "primary-state", "legacy", "linked-agent"])
+@pytest.mark.parametrize(
+    "target_kind",
+    ["missing", "file", "primary", "primary-parent", "primary-state", "linked-agent", "linked-sessions"],
+)
 def test_bridge_refuses_unsafe_linked_agents_namespace(tmp_path: Path, target_kind: str) -> None:
-    """Only a real, disjoint, workspace-only agents directory may be linked at the namespace boundary."""
+    """A link must name a disjoint directory, and only the operator can redirect the namespace itself."""
     root = tmp_path / "store"
     root.mkdir()
     target = tmp_path / "linked"
-    legacy = None
-    if target_kind == "legacy":
-        legacy = _write(target / "code/sessions/code.db", b"legacy state")
-    elif target_kind == "linked-agent":
-        target.mkdir()
-        (target / "code").symlink_to(tmp_path, target_is_directory=True)
+    if target_kind in {"linked-agent", "linked-sessions"}:
+        link = target / ("code" if target_kind == "linked-agent" else "code/sessions")
+        link.parent.mkdir(parents=True)
+        link.symlink_to(tmp_path, target_is_directory=True)
     elif target_kind == "file":
         _write(target, b"not a directory")
     elif target_kind == "primary":
         target = root
+    elif target_kind == "primary-parent":
+        target = root.parent
     elif target_kind == "primary-state":
         target = root / "agent_state"
         target.mkdir()
     (root / "agents").symlink_to(target, target_is_directory=True)
 
-    detail = "symlinked namespace contains legacy agent state" if legacy else "Agent state v2 migration blocked"
-    with pytest.raises(StorageFormatError, match=detail):
+    with pytest.raises(StorageFormatError, match="Agent state v2 migration blocked"):
         agent_state_migration.migrate_agent_state(root)
     assert not agent_state_migration.agent_state_migration_complete(root)
-    if legacy is not None:
-        assert legacy.read_bytes() == b"legacy state"
+
+
+@pytest.mark.parametrize("mounted", ["nested-source", "destination", "destination-agents"])
+def test_bridge_checks_mounts_when_agents_is_linked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mounted: str,
+) -> None:
+    """Only the linked source root itself may be a mount, not its legacy state or destination."""
+    root = tmp_path / "store"
+    target = tmp_path / "agents-volume"
+    source = _write(target / "shared/sessions/shared.db", b"legacy data")
+    root.mkdir()
+    (root / "agents").symlink_to(target, target_is_directory=True)
+    destination = root / "agent_state/agents"
+    destination.mkdir(parents=True)
+    mounted_path = {
+        "nested-source": source.parent,
+        "destination": destination.parent,
+        "destination-agents": destination,
+    }[mounted]
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target, mounted_path])
+
+    with pytest.raises(StorageFormatError, match="nested mount in agent state migration"):
+        agent_state_migration.migrate_agent_state(root)
+    assert source.read_bytes() == b"legacy data"
+    assert not (root / "agent_state/.migration-v2").exists()
 
 
 @pytest.mark.parametrize("unsafe_symlink", [False, True])
@@ -516,23 +547,49 @@ def test_primary_workspace_resolution_refuses_every_link_component(tmp_path: Pat
         assert not list(target.iterdir())
 
 
-def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_separate(tmp_path: Path) -> None:
-    """Relocation accepts a linked workspace-only volume without moving its files or following child links."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_history", [False, True], ids=["workspace-only", "v1-history"])
+async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_separate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_history: bool,
+) -> None:
+    """The v2 upgrade keeps linked workspaces in place and reopens history at its relocated path."""
     paths, config = _setup(tmp_path)
     target = tmp_path / "agents-volume"
     note = _write(target / "shared/workspace/notes.txt", b"workspace")
-    paths.storage_root.mkdir()
+    _write(paths.storage_root / "tracking/storage_format.json", b'{"format_version": 1}')
     link = paths.storage_root / "agents"
     link.symlink_to(target, target_is_directory=True)
+    legacy_database = target / "shared/sessions/shared.db"
+    if has_history:
+        store = create_agent_state_storage("shared", target / "shared")
+        seed_session(
+            store,
+            ConversationSession(
+                kind="agent",
+                owner_id="shared",
+                session_id="saved",
+                runs=[RunRecord(run_id="saved-run", status=RunStatus.completed, metadata={"note": "persisted"})],
+            ),
+        )
+        assert store.path == legacy_database
+        assert legacy_database.is_file()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target])
 
-    agent_state_migration.migrate_agent_state(paths.storage_root)
+    assert not await prepare_runtime_storage(paths)
     assert agent_state_migration.agent_state_migration_complete(paths.storage_root)
     assert resolve_agent_runtime("shared", config, paths, None, create=True).workspace.root == note.parent
     assert note.read_bytes() == b"workspace"
-    assert create_session_storage("shared", config, paths, None).path == (
-        paths.storage_root / "agent_state/agents/shared/sessions/shared.db"
-    )
-    assert link.is_symlink()
+    assert link.readlink() == target
+    assert not legacy_database.exists()
+    reopened = create_session_storage("shared", config, paths, None)
+    assert reopened.path == paths.storage_root / "agent_state/agents/shared/sessions/shared.db"
+    if has_history:
+        session = reopened.load_session("saved")
+        assert session is not None
+        assert [(run.run_id, run.metadata) for run in session.runs] == [("saved-run", {"note": "persisted"})]
 
 
 @pytest.mark.parametrize("dedicated", [False, True])

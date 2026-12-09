@@ -80,14 +80,19 @@ def migrate_agent_state(storage_root: Path) -> None:
     storage_root.mkdir(parents=True, exist_ok=True)
     try:
         with open_directory_within_root(storage_root) as root:
-            selected = _preflight(storage_root, root)
+            linked_agents = _linked_agents_directory(storage_root) if (storage_root / "agents").is_symlink() else None
+            selected = _preflight(storage_root, root, linked_agents)
             with open_durable_directory_within_root(root, AGENT_STATE_MIGRATION_STAGING, mode=0o700) as staging:
                 # A crash before publication can leave a partial payload here, never in the final destination.
                 with suppress(FileNotFoundError):
                     os.unlink("payload", dir_fd=staging)
                 for relative in selected:
+                    source_root: Path | int = root
+                    source_parent = relative.parent
+                    if linked_agents is not None and relative.parts[0] == "agents":
+                        source_root, source_parent = linked_agents, source_parent.relative_to("agents")
                     with (
-                        open_directory_within_root(root, relative.parent) as source,
+                        open_directory_within_root(source_root, source_parent) as source,
                         open_durable_directory_within_root(
                             root,
                             _AGENT_STATE_ROOT / relative.parent,
@@ -134,27 +139,32 @@ def _reject(relative: Path, detail: str) -> NoReturn:
     raise ValueError(msg)
 
 
-def _preflight(storage_root: Path, root: int) -> list[Path]:
+def _preflight(storage_root: Path, root: int, linked_agents: Path | None) -> list[Path]:
     """Find and validate every selected tree before changing anything in the source or destination."""
     mounts = frozenset(linux_mountpoints()) if sys.platform == "linux" else frozenset()
-    device = os.fstat(root).st_dev
     selected: list[Path] = []
 
-    def check_mount(relative: Path, info: os.stat_result) -> None:
-        if info.st_dev != device or storage_root / relative in mounts:
-            _reject(relative, "nested mount in agent state migration")
-        if relative == Path("agents") and stat.S_ISLNK(info.st_mode):
-            _reject(relative, "symlinked namespace contains legacy agent state")
+    def mount_checker(base: Path, directory: int, prefix: Path = Path()) -> Callable[[Path, os.stat_result], None]:
+        device = os.fstat(directory).st_dev
 
+        def check(relative: Path, info: os.stat_result) -> None:
+            child = relative.relative_to(prefix)
+            # The linked namespace itself may be a separate volume; its descendants may not cross mounts.
+            if child.parts and (info.st_dev != device or base / child in mounts):
+                _reject(relative, "nested mount in agent state migration")
+
+        return check
+
+    check_mount = mount_checker(storage_root, root)
     for namespace in (Path("agents"), Path("private_instances")):
         if (info := _entry(root, namespace.name)) is not None:
+            linked = linked_agents if namespace == Path("agents") else None
             directory_context = (
-                open_directory_within_root(_linked_agents_directory(storage_root))
-                if namespace == Path("agents") and stat.S_ISLNK(info.st_mode)
-                else open_directory_within_root(root, namespace)
+                open_directory_within_root(linked) if linked else open_directory_within_root(root, namespace)
             )
             with directory_context as directory:
-                selected.extend(_scan_namespace(storage_root, directory, ((namespace, info),), check_mount))
+                check_source = mount_checker(linked, directory, namespace) if linked else check_mount
+                selected.extend(_scan_namespace(storage_root, directory, ((namespace, info),), check_source))
     # Include the stale staging payload: it is the first entry the migration may unlink.
     _scan_destination(root, AGENT_STATE_MIGRATION_STAGING / "payload", check_mount)
     for relative in selected:
