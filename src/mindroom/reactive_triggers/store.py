@@ -12,8 +12,10 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from mindroom.event_sources import EventSourceDeliveryReceipt, EventSourceReceiptReadError
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
+from mindroom.matrix.state import resolve_room_id
 from mindroom.reactive_triggers.models import (
     DisabledReason,
     ExternalEventSourceSpec,
@@ -38,8 +40,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.event_sources import EventSourceDeliveryState
 
 __all__ = [
+    "FIRING_RETENTION_SECONDS",
     "THREAD_KEY_TTL_SECONDS",
     "ClaimCheckResult",
     "ClaimResult",
@@ -56,10 +60,11 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
+_FIRING_EVENT_ID_SQL = "CASE WHEN json_valid(event_json) THEN json_extract(event_json, '$.event_id') END"
 _RETIRED_TRIGGER = """(
     (enabled = 0 AND disabled_reason IN ('once_consumed', 'pr_closed'))
     OR (enabled = 1 AND expires_at IS NOT NULL AND expires_at <= ?)
@@ -76,6 +81,7 @@ type _ScriptCheckDue = tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]
 _ONE_HOUR_SECONDS = 3600.0
 _MAX_BACKOFF_SECONDS = 300.0
 _BASE_BACKOFF_SECONDS = 5.0
+FIRING_RETENTION_SECONDS: int = 30 * 86400
 THREAD_KEY_TTL_SECONDS = 7 * 86400
 
 ClaimResult = Literal["claimed", "disabled", "expired", "cooldown", "rate_limited", "missing", "rule_replaced"]
@@ -214,7 +220,15 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_type ON reactive_triggers(source_type, enabled)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_room ON reactive_triggers(source_room_id)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_id ON reactive_triggers(source_id)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_owner "
+        "ON reactive_triggers(source_type, source_id, owner_user_id)"
+    ),
     "CREATE INDEX IF NOT EXISTS idx_trigger_firings_due ON trigger_firings(status, next_retry_at, id)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_trigger_firings_receipt_event "
+        f"ON trigger_firings(trigger_id, {_FIRING_EVENT_ID_SQL})"
+    ),
     (
         "CREATE INDEX IF NOT EXISTS idx_trigger_firings_hourly "
         "ON trigger_firings(trigger_id, status, claimed_at, updated_at)"
@@ -1221,6 +1235,53 @@ class ReactiveTriggerStore:
                 )
         return firings
 
+    def delivery_receipts(
+        self,
+        *,
+        source_id: str,
+        owner_user_ids: Collection[str],
+        runtime_paths: RuntimePaths,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
+        trigger_id: str | None = None,
+        room_id: str | None = None,
+    ) -> tuple[EventSourceDeliveryReceipt, ...]:
+        """Read matching retained firings for registered rules, including disabled and retired rules."""
+        owners = sorted(set(owner_user_ids))
+        if not owners:
+            return ()
+        placeholders = ", ".join("?" for _ in owners)
+        clauses = ["rt.source_type = 'external_event'", "rt.source_id = ?", f"rt.owner_user_id IN ({placeholders})"]
+        params = [source_id, *owners]
+        for column, value in (
+            ("rt.trigger_id", trigger_id),
+            (_FIRING_EVENT_ID_SQL, event_id),
+            ("f.dedupe_key", dedupe_key),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        query = (
+            f"SELECT rt.*, {_FIRING_EVENT_ID_SQL} AS event_id, f.dedupe_key, f.status, f.matrix_event_id, "  # noqa: S608
+            "f.created_at AS firing_created_at, f.updated_at AS firing_updated_at "
+            "FROM reactive_triggers rt "
+            "JOIN trigger_firings f ON f.trigger_id = rt.trigger_id AND f.rule_uid = rt.rule_uid "
+            f"WHERE {' AND '.join(clauses)} ORDER BY f.id ASC"
+        )
+        with self._read_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+
+        target_room = resolve_room_id(room_id, runtime_paths) if room_id is not None else None
+        receipts: list[EventSourceDeliveryReceipt] = []
+        for row in rows:
+            rule = _try_record_from_row(row)
+            if rule is None or not isinstance(rule.source, ExternalEventSourceSpec) or not rule.source.is_registered:
+                continue
+            resolved_room = resolve_room_id(rule.target.room_id, runtime_paths)
+            if target_room is None or target_room == resolved_room:
+                receipts.append(_delivery_receipt_from_row(row, resolved_room))
+        return tuple(receipts)
+
     def mark_triaged_no(self, firing_id: int, reason: str | None = None) -> bool:
         """Mark a pending firing as rejected by triage without consuming once=True or rate limits."""
         now = time.time()
@@ -1662,7 +1723,7 @@ class ReactiveTriggerStore:
     def prune_old_firings(
         self,
         *,
-        retention_seconds: float = 30 * 86400,
+        retention_seconds: float = FIRING_RETENTION_SECONDS,
         thread_key_ttl_seconds: float = THREAD_KEY_TTL_SECONDS,
         now: float | None = None,
     ) -> int:
@@ -1802,7 +1863,7 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if row is None:
         return None
     version = int(row["version"])
-    if version not in (1, 2, 3, 4, 5, _SCHEMA_VERSION):
+    if version not in (1, 2, 3, 4, 5, 6, _SCHEMA_VERSION):
         msg = f"Unsupported reactive triggers schema version: {row['version']}"
         raise ReactiveTriggerStoreError(msg)
     return version
@@ -2082,6 +2143,41 @@ def _firing_from_row(row: sqlite3.Row) -> FiringRecord:
         error_message=row["error_message"],
         created_at=float(row["created_at"]),
         updated_at=float(row["updated_at"]),
+    )
+
+
+def _delivery_receipt_from_row(row: sqlite3.Row, room_id: str) -> EventSourceDeliveryReceipt:
+    status = row["status"]
+    state: EventSourceDeliveryState
+    matrix_event_id = None
+    match status:
+        case "pending" | "claimed":
+            state = "pending"
+        case "delivered":
+            state = "delivered"
+            matrix_event_id = row["matrix_event_id"]
+            if not isinstance(matrix_event_id, str) or not matrix_event_id.strip():
+                msg = "Delivered firing is missing its Matrix event ID"
+                raise EventSourceReceiptReadError(msg)
+        case "triaged_no" | "failed" | "skipped":
+            state = "not_delivered"
+        case _:
+            msg = "Unrecognized delivery receipt firing status"
+            raise EventSourceReceiptReadError(msg)
+    event_id = row["event_id"]
+    if not isinstance(event_id, str) or not event_id:
+        msg = "Firing is missing its source event ID"
+        raise EventSourceReceiptReadError(msg)
+    return EventSourceDeliveryReceipt(
+        trigger_id=row["trigger_id"],
+        room_id=room_id,
+        event_id=event_id,
+        dedupe_key=row["dedupe_key"],
+        state=state,
+        firing_status=status,
+        matrix_event_id=matrix_event_id,
+        created_at=float(row["firing_created_at"]),
+        updated_at=float(row["firing_updated_at"]),
     )
 
 
