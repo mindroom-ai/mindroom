@@ -280,8 +280,14 @@ def resolve_agent_storage(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    *,
+    confine_shared_state_root: bool = False,
 ) -> ResolvedAgentStorage:
-    """Resolve canonical state roots without creating or reconciling workspace content."""
+    """Resolve canonical state roots without creating or reconciling workspace content.
+
+    A confined shared state root must be a direct child of the resolved ``agents/`` directory.
+    This permits an operator symlink for ``agents/`` and aliases between siblings within it.
+    """
     resolved_execution = resolve_agent_execution(
         agent_name,
         config,
@@ -299,10 +305,15 @@ def resolve_agent_storage(
             agent_name=agent_name,
         )
     else:
-        state_root = resolve_agent_state_storage_path(
+        state_path = resolve_agent_state_storage_path(
             agent_name=agent_name,
             base_storage_path=runtime_paths.storage_root,
-        ).resolve()
+        )
+        state_root = state_path.resolve()
+        agents_root = state_path.parent.resolve()
+        if confine_shared_state_root and state_root.parent != agents_root:
+            msg = f"Shared state root must resolve to a direct child of the resolved agents/ directory: {state_path}"
+            raise ValueError(msg)
     return ResolvedAgentStorage(
         execution=resolved_execution,
         state_root=state_root,
