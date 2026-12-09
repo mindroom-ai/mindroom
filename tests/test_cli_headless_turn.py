@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -18,7 +19,7 @@ from pydantic import TypeAdapter
 from mindroom import _headless_gateway
 from mindroom import headless as sdk
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.cli import headless_runs
+from mindroom.cli import headless_runs, headless_worker
 from mindroom.cli.headless_turn import _result_fields
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.providers import registry
@@ -148,6 +149,26 @@ def test_lost_startup_discards_unread_request(tmp_path: Path) -> None:
     assert not request.exists()
 
 
+def test_detached_resume_reports_publication_error(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed publication must not report the previous turn as this launch's result."""
+    cli.config(configured_agent())
+    ScriptedProvider(["first answer"]).install(monkeypatch)
+    first = run_state(cli.invoke("run", "hello", "-a", "coder"))
+    path = cli.directory(first) / "run.json"
+    before = path.read_bytes()
+
+    def disk_full(*_args: object) -> None:
+        msg = "No space left on device"
+        raise OSError(errno.ENOSPC, msg)
+
+    monkeypatch.setattr(headless_worker, "publish_start", disk_full)
+    failed = run_state(cli.invoke("run", "continue", "--detach", "--resume", first["session_id"]), 2)
+    assert failed["ok"] is False
+    assert failed["text"] == ""
+    assert "No space left on device" in failed["error"]["message"]
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("boundary", ["sdk-import", "first-write", "run-written", "worker-spawn"])
 def test_sigterm_during_startup_settles_before_running(cli: Cli, boundary: str) -> None:
     """SIGTERM before SDK setup or worker creation prints and persists an interrupted snapshot."""
@@ -242,6 +263,48 @@ def test_signal_during_close_preserves_settled_result(cli: Cli, monkeypatch: pyt
         1,
         int(reason == "max_model_calls"),
     )
+
+
+def test_timeout_during_close_preserves_interrupted_accounting(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A timeout can settle the SDK turn before the hard-cancel reaches teardown."""
+    cli.config(configured_agent())
+    interrupted = asyncio.Event()
+    close = sdk.HeadlessSession.close
+
+    def interrupt(_session: sdk.HeadlessSession) -> bool:
+        interrupted.set()
+        return True
+
+    async def send(_session: sdk.HeadlessSession, _prompt: str, **_kwargs: object) -> sdk.HeadlessResult:
+        await interrupted.wait()
+        return sdk.HeadlessResult(
+            "partial answer",
+            False,
+            False,
+            2,
+            {AI_RUN_METADATA_KEY: {"usage": {"input_tokens": 3}, "cost": {"usd": "0.01"}}},
+            stop_reason="interrupted",
+            model_calls=1,
+        )
+
+    async def close_until_cancelled(session: sdk.HeadlessSession) -> None:
+        try:
+            await asyncio.Future()
+        finally:
+            await close(session)
+
+    monkeypatch.setattr(sdk.HeadlessSession, "interrupt", interrupt)
+    monkeypatch.setattr(sdk.HeadlessSession, "send", send)
+    monkeypatch.setattr(sdk.HeadlessSession, "close", close_until_cancelled)
+    run = run_state(cli.invoke("run", "hello", "-a", "coder", "--timeout", "1"), 130)
+    assert (run["stop_reason"], run["model_calls"], run["tool_calls"], run["text"]) == (
+        "timeout",
+        1,
+        2,
+        "partial answer",
+    )
+    assert run["usage"] == {"input_tokens": 3}
+    assert run["cost_usd"] == 0.01
 
 
 @pytest.mark.parametrize("close", ["team-session", "team-listener", "agent-listener"])

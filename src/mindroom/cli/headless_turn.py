@@ -330,7 +330,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             except (asyncio.CancelledError, KeyboardInterrupt):
                 fields = (
                     _result_fields(result)
-                    if result is not None and result.stop_reason != "interrupted"
+                    if result is not None
                     else {"text": "".join(partial), "stop_reason": "interrupted"}
                 )
                 run.update(fields, status="finished")

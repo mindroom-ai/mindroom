@@ -85,7 +85,7 @@ def _interrupted_run(directory: Path, pending: Run) -> Run:
         return run
 
 
-def detach_run(
+def detach_run(  # noqa: C901, PLR0912 - one owner for publication, handoff, and interruption.
     directory: Path,
     lock: TextIO,
     request: Request,
@@ -98,11 +98,13 @@ def detach_run(
     request_path = directory / "turn_request.json"
     ready_r, ready_w = os.pipe()
     worker = None
+    published = False
     with os.fdopen(ready_r, "rb") as ready:
         previous = signal.signal(signal.SIGTERM, _interrupt_startup)
         try:
             try:
                 publish_start(directory, run, new_launch)
+                published = True
                 write_json(request_path, asdict(request))
                 fd = os.open(directory / "worker.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "ab") as log:
@@ -131,6 +133,8 @@ def detach_run(
                 lock.close()
             message = json.load(ready)
         except (ValueError, OSError):
+            if not published:
+                raise
             if worker is not None:
                 worker.wait()
             return status_run(directory), 1
