@@ -16,6 +16,8 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools, _profile_dir
+from mindroom.history.session_context import create_scope_session_storage
+from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.memory.config import _get_memory_config
@@ -40,7 +42,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.history.types import HistoryScope
     from mindroom.session_storage.schema import TableNames
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -294,6 +295,35 @@ def test_bridge_refuses_unsafe_linked_agents_namespace(tmp_path: Path, target_ki
     with pytest.raises(StorageFormatError, match="Agent state v2 migration blocked"):
         agent_state_migration.migrate_agent_state(root)
     assert not agent_state_migration.agent_state_migration_complete(root)
+
+
+@pytest.mark.parametrize("target_name", ["workspace-volume", "teams"])
+def test_bridge_refuses_linked_agents_inside_storage_before_moving_state(tmp_path: Path, target_name: str) -> None:
+    """Neither legacy agent history nor team history may move through a same-volume agents link."""
+    paths, config = _setup(tmp_path)
+    root = paths.storage_root
+    agent_store = create_agent_state_storage("shared", root / "workspace-volume/shared")
+    team_store = create_scope_session_storage(
+        scope=HistoryScope(kind="team", scope_id="crew"),
+        config=config,
+        runtime_paths=paths,
+        execution_identity=None,
+    )
+    seed_session(agent_store, ConversationSession(kind="agent", owner_id="shared", session_id="agent-history"))
+    seed_session(team_store, ConversationSession(kind="team", owner_id="crew", session_id="team-history"))
+    original = {store.path: store.path.read_bytes() for store in (agent_store, team_store)}
+    target = root / target_name
+    link = root / "agents"
+    link.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(StorageFormatError, match="agents: linked agents directory overlaps the primary storage root"):
+        agent_state_migration.migrate_agent_state(root)
+
+    assert link.readlink() == target
+    assert not (root / "agent_state").exists()
+    assert not agent_state_migration.agent_state_migration_complete(root)
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
 
 
 @pytest.mark.parametrize("mounted", ["nested-source", "destination", "destination-agents"])
@@ -576,16 +606,14 @@ def test_new_private_workspace_scope_is_owner_only_under_default_umask(tmp_path:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_history", [False, True], ids=["workspace-only", "v1-history"])
-@pytest.mark.parametrize("inside_storage", [False, True], ids=["external-volume", "same-volume"])
 async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_separate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     has_history: bool,
-    inside_storage: bool,
 ) -> None:
     """The v2 upgrade keeps linked workspaces in place and reopens history at its relocated path."""
     paths, config = _setup(tmp_path)
-    target = (paths.storage_root if inside_storage else tmp_path) / "workspace-volume"
+    target = tmp_path / "workspace-volume"
     note = _write(target / "shared/workspace/notes.txt", b"workspace")
     _write(paths.storage_root / "tracking/storage_format.json", b'{"format_version": 1}')
     link = paths.storage_root / "agents"
@@ -605,7 +633,7 @@ async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_sepa
         assert store.path == legacy_database
         assert legacy_database.is_file()
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [] if inside_storage else [target])
+    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target])
 
     assert not await prepare_runtime_storage(paths)
     assert agent_state_migration.agent_state_migration_complete(paths.storage_root)
