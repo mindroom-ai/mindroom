@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import itertools
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
-from mindroom.desktop.os_safety import tag_macos_synthetic_event
+from mindroom.desktop.displays import macos_display_bounds
+from mindroom.desktop.os_safety import DesktopGUIError, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -219,6 +222,76 @@ def _post_left_primer(target: _PidTarget) -> None:
     time.sleep(0.1)
 
 
+def screen_size() -> tuple[int, int]:
+    """Return the primary display dimensions in Quartz logical points, not backing pixels."""
+    bounds = macos_display_bounds(_quartz().CGMainDisplayID())
+    return bounds.width, bounds.height
+
+
+def cursor_position() -> tuple[int, int]:
+    """Return the cursor's global logical position."""
+    api = _quartz()
+    event = api.CGEventCreate(None)
+    if event is None:
+        msg = "macOS could not read the cursor position."
+        raise DesktopGUIError(msg)
+    point = api.CGEventGetLocation(event)
+    return int(point.x), int(point.y)
+
+
+def _key_chord_events(
+    api: Any,  # noqa: ANN401
+    keycode: int,
+    modifiers: Sequence[str],
+    unicode_chunk: str | None = None,
+) -> list[tuple[object, object]]:
+    def make_event(code: int, down: bool, flags: int, *, modifier: bool = False) -> object:
+        event = api.CGEventCreateKeyboardEvent(None, code, down)
+        if event is None:
+            msg = "macOS could not create a keyboard event."
+            raise RuntimeError(msg)
+        if modifier:
+            api.CGEventSetType(event, api.kCGEventFlagsChanged)
+        elif unicode_chunk is not None:
+            api.CGEventKeyboardSetUnicodeString(event, len(unicode_chunk.encode("utf-16-le")) // 2, unicode_chunk)
+        api.CGEventSetFlags(event, flags)
+        tag_macos_synthetic_event(api, event)
+        return event
+
+    # The key-up occurs with all modifiers held; each flags-changed release clears only its own modifier.
+    pairs = []
+    flags = 0
+    for modifier in modifiers:
+        code = _MODIFIER_KEYCODES[modifier]
+        next_flags = flags | _modifier_flags(api, (modifier,))
+        pairs.append((make_event(code, True, next_flags, modifier=True), make_event(code, False, flags, modifier=True)))
+        flags = next_flags
+    pairs.append((make_event(keycode, True, flags), make_event(keycode, False, flags)))
+    return pairs
+
+
+def _deliver_key_chord(
+    pairs: list[tuple[object, object]],
+    post: Callable[[object], None],
+    *,
+    before_deliver: Callable[[], None] | None,
+    delay: float = 0,
+) -> None:
+    def release(event: object, *, last: bool) -> None:
+        post(event)
+        if delay and not last:
+            time.sleep(delay)
+
+    with ExitStack() as releases:
+        if before_deliver is not None:
+            before_deliver()
+        for index, (down, up) in enumerate(pairs):
+            post(down)
+            releases.callback(release, up, last=index == 0)
+            if delay:
+                time.sleep(delay)
+
+
 def _post_pid_key(
     pid: int,
     keycode: int,
@@ -231,45 +304,26 @@ def _post_pid_key(
     before_deliver: Callable[[], None] | None = None,
 ) -> None:
     api = _quartz()
-    flags = 0
-    pressed: list[tuple[int, int, int]] = []
-    for modifier in modifiers:
-        new_flags = flags | _modifier_flags(api, (modifier,))
-        pressed.append((_MODIFIER_KEYCODES[modifier], new_flags, flags))
-        flags = new_flags
-
-    # Build the whole chord before posting it. The key-up still occurs with all
-    # modifiers held; flags-changed events represent the actual modifier releases.
-    sequence = [
-        *((code, True, down_flags, True) for code, down_flags, _ in pressed),
-        (keycode, True, flags, False),
-        (keycode, False, flags, False),
-        *((code, False, up_flags, True) for code, _, up_flags in reversed(pressed)),
-    ]
-    events: list[object] = []
-    for code, down, event_flags, is_modifier in sequence:
-        event = api.CGEventCreateKeyboardEvent(None, code, down)
-        if event is None:
-            msg = "macOS could not create a keyboard event."
-            raise RuntimeError(msg)
-        if is_modifier:
-            api.CGEventSetType(event, api.kCGEventFlagsChanged)
-        elif unicode_chunk is not None:
-            utf16_length = len(unicode_chunk.encode("utf-16-le")) // 2
-            api.CGEventKeyboardSetUnicodeString(event, utf16_length, unicode_chunk)
-        api.CGEventSetFlags(event, event_flags)
-        tag_macos_synthetic_event(api, event)
-        if window_id is not None:
-            _stamp_window_fields(api, event, pid, window_id)
-        events.append(event)
+    pairs = _key_chord_events(api, keycode, modifiers, unicode_chunk)
+    if window_id is not None:
+        for down, up in pairs:
+            _stamp_window_fields(api, down, pid, window_id)
+            _stamp_window_fields(api, up, pid, window_id)
     if focus_window:
         _activate_window(pid, window_id, before_focus=before_focus)
-    if before_deliver is not None:
-        before_deliver()
-    _deliver_pid_event(api, pid, events[0], attach_auth_message=True)
-    for event in events[1:]:
-        time.sleep(0.008)
-        _deliver_pid_event(api, pid, event, attach_auth_message=True)
+    _deliver_key_chord(
+        pairs,
+        partial(_deliver_pid_event, api, pid, attach_auth_message=True),
+        before_deliver=before_deliver,
+        delay=0.008,
+    )
+
+
+def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
+    """Post one normalized chord to the foreground HID tap, pairing every delivered down with an up."""
+    api = _quartz()
+    pairs = _key_chord_events(api, _MACOS_KEYCODES[keys[-1]], keys[:-1])
+    _deliver_key_chord(pairs, partial(api.CGEventPost, api.kCGHIDEventTap), before_deliver=before_deliver)
 
 
 def chunk_utf16(text: str) -> list[str]:
@@ -549,11 +603,14 @@ __all__ = [
     "chunk_utf16",
     "click",
     "click_background",
+    "cursor_position",
     "drag",
     "drag_background",
+    "keypress",
     "keypress_background",
     "move",
     "move_background",
+    "screen_size",
     "scroll",
     "scroll_background",
     "type_text_background",

@@ -39,10 +39,12 @@ if TYPE_CHECKING:
 _console = Console()
 _error_console = Console(stderr=True)
 _DESKTOP_EXTRA = "desktop"
-_DESKTOP_DEPENDENCIES = ["pyautogui"]
+_DESKTOP_DEPENDENCIES = ["pillow"]
 _MACOS_DESKTOP_DEPENDENCIES = [
     "pyobjc-framework-applicationservices",
     "pyobjc-framework-cocoa",
+    "pyobjc-framework-quartz",
+    "pyobjc-framework-screencapturekit",
 ]
 
 _SETUP_MISSING = (

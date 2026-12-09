@@ -19,6 +19,7 @@ from mindroom.api.dashboard_credential_scope import (
     resolve_dashboard_agent_execution_scope_request,
     resolve_dashboard_execution_scope_override,
 )
+from mindroom.config.legacy_fields import RETIRED_PRIMARY_TOOL_SETTINGS
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.credentials.manager import (
     CredentialsManager,
@@ -29,7 +30,7 @@ from mindroom.credentials.manager import (
     save_scoped_credentials,
 )
 from mindroom.credentials.policy import is_global_credential_service
-from mindroom.tool_system.placement import primary_owns_tool_settings
+from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -270,6 +271,8 @@ def _target_primary_owns_tool_settings(service: str, target: RequestCredentialsT
         return False
     # A document saved under a toolkit's earlier name lives where that toolkit's settings do.
     toolkit = TOOL_ALIASES.get(service, service)
+    if toolkit in RETIRED_PRIMARY_TOOL_SETTINGS:
+        return not sandbox_proxy_config(target.runtime_paths).runner_mode
     return primary_owns_tool_settings(toolkit, target.tools, runtime_paths=target.runtime_paths)
 
 

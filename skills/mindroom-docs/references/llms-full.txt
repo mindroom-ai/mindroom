@@ -11548,8 +11548,11 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-The Computer browser can open a web server that the agent's shell started in the same worker.
-Bind the server to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+Start the server with managed `run_shell_command` and `service=True` in the default worker (omit `worker`), so it shares the Computer browser's network.
+Run the server in the foreground of the managed call, without `nohup` or `&`.
+Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+The job handle means MindRoom accepted the job, not that the server is ready.
+Before reporting the preview ready, verify the page loads and confirm the job is still running with `job(action="wait", job_id=..., wait_timeout=0)`.
 The user sees the app in the Computer panel without any public port or preview URL.
 
 This works with both `browser` and `browser_mcp` in a Computer, without `allow_private_networks`.
@@ -11800,6 +11803,9 @@ Pair from [MindRoom Chat for macOS on Apple silicon](https://docs.mindroom.chat/
 - **macOS applications**: Accessibility permission is required for state and control, and screenshots require macOS 14 or newer and Screen Recording permission.
   When `mindroom desktop run` starts from a terminal, macOS attributes both permissions to that terminal app and applies a new grant only after the app is quit and reopened, even if it already appears enabled; inside tmux, also restart the tmux server with `tmux kill-server`.
 - **Linux applications**: Only screenshot observation of the `primary-screen` app ID, plus coordinate input during a control lease, is available on an active X11 desktop; Wayland is not supported.
+  X11 observation requires `libX11` and Pillow with XCB support.
+  Coordinate input also requires `libXtst` (`libxtst6` on Debian/Ubuntu).
+  Typing uses the active keyboard layout and rejects text that cannot be entered with the layout’s unshifted or Shift keys.
 - **Windows applications**: The terminal commands offer the same `primary-screen` observation and coordinate input, which have not been verified on a real Windows computer.
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
@@ -12504,7 +12510,7 @@ A managed top-level job still saves `mindroom_output_path` when it completes; a 
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
 A command that exits non-zero or stops at its `kill_after` limit returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <N>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
-A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
+In an unmanaged shell call outside the local sandbox, a process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](https://docs.mindroom.chat/deployment/sandbox-proxy/#stopping-and-background-commands).
 
 Non-interactive commands default to `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, and `GIT_PAGER=cat` unless explicitly overridden.
@@ -12567,7 +12573,12 @@ agents:
 run_shell_command("git status --short", tail=50, workdir="projects/site")
 run_shell_command(["git", "status", "--short"], tail=50)
 run_shell_command(["bash", "-lc", "make test"])
-run_shell_command("nohup npm run dev > dev.log 2>&1 &")
+```
+
+For a development server that should stay running, use a [managed service](https://docs.mindroom.chat/tools/agent-orchestration/#keeping-a-service-running) and run it in the foreground of the call.
+
+```python
+run_shell_command("npm run dev", service=True)
 ```
 
 ### Linux resource isolation
@@ -13091,7 +13102,6 @@ Use it to pick a tool, configure its connection, and understand why a tool is un
 | [`google_drive`](#google_drive) | Listing, searching, reading, downloading, uploading, and organizing Drive files | Google Drive OAuth |
 | [`google_docs`](#google_docs) | Creating, reading, and editing Google Docs | Google Docs OAuth |
 | [`google_sheets`](#google_sheets) | Reading, creating, updating, and formatting spreadsheets | Google Sheets OAuth |
-| [`openbb`](#openbb) | Stock quotes, symbol search, news, profiles, and price targets from switchable providers | Optional OpenBB PAT |
 | [`yfinance`](#yfinance) | Yahoo Finance quotes, fundamentals, statements, news, and history | None |
 | [`financial_datasets_api`](#financial_datasets_api) | Financial statements, filings, ownership, earnings, and crypto prices | API key |
 
@@ -13419,33 +13429,6 @@ agents:
       - google_sheets:
           spreadsheet_id: 1AbCdEfGhIjKlMnOpQrStUvWxYz
           spreadsheet_range: Sheet1!A1:G200
-```
-
-## [`openbb`]
-
-`openbb` provides `openbb_get(action, symbol=None, company_name=None, num_stories=10)` with actions `stock_price`, `search_symbol`, `company_news`, `company_profile`, and `price_targets`.
-Symbols can be comma-separated, such as `AAPL,MSFT`.
-The default `yfinance` provider works out of the box without credentials; credentialed providers are not supported via `openbb_pat` (or `OPENBB_PAT`) in OpenBB 4.7.2 (which removed `obb.account.login`) and fail closed rather than reading host environment variables or `~/.openbb_platform/user_settings.json`.
-Choose `openbb` over [`yfinance`](#yfinance) when you need to switch data providers.
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `provider` | `text` | `yfinance` | One of `yfinance`, `benzinga`, `fmp`, `intrinio`, `polygon`, `tiingo`, or `tmx`. |
-| `openbb_pat` | `password` | `null` | OpenBB personal access token for premium providers. |
-| `enable_get_stock_price` | `boolean` | `true` | Enable the `stock_price` action. |
-| `enable_search_company_symbol` | `boolean` | `false` | Enable the `search_symbol` action. |
-| `enable_get_company_news` | `boolean` | `false` | Enable the `company_news` action. |
-| `enable_get_company_profile` | `boolean` | `false` | Enable the `company_profile` action. |
-| `enable_get_price_targets` | `boolean` | `false` | Enable the `price_targets` action. |
-| `all` | `boolean` | `false` | Enable every action. |
-
-```yaml
-agents:
-  market:
-    tools:
-      - openbb:
-          enable_search_company_symbol: true
-          enable_get_company_news: true
 ```
 
 ## [`yfinance`]
@@ -17831,7 +17814,6 @@ Adding `delegate` excludes both fresh subagent calls and follow-up turns, while 
 
 A shell command that runs as a top-level job has no time limit unless the call sets `kill_after`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `kill_after` would.
 For shell calls in subagent or minimal-mode replies, with `shell` excluded, or with jobs off, see [turn-scoped shell commands](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
-A command that never exits, such as a server, keeps its job running until it is cancelled; start it detached (`nohup cmd > server.log 2>&1 &`) to keep it running after its call.
 Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-proxy/) are not limited by the worker's request timeouts while they run as a job, except browser calls: a `browser` call stops after its own 120-second limit, and a `browser_mcp` call after the worker's request timeouts, 120 seconds by default.
 
 ### When a call becomes a job
@@ -17847,6 +17829,18 @@ A newer human message in the conversation releases the wait without pausing or c
 For an agent with [`mid_turn`](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing), only a message its judge says cannot wait releases the wait; one that can wait gets the `defer_reaction` and the call keeps waiting.
 A `job` wait with no other call of the reply running is the exception: any newer message releases it at once, without a judgment, so the agent answers while the jobs run on.
 Scheduled turns and other agents' messages queued behind the reply wait for it instead.
+
+### Keeping a service running
+
+Use `service=True` on managed `run_shell_command` only when the running process itself is the deliverable, such as a preview or development server.
+Leave it false for tests, builds, migrations, and scripts whose output or exit is the deliverable, even if you set `background_after=0`.
+Run the server in the foreground of the managed call, without `nohup` or `&`; for [Computer previews](https://docs.mindroom.chat/tools/worker-computer/#preview-a-local-web-app), use the default worker rather than a named worker.
+Omitting `background_after` (or passing `null`) returns a service handle immediately unless the command has already finished. An explicit wait budget still applies.
+The handle confirms acceptance, not readiness: check that the server responds with the browser or curl and that `job(action="wait", job_id=..., wait_timeout=0)` still shows it running before reporting it ready.
+
+Services stay visible and cancellable in the jobs bar and `!jobs`, and follow the normal approval, timeout, and cancellation rules.
+They do not keep a thread in Working or suppress the final reply's push, and they do not trigger a follow-up or a `collect` notice on exit.
+An approval wait still shows up and notifies as usual. To check or stop a service, use `job` with its ID.
 
 ### Seeing and cancelling jobs
 
@@ -17883,7 +17877,7 @@ Cancelled jobs get no follow-up, so a cancel never makes the agent speak; the ne
 Work that follow-ups start can chain at most 20 follow-ups without a human message; after that, its results wait for the next human message, whose reply hears of them (a silent schedule's wait for its next silent run instead).
 For non-silent jobs, the agent then posts one notice in the conversation naming each waiting job (its subagent title or tool name and 8-character job ID, up to 5) and explaining that it paused after 20 automatic follow-ups in a row without a human message; outside contact rooms it mentions a human requester so they are notified, and starts no turn of its own.
 Another requester's reply in a shared room never hears of these results.
-A tool's job a restart interrupted is reported as interrupted, with a warning that it may have partly run, and is never run again on its own; a subagent's job [continues instead](#running-subagents).
+A work job a restart interrupted is reported as interrupted, with a warning that it may have partly run, and is never run again on its own; a subagent's job [continues instead](#running-subagents).
 
 ### The `job` function
 
@@ -17895,8 +17889,8 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | --- | --- |
 | `list` | Discover accessible jobs, active first, with their status, saved summaries, the latest progress of running jobs, bounded pagination, and retained terminal outcomes, including collected ones. A call that returned its result before its wait ended never became a job and is not listed, unless its reply could not be saved. |
 | `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. |
-| `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how it ended. |
-| `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
+| `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
+| `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
 `job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
@@ -21041,6 +21035,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.60 adds [EventSource delivery receipt lookup](#delivery-receipts).
 Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
@@ -22520,6 +22515,22 @@ Key contracts:
 - **Namespace:** A plugin's `source_id` must match `^[A-Za-z0-9_-]{1,64}$` and equal the plugin's `name` or start with `<name>_` or `<name>-`. Collisions with built-in sources, YAML `triggers.event_sources`, or other plugins raise `ValueError`.
 - **Reload safety:** Registrations are token-fenced. During hot reload, the new lifespan atomically replaces the plugin's registration; when the old lifespan exits, its teardown leaves the replacement intact, and any call to the old `EventSourceEmitter.emit(...)` fails closed with `EventSourceInactiveError`.
 - **Access control & hooks on `EventSource`:** Override `describe_for_user(ctx) -> EventSourceDescriptor | None` to restrict which users can discover or subscribe to your source (returning `None` hides the source; otherwise any user with the `triggers` tool can subscribe). Always authenticate incoming webhook requests in your route before calling `event_source_emitter(...).emit(...)`. You can also override `validate_subscription(ctx, *, kind, match, existing_binding=None) -> ValidatedSubscription`, `matches_rule(rule, event, *, audience=None, has_thread_binding=False) -> bool`, `dry_run_audience(rule)`, `check_delivery_access(ctx, *, rule, event=None) -> EventSourceAccessDenial | None`, and `check_history_access(ctx, *, rule, event=None)` for per-user discovery, OAuth or room-privacy checks, ephemeral audience filtering, and private history gating. `EventSourceDescriptor.private_room_only` controls core listing visibility for non-owners, while plugins must enforce room and user access inside `validate_subscription`, `check_delivery_access` (returning `EventSourceAccessDenial`), and `check_history_access`. Returning `EventSourceAccessDenial(reason=..., retry=True)` retries the firing later, whereas `retry=False` (the default) skips it permanently.
+
+### Delivery receipts
+
+`await emitter.delivery_receipts(owner_user_id=..., event_id=..., dedupe_key=..., trigger_id=..., room_id=...)` reconciles an emitted event against the retained firings for one owner and the emitter's source; `emit` itself returns only the number enqueued.
+Provide `event_id`, `dedupe_key`, or both (both must match when supplied); optional `trigger_id` and `room_id` narrow the results.
+When a custom dedupe key coalesces later events, looking up that key returns the originally enqueued event ID.
+In an HTTP route, use `await event_source_delivery_receipts(request, user, source_id, ...)` from `mindroom.plugin_http` with the `ClientUser` returned by `require_client_user` or another authenticated dependency, not an owner ID supplied by the caller.
+The HTTP helper answers 400 if neither `event_id` nor `dedupe_key` is supplied or if any supplied filter is blank or not a string.
+
+`EventSourceDeliveryReceipts` reports `outcome="found"` with all matches, or `"unknown"` with no receipts; `"unknown"` is not proof that delivery failed or never happened.
+Each `EventSourceDeliveryReceipt` contains the trigger, room, source event and dedupe IDs, timestamps, and firing status, but no event payload or trigger settings.
+Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered`.
+A `not_delivered` receipt means MindRoom reached a terminal firing status (`triaged_no`, `failed`, or `skipped`) without recording a Matrix delivery, but the homeserver may still have accepted the send if its acknowledgment was lost before retries ran out or the rule expired.
+Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
+The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
+An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger raises `EventSourceReceiptReadError`; the HTTP helper answers 503 for either rather than reporting `"unknown"`.
 
 ## Worker services
 

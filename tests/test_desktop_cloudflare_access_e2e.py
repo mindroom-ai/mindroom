@@ -353,7 +353,7 @@ if os.environ.get("MINDROOM_TEST_STATUS_ONLY_DESKTOP") == "1":
         def status(self):
             return {"screen": {"width": 1440, "height": 900}}
 
-    provider.PyAutoGuiDesktopProvider = StatusOnlyProvider
+    provider.LocalDesktopProvider = StatusOnlyProvider
     provider.request_macos_desktop_permissions = lambda: ()
     desktop_cli._ensure_desktop_dependencies = lambda _runtime_paths: None
 """

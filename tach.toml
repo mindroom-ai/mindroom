@@ -3609,6 +3609,7 @@ depends_on = [
     "mindroom.credentials.sync",
     "mindroom.embeddings.embedder_health",
     "mindroom.embeddings.factory",
+    "mindroom.tool_system.settings",
     "mindroom.tool_system.worker_routing",
     "mindroom.credentials.service_names",
 ]
@@ -3655,6 +3656,7 @@ depends_on = [
     "mindroom.agent_policy",
     "mindroom.api.config_lifecycle",
     "mindroom.api.dashboard_credential_scope",
+    "mindroom.config.legacy_fields",
     "mindroom.config.tool_aliases",
     "mindroom.credentials.policy",
     "mindroom.tool_system.placement",
@@ -4380,6 +4382,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.models",
     "mindroom.workers.named",
@@ -8063,6 +8066,8 @@ depends_on = [
     "mindroom.desktop.os_safety",
     "mindroom.desktop.macos_imageio",
     "mindroom.desktop.protocol",
+    "mindroom.desktop.windows_input",
+    "mindroom.desktop.x11_input",
 ]
 
 [[modules]]
@@ -13449,7 +13454,7 @@ depends_on = ["mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.config.ai_policy"
-depends_on = ["mindroom.config.tool_aliases"]
+depends_on = ["mindroom.config.legacy_fields", "mindroom.config.tool_aliases"]
 
 [[modules]]
 path = "mindroom.ai_policy"
@@ -14568,6 +14573,7 @@ depends_on = [
     "mindroom.api.plugin_routes",
     "mindroom.constants",
     "mindroom.entity_directory",
+    "mindroom.event_sources",
     "mindroom.hooks.types",
     "mindroom.logging_config",
     "mindroom.matrix.history_visibility",
@@ -14614,6 +14620,7 @@ expose = [
     "client_rooms",
     "client_stream",
     "client_user_oauth_access_token",
+    "event_source_delivery_receipts",
     "event_source_emitter",
     "plugin_context",
     "plugin_origin_url",
@@ -14838,7 +14845,22 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.desktop.macos_input"
-depends_on = ["mindroom.desktop.macos_skylight", "mindroom.desktop.os_safety"]
+depends_on = ["mindroom.desktop.displays", "mindroom.desktop.macos_skylight", "mindroom.desktop.os_safety"]
+
+[[modules]]
+path = "mindroom.desktop.windows_input"
+depends_on = ["mindroom.desktop.os_safety"]
+visibility = ["mindroom.desktop.provider"]
+
+[[modules]]
+path = "mindroom.desktop._x11_worker"
+depends_on = ["mindroom.desktop.os_safety"]
+visibility = []
+
+[[modules]]
+path = "mindroom.desktop.x11_input"
+depends_on = ["mindroom.desktop.os_safety"]
+visibility = ["mindroom.desktop.provider"]
 
 [[modules]]
 path = "mindroom.desktop.macos_imageio"
@@ -17422,9 +17444,11 @@ depends_on = ["mindroom.config.judgment"]
 [[modules]]
 path = "mindroom.reactive_triggers.store"
 depends_on = [
+    "mindroom.event_sources",
     "mindroom.reactive_triggers.models",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.matrix.state",
     "mindroom.sqlite_utils",
 ]
 
@@ -18518,7 +18542,6 @@ visibility = [
     "mindroom.tools.mem0",
     "mindroom.tools.neo4j",
     "mindroom.tools.notion",
-    "mindroom.tools.openbb",
     "mindroom.tools.openweather",
     "mindroom.tools.oxylabs",
     "mindroom.tools.pandas",
@@ -18575,17 +18598,6 @@ depends_on = [
     "mindroom.custom_tools.oauth_connections",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-]
-
-[[modules]]
-path = "mindroom.tools.openbb"
-depends_on = [
-    "mindroom.tool_system.authoring",
-    "mindroom.tool_system.declarations",
-    "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
-    "mindroom.file_locks",
-    "mindroom.logging_config",
 ]
 
 [[modules]]
@@ -19645,6 +19657,7 @@ path = "mindroom.custom_tools.script"
 depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.settings",
     "mindroom.tools.native_helpers",
     "mindroom.workers.models",
     "mindroom.script_runs.manager",
@@ -20210,7 +20223,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.config.triggers"
-depends_on = ["mindroom.config.schema_hints"]
+depends_on = ["mindroom.config.legacy_fields", "mindroom.config.schema_hints"]
 
 [[modules]]
 path = "mindroom.config.validation"
