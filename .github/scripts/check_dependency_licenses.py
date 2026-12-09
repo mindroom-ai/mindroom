@@ -121,7 +121,8 @@ IDENTIFIER = re.compile(
     r"(?ai)(?!(?:AND|OR|WITH)\+?$)(?:N/A|(?:DocumentRef-[a-z0-9.-]+:LicenseRef-[a-z0-9.-]+|[a-z0-9][a-z0-9.-]*)\+?)",
 )
 DENIED = re.compile(
-    r"(?i)(?:A?GPL|SSPL|OSL|CPAL|BUSL|BSL|Commons-Clause|Elastic|PolyForm|FSL|RSAL|Prosperity)(?:[-.\dV].*)?",
+    r"(?i)(?:A?GPL|SSPL|OSL|CPAL|BUSL|BSL|Commons-Clause|Elastic|PolyForm|FSL|RSAL|Prosperity)(?:[-.\dV].*)?"
+    r"|CECILL(?:[-.]?\d.*)?|CC-BY-NC(?:[-.].*)?",
 )
 NPM_NAME = re.compile(r"(?:@[a-z0-9_~][a-z0-9_~.-]*/)?[a-z0-9_~][a-z0-9_~.-]*", re.IGNORECASE | re.ASCII)
 NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?", re.IGNORECASE | re.ASCII)
