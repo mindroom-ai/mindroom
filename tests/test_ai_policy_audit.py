@@ -453,6 +453,40 @@ def test_strict_checks_subagent_models_only_with_a_grant(
         assert local["verdict"] == "ALLOW"
 
 
+@pytest.mark.parametrize("case", ["narrowing", "mixed", "disjoint", "personal"])
+def test_strict_audits_subagent_allowlists_under_target_zones(tmp_path: Path, case: str) -> None:
+    """Only routes that can use the caller's zone alone receive an unqualified allowlist row."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["models"]["cloud"]["tags"] = ["cloud"]
+    alias = "default" if case == "disjoint" else "cloud"
+    caller = {"display_name": "Leader", "delegate_to": ["worker"], "allowed_subagent_models": [alias]}
+    worker = {"display_name": "Worker", "allow_ai_tags": ["local"]}
+    source["agents"] = {"worker": worker}
+    if case == "disjoint":
+        caller["allow_ai_tags"] = ["local"]
+        worker.update(model="cloud", allow_ai_tags=["cloud"])
+        source["models"]["backup"]["tags"] = ["local", "cloud"]  # Both agents can still use the summary model.
+    if case == "mixed":
+        caller["delegate_to"] = ["open_worker", "worker"]
+        source["agents"]["open_worker"] = {"display_name": "Open Worker"}
+    if case == "personal":
+        source["personal_agents"] = {"pet": {"agent": caller}}
+        site = "personal_agents.pet.agent"
+    else:
+        source["agents"]["leader"] = caller
+        site = "agents.leader"
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert report["blocked_primary_count"] == 1
+    rows = {key: row["verdict"] for key, row in primary.items() if ".allowed_subagent_models." in key}
+    expected = {f"{site}.delegate_to.worker.allowed_subagent_models.{alias}": "BLOCK"}
+    if case == "mixed":
+        expected[f"{site}.allowed_subagent_models.cloud"] = "ALLOW"
+    assert rows == expected
+
+
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     """An unused reranker contributes tag inventory but cannot fail strict mode."""
     source = _audit_source()
