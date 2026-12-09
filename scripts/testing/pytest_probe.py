@@ -7,9 +7,9 @@ import gzip
 import json
 import os
 import sys
-import threading
 from collections import defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
@@ -63,18 +63,17 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
 
 _ACTIVE_PROBE: _Probe | None = None
 _AUDIT_INSTALLED = False
-_HARNESS_SPAWNS = threading.local()
+_HARNESS_SPAWNS = ContextVar[int]("harness_spawns", default=0)
 
 
 @contextmanager
 def ignore_harness_spawns() -> Iterator[None]:
-    """Exclude known harness spawns on this thread without silencing other dependency edges."""
-    depth = getattr(_HARNESS_SPAWNS, "depth", 0)
-    _HARNESS_SPAWNS.depth = depth + 1
+    """Exclude known harness spawns in this context without silencing other dependency edges."""
+    token = _HARNESS_SPAWNS.set(_HARNESS_SPAWNS.get() + 1)
     try:
         yield
     finally:
-        _HARNESS_SPAWNS.depth = depth
+        _HARNESS_SPAWNS.reset(token)
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
@@ -82,7 +81,7 @@ def _dispatch_audit(event: str, args: tuple) -> None:
         return
     # A warm worker daemon can dispatch child work without another spawn.
     if event in _SPAWN_EVENTS or (event == "socket.connect" and len(args) > 1 and isinstance(args[1], (str, bytes))):
-        if not getattr(_HARNESS_SPAWNS, "depth", 0):
+        if not _HARNESS_SPAWNS.get():
             row["spawns_subprocess"] = True  # Never inspect the spawn details.
     elif event == "open" or event in _DIRECTORY_EVENTS:
         raw = "." if event == "os.scandir" and args[0] is None else args[0]

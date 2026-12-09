@@ -65,6 +65,10 @@ from mindroom.desktop.local_browser_runtime import (
 )
 from mindroom.desktop.native_config import NativeBrowserConfig
 from mindroom.server_fetch_url import ServerFetchUrlError
+from scripts.testing.pytest_probe import ignore_harness_spawns
+from tests.support.playwright_browser import playwright_driver_only  # noqa: F401 - pytest fixture
+
+pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png-bytes"
 PDF_BYTES = b"%PDF-1.4\nfake-pdf\n%%EOF"
@@ -2188,7 +2192,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     try:
         local_port = tcp_server.sockets[0].getsockname()[1]
-        with cdp_stderr_path.open("wb") as stderr_file:
+        with cdp_stderr_path.open("wb") as stderr_file, ignore_harness_spawns():
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",
@@ -2453,7 +2457,7 @@ async def _launch_cdp_chromium(
     give_chromium_a_short_tmpdir(launch_kwargs)
     proc = None
     try:
-        with cdp_stderr_path.open("wb") as stderr_file:
+        with cdp_stderr_path.open("wb") as stderr_file, ignore_harness_spawns():
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",

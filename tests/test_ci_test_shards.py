@@ -1096,7 +1096,7 @@ def test_root_conftest_worker_hook_dependencies_select_non_fixture_users(tmp_pat
     assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == set(files)
 
 
-def test_ignore_harness_spawns_is_reentrant_and_thread_local(tmp_path: Path) -> None:
+def test_ignore_harness_spawns_is_reentrant_and_context_local(tmp_path: Path) -> None:
     """Only contained spawns are suppressed, without dropping execution, open, or directory edges."""
     _write_sources(
         tmp_path,
@@ -1134,16 +1134,58 @@ def test_ignore_harness_spawns_is_reentrant_and_thread_local(tmp_path: Path) -> 
                 with ignore_harness_spawns(), ThreadPoolExecutor() as pool:
                     pool.submit(spawn).result()
         """,
+            "tests/test_async.py": """
+            import asyncio
+
+            from test_harness import ignore_harness_spawns, spawn
+
+            async def concurrently(should_spawn):
+                entered = asyncio.Event()
+                finished = asyncio.Event()
+
+                async def other_task():
+                    await entered.wait()
+                    if should_spawn:
+                        spawn()
+                    finished.set()
+
+                task = asyncio.create_task(other_task())
+                with ignore_harness_spawns():
+                    entered.set()
+                    await finished.wait()
+                    spawn()
+                await task
+
+            def test_other_task_spawns():
+                asyncio.run(concurrently(True))
+        """,
+            "tests/test_async_harness.py": """
+            import asyncio
+
+            from test_async import concurrently
+
+            def test_only_harness_spawns():
+                asyncio.run(concurrently(False))
+        """,
             "tests/test_after.py": "from test_harness import spawn\ndef test_after(): spawn()\n",
         },
     )
-    report = _probe_serial(tmp_path, "tests/test_harness.py", "tests/test_thread.py", "tests/test_after.py")
+    report = _probe_serial(
+        tmp_path,
+        "tests/test_harness.py",
+        "tests/test_thread.py",
+        "tests/test_async.py",
+        "tests/test_async_harness.py",
+        "tests/test_after.py",
+    )
     harness = report["tests/test_harness.py"]
     assert not harness["spawns_subprocess"]
     assert "src/harness.py" in harness["executed"]
     assert "src/input.txt" in harness["opened"]
     assert "src" in harness["dirs"]
     assert report["tests/test_thread.py"]["spawns_subprocess"]
+    assert report["tests/test_async.py"]["spawns_subprocess"]
+    assert not report["tests/test_async_harness.py"]["spawns_subprocess"]
     assert report["tests/test_after.py"]["spawns_subprocess"]
 
 
