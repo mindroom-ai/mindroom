@@ -18049,6 +18049,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.daytona"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.declarations",

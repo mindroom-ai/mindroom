@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import posixpath
 import shlex
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 import httpx
 
+from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import (
@@ -40,11 +43,15 @@ if TYPE_CHECKING:
 
 __all__ = ["daytona_tools"]
 
+logger = get_logger(__name__)
+
 _DaytonaRunAction = Literal["code", "shell"]
 _DaytonaInspectAction = Literal["read_file", "list_files"]
 _DaytonaFilesAction = Literal["create_file", "delete_file"]
 _VALID_LANGUAGES = frozenset({"python", "javascript", "typescript"})
-_RESERVED_LABELS = frozenset({"created_by", "mindroom_namespace", "mindroom_worker", "language", "persistent"})
+_RESERVED_LABELS = frozenset(
+    {"code-toolbox-language", "created_by", "mindroom_namespace", "mindroom_worker", "language", "persistent"},
+)
 _UNUSABLE_STATES = frozenset({"destroyed", "destroying", "error", "build_failed"})
 _DEFAULT_API_URL = "https://app.daytona.io/api"
 _HOME = "/home/daytona"
@@ -122,11 +129,20 @@ class _DaytonaTools(Toolkit):
         self.auto_create_sandbox = resolve_bool_toggle(auto_create_sandbox, default=True)
         # Keep TLS certificate verification enabled unless explicitly disabled with False.
         self.verify_ssl = verify_ssl is not False
-        self.persistent = resolve_bool_toggle(persistent, default=True)
-        self.sandbox_namespace = sandbox_namespace.strip() if isinstance(sandbox_namespace, str) else None
+        wants_reuse = resolve_bool_toggle(persistent, default=True)
+        self._reuse_namespace = sandbox_namespace.strip() if wants_reuse and isinstance(sandbox_namespace, str) else ""
+        if wants_reuse and not self._reuse_namespace and self.sandbox_id is None:
+            if not self.auto_create_sandbox:
+                msg = "daytona needs a sandbox_namespace or sandbox_id when auto_create_sandbox is disabled"
+                raise ValueError(msg)
+            logger.warning(
+                "daytona_persistent_reuse_disabled",
+                detail="Using a fresh sandbox per reply; set sandbox_namespace to enable cross-reply reuse.",
+            )
         self._reuse_key = normal_worker_key(worker_target) if worker_target is not None else None
 
         self._client: Daytona | None = None
+        self._sandbox_lock = Lock()
         self._cached_sandbox: tuple[str | None, str] | None = None
 
         resolved_instructions = (
@@ -195,14 +211,12 @@ class _DaytonaTools(Toolkit):
 
     def _labels(self) -> dict[str, str]:
         labels = {**(self.sandbox_labels or {}), "created_by": "mindroom", "language": self.sandbox_language}
-        if self.persistent:
+        if self._reuse_namespace:
             if self._reuse_key is None:
                 msg = "daytona needs a resolved MindRoom worker for this agent, or a configured sandbox_id"
                 raise ValueError(msg)
-            if not self.sandbox_namespace:
-                msg = "daytona persistent reuse requires an installation-specific sandbox_namespace or a sandbox_id"
-                raise ValueError(msg)
-            labels.update(mindroom_namespace=self.sandbox_namespace, mindroom_worker=self._reuse_key, persistent="true")
+            worker = hashlib.sha256(f"{self._reuse_namespace}\0{self._reuse_key}".encode()).hexdigest()[:32]
+            labels.update(mindroom_namespace=self._reuse_namespace, mindroom_worker=worker, persistent="true")
         return labels
 
     def _find_sandbox(self, client: Daytona, labels: dict[str, str]) -> Sandbox | None:
@@ -222,9 +236,13 @@ class _DaytonaTools(Toolkit):
         return sandbox
 
     def _verify_sandbox_settings(self, sandbox: Sandbox) -> None:
-        if sandbox.public != self.sandbox_public or sandbox.env != (self.sandbox_env_vars or {}):
+        if (
+            sandbox.public != self.sandbox_public
+            or sandbox.env != (self.sandbox_env_vars or {})
+            or (self.sandbox_os_user is not None and sandbox.user != self.sandbox_os_user)
+        ):
             msg = (
-                f"daytona sandbox {sandbox.id} does not match sandbox_public or sandbox_env_vars. "
+                f"daytona sandbox {sandbox.id} does not match sandbox_public, sandbox_env_vars, or sandbox_os_user. "
                 "Back up any needed data and remove the old sandbox, or configure a new sandbox_namespace "
                 "and retire the old sandbox separately."
             )
@@ -252,7 +270,7 @@ class _DaytonaTools(Toolkit):
         try:
             sandbox = client.get(sandbox_id, request_timeout=self.timeout)
             if sandbox.state not in _UNUSABLE_STATES:
-                if self.sandbox_id is None and self.persistent:
+                if self.sandbox_id is None and self._reuse_namespace:
                     self._verify_sandbox_settings(sandbox)
                 if sandbox.state != "started":
                     client.start(sandbox, timeout=self.timeout)
@@ -273,7 +291,7 @@ class _DaytonaTools(Toolkit):
     def _select_sandbox(self) -> Sandbox:
         labels = self._labels()
         client = self._get_client()
-        sandbox = self._find_sandbox(client, labels) if self.persistent else None
+        sandbox = self._find_sandbox(client, labels) if self._reuse_namespace else None
         if sandbox is not None:
             try:
                 if sandbox.state != "started":
@@ -283,29 +301,30 @@ class _DaytonaTools(Toolkit):
                     raise
             else:
                 return sandbox
-        elif self.persistent and not self.auto_create_sandbox:
+        elif self._reuse_namespace and not self.auto_create_sandbox:
             msg = "No matching daytona sandbox found and auto_create_sandbox is disabled."
             raise RuntimeError(msg)
         return self._create_sandbox(client, labels)
 
     def _get_or_create_sandbox(self) -> Sandbox:
-        if self.sandbox_id is not None:
-            return self._get_existing_sandbox(self.sandbox_id)
-
         runtime = get_tool_runtime_context()
         turn_id = runtime.turn_id if runtime is not None else None
-        if turn_id is None:
-            # Direct Realtime tools have no turn ID, and their run ID spans the entire call.
-            if runtime is not None and not self.persistent:
-                return self._select_sandbox()
-            if (call := current_tool_call()) is not None:
-                turn_id = call.context.run_id
-        if self._cached_sandbox is not None and self._cached_sandbox[0] == turn_id:
-            return self._get_existing_sandbox(self._cached_sandbox[1])
+        if turn_id is None and (call := current_tool_call()) is not None:
+            turn_id = call.context.run_id
 
-        sandbox = self._select_sandbox()
-        self._cached_sandbox = (turn_id, sandbox.id)
-        return sandbox
+        # A batch can enter the toolkit from multiple threads. Only sandbox selection holds the lock.
+        with self._sandbox_lock:
+            if self.sandbox_id is not None:
+                return self._get_existing_sandbox(self.sandbox_id)
+            # Direct Realtime tools have no turn ID, and their run ID spans the entire call.
+            if runtime is not None and runtime.turn_id is None and not self._reuse_namespace:
+                return self._select_sandbox()
+            if self._cached_sandbox is not None and self._cached_sandbox[0] == turn_id:
+                return self._get_existing_sandbox(self._cached_sandbox[1])
+
+            sandbox = self._select_sandbox()
+            self._cached_sandbox = (turn_id, sandbox.id)
+            return sandbox
 
     def daytona_run(
         self,
@@ -548,7 +567,7 @@ class _DaytonaTools(Toolkit):
         bool_config_field(
             "persistent",
             "Persistent",
-            description="Reuse a sandbox across replies for the same MindRoom worker instead of creating one per reply",
+            description="Reuse a sandbox across replies for the same MindRoom worker when sandbox_namespace is set",
         ),
         bool_config_field(
             "sandbox_public",

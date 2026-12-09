@@ -3090,7 +3090,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Reuse a sandbox across replies for the same MindRoom worker instead of creating one per reply",
+          "description": "Reuse a sandbox across replies for the same MindRoom worker when sandbox_namespace is set",
           "env": [],
           "label": "Persistent",
           "name": "persistent",
