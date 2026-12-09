@@ -18,6 +18,7 @@ from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation import steering
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import load_subagent
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS, STEERING_UNAVAILABLE
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
@@ -369,6 +370,67 @@ async def test_workflow_steering_waits_for_approval(gated: WorkflowStack) -> Non
     assert await gated.result("@0", "agent", _PROMPT) == "done"
     assert gated.counting_tool.lines == ["a"]
     assert "Use green" in _notes(model.requests[1])[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_mail", [False, True], ids=["folded-before-pause", "peer-mail-before-pause"])
+async def test_structured_answer_survives_steering_after_approval(
+    gated: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    peer_mail: bool,
+) -> None:
+    """Use the carried draft or its steered revision when a terminal tool leaves no model text in the replay."""
+    _enable_compaction(gated, monkeypatch)
+
+    async def get_shared_state(_self: WorkflowPeerTools) -> ToolOutcome:
+        return ToolOutcome(content="Stopped", stop_after_call=True)
+
+    async def send_mail() -> None:
+        await gated.result("@1", "send", {"to": "editor", "text": "Review the draft"})
+
+    monkeypatch.setattr(WorkflowPeerTools, "get_shared_state", get_shared_state)
+    pause = calls(tool_call("append", "approve", line="checked"))
+    if peer_mail:
+        before = [[Await(send_mail), *answer(_DRAFT)], pause]
+        after = [
+            calls(tool_call("list_peers", "revise"), content=_REVISION),
+            calls(tool_call("list_peers", "check"), metrics=usage(4_500, 10)),
+        ]
+    else:
+        before = [
+            calls(tool_call("list_peers", "draft"), content=_DRAFT),
+            calls(tool_call("list_peers", "check"), metrics=usage(4_500, 10)),
+            pause,
+        ]
+        after = []
+    model = gated.child_script(*before, *after, calls(tool_call("get_shared_state", "stop")))
+    args, meta = _PROMPT | {"name": "editor", "schema": _SCHEMA}, {"name": "editor"}
+    await gated.submit("@0", "agent", args, meta)
+    cards = gated.cards  # type: ignore[attr-defined]
+    await asyncio.wait_for(cards.posted.wait(), 10)
+    if peer_mail:
+        assert _delivered_mail(model.requests[1]) == ["Review the draft"]
+    else:
+        assert any(is_compaction_summary(message) for message in model.requests[-1].messages)
+        context = gated.context
+        child = delegation_child(gated.node_job("@0"))
+        paused = await read_child_run(child, context.config, context.runtime_paths)
+        assert paused is not None
+        assert paused.content == _DRAFT
+        assert not any(message.get_content_string() == _DRAFT for message in paused.messages)
+
+    monkeypatch.setattr(peer_delivery, "_offered_peer_reader", lambda _build: None)
+    assert (await _steer(gated))["child_status"] == "awaiting_approval"
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+    result = await gated.result("@0", "agent", args, meta)
+    resumed, terminal = model.requests[len(before)], model.requests[-1]
+    assert "Use green" in _notes(resumed)[0]
+    if peer_mail:
+        assert any(is_compaction_summary(message) for message in terminal.messages)
+    assert not any(message.get_content_string() in (_DRAFT, _REVISION) for message in terminal.messages)
+    assert len(model.requests) == len(before) + len(after) + 1
+    assert result == {"color": "green" if peer_mail else "blue"}
 
 
 @pytest.mark.asyncio

@@ -191,20 +191,22 @@ def _bind_recovered_turn(
     branch = delegation_child(job).workflow_branch
 
     async def operation() -> BackgroundOutcome:
-        if (
-            branch is None
-            or branch != follow_up.workflow_branch
-            or engine.is_stopping(branch[0])
-            or not await asyncio.to_thread(
-                engine.store.bind_recovered_child_turn,
-                branch,
-                owner=job.owner,
-                depth=job.depth,
-                job_id=job.job_id,
-                delegation_id=follow_up.delegation_id,
-            )
-        ):
+        if branch is None or branch != follow_up.workflow_branch:
             return BackgroundOutcome("interrupted", "The workflow no longer owns the recovered child turn.")
+        if engine.is_stopping(branch[0]):
+            return BackgroundOutcome("cancelled", "The workflow run is stopping.")
+        if not await asyncio.to_thread(
+            engine.store.bind_recovered_child_turn,
+            branch,
+            owner=job.owner,
+            depth=job.depth,
+            job_id=job.job_id,
+            delegation_id=follow_up.delegation_id,
+        ):
+            return BackgroundOutcome(
+                "cancelled" if engine.is_stopping(branch[0]) else "interrupted",
+                "The workflow no longer owns the recovered child turn.",
+            )
         return await spec.operation()
 
     return replace(spec, operation=operation)

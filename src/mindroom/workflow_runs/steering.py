@@ -70,23 +70,24 @@ async def steer_workflow(
     identity = context.execution_identity
     owner = replace(identity, thread_id=identity.resolved_thread_id)
     child = running_child_run()
-    run = await asyncio.to_thread(
+    run, node = await asyncio.to_thread(
         _owned_steering_run,
         engine.store,
         context,
         run_id,
+        node_id,
         owner,
         inside=inside,
         child_depth=child.child.depth if child else None,
     )
-    node = await asyncio.to_thread(engine.store.node_by_id, run.run_id, node_id)
     if run.state not in LIVE_RUN_STATES or engine.closed or engine.is_stopping(run.run_id):
         raise WorkflowRunStoreError(_TURN_NOT_LIVE)
     authorized = engine.authorize(run)
     if authorized is None or isinstance(authorized, str):
         raise WorkflowRunStoreError(authorized or "The workflow grant is not available; nothing was queued.")
+    if node is None or node.stale:
+        raise WorkflowRunStoreError(_TURN_NOT_LIVE)
     job, channel = _live_steering_channel(jobs, run, node, owner, context.runtime_paths)
-    assert node is not None
     receipt = _queue_workflow_steer(channel, run, message, owner, authorized)
     # Persist only the ordinal. An approval-paused turn can resume after a crash, but its notes never replay.
     try:
@@ -131,11 +132,12 @@ def _owned_steering_run(
     store: WorkflowRunStore,
     context: ToolRuntimeContext,
     run_id: str,
+    node_id: str,
     owner: ToolExecutionIdentity,
     *,
     inside: str | None,
     child_depth: int | None,
-) -> WorkflowRun:
+) -> tuple[WorkflowRun, WorkflowNode | None]:
     run = owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
     saved = parse_tool_execution_identity_payload(run.execution_identity)
     if owner != replace(saved, thread_id=saved.resolved_thread_id) or in_owner_chain(store, inside, run.run_id):
@@ -143,23 +145,21 @@ def _owned_steering_run(
     depth = child_depth if child_depth is not None else store.get_run(inside).depth if inside is not None else 0
     if depth != run.depth:
         raise WorkflowRunNotFoundError(run_id)
-    return run
+    return run, store.node_by_id(run.run_id, node_id)
 
 
 def _live_steering_channel(
     jobs: ToolJobRuntime,
     run: WorkflowRun,
-    node: WorkflowNode | None,
+    node: WorkflowNode,
     owner: ToolExecutionIdentity,
     paths: RuntimePaths,
 ) -> tuple[BackgroundJob, SteeringChannel]:
-    if node is not None and not node.stale and node.kind == "session":
+    if node.kind == "session":
         msg = "Steer the session's active turn node, not the spawn session node."
         raise WorkflowRunStoreError(msg)
     if (
-        node is None
-        or node.stale
-        or node.kind not in ("agent", "turn")
+        node.kind not in ("agent", "turn")
         or node.state not in (WorkflowNodeState.RUNNING, WorkflowNodeState.WAITING)
         or (handle := node.handle) is None
         or handle.kind != "job"

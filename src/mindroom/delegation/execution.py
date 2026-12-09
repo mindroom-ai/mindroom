@@ -58,7 +58,7 @@ from mindroom.delegation.state import (
     delegation_card_id,
     member_call_id,
 )
-from mindroom.delegation.steering import WORKFLOW_STEERING_SEQ_KEY, steering_channel, workflow_steering_channel
+from mindroom.delegation.steering import WORKFLOW_STEERING_SEQ_KEY, WorkflowSteeringTurn, steering_channel
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
 from mindroom.delegation.workers import validate_sandbox_target
@@ -876,11 +876,10 @@ async def _run_job_child(  # noqa: C901
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
             branch = child.workflow_branch
             if child.workflow_run_id is None or branch is not None:
-                register = (
-                    steering_channel
+                workflow = (
+                    None
                     if branch is None
-                    else partial(
-                        workflow_steering_channel,
+                    else WorkflowSteeringTurn(
                         job_id=job_id,
                         branch=branch,
                         delegation_id=child.delegation_id,
@@ -890,7 +889,7 @@ async def _run_job_child(  # noqa: C901
                     )
                 )
                 steering = stack.enter_context(
-                    register(
+                    steering_channel(
                         storage_root=runtime_paths.storage_root,
                         subagent_id=child.subagent_id,
                         child_agent_name=child.child_agent_name,
@@ -903,6 +902,7 @@ async def _run_job_child(  # noqa: C901
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
                             else "running"
                         ),
+                        workflow=workflow,
                     ),
                 )
             outcome = paused or await run(

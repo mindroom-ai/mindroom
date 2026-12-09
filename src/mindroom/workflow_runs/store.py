@@ -1723,9 +1723,9 @@ def matches_detached_owner(run: WorkflowRun, identity: ToolExecutionIdentity) ->
     ) == (identity.agent_name, identity.requester_id, durable_conversation_scope(identity), identity.resolved_thread_id)
 
 
-def in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str) -> bool:
-    """Whether *target* is the run at *inside* or one of its current enclosing owners."""
-    seen: set[str] = set()
+def in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str, *, exclude: str | None = None) -> bool:
+    """Whether *target* is *inside* or an enclosing owner, stopping at *exclude* or a cycle."""
+    seen = {exclude} if exclude is not None else set()
     while inside is not None and inside not in seen:
         if inside == target:
             return True

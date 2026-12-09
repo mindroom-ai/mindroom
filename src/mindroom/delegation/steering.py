@@ -29,11 +29,11 @@ __all__ = [
     "SteeringMailbox",
     "SteeringNote",
     "SteeringReceipt",
+    "WorkflowSteeringTurn",
     "find_owned_steering_channel",
     "find_workflow_steering_channel",
     "format_steering_message",
     "steering_channel",
-    "workflow_steering_channel",
 ]
 
 WORKFLOW_STEERING_SEQ_KEY = "workflow_steering_seq"  # Primary job adapter; only same-turn resumes carry it.
@@ -173,6 +173,16 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowSteeringTurn:
+    """The exact workflow child turn and its last issued steering sequence."""
+
+    job_id: str
+    branch: tuple[str, str, int]
+    delegation_id: str
+    last_seq: int
+
+
+@dataclass(frozen=True, slots=True)
 class _WorkflowChannel:
     turn: tuple[str, str, int, str]  # workflow run, node key, generation, delegation turn
     channel: SteeringChannel
@@ -181,6 +191,24 @@ class _WorkflowChannel:
 _channels: dict[tuple[Path, str], SteeringChannel] = {}
 _workflow_channels: dict[tuple[Path, str], _WorkflowChannel] = {}
 _registry_lock = Lock()
+
+
+@contextmanager
+def _publish[T](
+    registry: dict[tuple[Path, str], T],
+    key: tuple[Path, str],
+    entry: T,
+    channel: SteeringChannel,
+) -> Iterator[SteeringChannel]:
+    with _registry_lock:
+        registry[key] = entry
+    try:
+        yield channel
+    finally:
+        channel.close()
+        with _registry_lock:
+            if registry.get(key) is entry:
+                del registry[key]
 
 
 @contextmanager
@@ -194,9 +222,10 @@ def steering_channel(
     caller_depth: int,
     storage_bindings: dict[str, dict[str, object]],
     status_provider: Callable[[], _ChildStatus] | None = None,
+    workflow: WorkflowSteeringTurn | None = None,
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
-    key = (storage_root.resolve(), subagent_id)
+    root = storage_root.resolve()
     channel = SteeringChannel(
         subagent_id,
         child_agent_name,
@@ -205,16 +234,15 @@ def steering_channel(
         caller_depth,
         storage_bindings,
         status_provider,
+        _next_seq=(workflow.last_seq if workflow is not None else 0) + 1,
     )
-    with _registry_lock:
-        _channels[key] = channel
-    try:
+    if workflow is None:
+        published = _publish(_channels, (root, subagent_id), channel, channel)
+    else:
+        entry = _WorkflowChannel((*workflow.branch, workflow.delegation_id), channel)
+        published = _publish(_workflow_channels, (root, workflow.job_id), entry, channel)
+    with published:
         yield channel
-    finally:
-        channel.close()
-        with _registry_lock:
-            if _channels.get(key) is channel:
-                del _channels[key]
 
 
 def find_owned_steering_channel(
@@ -239,46 +267,6 @@ def find_owned_steering_channel(
     if len(matches) > 1:
         return tuple(sorted(channel.subagent_id for channel in matches))
     return matches[0] if matches else None
-
-
-@contextmanager
-def workflow_steering_channel(
-    *,
-    storage_root: Path,
-    job_id: str,
-    branch: tuple[str, str, int],
-    delegation_id: str,
-    subagent_id: str,
-    child_agent_name: str,
-    caller_agent_name: str,
-    owner: ToolExecutionIdentity,
-    caller_depth: int,
-    storage_bindings: dict[str, dict[str, object]],
-    status_provider: Callable[[], _ChildStatus] | None = None,
-    last_seq: int = 0,
-) -> Iterator[SteeringChannel]:
-    """Publish to the workflow only, for the lifetime of this exact job and turn."""
-    key = (storage_root.resolve(), job_id)
-    channel = SteeringChannel(
-        subagent_id,
-        child_agent_name,
-        caller_agent_name,
-        _canonical_steering_owner(owner),
-        caller_depth,
-        storage_bindings,
-        status_provider,
-        _next_seq=last_seq + 1,
-    )
-    entry = _WorkflowChannel((*branch, delegation_id), channel)
-    with _registry_lock:
-        _workflow_channels[key] = entry
-    try:
-        yield channel
-    finally:
-        channel.close()
-        with _registry_lock:
-            if _workflow_channels.get(key) is entry:
-                del _workflow_channels[key]
 
 
 def find_workflow_steering_channel(

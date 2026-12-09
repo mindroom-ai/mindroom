@@ -177,11 +177,13 @@ def wait_mode(
     depth: int,
     context: ToolRuntimeContext,
     inline_only: bool = False,
+    arguments: Mapping[str, Any] | None = None,
 ) -> ToolWaitMode:
     """Classify one call from current policy: run it unchanged, run it here, or let it become a managed job.
 
     ``context`` is the turn's tool context, whose configuration decides whether the call's toolkit is excluded.
     ``inline_only`` forces calls that could otherwise become managed jobs to stay inline.
+    ``arguments`` applies a managed toolkit's call-specific policy only at execution time.
     """
     if (
         _always_in_reply(tool.function, tool.toolkit)
@@ -197,6 +199,11 @@ def wait_mode(
         or tool.function.controls_run
         or tool.function.require_explicit_approval
         or cli_dispatch_active()
+        or (
+            arguments is not None
+            and isinstance(tool.toolkit, ManagedJobToolkit)
+            and tool.toolkit.requires_inline(tool.function.name, arguments)
+        )
     ):
         return "inline"
     return "managed"
@@ -368,14 +375,13 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
-    mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
-    toolkit = job_call.tool.toolkit
-    if (
-        mode == "managed"
-        and isinstance(toolkit, ManagedJobToolkit)
-        and toolkit.requires_inline(call.function.name, call.arguments)
-    ):
-        mode = "inline"
+    mode = wait_mode(
+        job_call.tool,
+        depth=actor.depth,
+        context=scope.context,
+        inline_only=actor.inline_only,
+        arguments=call.arguments,
+    )
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)

@@ -80,7 +80,6 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
     display_run_status,
-    nested_owner_parent,
 )
 from mindroom.workflow_runs.nodes import resolve_source
 from mindroom.workflow_runs.peers import all_messages, all_state
@@ -726,18 +725,10 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
 def _inside_workflow_tree(store: WorkflowRunStore, run: WorkflowRun, outer_run_id: str) -> bool:
     """Tell whether a nested owner would attribute this run's usage to the caller's workflow."""
-    seen = {run.run_id}
-    parent_id = run.parent_run_id
-    while parent_id is not None and parent_id not in seen:
-        if parent_id == outer_run_id:
-            return True
-        try:
-            parent = store.get_run(parent_id)
-        except WorkflowRunNotFoundError:
-            return False
-        seen.add(parent_id)
-        parent_id = nested_owner_parent(parent.owner, parent.parent_run_id)
-    return False
+    try:
+        return in_owner_chain(store, run.parent_run_id, outer_run_id, exclude=run.run_id)
+    except WorkflowRunNotFoundError:
+        return False
 
 
 async def _attend_inline(

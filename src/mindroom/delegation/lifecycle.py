@@ -32,7 +32,7 @@ from mindroom.config.models import unsupported_level_message
 from mindroom.constants import (
     LEGACY_COST_ID,
     MAX_DELEGATION_DEPTH,
-    WORKFLOW_STEERING_CONTINUED_ANSWER,
+    WORKFLOW_PEER_CONTINUED_ANSWER,
     runtime_matrix_homeserver,
 )
 from mindroom.delegation.activity import ActivityFeed
@@ -71,7 +71,7 @@ from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, is_own_model_message
+from mindroom.llm.messages import Message, last_own_model_text
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
@@ -668,21 +668,13 @@ def child_steering_hooks() -> tuple[BeforeRequestHook, AfterTurnHook]:
                 meta=MessageMeta(parent_steering=True),
             )
             if workflow:
-                # Capture the last accepted answer before this request can fold it. A resumed loop may have
-                # answered before the pause, so look in its retained messages if this leg has no answer yet.
-                draft = latest_answer or next(
-                    (
-                        text
-                        for previous in reversed(state.messages)
-                        if is_own_model_message(previous) and (text := previous.get_content_string()).strip()
-                    ),
-                    "",
-                )
+                # The last answer may already have been folded out of a resumed loop's messages.
+                draft = latest_answer or last_own_model_text(state.messages) or state.record.content or ""
 
                 async def acknowledge() -> None:
                     if state.record.metadata is None:
                         state.record.metadata = {}
-                    state.record.metadata.setdefault(WORKFLOW_STEERING_CONTINUED_ANSWER, draft)
+                    state.record.metadata.setdefault(WORKFLOW_PEER_CONTINUED_ANSWER, draft)
                     # A committed stream may be cancelled before it finishes, including during the audit write.
                     delivered = mailbox.drain(len(notes))
                     await run_coroutine_until_complete(record_child_steering(observation.audit, delivered))
@@ -706,8 +698,8 @@ def child_steering_hooks() -> tuple[BeforeRequestHook, AfterTurnHook]:
             return
         latest_answer = text
         metadata = state.record.metadata
-        if metadata is not None and WORKFLOW_STEERING_CONTINUED_ANSWER in metadata:
-            metadata[WORKFLOW_STEERING_CONTINUED_ANSWER] = text
+        if metadata is not None and WORKFLOW_PEER_CONTINUED_ANSWER in metadata:
+            metadata[WORKFLOW_PEER_CONTINUED_ANSWER] = text
 
     return inject, accept
 
@@ -722,9 +714,7 @@ def child_steering_continue_hook() -> ContinueAfterTextHook:
         if not state.can_request:
             observation.steering.seal()
             return StopText()
-        if observation.steering.try_close_if_empty():
-            return StopText()
-        return ContinueText()
+        return StopText() if observation.steering.try_close_if_empty() else ContinueText()
 
     return continue_after_text
 

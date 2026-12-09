@@ -19,7 +19,6 @@ from mindroom.constants import (
     WORKFLOW_PEER_ACK_SEQS,
     WORKFLOW_PEER_CONTINUED,
     WORKFLOW_PEER_CONTINUED_ANSWER,
-    WORKFLOW_STEERING_CONTINUED_ANSWER,
 )
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
@@ -27,7 +26,7 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, is_own_model_message
+from mindroom.llm.messages import Message, last_own_model_text
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -355,15 +354,9 @@ def peer_mail_hooks(  # noqa: C901 - Counts branches across the independent hook
 def peer_continuation_answer(record: RunRecord, *, structured: bool) -> str:
     """Hand over only the final answer for a schema, not a draft and its revision concatenated."""
     metadata = record.metadata or {}
-    if structured and (metadata.get(WORKFLOW_PEER_CONTINUED) or WORKFLOW_STEERING_CONTINUED_ANSWER in metadata):
+    if structured and (metadata.get(WORKFLOW_PEER_CONTINUED) or WORKFLOW_PEER_CONTINUED_ANSWER in metadata):
         # A mid-turn fold may have replaced the last accepted answer with a summary.
-        fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER) or metadata.get(WORKFLOW_STEERING_CONTINUED_ANSWER)
-        return next(
-            (
-                text
-                for message in reversed(record.messages)
-                if is_own_model_message(message) and (text := message.get_content_string()).strip()
-            ),
-            fallback if isinstance(fallback, str) else "",
-        )
+        fallback = metadata.get(WORKFLOW_PEER_CONTINUED_ANSWER)
+        default = fallback if isinstance(fallback, str) and fallback.strip() else (record.handover_content or "")
+        return last_own_model_text(record.messages) or default
     return record.handover_content or ""

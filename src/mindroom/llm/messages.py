@@ -130,6 +130,18 @@ def is_own_model_message(message: Message) -> bool:
     return message.role == "assistant" and not message.from_history and message.meta.model is not None
 
 
+def last_own_model_text(messages: Sequence[Message]) -> str | None:
+    """Return the latest nonblank model text from this run, if still retained."""
+    return next(
+        (
+            text
+            for message in reversed(messages)
+            if is_own_model_message(message) and (text := message.get_content_string()).strip()
+        ),
+        None,
+    )
+
+
 @dataclass(slots=True, kw_only=True)
 class Message:
     """One message in a model conversation.
@@ -443,6 +455,7 @@ __all__ = [
     "is_parent_steering_message",
     "is_queued_notice_message",
     "is_standing_turn_context",
+    "last_own_model_text",
     "media_items",
     "stable_serialize",
     "stored_tool_call",

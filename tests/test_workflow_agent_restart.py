@@ -409,6 +409,40 @@ async def test_agent_of_a_run_that_was_cancelled_while_jobs_were_off_is_not_cont
 
 
 @pytest.mark.asyncio
+async def test_stop_settles_recovered_child_that_has_not_started_as_cancelled(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement that sees the workflow stopping before the job receives cancel has not written anything."""
+    await _working(stack, after_append=False)
+    original = delegation_child(stack.node_job("@0"))
+    await stack.restart()
+    model = stack.child_script(answer("must not be asked"))
+    assert await stack.recover() == [stack.run_id]
+
+    release = Event()
+    live_work = stack.engine._live_work
+
+    def hold_live_work(run_id: str) -> tuple[list[str], list[tuple[str, str]]]:
+        assert release.wait(SETTLE_TIMEOUT_SECONDS)
+        return live_work(run_id)
+
+    monkeypatch.setattr(stack.engine, "_live_work", hold_live_work)
+    stopping = asyncio.create_task(stack.engine.cancel(stack.run_id, reason="Stopped."))
+    try:
+        await stack.until(lambda: stack.engine.is_stopping(stack.run_id))
+        await stack.continue_agents()
+        await stack.until(lambda: stack.node_job("@0").status in ("interrupted", "cancelled"))
+        assert delegation_child(stack.node_job("@0")).delegation_id != original.delegation_id
+    finally:
+        release.set()
+        await stopping
+
+    assert not model.requests
+    assert (_node(stack).state, stack.node_job("@0").status) == (WorkflowNodeState.CANCELLED, "cancelled")
+
+
+@pytest.mark.asyncio
 async def test_agent_of_a_run_whose_job_was_stopped_is_not_continued(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
