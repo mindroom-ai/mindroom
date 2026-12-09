@@ -149,12 +149,14 @@ def connect_read_only_by_name(
     """Open an existing database by name; require rollback journaling when no sidecars may be created."""
     expected = _expected_database_path(path)
     try:
-        mode = path.stat(follow_symlinks=False).st_mode
+        file_stat = path.stat(follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(file_stat.st_mode):
         msg = f"Refusing to open non-regular conversation database: {path}"
         raise ValueError(msg)
+    if rollback_only and file_stat.st_size == 0:
+        return None
     uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
