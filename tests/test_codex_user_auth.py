@@ -1243,3 +1243,43 @@ def test_malformed_codex_home_is_not_dashboard_eligible(tmp_path: Path, invalid_
     assert account.managed_credentials
     assert account.model_keys == ("default",)
     assert not registry._cooldown_key(config, "malformed", runtime_paths=paths).endswith(":codex:shared")
+
+
+@pytest.mark.asyncio
+async def test_inaccessible_dashboard_home_does_not_abort_planning_or_borrow_host_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, shared = tmp_path / "host", shared_codex_home(tmp_path)
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    _save_account(paths, "host", shared_home=host)
+    _save_account(paths, "dashboard", shared_home=shared, managed=True)
+    auth_path, installation_path = shared / "auth.json", shared / "installation_id"
+    installation_path.write_text("dashboard-installation\n", encoding="utf-8")
+    original_stat, original_read = Path.stat, Path.read_bytes
+
+    def denied_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path in {auth_path, installation_path}:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    def denied_read(path: Path) -> bytes:
+        if path == auth_path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "stat", denied_stat)
+    monkeypatch.setattr(Path, "read_bytes", denied_read)
+    upstream = Mock(side_effect=AssertionError("An inaccessible dashboard login must not fall back to the host"))
+    model = ModelConfig(provider="codex", id="gpt-6.2-sol", extra_kwargs={"session_id": "shared-session"})
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(model, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        assert adapter.context_key(_REQUEST)
+        assert adapter.request_tokens(_REQUEST) > 0
+        with pytest.raises(AuthenticationFailed, match="administrator must reconnect shared Codex") as raised:
+            await complete(adapter, _REQUEST)
+
+    assert raised.value.code is None
+    assert str(tmp_path) not in str(raised.value)
+    upstream.assert_not_called()

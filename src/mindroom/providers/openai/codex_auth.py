@@ -692,9 +692,12 @@ def codex_session_headers(session_id: str) -> dict[str, str]:
 
 
 def codex_installation_metadata(*, codex_home: str | Path | None) -> dict[str, str]:
-    """Return the ``client_metadata`` naming this Codex installation, or nothing when the CLI never wrote one."""
-    installation_path = _codex_home_path(codex_home=codex_home) / "installation_id"
-    if not installation_path.is_file():
+    """Return the optional ``client_metadata`` naming this Codex installation if it can be read."""
+    try:
+        installation_path = _codex_home_path(codex_home=codex_home) / "installation_id"
+        if not installation_path.is_file():
+            return {}
+        installation_id = installation_path.read_text(encoding="utf-8").strip()
+    except (CodexAuthError, OSError, UnicodeDecodeError):
         return {}
-    installation_id = installation_path.read_text(encoding="utf-8").strip()
     return {_CODEX_INSTALLATION_ID_HEADER: installation_id} if installation_id else {}
