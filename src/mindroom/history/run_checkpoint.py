@@ -11,6 +11,7 @@ prose or called a tool; a run its user stopped, once a response of it had begun.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -31,7 +32,7 @@ from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_fold
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     from mindroom.agent_loop.model_loop import BeforeDispatchHook, BeforeRequestHook, LoopState, RequestDecision
     from mindroom.agent_loop.tools import PlannedCall
@@ -120,7 +121,7 @@ def checkpoint_hooks(
 
 def is_recovered_run(run: AnyRunRecord) -> bool:
     """Return whether recovery finished ``run``, which was cut short and did not complete on its own."""
-    return bool((run.metadata or {}).get(_RECOVERED_RUN_KEY))
+    return isinstance(run.metadata, Mapping) and bool(run.metadata.get(_RECOVERED_RUN_KEY))
 
 
 def checkpoint_has_settled_usage(run: AnyRunRecord) -> bool:

@@ -37,7 +37,9 @@ from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import ConversationStore, delete_runs_in_transaction
+from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.teams import leader as team_leader
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -79,6 +81,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.storage_format import VolumeFormatStatus
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -938,7 +941,7 @@ async def test_startup_settles_proven_descendants_without_the_parents_runner_sta
                         blockers=blockers,
                         settle_orphans=False,
                     )
-                    assert not blockers
+                    assert blockers == ["subagent_parent_runs: orphan settlement pending until plugins start"]
                     assert not receipt.exists()
                     assert grandchild_path.read_bytes() == waiting
                 await backfill_legacy_subagent_parent_runs(store, config, paths)
@@ -1034,7 +1037,7 @@ async def finished(ctx):
             retained = json.loads(grandchild_path.read_text())
             assert retained["parent_run_id"] == child.run_id
             assert retained["child"]["status"] == "paused"
-            assert not blockers
+            assert blockers == ["subagent_parent_runs: orphan settlement pending until plugins start"]
             assert child_path.read_bytes() == before
             assert not receipt.exists()
             assert storage.get_run(child.run_id) == run
@@ -1052,6 +1055,65 @@ async def finished(ctx):
             assert report.written == []
         finally:
             await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["no-orphan", "clean-orphan", "non-object-metadata"])
+async def test_storage_format_stamp_waits_for_legacy_orphan_settlement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Stamp immediately without orphans, after a successful retry, or not at all while corruption remains."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    receipt = tracking_dir(paths) / "subagent_parent_runs_backfilled.json"
+    child_path = None
+    if case != "no-orphan":
+        with registered_report_tool():
+            child_path, _ = await _pause_with_legacy_grandchild(config, paths, monkeypatch)
+        if case == "non-object-metadata":
+            child = DelegationChild.from_dict(json.loads(child_path.read_text())["child"])
+            storage = open_child_storage(config, paths, child_execution_identity(child))
+            with storage.transaction(write=True, session_id=child.session_id) as connection:
+                cursor = connection.execute(
+                    f"UPDATE {quote_identifier(storage.names.log_runs)} SET metadata = ? WHERE run_id = ?",  # noqa: S608
+                    ('["bad"]', child.run_id),
+                )
+                assert cursor.rowcount == 1
+
+    async def boot() -> VolumeFormatStatus:
+        initial = check_storage_format(paths)
+        blockers: list[str] = []
+        runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+        try:
+            await runtime._bind_event_journal(blockers=blockers)
+            [volume] = finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
+            await runtime.initialize(sync_mcp=False)
+        finally:
+            await runtime.stop()
+        return volume
+
+    [initial] = check_storage_format(paths)
+    assert not initial.stamp_path.exists()
+    volume = await boot()
+    assert receipt.exists() == (case != "non-object-metadata")
+    if child_path is None:
+        assert volume.status == "current"
+        assert volume.stamp_path.exists()
+        return
+
+    assert volume.status != "current"
+    assert not volume.stamp_path.exists()
+    if case == "clean-orphan":
+        _assert_unbound_failure(child_path)
+        assert (await boot()).status == "current"
+        assert volume.stamp_path.exists()
+    else:
+        assert json.loads(child_path.read_text())["child"]["status"] == "paused"
+        assert (await boot()).status != "current"
+        assert not volume.stamp_path.exists()
+        assert not receipt.exists()
 
 
 @pytest.mark.asyncio

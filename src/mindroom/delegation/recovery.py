@@ -174,6 +174,9 @@ async def read_child_run(
         if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
             msg = "Delegation session contains an outcome outside its requester identity"
             raise RuntimeError(msg)
+        if response.metadata is not None and not isinstance(response.metadata, dict):
+            msg = "Delegation run metadata must be a JSON object"
+            raise TypeError(msg)
         return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
     return await run_session_storage_operation(storage, read, session_id=session_id)
@@ -381,7 +384,8 @@ async def cancel_approval_delegations(
         or response.session_id != continuation.session_id
         or response.parent_run_id is not None
         or not isinstance(response, TeamRunRecord if continuation.entity_kind == "team" else RunRecord)
-        or not (response.metadata or {}).get(DELEGATION_STATE_KEY)
+        or not isinstance(response.metadata, dict)
+        or not response.metadata.get(DELEGATION_STATE_KEY)
     ):
         return
     parent_owners = continuation_owners(continuation)

@@ -380,8 +380,9 @@ def _write_receipt(receipt: Path) -> None:
 # Handling: Before approval signals or job recovery, bind live waits proven by current reply approval cards or by
 # primary audit snapshots corroborated by a journaled root owner, member run proven by a journaled card and its
 # root child's audit, or live parent handle. Never use workspace exports or parent conversation DBs as evidence.
-# After all bindings are written and plugins are active, settle unclaimed waits and their proven descendants on a
-# clean scan, including waits whose parent was settled on a prior boot. Read only their own child runs as needed.
+# After job runtime initialization and plugin lifespan startup, settle unclaimed waits and their proven descendants
+# on a clean scan, including waits whose parent was settled on a prior boot. Read only their own child runs as needed.
+# If settlement is deferred to that phase, withhold the storage-format stamp until a later boot sees the receipt.
 # Malformed or conflicting records withhold the receipt; operational read, binding, or settlement errors abort
 # startup for retry. Missing session directories and pre-record waits are not errors.
 # Coverage: tests/test_delegation_legacy_parent_runs.py::test_startup_backfills_only_legacy_waits_named_by_the_journal,
@@ -391,6 +392,7 @@ def _write_receipt(receipt: Path) -> None:
 # tests/test_delegation_legacy_parent_runs.py::test_startup_settles_proven_descendants_without_the_parents_runner_state,
 # tests/test_delegation_legacy_parent_runs.py::test_malformed_orphan_runner_metadata_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_settles_orphans_after_plugin_lifespans_start,
+# tests/test_delegation_legacy_parent_runs.py::test_storage_format_stamp_waits_for_legacy_orphan_settlement,
 # tests/test_delegation_legacy_parent_runs.py::test_an_empty_install_records_the_receipt_without_reading_approvals,
 # tests/test_delegation_legacy_parent_runs.py::test_startup_orphan_settlement_error_withholds_the_receipt,
 # tests/test_delegation_legacy_parent_runs.py::test_a_legacy_pause_with_unhashable_status_withholds_the_receipt,
@@ -418,7 +420,9 @@ async def backfill_legacy_subagent_parent_runs(
     if sessions_clean and claims_clean:
         orphans, descendants = _orphan_tree(sessions, backfills)
         if orphans and not settle_orphans:
-            return  # The binding pass must not run terminal hooks before plugins are active.
+            if blockers is not None:
+                blockers.append("subagent_parent_runs: orphan settlement pending until plugins start")
+            return
         if not orphans or await _settle_orphans(orphans, descendants, config, runtime_paths):
             await run_blocking_until_complete(_write_receipt, receipt)
             return
