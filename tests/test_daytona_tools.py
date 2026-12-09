@@ -12,11 +12,15 @@ import pytest
 from daytona import Daytona, DaytonaNotFoundError, ListSandboxesQuery, SandboxState
 from daytona_api_client import Configuration
 
+from mindroom.tool_system.context_scope import bind_current_tool_call, tool_runtime_context
 from mindroom.tool_system.declarations import ToolManagedInitArg
+from mindroom.tool_system.invocation import ToolCall, ToolCallContext
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
 _REGISTRY = builtin_tool_registry()
@@ -38,7 +42,7 @@ def _tool(client: Mock, **kwargs: object) -> Any:  # noqa: ANN401
 
 def _sandbox(sandbox_id: str, state: str = SandboxState.STARTED) -> SimpleNamespace:
     process = SimpleNamespace(exec=Mock(return_value=SimpleNamespace(exit_code=0, result=sandbox_id)))
-    return SimpleNamespace(id=sandbox_id, state=state, process=process)
+    return SimpleNamespace(id=sandbox_id, state=state, process=process, public=False, env={}, refresh_data=Mock())
 
 
 def test_daytona_scoped_credentials_tls_isolation_and_safe_file_io(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,7 +82,8 @@ def test_daytona_scoped_credentials_tls_isolation_and_safe_file_io(monkeypatch: 
         process=SimpleNamespace(exec=fake_exec, code_run=fake_code_run),
     )
     tool = daytona_cls(api_key="dt-scoped", sandbox_id="sbx-dt-1")
-    tool._client = SimpleNamespace(get=lambda _sid: fake_sandbox)
+    tool._client = Mock(spec=Daytona)
+    tool._client.get.return_value = fake_sandbox
 
     assert tool.daytona_run("code", code="x = true\nprint(x)") == "42"
     assert code_calls == ["x = True\nprint(x)"]
@@ -130,8 +135,23 @@ def test_daytona_validates_before_sdk_calls(
 def test_daytona_persistent_reuse_is_deterministic_across_replies() -> None:
     """Lookup and creation use matching labels, and the smallest started ID wins over stopped or terminal ones."""
     assert _REGISTRY.entries["daytona"].managed_init_args == (ToolManagedInitArg.WORKER_TARGET,)
-    options = {"worker_target": _WORKER, "sandbox_labels": {"group": "dev"}, "sandbox_target": "eu"}
+    options = {
+        "worker_target": _WORKER,
+        "sandbox_namespace": "deployment-a",
+        "sandbox_labels": {"group": "dev"},
+        "sandbox_target": "eu",
+        "sandbox_env_vars": {"SETTING": "configured"},
+        "sandbox_public": True,
+        "timeout": 17,
+    }
     winner = _sandbox("b-ready")
+    winner.public, winner.env = True, None
+
+    def refresh(*, request_timeout: float) -> None:
+        assert request_timeout == 17
+        winner.env = {"SETTING": "configured"}
+
+    winner.refresh_data.side_effect = refresh
     client = Mock(spec=Daytona)
     client.list.side_effect = [
         iter(()),
@@ -144,6 +164,7 @@ def test_daytona_persistent_reuse_is_deterministic_across_replies() -> None:
     labels = {
         "group": "dev",
         "created_by": "mindroom",
+        "mindroom_namespace": "deployment-a",
         "mindroom_worker": "v1:default:user:alice",
         "language": "python",
         "persistent": "true",
@@ -151,8 +172,13 @@ def test_daytona_persistent_reuse_is_deterministic_across_replies() -> None:
     assert [call.args[0] for call in client.list.call_args_list] == [
         ListSandboxesQuery(labels=labels, targets=["eu"]),
     ] * 2
+    assert [call.kwargs for call in client.list.call_args_list] == [{"request_timeout": 17}] * 2
+    winner.refresh_data.assert_called_once_with(request_timeout=17)
     assert client.create.call_count == 1
-    assert client.create.call_args.args[0].labels == labels
+    params = client.create.call_args.args[0]
+    assert params.labels == labels
+    assert params.public is True
+    assert params.env_vars == {"SETTING": "configured"}
     client.start.assert_not_called()
     winner.process.exec.assert_called_with("pwd", cwd="/workspace")
 
@@ -167,7 +193,49 @@ def test_daytona_persistent_reuse_requires_a_worker_before_sdk_construction(monk
     )
 
 
-@pytest.mark.parametrize("label", ["created_by", "mindroom_worker", "language", "persistent"])
+@pytest.mark.parametrize("namespace", [None, "  "])
+def test_daytona_unscoped_worker_requires_namespace_before_sdk_construction(
+    monkeypatch: pytest.MonkeyPatch,
+    namespace: str | None,
+) -> None:
+    """An unscoped agent name alone cannot select another installation's sandbox."""
+    monkeypatch.setattr("daytona.Daytona", lambda *_: pytest.fail("Daytona client constructed"))
+    worker = ResolvedWorkerTarget(None, "coder", None, None, None, None)
+    tool = cast("Any", _REGISTRY.factory("daytona")())(
+        api_key="test-key",
+        worker_target=worker,
+        sandbox_namespace=namespace,
+    )
+    result = json.loads(tool.daytona_run("shell", command="pwd"))
+    assert "requires an installation-specific sandbox_namespace or a sandbox_id" in result["message"]
+
+
+def test_daytona_namespaces_isolate_installations_with_the_same_worker_key() -> None:
+    """A second install cannot select the first install's sandbox through a shared Daytona account."""
+    worker = ResolvedWorkerTarget(None, "coder", None, None, None, None)
+    client = Mock(spec=Daytona)
+    first, second = _sandbox("first"), _sandbox("second")
+    client.create.side_effect = [first, second]
+    first_tool = _tool(client, worker_target=worker, sandbox_namespace="first")
+    second_tool = _tool(client, worker_target=worker, sandbox_namespace="second")
+    client.list.return_value = iter(())
+    assert first_tool.daytona_run("shell", command="pwd") == "first"
+    first_labels = client.create.call_args.args[0].labels
+
+    def list_matching(query: ListSandboxesQuery, *, request_timeout: float) -> list[SimpleNamespace]:
+        assert request_timeout == 300
+        return [first] if query.labels == first_labels else []
+
+    client.list.side_effect = list_matching
+    assert second_tool.daytona_run("shell", command="pwd") == "second"
+    second_labels = client.create.call_args.args[0].labels
+    assert first_labels["mindroom_worker"] == second_labels["mindroom_worker"] == "v1:default:unscoped:coder"
+    assert first_labels["mindroom_namespace"] == "first"
+    assert second_labels["mindroom_namespace"] == "second"
+    assert client.list.call_args.args[0].labels == second_labels
+
+
+@pytest.mark.parametrize("label", ["created_by", "mindroom_namespace", "mindroom_worker", "language", "persistent"])
 def test_daytona_rejects_reserved_labels(label: str) -> None:
     """User labels cannot override managed lookup fields."""
     with pytest.raises(ValueError, match=f"reserved keys: {label}"):
@@ -197,7 +265,7 @@ def test_daytona_persistent_start_and_creation_policy(
     client.create.return_value = _sandbox("fresh")
     if start_fails:
         client.start.side_effect = RuntimeError("cannot start")
-    tool = _tool(client, worker_target=_WORKER, auto_create_sandbox=auto_create)
+    tool = _tool(client, worker_target=_WORKER, sandbox_namespace="deployment-a", auto_create_sandbox=auto_create)
     response = tool.daytona_run("shell", command="pwd")
     if stopped_match:
         client.start.assert_called_once_with(stopped, timeout=300)
@@ -208,6 +276,46 @@ def test_daytona_persistent_start_and_creation_policy(
     else:
         assert expected in json.loads(response)["message"]
     assert client.create.call_count == int(expected == "fresh")
+
+
+@pytest.mark.parametrize(
+    ("public", "configured_env", "actual_env"),
+    [
+        (True, None, {}),
+        (False, {"SETTING": "after"}, {"SETTING": "before"}),
+        (False, None, {"SETTING": "before"}),
+        (False, None, None),
+    ],
+    ids=["public-to-private", "rotate-env", "remove-env", "unverified-env"],
+)
+def test_daytona_refuses_reuse_with_stale_security_settings(
+    *,
+    public: bool,
+    configured_env: dict[str, str] | None,
+    actual_env: dict[str, str] | None,
+) -> None:
+    """A matching label is insufficient; verify the full settings before starting or using a sandbox."""
+    client = Mock(spec=Daytona)
+    old = _sandbox("old", SandboxState.STOPPED)
+    old.public, old.env = public, None
+
+    def refresh(*, request_timeout: float) -> None:
+        assert request_timeout == 300
+        old.env = actual_env
+
+    old.refresh_data.side_effect = refresh
+    client.list.return_value = iter([old])
+    tool = _tool(client, worker_target=_WORKER, sandbox_namespace="deployment-a", sandbox_env_vars=configured_env)
+    result = json.loads(tool.daytona_run("shell", command="pwd"))
+
+    assert result["status"] == "error"
+    assert "does not match sandbox_public or sandbox_env_vars" in result["message"]
+    assert "sandbox_namespace" in result["message"]
+    assert "SETTING" not in result["message"]
+    old.refresh_data.assert_called_once()
+    old.process.exec.assert_not_called()
+    client.start.assert_not_called()
+    client.create.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", ["get", "state", "start"])
@@ -223,7 +331,7 @@ def test_daytona_explicit_sandbox_never_falls_back(failure: str) -> None:
     result = json.loads(_tool(client, sandbox_id="pinned").daytona_run("shell", command="pwd"))
     assert result["status"] == "error"
     assert {"get": "missing", "state": "is 'error'", "start": "cannot start"}[failure] in result["message"]
-    client.get.assert_called_once_with("pinned")
+    client.get.assert_called_once_with("pinned", request_timeout=300)
     client.list.assert_not_called()
     client.create.assert_not_called()
     sandbox.process.exec.assert_not_called()
@@ -247,7 +355,12 @@ def test_daytona_losing_a_cached_sandbox_never_redirects_a_write(loss: str, *, p
         raise RuntimeError(msg)
 
     client.start.side_effect = lose_during_start
-    tool = _tool(client, worker_target=_WORKER if persistent else None, persistent=persistent)
+    tool = _tool(
+        client,
+        worker_target=_WORKER if persistent else None,
+        sandbox_namespace="deployment-a" if persistent else None,
+        persistent=persistent,
+    )
 
     assert tool.daytona_run("shell", command="pwd") == "old"
     assert tool.daytona_run("shell", command="pwd") == "old"
@@ -265,6 +378,33 @@ def test_daytona_losing_a_cached_sandbox_never_redirects_a_write(loss: str, *, p
     if not persistent:
         assert client.create.call_args.args[0].labels == {"created_by": "mindroom", "language": "python"}
         client.list.assert_not_called()
+
+
+@pytest.mark.parametrize("identity", ["turn", "run"])
+def test_daytona_ephemeral_cache_does_not_cross_replies(identity: str) -> None:
+    """A reusable toolkit keeps one sandbox within a reply but selects a fresh one for the next reply."""
+    client = Mock(spec=Daytona)
+    first, second = _sandbox("first"), _sandbox("second")
+    client.create.side_effect = [first, second]
+    client.get.return_value = first
+    tool = _tool(client, persistent=False, timeout=17)
+
+    def scope(reply_id: str) -> AbstractContextManager[None]:
+        if identity == "turn":
+            return tool_runtime_context(Mock(spec=ToolRuntimeContext, turn_id=reply_id))
+        context = ToolCallContext(run_id=reply_id, session_id="same-session", user_id=None)
+        return bind_current_tool_call(Mock(spec=ToolCall, context=context))
+
+    with scope("reply-1"):
+        assert tool.daytona_run("shell", command="pwd") == "first"
+    with scope("reply-1"):
+        assert tool.daytona_run("shell", command="pwd") == "first"
+    with scope("reply-2"):
+        assert tool.daytona_run("shell", command="pwd") == "second"
+
+    client.get.assert_called_once_with("first", request_timeout=17)
+    client.list.assert_not_called()
+    assert client.create.call_count == 2
 
 
 def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(

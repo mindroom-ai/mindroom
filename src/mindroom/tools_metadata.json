@@ -2933,6 +2933,19 @@
         },
         {
           "authored_override": true,
+          "default": null,
+          "description": "Stable identifier unique to this MindRoom installation; required for automatic persistent reuse",
+          "env": [],
+          "label": "Sandbox Namespace",
+          "name": "sandbox_namespace",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "text",
+          "validation": null
+        },
+        {
+          "authored_override": true,
           "default": "python",
           "description": "Primary language for the sandbox (python, javascript, typescript)",
           "env": [],

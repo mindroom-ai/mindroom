@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 import httpx
 
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import (
     ConfigField,
     SetupType,
@@ -43,7 +44,7 @@ _DaytonaRunAction = Literal["code", "shell"]
 _DaytonaInspectAction = Literal["read_file", "list_files"]
 _DaytonaFilesAction = Literal["create_file", "delete_file"]
 _VALID_LANGUAGES = frozenset({"python", "javascript", "typescript"})
-_RESERVED_LABELS = frozenset({"created_by", "mindroom_worker", "language", "persistent"})
+_RESERVED_LABELS = frozenset({"created_by", "mindroom_namespace", "mindroom_worker", "language", "persistent"})
 _UNUSABLE_STATES = frozenset({"destroyed", "destroying", "error", "build_failed"})
 _DEFAULT_API_URL = "https://app.daytona.io/api"
 _HOME = "/home/daytona"
@@ -66,6 +67,14 @@ def _normalize_language(value: str | None) -> str | None:
 
 def _resolve_sandbox_path(raw_path: str) -> str:
     return posixpath.normpath(posixpath.join(_HOME, raw_path))
+
+
+def _current_turn_id() -> str | None:
+    runtime = get_tool_runtime_context()
+    if runtime is not None and runtime.turn_id is not None:
+        return runtime.turn_id
+    call = current_tool_call()
+    return call.context.run_id if call is not None else None
 
 
 class _DaytonaTools(Toolkit):
@@ -91,6 +100,7 @@ class _DaytonaTools(Toolkit):
         persistent: bool | None = UNSET,
         instructions: str | None = None,
         *,
+        sandbox_namespace: str | None = None,
         worker_target: ResolvedWorkerTarget | None = None,
     ) -> None:
         if not isinstance(api_key, str) or not api_key.strip():
@@ -112,7 +122,7 @@ class _DaytonaTools(Toolkit):
         if reserved := _RESERVED_LABELS.intersection(self.sandbox_labels or {}):
             msg = f"daytona sandbox_labels cannot use reserved keys: {', '.join(sorted(reserved))}"
             raise ValueError(msg)
-        self.sandbox_public = sandbox_public
+        self.sandbox_public = sandbox_public is True
         self.organization_id = (
             organization_id.strip() if isinstance(organization_id, str) and organization_id.strip() else None
         )
@@ -121,10 +131,11 @@ class _DaytonaTools(Toolkit):
         # Keep TLS certificate verification enabled unless explicitly disabled with False.
         self.verify_ssl = verify_ssl is not False
         self.persistent = resolve_bool_toggle(persistent, default=True)
+        self.sandbox_namespace = sandbox_namespace.strip() if isinstance(sandbox_namespace, str) else None
         self._reuse_key = normal_worker_key(worker_target) if worker_target is not None else None
 
         self._client: Daytona | None = None
-        self._sandbox_id: str | None = None
+        self._cached_sandbox: tuple[str | None, str] | None = None
 
         resolved_instructions = (
             instructions.strip() if isinstance(instructions, str) and instructions.strip() else _DEFAULT_INSTRUCTIONS
@@ -196,7 +207,10 @@ class _DaytonaTools(Toolkit):
             if self._reuse_key is None:
                 msg = "daytona needs a resolved MindRoom worker for this agent, or a configured sandbox_id"
                 raise ValueError(msg)
-            labels.update(mindroom_worker=self._reuse_key, persistent="true")
+            if not self.sandbox_namespace:
+                msg = "daytona persistent reuse requires an installation-specific sandbox_namespace or a sandbox_id"
+                raise ValueError(msg)
+            labels.update(mindroom_namespace=self.sandbox_namespace, mindroom_worker=self._reuse_key, persistent="true")
         return labels
 
     def _find_sandbox(self, client: Daytona, labels: dict[str, str]) -> Sandbox | None:
@@ -204,8 +218,25 @@ class _DaytonaTools(Toolkit):
 
         query = ListSandboxesQuery(labels=labels, targets=[self.sandbox_target] if self.sandbox_target else None)
         # The SDK iterates all pages. SandboxState is a str enum, so both it and plain strings compare by value.
-        eligible = (sandbox for sandbox in client.list(query) if sandbox.state not in _UNUSABLE_STATES)
-        return min(eligible, key=lambda sandbox: (sandbox.state != "started", sandbox.id), default=None)
+        sandboxes = client.list(query, request_timeout=self.timeout)
+        eligible = (sandbox for sandbox in sandboxes if sandbox.state not in _UNUSABLE_STATES)
+        sandbox = min(eligible, key=lambda sandbox: (sandbox.state != "started", sandbox.id), default=None)
+        if sandbox is not None:
+            # The list response does not include the sandbox environment.
+            sandbox.refresh_data(request_timeout=self.timeout)
+            if sandbox.state in _UNUSABLE_STATES:
+                return None
+            self._verify_sandbox_settings(sandbox)
+        return sandbox
+
+    def _verify_sandbox_settings(self, sandbox: Sandbox) -> None:
+        if sandbox.public != self.sandbox_public or sandbox.env != (self.sandbox_env_vars or {}):
+            msg = (
+                f"daytona sandbox {sandbox.id} does not match sandbox_public or sandbox_env_vars. "
+                "Back up any needed data and remove the old sandbox, or configure a new sandbox_namespace "
+                "and retire the old sandbox separately."
+            )
+            raise RuntimeError(msg)
 
     def _create_sandbox(self, client: Daytona, labels: dict[str, str]) -> Sandbox:
         from daytona import CodeLanguage, CreateSandboxFromSnapshotParams
@@ -227,8 +258,10 @@ class _DaytonaTools(Toolkit):
         client = self._get_client()
         sandbox = None
         try:
-            sandbox = client.get(sandbox_id)
+            sandbox = client.get(sandbox_id, request_timeout=self.timeout)
             if sandbox.state not in _UNUSABLE_STATES:
+                if self.sandbox_id is None and self.persistent:
+                    self._verify_sandbox_settings(sandbox)
                 if sandbox.state != "started":
                     client.start(sandbox, timeout=self.timeout)
                 return sandbox
@@ -241,13 +274,16 @@ class _DaytonaTools(Toolkit):
             if self.sandbox_id is not None:
                 msg = f"daytona sandbox {sandbox_id} is {getattr(sandbox.state, 'value', sandbox.state)!r}"
                 raise RuntimeError(msg)
-        self._sandbox_id = None
+        self._cached_sandbox = None
         msg = f"daytona sandbox {sandbox_id} is no longer available. Retry to use a fresh sandbox."
         raise RuntimeError(msg)
 
     def _get_or_create_sandbox(self) -> Sandbox:
-        if sandbox_id := self.sandbox_id or self._sandbox_id:
-            return self._get_existing_sandbox(sandbox_id)
+        if self.sandbox_id is not None:
+            return self._get_existing_sandbox(self.sandbox_id)
+        turn_id = _current_turn_id()
+        if self._cached_sandbox is not None and self._cached_sandbox[0] == turn_id:
+            return self._get_existing_sandbox(self._cached_sandbox[1])
 
         labels = self._labels()
         client = self._get_client()
@@ -264,7 +300,7 @@ class _DaytonaTools(Toolkit):
                 sandbox = None
         if sandbox is None:
             sandbox = self._create_sandbox(client, labels)
-        self._sandbox_id = sandbox.id
+        self._cached_sandbox = (turn_id, sandbox.id)
         return sandbox
 
     def daytona_run(
@@ -417,6 +453,13 @@ class _DaytonaTools(Toolkit):
             required=False,
             placeholder="sandbox-123",
             description="Specific sandbox ID to use instead of finding or creating a sandbox",
+        ),
+        ConfigField(
+            name="sandbox_namespace",
+            label="Sandbox Namespace",
+            type="text",
+            required=False,
+            description="Stable identifier unique to this MindRoom installation; required for automatic persistent reuse",
         ),
         ConfigField(
             name="sandbox_language",

@@ -9733,6 +9733,7 @@ visibility = [
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.tool_hooks",
     "mindroom.tools.approved_egress",
+    "mindroom.tools.daytona",
     "mindroom.tools.mem0",
     "mindroom.knowledge.index_reader",
 ]
@@ -18049,6 +18050,7 @@ depends_on = [
 path = "mindroom.tools.daytona"
 depends_on = [
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.worker_routing",
