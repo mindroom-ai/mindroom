@@ -25,7 +25,11 @@ from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.episodes import RUN_DONE, render_episodes
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker, wake_knowledge_graph_ingestion
 from mindroom.knowledge_graph.scope import graph_scope, graph_scopes
-from mindroom.knowledge_graph.store import knowledge_graph_failure, record_knowledge_graph_failure
+from mindroom.knowledge_graph.store import (
+    StaleGraphScopeError,
+    knowledge_graph_failure,
+    record_knowledge_graph_failure,
+)
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
@@ -1542,6 +1546,28 @@ async def test_a_graph_no_longer_maintained_stops_keeping_health_failing(tmp_pat
 
     assert store.sessions() == ["!room:x:$t1"]
     assert knowledge_graph_failure() is None
+
+
+@pytest.mark.asyncio
+async def test_a_stale_scope_abandons_ingestion_without_advancing_or_backing_off(tmp_path: Path) -> None:
+    """A reload during the graph borrow leaves the episode pending and health unchanged."""
+    config, paths, store = _config(), _paths(tmp_path), _FakeStore()
+    session = "!room:x:$t1"
+    _seed(config, paths, session, ["r1"])
+    worker = _worker(config, paths, store)
+    assert await _pass(worker, config, now=T0 + 10) is True
+    before = _state(config, paths)
+    _seed(config, paths, session, ["r1", "r2"])
+
+    with patch.object(store, "add_episode", side_effect=StaleGraphScopeError("Superseded scope")) as add:
+        assert await _pass(worker, config, now=T0 + 20) is False
+
+    add.assert_awaited_once()
+    assert _state(config, paths) == before
+    assert knowledge_graph_failure() is None
+    # If the old config returns, the episode is still due without a cooldown.
+    assert await _pass(worker, config, now=T0 + 21) is True
+    assert _answers(store) == ["Mind: answer r1", "Mind: answer r2"]
 
 
 @pytest.mark.asyncio

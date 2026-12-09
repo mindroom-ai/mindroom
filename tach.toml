@@ -16793,6 +16793,7 @@ depends_on = [
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.extraction",
     "mindroom.knowledge_graph.names",
+    "mindroom.knowledge_graph.scope",
     "mindroom.knowledge_graph.usage",
     "mindroom.tool_system.dependencies",
     "mindroom.providers.model_http_client",

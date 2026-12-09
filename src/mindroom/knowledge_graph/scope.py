@@ -22,7 +22,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["GRAPH_NAME_PREFIX", "GraphScope", "graph_scope", "graph_scope_for_instance", "graph_scopes"]
+__all__ = [
+    "GRAPH_NAME_PREFIX",
+    "GraphScope",
+    "graph_embedder_signature",
+    "graph_scope",
+    "graph_scope_for_instance",
+    "graph_scopes",
+]
 
 
 _GRAPH_BACKEND = "relate"
@@ -37,6 +44,7 @@ class GraphScope:
     agent_name: str
     execution_identity: ToolExecutionIdentity | None
     graph_name: str
+    embedder_signature: tuple[str, ...] = ()
 
 
 def _graph_name(scope_key: str, signature: Sequence[str]) -> str:
@@ -45,11 +53,10 @@ def _graph_name(scope_key: str, signature: Sequence[str]) -> str:
     return f"{GRAPH_NAME_PREFIX}{digest[:24]}"
 
 
-def _graph_signature(config: Config) -> tuple[str, ...]:
-    """Identify the storage backend, compatible embeddings, and generation."""
+def graph_embedder_signature(config: Config) -> tuple[str, str, str, str]:
+    """Identify the embedder settings that must match a graph's stored vectors."""
     embedder = config.memory.embedder
-    # Graph vectors come from MindRoom's own embedder, like knowledge vectors.
-    signature = effective_knowledge_embedder_signature(
+    return effective_knowledge_embedder_signature(
         embedder.provider,
         embedder.config.model,
         host=embedder.config.host,
@@ -57,10 +64,6 @@ def _graph_signature(config: Config) -> tuple[str, ...]:
         query_prefix=embedder.config.query_prefix,
         document_prefix=embedder.config.document_prefix,
     )
-    # Rebuild both the graph and its ingestion progress on a backend or incompatible format change.
-    signature = (_GRAPH_BACKEND, *signature)
-    generation = config.knowledge_graph.generation
-    return (*signature, f"generation {generation}") if generation else signature
 
 
 def graph_scope(
@@ -74,10 +77,16 @@ def graph_scope(
     # The state root is unique per agent and per private instance, and stable across restarts.
     scope_key = state_root.relative_to(runtime_paths.storage_root).as_posix()
     is_private = config.get_agent(agent_name).private is not None
+    embedder_signature = graph_embedder_signature(config)
+    # Rebuild both the graph and its ingestion progress on a backend or incompatible format change.
+    signature = (_GRAPH_BACKEND, *embedder_signature)
+    if generation := config.knowledge_graph.generation:
+        signature = (*signature, f"generation {generation}")
     return GraphScope(
         agent_name=agent_name,
         execution_identity=execution_identity if is_private else None,
-        graph_name=_graph_name(scope_key, _graph_signature(config)),
+        graph_name=_graph_name(scope_key, signature),
+        embedder_signature=embedder_signature,
     )
 
 

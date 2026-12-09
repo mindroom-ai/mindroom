@@ -32,6 +32,7 @@ from graphiti_core.utils.maintenance import edge_operations
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
@@ -41,7 +42,14 @@ from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import KnownEntity
 from mindroom.knowledge_graph.scope import GraphScope, graph_scope
-from mindroom.knowledge_graph.store import EpisodeInput, GraphitiStore, _EntityRef, _FactSource, _MergedEntities
+from mindroom.knowledge_graph.store import (
+    EpisodeInput,
+    GraphitiStore,
+    StaleGraphScopeError,
+    _EntityRef,
+    _FactSource,
+    _MergedEntities,
+)
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
 if TYPE_CHECKING:
@@ -1200,6 +1208,45 @@ async def test_embedder_reload_replaces_idle_handles_while_busy_handles_drain(st
         assert waiting.result().embedder is fresh_beta.embedder
 
     await asyncio.wait_for(store._run(reload()), timeout=15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "compatible",
+    [pytest.param(False, id="same-dimension-model"), pytest.param(True, id="policy")],
+)
+async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: GraphitiStore, compatible: bool) -> None:
+    """A queued scope cannot open with incompatible vectors, but can use a refreshed compatible client."""
+    config = store._config_provider()
+    config.memory.embedder.config.dimensions = 32
+    config.memory.embedder.tags = ["local"]
+    scope = graph_scope("mind", config, store._runtime_paths, None)
+    original = await _opened_client(store, BETA)
+    updated = config.model_copy(deep=True)
+    if compatible:
+        updated.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": ["local"]})
+    else:
+        updated.memory.embedder.config.model = "text-embedding-3-large"
+
+    async def borrow_after_reload() -> Graphiti:
+        lock = store._lock
+        assert lock is not None
+        async with lock:
+            pending = asyncio.create_task(_opened_client(store, scope))
+            await asyncio.sleep(0)  # Same loop: the borrower runs until it waits on the pool lock.
+            assert not pending.done()
+            store._config_provider = lambda: updated
+        return await pending
+
+    if compatible:
+        refreshed = await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
+        assert refreshed.embedder is not original.embedder
+        assert _native(original).state is StoreState.CLOSED
+    else:
+        with pytest.raises(StaleGraphScopeError, match=scope.graph_name):
+            await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
+        assert _native(original).state is StoreState.OPEN
+        assert not Path(_native(original).database).with_name(scope.graph_name).exists()
 
 
 @pytest.mark.asyncio

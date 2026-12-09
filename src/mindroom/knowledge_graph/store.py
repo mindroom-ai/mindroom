@@ -29,6 +29,7 @@ from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
+from mindroom.knowledge_graph.scope import graph_embedder_signature
 from mindroom.knowledge_graph.usage import usage_target
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.tool_system.dependencies import ensure_tool_deps, optional_dependency_environment
@@ -56,6 +57,7 @@ __all__ = [
     "GraphFact",
     "GraphStore",
     "GraphitiStore",
+    "StaleGraphScopeError",
     "knowledge_graph_failure",
     "knowledge_graph_store",
     "record_knowledge_graph_failure",
@@ -162,6 +164,10 @@ class _MergedEntities:
     duplicate: str
     into: str
     moved_facts: int
+
+
+class StaleGraphScopeError(RuntimeError):
+    """The graph scope was resolved for an incompatible embedder."""
 
 
 class GraphStore(Protocol):
@@ -392,7 +398,7 @@ class GraphitiStore:
         name = scope.graph_name
         while True:
             async with lock:
-                entry = await self._acquire_graph(name)
+                entry = await self._acquire_graph(scope)
                 if entry is not None:
                     entry.in_flight += 1
                     self._graphs.move_to_end(name)
@@ -411,9 +417,13 @@ class GraphitiStore:
                         if self._graphs.get(name) is entry and not entry.in_flight:
                             await self._evict(name)
 
-    async def _acquire_graph(self, name: str) -> _OpenGraph | None:
+    async def _acquire_graph(self, scope: GraphScope) -> _OpenGraph | None:
         """Acquire under the pool lock, or return None to wait for an in-flight call to release a handle."""
         config = self._config_provider()
+        if scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):
+            msg = f"Knowledge graph scope {scope.graph_name!r} no longer matches the configured embedder"
+            raise StaleGraphScopeError(msg)
+        name = scope.graph_name
         signature = embedder_client_signature(config, self._runtime_paths)
         if self._signature != signature:
             self._signature = signature
