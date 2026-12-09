@@ -43,7 +43,8 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, tracking_dir
+from mindroom.config.plugin import PluginEntryConfig
+from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, tracking_dir
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
@@ -137,6 +138,7 @@ from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.common import TEST_PASSWORD
+from tests.support.plugins import publish_test_plugins
 from tests.support.sessions import stored_session_state
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
@@ -1515,6 +1517,142 @@ async def test_deferred_toolkit_restores_saved_state_even_without_registration_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_native_approval_preserves_flagless_deferred_plugin_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bash binds a deferred plugin before a native goal pause; its cwd survives the approved goal's rebuild."""
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "mindroom.plugin.json").write_text(
+        json.dumps({"name": "project", "tools_module": "tools.py", "skills": []}),
+        encoding="utf-8",
+    )
+    (plugin / "tools.py").write_text(
+        '''from mindroom.plugin_api import Toolkit
+from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
+from mindroom.tool_system.registration import register_tool_with_metadata
+
+class ProjectTools(Toolkit):
+    def __init__(self):
+        super().__init__(name="project", tools=[self.project_directory])
+        self.cwd = "/workspace"
+
+    def project_directory(self, path: str | None = None) -> str:
+        """Change or report the project working directory."""
+        if path is not None:
+            self.cwd = path
+            return "Changed directory"
+        return f"cwd={self.cwd}"
+
+    def snapshot_run_state(self):
+        return {"working_directory": self.cwd}
+
+    def restore_run_state(self, state):
+        if state is not None:
+            self.cwd = state["working_directory"]
+
+@register_tool_with_metadata(name="project", display_name="Project", description="Project paths",
+    category=ToolCategory.DEVELOPMENT, file_access=ToolFileAccess.NONE)
+def project():
+    return ProjectTools
+''',
+        encoding="utf-8",
+    )
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", {"project": {"defer": True}}])
+    config, paths = runtime.config, runtime.runtime_paths
+    config.plugins = [PluginEntryConfig(path=str(plugin))]
+    runtime = replace(runtime, plugins=publish_test_plugins(config, paths))
+    persist_entity_accounts(config, paths)
+
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        owner = shell_cli_owner(registry)
+        queued = await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=uuid4(),
+                toolkit="project",
+                function="project_directory",
+                arguments={"path": "/workspace/project"} if args == "cd" else {},
+            ),
+        )
+        receipt = await settled_receipt(owner, queued["call_id"])
+        assert receipt["status"] == "completed"
+        return str(receipt["outcome"])
+
+    install_scripted_shell(monkeypatch, shell)
+    proposal = {"goal": "Verify the project directory."}
+    provider = ScriptedProvider(
+        steps=[
+            [("bash", {"command": "cd"})],
+            [("start_goal", proposal)],
+            [("bash", {"command": "pwd"}), ("complete_goal", {})],
+            "Finished",
+        ],
+    )
+    provider.install(monkeypatch)
+    sources = ResponseSources(("$source",), ("$source",))
+    ctx = replace(
+        _turn_context(),
+        prompt="Open the project directory.",
+        agent_mode="minimal",
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
+        goal_start_invocation=sources.delivery_id,
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(sources.logical_source_event_ids)},
+    )
+    with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
+        await ai.ai_response(ctx, paths, config)
+
+    paused = raised.value.paused
+    [tool] = paused.tools
+    assert paused.cli_call is None
+    assert tool.tool_name == "start_goal"
+    states = await aload_toolkit_run_state(paths, session_id=paused.session_id, run_id=paused.run_id, agent_id="helper")
+    assert states == {"project": {"working_directory": "/workspace/project"}}
+
+    continuation = approval_continuation(
+        state="claimed",
+        entity_name="helper",
+        execution_identity=runtime.execution_identity,
+        requester_id=runtime.requester_id,
+        room_id=ctx.room_id,
+        thread_id=ctx.thread_id,
+        session_id=paused.session_id,
+        run_id=paused.run_id,
+        sources=sources,
+        request_body=ctx.prompt,
+        calls=(
+            ApprovalCall(
+                tool.tool_call_id,
+                "start_goal",
+                "helper",
+                2**62,
+                decision=ApprovalDecision.APPROVED,
+                human_approval_required=True,
+                toolkit_name="goal",
+                arguments_digest=approval_arguments_digest(proposal),
+            ),
+        ),
+    )
+    result = await _approval_execution(tmp_path, runtime, monkeypatch, None).continue_run(
+        continuation,
+        paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+        tool_context=runtime,
+        tool_trace_collector=[],
+        quiet=False,
+        progress=None,
+        system_enrichment_items=(),
+    )
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Finished")
+    assert "cwd=/workspace/project" in str(provider.requests[-1].messages)
+
+
+@pytest.mark.asyncio
 async def test_a_sibling_bash_does_not_replace_the_checkpoint_handed_to_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1863,7 +2001,7 @@ async def test_live_daytona_cli_checkpoint_survives_only_when_approval_hands_off
     assert remote.lookups == []  # The call has not run yet.
 
     execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
-    follow_up_build = Mock(wraps=ai.create_agent)
+    follow_up_build = Mock(wraps=agents.create_agent)
     monkeypatch.setattr(ai, "create_agent", follow_up_build)
     result = await execution.continue_run(
         replace(current, state="claimed", calls=decision),

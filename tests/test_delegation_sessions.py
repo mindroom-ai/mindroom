@@ -101,11 +101,9 @@ async def test_handle_reservations_are_scoped_and_reject_overlapping_followups(t
     winner.status = "paused"
     await update_subagent_turn(winner, paths)
     stale = replace(winner, run_id="older-attempt", model_name="older-model")
-    with pytest.raises(RuntimeError, match="run no longer matches its retained session"):
-        await reserve_subagent_turn(stale, owner=owner, runtime_paths=paths)
-    stale.run_id = winner.run_id
     retained = await reserve_subagent_turn(stale, owner=owner, runtime_paths=paths)
     assert retained == winner
+    assert stale.run_id == "older-attempt"
     assert stale.model_name == "older-model"
     await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
     assert stale.run_id == winner.run_id

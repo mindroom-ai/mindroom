@@ -214,6 +214,11 @@ class PreparedAgentToolCatalog:
         return any(toolkit.checkpoints_run_state for toolkit in self._deferred.values())
 
     @property
+    def has_deferred_toolkits(self) -> bool:
+        """Whether any toolkit is still waiting to be bound."""
+        return bool(self._deferred)
+
+    @property
     def has_stateful_toolkits(self) -> bool:
         """Whether this catalog holds local run state, including toolkits not yet bound."""
         states = self._restored_states.states if self._restored_states is not None else None

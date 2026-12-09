@@ -407,7 +407,7 @@ async def minimal_attempt(
         minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only),
         connect=connect,
         run_state=ToolkitRunState(None, catalog.snapshot_run_state, catalog.restore_run_state)
-        if catalog.has_stateful_toolkits
+        if catalog.has_stateful_toolkits or catalog.has_deferred_toolkits
         else None,
     )
     return (

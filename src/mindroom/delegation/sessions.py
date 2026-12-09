@@ -295,7 +295,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
     """Reserve a fresh turn or recover an exact retained turn without creating one on resume."""
     path = _path(child.subagent_id, runtime_paths)
 
-    def reserve() -> DelegationChild | None:  # noqa: C901, PLR0912 - all checks share the reservation lock
+    def reserve() -> DelegationChild | None:  # noqa: C901 - all checks share the reservation lock
         create_directory_durable(path.parent, mode=0o700)
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
@@ -321,9 +321,6 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                     if previous.child_agent_name != child.child_agent_name:
                         msg = "Delegation child target no longer matches its retained session"
                         raise RuntimeError(msg)
-                    if previous.run_id is not None and child.run_id is not None and previous.run_id != child.run_id:
-                        msg = "Delegation child run no longer matches its retained session"
-                        raise RuntimeError(msg)
                     # LEGACY_COMPAT: retained subagent handles without a parent binding.
                     # Legacy format: subagent_sessions/<handle>.json omitted parent_run_id.
                     # Last legacy release: v2026.12.301 at this branch's base; the new writer always includes the field.
@@ -336,6 +333,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                     ):
                         msg = "Delegation child no longer matches its parent run"
                         raise RuntimeError(msg)
+                    # The retained attempt supplies the run ID; the parent's snapshot may be stale.
                     return previous
                 if not allow_create:
                     msg = "Delegation child no longer matches its retained turn"

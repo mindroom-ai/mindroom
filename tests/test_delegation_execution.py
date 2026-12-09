@@ -305,15 +305,16 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
         ("absent", "no retained turn to resume"),
         ("other-parent", "no longer matches its parent run"),
         ("wrong-session", "session no longer matches its retained session"),
+        ("wrong-target", "target no longer matches its retained session"),
         ("terminal-session", "session no longer matches its retained session"),
-        ("terminal-run", "run no longer matches its retained session"),
+        ("wrong-run", None),
     ],
 )
-async def test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io(
+async def test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tamper: str,
-    reason: str,
+    reason: str | None,
 ) -> None:
     """Only the child of the approved parent may resume; a victim's real Daytona checkpoint is not even opened."""
     paths = _runtime_paths(tmp_path)
@@ -323,11 +324,11 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
     get_runtime_credentials_manager(paths).save_credentials("daytona", {"api_key": "fixture-key"})
     delegate = calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report"))
     cd = calls(tool_call("daytona_run", "cd", action="shell", command="cd project"))
-    gated = calls(tool_call("write_report", "same-call", text="written"))
+    gated = calls(tool_call("write_report", "same-call"))
     ScriptedAgents(
         {
             "leader": ScriptedModel([delegate, delegate, answer("Parent done")]),
-            "code": ScriptedModel([cd, gated, cd, gated]),
+            "code": ScriptedModel([cd, gated, cd, gated, answer("Child done")]),
         },
     ).install(monkeypatch)
 
@@ -353,10 +354,12 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         assert expected["daytona"]["working_directory"] == "/home/daytona/project"
         if tamper == "other-parent":
             forged = replace(victim, parent_requirement_id=child.parent_requirement_id)
+        elif tamper == "wrong-target":
+            forged = replace(child, child_agent_name="leader")
         elif tamper == "terminal-session":
             forged = replace(child, session_id=victim.session_id, status="completed", result="forged")
-        elif tamper == "terminal-run":
-            forged = replace(child, run_id=victim.run_id, status="completed", result="forged")
+        elif tamper == "wrong-run":
+            forged = replace(child, run_id=victim.run_id)
         else:
             forged = replace(
                 child,
@@ -369,24 +372,35 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         handles = paths.storage_root / "subagent_sessions"
         handle = handles / f"{forged.subagent_id}.json"
         saved_handle = handle.read_bytes() if handle.exists() else None
+        victim_handle = handles / f"{victim.subagent_id}.json"
+        saved_victim_handle = victim_handle.read_bytes()
+        saved_victim_run = _child_record(victim, config, paths).to_dict()
+        if tamper in {"wrong-target", "terminal-session", "wrong-run"}:
+            update_subagent_turn_sync(replace(forged, status="completed", result="forged"), paths)
+            assert handle.read_bytes() == saved_handle
         storage = create_session_storage("leader", config, paths, identity)
         tampered = replace(original, children=[forged])
         assert storage.patch_run_metadata(paused.session_id, paused.run_id, {DELEGATION_STATE_KEY: tampered.to_dict()})
 
-        with (
-            patch.object(toolkit_run_state, "_checkpoint_path", wraps=toolkit_run_state._checkpoint_path) as access,
-            pytest.raises(RuntimeError, match=reason),
-        ):
-            await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
-        access.assert_not_called()
-        assert report.written == []
+        with patch.object(toolkit_run_state, "_checkpoint_path", wraps=toolkit_run_state._checkpoint_path) as access:
+            if reason is None:
+                result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+                assert isinstance(result, CompletedApprovalRun)
+                assert result.response_text.endswith("Parent done")
+                accessed = {entry.args[1:] for entry in access.call_args_list}
+                assert accessed - {(paused.session_id, paused.run_id)} == {(child.session_id, child.run_id)}
+                assert report.written == ["written"]
+            else:
+                with pytest.raises(RuntimeError, match=reason):
+                    await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+                access.assert_not_called()
+                assert report.written == []
+                assert (handle.read_bytes() if handle.exists() else None) == saved_handle
 
     assert not sdk.lookups
     assert await aload_toolkit_run_state(paths, **checkpoint) == expected
-    assert (handle.read_bytes() if handle.exists() else None) == saved_handle
-    if tamper.startswith("terminal-"):
-        update_subagent_turn_sync(forged, paths)
-        assert handle.read_bytes() == saved_handle
+    assert victim_handle.read_bytes() == saved_victim_handle
+    assert _child_record(victim, config, paths).to_dict() == saved_victim_run
 
 
 @pytest.mark.asyncio

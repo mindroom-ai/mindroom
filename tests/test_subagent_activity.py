@@ -707,7 +707,7 @@ async def test_a_resumed_attempt_publishes_to_its_own_sink() -> None:
 @pytest.mark.asyncio
 async def test_frames_carry_the_model_the_child_runs_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A mid-run model switch and a resume's model reach the next snapshot, and the switched one its run's meta."""
-    monkeypatch.setattr(lifecycle, "update_subagent_turn_sync", lambda *_args: None)
+    monkeypatch.setattr(lifecycle, "update_subagent_turn_sync", lambda *_args, **_kwargs: None)
     seen = _Sink()
     child = _child()
     feed = ActivityFeed.open(child, parent_delegation_id="p0", root_caller_agent_name="lead", sink=seen)

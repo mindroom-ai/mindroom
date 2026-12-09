@@ -264,9 +264,6 @@ async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_pat
     await reserve_child_turn(child, owner=owner, runtime_paths=paths)
     note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
 
-    with pytest.raises(RuntimeError, match="run no longer matches its retained session"):
-        await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
-    stale.run_id = child.run_id
     await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
 
     assert (stale.run_id, stale.model_name, stale.requested_model_name) == (
