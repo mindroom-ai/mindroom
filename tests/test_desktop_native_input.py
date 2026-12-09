@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ctypes as c
+import errno
 import os
-import select
+import selectors
 import shutil
 import signal
 import subprocess
@@ -23,9 +24,11 @@ from mindroom.desktop import input as desktop_input
 from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError, UserInterruptedError
 from mindroom.desktop.windows_input import WindowsInput
 from mindroom.desktop.x11_input import X11Input
+from tests.process_helpers import ensure_high_fd_headroom
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from typing import IO
 
 
 @pytest.fixture
@@ -231,6 +234,40 @@ def test_x11_chord_fallback_prefers_earliest_matching_group(
         assert d.chord(("ctrl", "a")) == [37, 39]
 
 
+def _wait_until_readable(stream: IO[str] | IO[bytes], *, timeout: float) -> bool:
+    """Wait for pipe readability without select()'s descriptor limit."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
+def test_wait_until_readable_handles_high_fd_pipe(request: pytest.FixtureRequest) -> None:
+    """An empty high-fd pipe times out, then becomes readable when data is written."""
+    fcntl = pytest.importorskip("fcntl")
+    resource = pytest.importorskip("resource")
+    min_fd = 1024  # FD_SETSIZE on Linux and macOS.
+    ensure_high_fd_headroom(request, resource, min_fd)
+
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            high_fd = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, min_fd)
+        except OSError as exc:
+            if exc.errno in {errno.EMFILE, errno.EINVAL}:
+                pytest.skip("No free file descriptor >= FD_SETSIZE")
+            raise
+        finally:
+            os.close(read_fd)
+        with os.fdopen(high_fd, "rb") as high_reader:
+            assert high_reader.fileno() >= min_fd
+            assert not _wait_until_readable(high_reader, timeout=0)
+            os.write(write_fd, b"x")
+            assert _wait_until_readable(high_reader, timeout=1)
+            assert high_reader.read(1) == b"x"
+    finally:
+        os.close(write_fd)
+
+
 @pytest.fixture
 def xvfb(
     monkeypatch: pytest.MonkeyPatch,
@@ -247,7 +284,7 @@ def xvfb(
     ) as server:
         try:
             assert server.stdout is not None
-            assert select.select([server.stdout], [], [], 10)[0], "Xvfb did not report readiness"
+            assert _wait_until_readable(server.stdout, timeout=10), "Xvfb did not report readiness"
             number = server.stdout.readline().strip()
             assert number.isdecimal(), "Xvfb did not assign a display"
             display = f":{number}"
@@ -535,7 +572,7 @@ X11Input().drag((0, 0), (100, 100), duration=0.2, before_press=lambda: None)
         try:
             assert process.stderr is not None
             for expected in (b"move 0 0\n", b"down\n"):
-                assert select.select([process.stderr], [], [], 10)[0]
+                assert _wait_until_readable(process.stderr, timeout=10)
                 assert process.stderr.readline() == expected
             process.terminate()
             # The helper inherits stderr, so reading to EOF also verifies the helper exited.
