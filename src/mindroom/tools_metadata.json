@@ -8885,7 +8885,8 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": [
-        "graphiti-core"
+        "graphiti-core",
+        "relate-db"
       ],
       "description": "Look up facts, entities, and their sources in the agent's knowledge graph, and with knowledge_graph_edits delete wrong facts and entities, merge duplicates, and rewrite summaries",
       "display_name": "Knowledge Graph",

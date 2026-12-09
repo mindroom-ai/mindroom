@@ -380,13 +380,12 @@ Matrix sync callback
 | `knowledge/refresh_worker.py` | Executes a refresh under the source-root lock and publishes file-only metadata after dashboard edits |
 | `knowledge/refresh_scheduler.py` | The process's one refresh scheduler: which bases are refreshing, one queued request each, the concurrency limit, and on-access cooldowns |
 | `knowledge/refresh_locks.py` | The source-root lock that serializes one source's refresh and mutation work, in-loop and across processes |
-| `knowledge_graph/scope.py` | Which graph an agent or private instance owns, named in code from its state root, embedder, and generation |
-| `knowledge_graph/store.py` | The runtime's one Graphiti client and its episode, fact, and entity operations; health and the store registry |
-| `knowledge_graph/clients.py` | Graphiti's LLM, embedder, and reranker clients backed by MindRoom's model and embedder construction |
+| `knowledge_graph/scope.py` | Names each agent or private instance's graph and ingestion progress from its state root, backend, embedder, and generation so incompatible stores rebuild from sessions |
+| `knowledge_graph/store.py` | Episode, fact, and entity operations on a dedicated graph loop with a bounded pool of scoped RelateDB stores under `knowledge_graph/relate/`; health and the store registry |
+| `knowledge_graph/clients.py` | MindRoom's Graphiti clients: extraction, embedding, no reranking, and the RelateDB driver adapter |
 | `knowledge_graph/async_support.py` | Cross-loop calls and the shared error for unusable model extraction output |
 | `knowledge_graph/usage.py` | Which conversation an extraction call's tokens are charged to |
 | `knowledge_graph/extraction.py` | What Graphiti is told when it extracts an episode: the entity types and the extraction instructions, built-in, configured, and the names of the episode's known entities |
-| `knowledge_graph/embedded_server.py` | The embedded FalkorDB server MindRoom starts, stops, and recovers after a crash |
 | `knowledge_graph/episodes.py` | Stored runs rendered as `conversation` and `tool_results` episodes, and thread classification |
 | `knowledge_graph/names.py` | The one name of each known agent, person, and `knowledge_graph.aliases` entry: speaker labels, names listed for extraction, and lookups |
 | `knowledge_graph/ingestion.py` | Background ingestion passes over several graphs at once, with per-kind markers, backoff, and dropped episodes |

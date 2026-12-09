@@ -79,7 +79,8 @@ The GitHub Copilot model route starts a separate runtime with an allowlisted env
 In both modes, `config_directory` keeps session state in that scratch directory, even while a session is parked; host-login mode still uses the MindRoom user's local Copilot sign-in.
 MindRoom removes the scratch directory on close; an unclean shutdown can leave it behind in primary-only storage, not in `~/.copilot/`.
 The runtime is not an OS sandbox. MindRoom disables tool and configuration discovery, denies runtime permission requests, and verifies the effective tool inventory before sending a prompt. Only MindRoom executes offered tools and applies its approval rules.
-The knowledge graph database lives in the primary-only `knowledge_graph/` storage directory, and its embedded server opens no TCP port and listens on a Unix socket in a private temporary directory of the primary, so no worker can reach it.
+The knowledge graph uses embedded RelateDB with a separate persistent store per scope under the primary-only `knowledge_graph/relate/` directory and no listening socket, so workers cannot reach it.
+A backend or incompatible format change rebuilds the graph from stored sessions rather than migrating it, leaving the previous stores and ingestion progress on disk.
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.

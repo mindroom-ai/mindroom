@@ -131,6 +131,7 @@ _PIP_TO_IMPORT: dict[str, str] = {
     "pygithub": "github",
     "python-docx": "docx",
     "pyyaml": "yaml",
+    "relate-db": "relate",
     "tavily-python": "tavily",
     "spider-client": "spider",
 }

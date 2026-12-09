@@ -1668,7 +1668,7 @@ async def test_tightening_allow_ai_tags_between_episodes_aborts_superseded_pass(
 
 @pytest.mark.asyncio
 async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable_files(tmp_path: Path) -> None:
-    """Translate live cursors and metadata-only entries without touching unrelated history."""
+    """Translate current scopes' cursors and leave the previous backend's progress untouched."""
     config, paths = _config(), _paths(tmp_path / "data")
     config.agents["mind"].knowledge_graph = False
     config.agents["unrelated"] = AgentConfig(display_name="Unrelated", knowledge_graph=False)
@@ -1688,15 +1688,16 @@ async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable
         },
     )
     path.write_text(json.dumps(state), encoding="utf-8")
-    orphan = path.with_name("orphan.json")
-    orphan.write_bytes(path.read_bytes())
-    broken = path.with_name("broken.json")
+    legacy = path.with_name("kg_73840b33d9c5004c75e430fc.json")
+    before_cutover = path.read_bytes()
+    legacy.write_bytes(before_cutover)
+    broken = path.with_name(f"{path.stem}-broken.json")
     broken.write_bytes(b"[]")
     outside = tmp_path / "outside.json"
     outside.write_bytes(path.read_bytes())
-    path.with_name("linked.json").symlink_to(outside)
+    path.with_name(f"{path.stem}-linked.json").symlink_to(outside)
 
-    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 3
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 2
     migrated = _state(config, paths)["sessions"]
     assert migrated[session]["markers"] == {"conversation": [1, RUN_DONE], "tool_results": [0, RUN_DONE]}
     assert "recheck_at" not in migrated[session]
@@ -1712,14 +1713,10 @@ async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable
     assert migrated["already-current"] == state["sessions"]["already-current"]
     assert migrated["malformed"] == state["sessions"]["malformed"]
     assert json.loads(outside.read_bytes()) == state
-    assert json.loads(orphan.read_bytes()) == {
-        **state,
-        "sessions": {**state["sessions"], "only-recheck": migrated["only-recheck"]},
-    }
+    assert legacy.read_bytes() == before_cutover
     assert broken.read_bytes() == b"[]"
     del migrated["malformed"]
     path.write_text(json.dumps({"sessions": migrated}), encoding="utf-8")
-    orphan.unlink()
     broken.unlink()
     before = path.stat().st_mtime_ns
     with patch.object(

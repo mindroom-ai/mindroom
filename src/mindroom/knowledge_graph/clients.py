@@ -9,11 +9,14 @@ from __future__ import annotations
 import asyncio
 import json
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import uuid4
 
 from graphiti_core.cross_encoder.client import CrossEncoderClient
-from graphiti_core.driver.falkordb_driver import FalkorDriver
+from graphiti_core.driver.relate import RelateStore, RelateTransaction
+from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
+from graphiti_core.driver.relate._session._store import StoreState
+from graphiti_core.driver.relate_driver import RelateDriver
 from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.llm_client.client import LLMClient
 from graphiti_core.llm_client.config import DEFAULT_MAX_TOKENS, ModelSize
@@ -30,32 +33,34 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from contextlib import AbstractAsyncContextManager
+    from os import PathLike
 
-    from graphiti_core.driver.driver import GraphDriver
+    from graphiti_core.driver.relate import QueryResult
     from graphiti_core.prompts.models import Message
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
 
-__all__ = ["MindRoomEmbedder", "MindRoomFalkorDriver", "MindRoomLLMClient", "UnusedCrossEncoder"]
+__all__ = ["MindRoomEmbedder", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
 
 # Requests in flight at once for an embedder that embeds one text per request.
 _EMBED_CONCURRENCY = 8
 
-# Graphiti's FalkorDB searches return every entity's and fact's embedding and then discard it.
+# Graphiti's Relate searches return every entity's and fact's embedding and then discard it.
 # Reason: the entity and fact return clauses select `properties(n)` and `properties(e)`, which include
 # `name_embedding` and `fact_embedding`, and building the records pops them unused. With 3072-dimension embeddings
 # the reply parsing took about 15 ms of event loop time per returned row, so ingestion stalled every agent's replies.
 # Upstream issue: https://github.com/getzep/graphiti/issues/2021
 # Upstream PR: https://github.com/getzep/graphiti/pull/2022 (https://github.com/getzep/graphiti/pull/1234 only adds
 # an opt-in lightweight mode to `get_by_group_ids`).
-# Remove when: the pinned Graphiti's FalkorDB searches no longer read embeddings back.
+# Remove when: the pinned Graphiti's Relate searches no longer read embeddings back.
 # Coverage: tests/test_knowledge_graph_store.py::test_lookups_do_not_read_embeddings_back
 _WITHOUT_EMBEDDINGS = (
-    ("properties(n)", "n {.*, name_embedding: NULL}"),
-    ("properties(e)", "e {.*, fact_embedding: NULL}"),
+    ("properties(n) AS attributes", "n {.*, name_embedding: NULL} AS attributes"),
+    ("properties(e) AS attributes", "e {.*, fact_embedding: NULL} AS attributes"),
 )
 
 
@@ -222,19 +227,56 @@ class UnusedCrossEncoder(CrossEncoderClient):
         raise RuntimeError(msg)
 
 
-class MindRoomFalkorDriver(FalkorDriver):
-    """Graphiti's FalkorDB driver, with the embeddings its searches discard replaced by null in each query."""
+class _GuardedRelateTransaction(RelateTransaction):
+    # Reason: Graphiti 0.32.1 leaves the transaction lease held on an indeterminate commit, so close
+    # either raises LeaseOwnershipError (in the owner) or waits forever. Release it in the owning task
+    # and quarantine the handle, as for an ordinary (implicit) commit failure. Never retry the write here.
+    # Upstream: graphiti_core/driver/relate/_session/_transaction.py, RelateTransaction.commit.
+    # Remove when: Graphiti marks the store failed and releases the lease on an indeterminate commit.
+    # Coverage: tests/test_knowledge_graph_store.py::test_indeterminate_commit_disposes_the_handle
+    async def commit(self) -> str | None:
+        try:
+            return await super().commit()
+        except TransactionOutcomeIndeterminateError:
+            self._store._state = StoreState.FAILED
+            await self._release()
+            raise
 
-    async def execute_query(self, cypher_query_: str, **kwargs: Any) -> Any:  # noqa: ANN401
+
+class _GuardedRelateStore(RelateStore):
+    def transaction(self) -> AbstractAsyncContextManager[RelateTransaction]:
+        """Use the guarded transaction for writes, including Graphiti's bulk episode save."""
+        if self.read_only:
+            return super().transaction()
+        return _GuardedRelateTransaction(self)
+
+    def _execute_native(self, cypher: str, parameters: Mapping[str, Any] | None, commit: bool) -> QueryResult:
+        # Ordinary statements already queued at the gate must check again after acquiring the lease.
+        self._check_open()
+        return super()._execute_native(cypher, parameters, commit)
+
+
+class MindRoomRelateDriver(RelateDriver):
+    """Graphiti's Relate driver with guarded commits and lightweight lookup projections."""
+
+    @classmethod
+    async def open(cls, database: str | PathLike[str] = ":memory:", *, namespace: str = "neo4j") -> Self:
+        """Open a persistent store (or an in-memory one) guarded against indeterminate commits."""
+        store = await _GuardedRelateStore.open(database, namespace=namespace)
+        return cls(store=store)
+
+    @property
+    def failed(self) -> bool:
+        """Whether the pool must dispose of this handle rather than reuse it."""
+        return self._store is not None and self._store.state is StoreState.FAILED
+
+    async def execute_query(
+        self,
+        cypher_query_: str | list[Any],
+        **kwargs: object,
+    ) -> tuple[list[dict[str, Any]], list[str], None]:
         """Run Graphiti's query without reading entity and fact embeddings back."""
-        for selected, projected in _WITHOUT_EMBEDDINGS:
-            cypher_query_ = cypher_query_.replace(selected, projected)
+        if isinstance(cypher_query_, str):
+            for selected, projected in _WITHOUT_EMBEDDINGS:
+                cypher_query_ = cypher_query_.replace(selected, projected)
         return await super().execute_query(cypher_query_, **kwargs)
-
-    def clone(self, database: str) -> GraphDriver:
-        """Address another graph over the same connection; Graphiti's own clone would build a plain driver."""
-        if database == self._database:
-            return self
-        if database == self.default_group_id:
-            return MindRoomFalkorDriver(falkor_db=self.client)
-        return MindRoomFalkorDriver(falkor_db=self.client, database=database)
