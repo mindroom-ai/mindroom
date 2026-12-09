@@ -433,6 +433,27 @@ async def test_a_call_whose_connect_fails_closes_the_toolkit_and_raises_the_conn
 
 
 @pytest.mark.asyncio
+async def test_retaining_a_task_twice_adopts_and_logs_its_failure_once() -> None:
+    """Concurrent cleanup owners can hand off the same task without duplicating its completion callback."""
+    adopt = MagicMock()
+    cleanups = RetainedToolkitCleanups(failure_event="test_cleanup_failed", adopt=adopt)
+
+    async def receipt() -> str:
+        msg = "private receipt detail"
+        raise RuntimeError(msg)
+
+    task = asyncio.create_task(receipt())
+    with capture_logs() as logs:
+        cleanups.retain(task)
+        cleanups.retain(task)
+        assert await cleanups.drain(5)
+
+    adopt.assert_called_once_with(task)
+    assert cleanups.tasks == set()
+    assert logs == [{"error_type": "RuntimeError", "event": "test_cleanup_failed", "log_level": "warning"}]
+
+
+@pytest.mark.asyncio
 async def test_a_retained_close_raises_no_body_failure_and_logs_its_own_by_type() -> None:
     """A body that fails after its call ended already answered it; a failed retained close logs only its type."""
     cleanups = RetainedToolkitCleanups(failure_event="test_cleanup_failed")
