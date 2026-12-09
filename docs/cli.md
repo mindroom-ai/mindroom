@@ -270,9 +270,9 @@ mindroom config init --provider ollama --print
 mindroom config init --force
 ```
 
-Some presets need a local login or server before MindRoom can answer:
+Some presets need a sign-in or a local server before MindRoom can answer:
 
-- `codex`: run `codex login` first; see [Codex Models](configuration/models.md#codex-models-with-chatgpt-login) for the generated models.
+- `codex`: start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**. For an optional host fallback, run `codex login` as the server user and set `CODEX_HOME` if the login is outside `~/.codex`. See [Codex Models](configuration/models.md#codex-models-with-chatgpt-login).
 - `kimi`: run `kimi` and `/login` first; see [Kimi Models](configuration/models.md#kimi-models-with-kimi-code-login).
 - `claude_code`: run `claude auth login` first; see [Claude Models with a Claude Subscription](configuration/models.md#claude-models-with-a-claude-subscription).
 - `github_copilot` (alias `copilot`): run `copilot login` or [configure a token](configuration/models.md#models-with-github-copilot).

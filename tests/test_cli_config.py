@@ -1299,6 +1299,29 @@ class TestConfigInit:
         assert "Connect Codex" not in output
         assert "codex login" not in output
 
+    @pytest.mark.parametrize("force", [True, False], ids=["replace-env", "keep-env"])
+    def test_init_codex_checks_only_the_host_login_that_will_remain_configured(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        force: bool,
+    ) -> None:
+        """A login configured only in the old .env is not ready if setup replaces that file."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.delenv("CODEX_HOME_FILE", raising=False)
+        host = tmp_path / "host-codex"
+        write_codex_auth(host, {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}})
+        env_path = tmp_path / ".env"
+        env_path.write_text(f"CODEX_HOME={host}\n", encoding="utf-8")
+
+        args = ["config", "init", "--path", str(tmp_path / "config.yaml"), "--provider", "codex", "--no-input"]
+        result = runner.invoke(app, [*args, "--force"] if force else args)
+        assert result.exit_code == 0, result.output
+        assert (f"CODEX_HOME={host}\n" in env_path.read_text(encoding="utf-8")) is not force
+        assert ("Shared Model Connections and choose Connect Codex" in normalize_console_output(result.output)) is force
+
     def test_init_github_copilot_and_print_alias(self, tmp_path: Path) -> None:
         """Copilot starts with the portable `auto` model and documents its login and token options."""
         target = tmp_path / "config.yaml"

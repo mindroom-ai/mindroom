@@ -681,15 +681,15 @@ def _resolve_config_init_selections(
         explicit_matrix_server == "self-hosted" or (explicit_matrix_server is None and explicit_preset is None)
     )
     interactive_wizard = interactive_provider_wizard or prompt_matrix_server
+    probe_explicit_codex = explicit_preset == "codex" and not print_config
+    decide_env_before_detection = interactive_wizard or probe_explicit_codex
     replace_env_file = (
         _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
-        if interactive_wizard
+        if decide_env_before_detection
         else False
     )
     # When overwriting `.env`, detect/check against process env only so keys about to be wiped do not skip prompts.
-    detection_runtime = (
-        replace(runtime_paths, env_file_values={}) if interactive_wizard and replace_env_file else runtime_paths
-    )
+    detection_runtime = replace(runtime_paths, env_file_values={}) if replace_env_file else runtime_paths
 
     if prompt_matrix_server:
         console.print(section("Matrix server"))
@@ -718,7 +718,7 @@ def _resolve_config_init_selections(
     elif can_prompt_provider and matrix_selection.preset == "self-hosted":
         selection = default_model_selection(prompt_provider_preset(select_fn=io.select))
         provider_api_key = None
-    elif explicit_preset == "codex" and not print_config:
+    elif probe_explicit_codex:
         selection, provider_api_key = resolve_interactive_setup(
             detection_runtime,
             explicit_preset=explicit_preset,
@@ -731,7 +731,8 @@ def _resolve_config_init_selections(
         provider_api_key = None
 
     if not print_config and not interactive_wizard:
-        replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
+        if not decide_env_before_detection:
+            replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
         if not replace_env_file and not preserve_existing_matrix_env and matrix_selection.configured:
             ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 

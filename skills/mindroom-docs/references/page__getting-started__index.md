@@ -42,7 +42,8 @@ When no config exists and MindRoom runs in a terminal, it checks for local login
    - For Anthropic, OpenAI, or OpenRouter, paste the API key (input is hidden).
      MindRoom verifies it with a cheap, non-billable check (unless a custom endpoint variable such as `OPENAI_BASE_URL` is set) and lets you retry or press Enter to skip, then connect later through the [dashboard](https://docs.mindroom.chat/dashboard/#connect-your-ai-provider) or by editing `~/.mindroom/.env` and restarting `mindroom run`.
      MindRoom does not ask when the key is already set in your environment.
-   - If the selected CLI is installed but signed out, MindRoom can run `codex login`, `claude auth login`, or `copilot login` inline.
+   - For Codex, start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**. If the Codex CLI is installed, the wizard can also run `codex login` inline as an optional host fallback.
+   - If Claude Code or GitHub Copilot is installed but signed out, MindRoom can run `claude auth login` or `copilot login` inline.
    - For `ollama` when local chat models are already pulled, pick the default model directly from your pulled models.
    - Other presets print their remaining step instead, such as `ollama pull` or the Azure, Bedrock, or Vertex AI settings to add to `~/.mindroom/.env` before restarting.
 
