@@ -375,6 +375,7 @@ def test_placeholders_do_not_grant_permission(placeholder: str) -> None:
         ({"license": "MIT License\n\nExample mentions GPL as a separate project."}, True),
         ({"license": 'MIT License\n\nPermission is hereby granted.\n\n"Commons Clause" License Condition v1.0'}, False),
         ({"license": "MIT License\n\nPermission is hereby granted.\n\nCommons Clause License Condition v1.0"}, False),
+        ({"license": "License: MIT\n\n\u201cCommons Clause\u201d License Condition v1.0"}, False),
         ({"license": "Apache License\nVersion 2.0\n\nThe Commons Clause License Condition v1.0"}, False),
         (
             {

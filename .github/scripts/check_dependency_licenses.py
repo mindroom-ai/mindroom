@@ -298,7 +298,7 @@ def _legacy_declarations(text: str) -> list[str]:
     first, _, body = text.partition("\n")
     heading = _normalize(first)
     headers = [_normalize(match[1]) for match in HEADER.finditer(text) if match[1].strip()]
-    if re.search(r"""(?im)^[ \t]*["']?(?:the )?commons clause\b""", text):
+    if re.search(r"""(?im)^[ \t]*["'\u201c\u201d\u2018\u2019]?(?:the )?commons clause\b""", text):
         headers.append("Commons-Clause")
     if re.match(rf"(?i)(?:\(|\S+ {OPERATOR})", heading) or re.match(rf"(?i)\s*(?:\(|{OPERATOR})", body):
         return [declaration]  # Don't discard part of an apparent expression.
