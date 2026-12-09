@@ -33,6 +33,7 @@ from mindroom.private_storage.private_instance_identity_store import (
     reconstruct_private_instance_worker_key,
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.storage_format import finalize_storage_format
 from mindroom.thread_export.workspace_sync import _private_targets
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, private_instance_scope_root_path
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts
@@ -778,7 +779,6 @@ async def test_abrupt_process_exit_leaves_harmless_partial_temporary(
     reserved: str,
 ) -> None:
     """Real process death bypasses durable-writer cleanup; partial temporaries stay opaque on retry."""
-    migration = importlib.import_module("mindroom.private_storage.legacy_private_storage")
     paths = _paths(tmp_path)
     source = _seed(paths, _OLD, _REQUESTER)
     program = textwrap.dedent("""
@@ -826,11 +826,28 @@ async def test_abrupt_process_exit_leaves_harmless_partial_temporary(
     assert len(temporaries) == 1
     temporary = temporaries[0]
     assert temporary.read_bytes() == b'{"partial":'
-    await migration.migrate_private_storage(paths)
     target = private_instance_scope_root_path(paths.storage_root, _NEW)
+    interrupted_scope = source if reserved == _INTENT else target
+    # Released owner writers also wrote to the scope itself, not just tracking.
+    legacy_temp = interrupted_scope / temporary.name
+    if reserved == _RECORD:
+        shutil.copyfile(temporary, legacy_temp)
+    primary_state = interrupted_scope / "writer/chroma/index"
+    primary_state.parent.mkdir()
+    primary_state.write_bytes(b"private index")
+
+    blockers = await storage_preparation.prepare_runtime_storage(paths)
+    blockers += await storage_preparation.prepare_configured_storage(paths, Config())
+    assert not blockers
+    assert [volume.format_version for volume in finalize_storage_format(paths, blockers=blockers)] == [2, 2]
     assert source.is_symlink()
-    kept = temporary if reserved == _RECORD else target / temporary.name
-    assert kept.read_bytes() == b'{"partial":'
+    assert (target / legacy_temp.name).read_bytes() == b'{"partial":'
+    if reserved == _RECORD:
+        assert temporary.read_bytes() == b'{"partial":'
+    assert not primary_state.exists()
+    assert (
+        paths.storage_root / "agent_state" / target.relative_to(paths.storage_root) / "writer/chroma/index"
+    ).read_bytes() == b"private index"
     assert load_private_instance_identity(paths.storage_root, target).worker_key == _NEW
 
 

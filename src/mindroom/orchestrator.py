@@ -96,7 +96,7 @@ from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.skill_learning.runner import SkillReviewRunner
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
-from mindroom.storage_format import check_storage_format, finalize_storage_format
+from mindroom.storage_format import StorageFormatError, check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
@@ -2382,21 +2382,22 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         startup_config: Config | None = None
 
-        # The first start after an upgrade converts every conversation database before the API binds, which can take
-        # minutes, so probes meanwhile see a live process that is not ready yet instead of a closed port.
+        # Relocation and database conversion can take minutes. Answer health probes without opening readiness.
         with ExitStack() as probes:
 
-            async def before_conversion() -> None:
-                nonlocal startup_config
+            def start_probes() -> None:
                 if api:
                     probes.enter_context(
                         serve_startup_probes(
                             api_host,
                             api_port,
-                            detail="Converting conversation storage",
+                            detail="Preparing runtime storage",
                             socket_holder=api_socket_holder,
                         ),
                     )
+
+            async def before_conversion() -> None:
+                nonlocal startup_config
                 startup_config = await load_startup_config(runtime_paths, api_enabled=api)
                 try:
                     pin_database_settings(startup_config, runtime_paths)
@@ -2404,8 +2405,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
                     raise PermanentStartupError(str(exc)) from exc
                 runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
 
-            pre_blockers = await prepare_runtime_storage(runtime_paths, before_conversion=before_conversion)
-            assert startup_config is not None
+            pre_blockers = await prepare_runtime_storage(
+                runtime_paths,
+                start_probes=start_probes,
+                before_conversion=before_conversion,
+            )
+            if startup_config is None:
+                msg = "Agent state v2 migration prerequisites did not converge:\n" + "\n".join(pre_blockers)
+                raise StorageFormatError(msg)  # noqa: TRY301 - keep the startup failure inside runtime cleanup.
             post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
 
             logger.info("Starting orchestrator...")

@@ -6,8 +6,9 @@ import os
 import shutil
 import stat
 from contextlib import suppress
+from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn
+from typing import NoReturn
 
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.config.agent import is_reserved_private_root_part
@@ -19,6 +20,7 @@ from mindroom.path_confinement import (
     open_regular_file_at,
     read_regular_file_within_root,
 )
+from mindroom.private_storage.legacy_private_storage import PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME
 from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
 from mindroom.private_storage.private_instance_identity_store import (
     PRIVATE_INSTANCE_RECORD_FILENAME,
@@ -27,10 +29,6 @@ from mindroom.private_storage.private_instance_identity_store import (
     validate_private_instance_identity,
 )
 from mindroom.storage_format import StorageFormatError
-from mindroom.tool_system.worker_routing import private_root_name
-
-if TYPE_CHECKING:
-    from mindroom.config.main import Config
 
 __all__ = ["agent_state_migration_complete", "migrate_agent_state"]
 
@@ -38,6 +36,12 @@ _RECEIPT = Path("tracking/agent_state_migrated.json")
 _RECEIPT_PAYLOAD = b'{"version": 2}\n'
 _STAGING = Path("agent_state/.migration-v2")
 _CHUNK_BYTES = 1 << 20
+# These paths belong to migrate_state_root_records, including its intentionally retained inputs.
+# The old mode lock is also tracking bookkeeping, not agent state.
+_LEGACY_AUTHORITY_ENTRIES = frozenset(
+    {"agent_modes.json", "agent_modes.lock", "invited_rooms.json", "pending_room_invites.json", "personal_rooms"},
+)
+_PRIVATE_SCOPE_BOOKKEEPING = (PRIVATE_INSTANCE_RECORD_FILENAME, PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME)
 logger = get_logger(__name__)
 
 
@@ -55,11 +59,11 @@ def agent_state_migration_complete(storage_root: Path) -> bool:
     return True
 
 
-def migrate_agent_state(storage_root: Path, config: Config | None = None) -> None:
+def migrate_agent_state(storage_root: Path) -> None:
     """Run under the primary startup lock, with the previous primary and its workers stopped.
 
-    Before config, move shared state and known private state. Once private workspace paths are available, move
-    the remaining private state and seal both passes. Never open a legacy database here, even for inspection.
+    Move only paths reserved for released primary writers, regardless of the current workspace configuration.
+    Leave every other path in place. Never open a legacy database here, even for inspection.
     """
     storage_root = storage_root.resolve()
     if agent_state_migration_complete(storage_root):
@@ -71,16 +75,16 @@ def migrate_agent_state(storage_root: Path, config: Config | None = None) -> Non
                 # A crash before publication can leave a partial payload here, never in the final destination.
                 with suppress(FileNotFoundError):
                     os.unlink("payload", dir_fd=staging)
-                if config is None:
-                    _migrate_shared(root, staging)
-                _migrate_private(storage_root, root, staging, config)
+                if _entry(root, "agents") is not None:
+                    with open_directory_within_root(root, "agents") as agents:
+                        _migrate_scope(root, staging, agents, Path("agents"))
+                _migrate_private(storage_root, root, staging)
             with open_directory_within_root(root, _STAGING.parent) as state:
                 os.rmdir(_STAGING.name, dir_fd=state)
                 os.fsync(state)
-            if config is not None:
-                with open_durable_directory_within_root(root, _RECEIPT.parent, mode=0o700) as tracking:
-                    atomic_write_bytes_at(tracking, _RECEIPT.name, _RECEIPT_PAYLOAD)
-                    os.fsync(tracking)
+            with open_durable_directory_within_root(root, _RECEIPT.parent, mode=0o700) as tracking:
+                atomic_write_bytes_at(tracking, _RECEIPT.name, _RECEIPT_PAYLOAD)
+                os.fsync(tracking)
     except (OSError, ValueError) as exc:
         raise _migration_error(str(exc)) from exc
 
@@ -108,17 +112,7 @@ def _reject(relative: Path, detail: str) -> NoReturn:
     raise ValueError(msg)
 
 
-def _migrate_shared(root: int, staging: int) -> None:
-    if _entry(root, "agents") is None:
-        return
-    with open_directory_within_root(root, "agents") as agents:
-        for name in sorted(set(_entries(agents)) - OS_NOISE_ENTRY_NAMES):
-            relative = Path("agents", name)
-            with open_directory_within_root(agents, name) as source:
-                _move_entries(root, staging, source, relative, set(_entries(source)) - {"workspace"})
-
-
-def _migrate_private(storage_root: Path, root: int, staging: int, config: Config | None) -> None:
+def _migrate_private(storage_root: Path, root: int, staging: int) -> None:
     if _entry(root, "private_instances") is None:
         return
     aliases: list[Path] = []
@@ -130,35 +124,32 @@ def _migrate_private(storage_root: Path, root: int, staging: int, config: Config
                 aliases.append(storage_root / relative)
                 continue
             with open_directory_within_root(instances, name) as scope:
-                if config is None:
-                    _promote_owner(storage_root, root, scope, relative)
-                _migrate_private_scope(root, staging, scope, relative, config)
+                _promote_owner(storage_root, root, scope, relative)
+                _migrate_scope(root, staging, scope, relative)
     # The historical requester-key bridge can leave verified sibling aliases. Never traverse them for data.
     for alias in aliases:
         if not is_verified_private_instance_alias(storage_root, alias):
             _reject(alias, "unverified symlink in the private instance namespace")
 
 
-def _migrate_private_scope(root: int, staging: int, scope: int, relative: Path, config: Config | None) -> None:
-    bookkeeping = {PRIVATE_INSTANCE_RECORD_FILENAME, ".mindroom-private-storage-migration.json"}
-    for name in sorted(set(_entries(scope)) - OS_NOISE_ENTRY_NAMES - bookkeeping):
-        agent = config.agents.get(name) if config is not None else None
+def _migrate_scope(root: int, staging: int, scope: int, relative: Path) -> None:
+    for name in _entries(scope):
+        if name in OS_NOISE_ENTRY_NAMES or (relative.parts[0] == "private_instances" and _is_private_bookkeeping(name)):
+            continue
         with open_directory_within_root(scope, name) as source:
-            agent_path = relative / name
-            if agent is not None and agent.private is not None:
-                workspace = Path(private_root_name(name, agent.private.root))
-                _move_outside_workspace(root, staging, source, agent_path, workspace.parts)
-            else:
-                reserved = {entry for entry in _entries(source) if is_reserved_private_root_part(entry)}
-                _move_entries(root, staging, source, agent_path, reserved)
+            entries = {
+                entry
+                for entry in _entries(source)
+                if is_reserved_private_root_part(entry) and entry not in _LEGACY_AUTHORITY_ENTRIES
+            }
+            _move_entries(root, staging, source, relative / name, entries)
 
 
-def _move_outside_workspace(root: int, staging: int, source: int, relative: Path, workspace: tuple[str, ...]) -> None:
-    first, *remaining = workspace
-    _move_entries(root, staging, source, relative, set(_entries(source)) - {first})
-    if remaining and _entry(source, first) is not None:
-        with open_directory_within_root(source, first) as child:
-            _move_outside_workspace(root, staging, child, relative / first, tuple(remaining))
+def _is_private_bookkeeping(name: str) -> bool:
+    # Historical durable JSON writes left <record>.<random id>.tmp files on process death.
+    return name in _PRIVATE_SCOPE_BOOKKEEPING or any(
+        fnmatchcase(name, f"{record}.?*.tmp") for record in _PRIVATE_SCOPE_BOOKKEEPING
+    )
 
 
 def _promote_owner(storage_root: Path, root: int, scope: int, relative: Path) -> None:

@@ -56,9 +56,9 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["migrate_private_storage"]
+__all__ = ["PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME", "migrate_private_storage"]
 
-_INTENT = ".mindroom-private-storage-migration.json"
+PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME = ".mindroom-private-storage-migration.json"
 _LOCK = ".mindroom-storage-upgrade.lock"
 _RECEIPT = "private_storage_migrated.json"
 logger = get_logger(__name__)
@@ -275,8 +275,8 @@ def _legacy_owner_payload(primary: Path, scope: Path) -> object | None:
 def _discover_scope(roots: tuple[Path, Path], scope: Path) -> _Intent | None:
     """Return the move one primary scope still needs, raising ``ValueError`` when its evidence is invalid."""
     _directory(scope)
-    payload = load_private_instance_record_payload(scope / _INTENT)
-    if payload is not None or (scope / _INTENT).exists():
+    payload = load_private_instance_record_payload(scope / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME)
+    if payload is not None or (scope / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME).exists():
         return _read_intent(payload, roots, scope)
     payload = _legacy_owner_payload(roots[0], scope)
     if payload is None:
@@ -328,7 +328,9 @@ def _validate_session_scopes(roots: tuple[Path, Path], pending: list[_Intent], k
                 _reject("session alias does not match its verified primary alias")
             continue
         _directory(scope)
-        if (scope / _INTENT).exists() or (scope / _INTENT).is_symlink():
+        if (scope / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME).exists() or (
+            scope / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME
+        ).is_symlink():
             _reject("session mirror contains an unrelated migration intent")
         if scope.name not in known_names and any(scope.iterdir()):
             _reject("session-only private data has no authoritative primary owner")
@@ -429,7 +431,7 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
     primary, sessions = roots
     source = _recorded_location(primary, intent, intent.primary_inode)
     assert source is not None
-    record = source / _INTENT
+    record = source / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME
     if load_private_instance_record_payload(record) is None:
         write_json_file_durable(record, asdict(intent), strict_atomic_replace=True)
     # A failed earlier publication may have left a visible but unsynced intent.
@@ -453,7 +455,7 @@ def _apply(roots: tuple[Path, Path], intent: _Intent) -> None:
     if primary != sessions and intent.session_inode is not None:
         _publish_alias(sessions, intent)
     _publish_alias(primary, intent)
-    (destination / _INTENT).unlink()
+    (destination / PRIVATE_STORAGE_MIGRATION_INTENT_FILENAME).unlink()
     fsync_directory_durable(destination)
 
 

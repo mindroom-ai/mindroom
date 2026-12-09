@@ -65,12 +65,13 @@ def _needs_agent_state_migration(runtime_paths: RuntimePaths) -> bool:
 async def prepare_runtime_storage(
     runtime_paths: RuntimePaths,
     *,
+    start_probes: Callable[[], None] | None = None,
     before_conversion: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, ...]:
     """Run pre-config startup migrations in the order they depend on.
 
-    Old worker mounts of whole state roots retire before conversation storage converts, so no old worker can swap a
-    sessions directory as it converts. ``before_conversion`` runs right before the conversion, which can take minutes.
+    Retire the old worker mounts before starting probes or relocating state. If a relocation prerequisite needs a
+    retry, return its blockers without opening v2 stores or calling ``before_conversion`` to load config.
     """
     relocate_agents = await run_blocking_until_complete(_needs_agent_state_migration, runtime_paths)
     blockers: list[str] = []
@@ -79,12 +80,16 @@ async def prepare_runtime_storage(
         await migrate_state_root_records(runtime_paths, blockers=blockers)
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
-    if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
-        blockers.append("legacy_env_credentials: unreadable stored credential documents")
     await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
+    if relocate_agents and blockers:
+        return tuple(blockers)
+    if start_probes is not None:
+        start_probes()
     if relocate_agents:
         await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root)
+    if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
+        blockers.append("legacy_env_credentials: unreadable stored credential documents")
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
         try:
@@ -119,8 +124,6 @@ async def prepare_runtime_storage(
 async def prepare_configured_storage(runtime_paths: RuntimePaths, config: Config) -> tuple[str, ...]:
     """Convert configured stores before the runtime or its services use them."""
     blockers: list[str] = []
-    if await run_blocking_until_complete(_needs_agent_state_migration, runtime_paths):
-        await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root, config)
     await migrate_team_memory(runtime_paths, config, blockers=blockers)
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
     await prepare_configured_conversation_storage(runtime_paths, config, blockers=blockers)

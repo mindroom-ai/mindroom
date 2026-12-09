@@ -76,7 +76,6 @@ _WORKSPACE_ENV_HOOK_MAX_OUTPUT_BYTES = 256 * 1024
 _WORKSPACE_ENV_HOOK_MAX_VALUE_BYTES = 32 * 1024
 _WORKSPACE_ENV_HOOK_MAX_OVERLAY_BYTES = 128 * 1024
 _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"]
-_DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
 _WORKER_CPUS_ENV = "MINDROOM_WORKER_CPUS"
 _WORKER_MEMORY_BYTES_ENV = "MINDROOM_WORKER_MEMORY_BYTES"
 _DERIVED_WORKER_CPU_ENV_NAMES = (
@@ -164,7 +163,7 @@ def _runner_shared_storage_root(runtime_paths: RuntimePaths) -> Path | None:
 
     storage_subpath_prefix = runtime_paths.env_value(
         _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV,
-        default=_DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
+        default=constants.DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
     ).strip()
     return _shared_root_from_dedicated_worker_root(
         dedicated_root=runner_dedicated_worker_root(runtime_paths),

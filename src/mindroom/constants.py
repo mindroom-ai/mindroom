@@ -56,6 +56,7 @@ __all__ = [
     "DEFAULT_TOOL_OUTPUT_MAX_BYTES",
     "DEFAULT_TOOL_TRACE_PREVIEW_LIMITS",
     "DEFAULT_WORKER_GRANTABLE_CREDENTIALS",
+    "DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX",
     "DIRECT_CHILD_RUNS_KEY",
     "DURABLE_DELIVERY_ID_KEY",
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
@@ -239,6 +240,7 @@ VISIBLE_ROUTER_VOICE_ECHO_KEY = "com.mindroom.visible_router_voice_echo"
 VOICE_SOURCE_EVENT_ID_KEY = "com.mindroom.voice_source_event_id"
 CONFIG_CONFIRMATION_REACTION_KEY = "com.mindroom.config_confirmation_reaction"
 DEFAULT_MINDROOM_URL = "http://127.0.0.1:8765"
+DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
 DEFAULT_MATRIX_HOMESERVER = "https://mindroom.chat"
 # Raise the per-room Classic Sync timeline limit above the homeserver default
 # (~10) so a room has to flood much harder before the server truncates its
@@ -520,11 +522,9 @@ def _agent_scope_path(storage_relative_path: Path) -> Path:
     return storage_relative_path
 
 
-def _reject_worker_session_path(path: Path, storage_root: Path) -> None:
-    if path == storage_root or any(
-        path.is_relative_to(storage_root / mount) for mount in ("agents", "private_instances", "shared_directories")
-    ):
-        msg = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root or inside a worker-mounted directory"
+def _reject_worker_session_path(path: Path, storage_root: Path, worker_mounts: tuple[Path, ...]) -> None:
+    if path == storage_root or any(path.is_relative_to(mount) or mount.is_relative_to(path) for mount in worker_mounts):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root or overlap a worker-mounted directory"
         raise ValueError(msg)
 
 
@@ -535,10 +535,30 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
         return state_root
 
     storage_root = runtime_paths.storage_root.expanduser().resolve()
+    kubernetes_scratch = runtime_paths.env_value(
+        runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"],
+        default=DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
+    ).strip()
+    # Both charts mount the sidecar scratch directory and workspace trees. Docker always uses workers/;
+    # Kubernetes can mount its scratch space below a different prefix on the same volume.
+    worker_mounts = tuple(
+        storage_root / mount
+        for mount in dict.fromkeys(
+            (
+                "agents",
+                "private_instances",
+                "shared_directories",
+                "sandbox-runner",
+                DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
+                kubernetes_scratch,
+            ),
+        )
+    )
     configured_path = runtime_paths.config_dir / Path(configured_root).expanduser()
-    _reject_worker_session_path(Path(os.path.normpath(configured_path)), storage_root)
+    _reject_worker_session_path(Path(os.path.normpath(configured_path)), storage_root, worker_mounts)
     session_storage_root = _storage_volume_path(configured_path)
-    _reject_worker_session_path(session_storage_root.resolve(), storage_root)
+    canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
+    _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
     if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root
     try:
@@ -550,7 +570,7 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
     if not resolved_session_state_root.is_relative_to(session_storage_root.resolve()):
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
-    _reject_worker_session_path(resolved_session_state_root, storage_root)
+    _reject_worker_session_path(resolved_session_state_root, storage_root, canonical_mounts)
     return resolved_session_state_root
 
 

@@ -84,18 +84,22 @@ RoomReplyMode = Literal["auto", "mentions"]
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
 _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
     {
+        # Session schema and recovery, before and after the Agno bridge.
         ".sessions-recovery.lock",
+        "sessions",
+        # Obsolete authority paths; v2 relocation leaves them to the tracking migration.
         "agent_modes.json",
         "agent_modes.lock",
+        # Primary browser artifacts and profiles, and Matrix call transcripts.
         "browser",
         "browser-profiles",
         "calls",
+        # Mem0 vectors and history, and historical private knowledge, Learning and file memory.
         "chroma",
+        "mem0",
         "knowledge_db",
         "learning",
-        "mem0",
         "memory_files",
-        "sessions",
     },
 )
 

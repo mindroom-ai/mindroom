@@ -35,9 +35,9 @@ Run `mindroom doctor` to see each volume's format and any needed upgrade hops. I
 
 ### Moving primary agent state (storage format v2)
 
-Back up storage and stop the old primary and runners before upgrading. The v2 bridge copies sessions, memory databases, primary browser state, and other primary-owned agent data into `agent_state/` before removing the legacy copies. Workspaces, separate session volumes, and workspace mounts do not move. Allow space for copies of the files being migrated and any pending database conversions. Files with hardlinks into workspaces can continue to use space at their old locations.
+Back up storage and stop the old primary and runners before upgrading. The v2 bridge copies sessions, memory databases, primary browser state, and other known primary-owned agent data into `agent_state/` before removing the legacy copies. Workspaces, including former private workspace roots, stay in place. Separate session volumes and workspace mounts do not move. Allow space for copies of the files being migrated and any pending database conversions. Files with hardlinks into workspaces can continue to use space at their old locations.
 
-The migration refuses symlinks and special files in state being moved. If startup reports a blocker, inspect the named legacy entry with the old writers stopped and repair it or restore from a known-good backup before retrying. An interrupted copy resumes on restart. Once the migration completes, MindRoom does not import data later added to the workspace trees.
+The migration refuses symlinks and special files in state being moved. The primary waits for prerequisite record migrations and relocation to finish before opening v2 stores. If startup reports a blocker, inspect the named legacy entry with the old writers stopped and repair it or restore from a known-good backup before retrying. An interrupted copy resumes on restart. Once the migration completes, MindRoom does not import data later added to the workspace trees.
 
 ### Running a bridge release
 

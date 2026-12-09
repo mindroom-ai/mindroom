@@ -58,7 +58,7 @@ from mindroom.constants import (
     resolve_runtime_paths,
 )
 from mindroom.event_journal.opening import _record_opened_event_journal
-from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
+from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
 from mindroom.hooks.context import AgentLifecycleContext, ConfigReloadedContext
 from mindroom.hooks.decorators import hook
@@ -70,6 +70,7 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.orchestration import config_lifecycle as config_lifecycle_module
+from mindroom.orchestration.agent_state_migration import migrate_agent_state
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.plugin_watch import _collect_plugin_root_changes
 from mindroom.orchestration.runtime import (
@@ -651,15 +652,11 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(
 
 
 @pytest.mark.asyncio
-async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_storage_converts(
+async def test_probes_see_a_live_process_that_is_not_ready_while_storage_migrates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first start after an upgrade converts before the API binds; probes answer meanwhile and stop when it ends.
-
-    A container's startup and liveness probes then pass while a large conversion and the config load run, and
-    readiness waits for them.
-    """
+    """Startup probes pass during both the v2 copy and conversion, without opening readiness."""
 
     class _NextStartupStepError(Exception):
         pass
@@ -669,6 +666,14 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         port = finder.getsockname()[1]
     seen: dict[str, httpx.Response] = {}
     created = record_probe_sockets(monkeypatch)
+
+    def relocate(root: Path) -> None:
+        retired.assert_called_once_with(runtime_paths)
+        assert file_lock_is_held(root / "tracking/runtime.lock")
+        with httpx.Client(trust_env=False) as client:
+            seen["health_while_copying"] = client.get(f"http://127.0.0.1:{port}/api/health")
+            seen["ready_while_copying"] = client.get(f"http://127.0.0.1:{port}/api/ready")
+        migrate_agent_state(root)
 
     async def convert(_runtime_paths: object, **_kwargs: object) -> None:
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -688,19 +693,21 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
     )
     with (
         patch("mindroom.orchestrator.setup_logging"),
-        patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
+        patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts") as retired,
+        patch("mindroom.orchestration.storage_preparation.migrate_agent_state", side_effect=relocate),
         patch("mindroom.orchestration.storage_preparation.migrate_conversation_storage", side_effect=convert),
         patch("mindroom.orchestrator.load_startup_config", side_effect=load_config),
         pytest.raises(_NextStartupStepError),
     ):
         await main(log_level="INFO", runtime_paths=runtime_paths, api=True, api_host="127.0.0.1", api_port=port)
 
-    assert seen["health"].status_code == 200
-    assert seen["health_while_loading"].status_code == 200
-    assert (seen["ready"].status_code, seen["ready"].json()) == (
-        503,
-        {"status": "starting", "detail": "Converting conversation storage"},
-    )
+    for phase in ("health_while_copying", "health_while_loading", "health"):
+        assert seen[phase].status_code == 200
+    for phase in ("ready_while_copying", "ready"):
+        assert (seen[phase].status_code, seen[phase].json()) == (
+            503,
+            {"status": "starting", "detail": "Preparing runtime storage"},
+        )
     [(probe_sock, bound_port)] = created
     assert bound_port == port
     assert probe_sock.fileno() == -1
@@ -2069,7 +2076,7 @@ class TestAgentBot(AgentBotTestBase):
         probes.assert_called_once_with(
             "127.0.0.1",
             0,
-            detail="Converting conversation storage",
+            detail="Preparing runtime storage",
             socket_holder=tmp_path / "holder.sock",
         )
 

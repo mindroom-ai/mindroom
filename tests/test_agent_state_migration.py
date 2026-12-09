@@ -1,4 +1,4 @@
-"""The v1 bridge moves bytes before opening stores and never trusts worker state again."""
+"""The v2 bridge moves bytes before opening stores and never trusts worker state again."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _setup(tmp_path: Path) -> tuple[RuntimePaths, Config]:
             "memory": {"backend": "none"},
             "agents": {
                 "shared": {"display_name": "Shared", "role": "Test"},
-                "private": {"display_name": "Private", "role": "Test", "private": {"per": "user", "root": "data/home"}},
+                "private": {"display_name": "Private", "role": "Test", "private": {"per": "user", "root": "data/old"}},
             },
         },
     )
@@ -92,8 +92,17 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     worker_key = private.execution.worker_key
     assert worker_key is not None
     worker_owner = _write(private_legacy.parent / PRIVATE_INSTANCE_RECORD_FILENAME, _owner(worker_key))
-    workspace_note = _write(private_legacy / "data/home/note.md", b"workspace")
-    unknown = _write(private_legacy / "data/archive", b"state beside a nested workspace")
+    old_workspace = resolve_agent_runtime("private", config, paths, _identity(paths)).workspace.root
+    workspace_note = _write(old_workspace / "note.md", b"workspace")
+    private_config = config.agents["private"].private
+    assert private_config is not None
+    private_config.root = "data/new"
+    assert (
+        resolve_agent_runtime("private", config, paths, _identity(paths)).workspace.root == private_legacy / "data/new"
+    )
+    unknown = _write(private_legacy / "data/archive", b"unknown path")
+    symlink = old_workspace / "note-link"
+    symlink.symlink_to(workspace_note.name)
     unconfigured = private_legacy.parent / "no_longer_configured"
     retained = _write(unconfigured / "home/file", b"unknown workspace")
     unconfigured_state = _write(unconfigured / "chroma/retained", b"old state")
@@ -126,10 +135,10 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
         assert not worker_owner.exists()
         assert not unconfigured_state.exists()
         assert load_private_instance_identity(root, private_legacy.parent) is not None
+        assert agent_state_migration.agent_state_migration_complete(root)
 
     blockers = await prepare_runtime_storage(paths, before_conversion=before_conversion)
     assert opened == [root / "agent_state/agents/shared/sessions/shared.db"]
-    assert not agent_state_migration.agent_state_migration_complete(root)
     blockers += await prepare_configured_storage(paths, config)
     assert not blockers
     assert finalize_storage_format(paths, blockers=blockers)[0].format_version == 2
@@ -139,9 +148,11 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
     assert archive.stat().st_nlink == 1
     hardlink.write_bytes(b"changed by worker")
     assert archive.read_bytes() == b"old bytes"
-    assert not unknown.exists()
-    assert (private.state_root / "data/archive").read_bytes() == b"state beside a nested workspace"
+    assert unknown.read_bytes() == b"unknown path"
+    assert not (private.state_root / "data").exists()
     assert workspace_note.read_bytes() == b"workspace"
+    assert symlink.is_symlink()
+    assert symlink.read_bytes() == b"workspace"
     assert retained.read_bytes() == b"unknown workspace"
     assert (private.state_root.parent / "no_longer_configured/chroma/retained").read_bytes() == b"old state"
 
@@ -199,24 +210,62 @@ def test_bridge_resumes_after_publication_before_cleanup(tmp_path: Path, monkeyp
     inode = destination.stat().st_ino
     assert source.read_bytes() == b"persisted data"
     agent_state_migration.migrate_agent_state(tmp_path)
-    agent_state_migration.migrate_agent_state(tmp_path, Config())
     assert not source.exists()
     assert destination.read_bytes() == b"persisted data"
     assert destination.stat().st_ino == inode
     assert agent_state_migration.agent_state_migration_complete(tmp_path)
 
 
-@pytest.mark.parametrize("relative", [".", "agents/shared/sessions", "private_instances", "shared_directories/child"])
+@pytest.mark.parametrize(
+    "relative",
+    [".", "agents/shared/sessions", "private_instances", "shared_directories/child", "sandbox-runner", "workers/job"],
+)
 def test_session_volume_rejects_worker_mounts_even_through_aliases(tmp_path: Path, relative: str) -> None:
-    """Reject unsafe configured volumes by their canonical target, not just their spelling."""
+    """Reject the static-runner and dedicated Docker mounts, including aliases into them."""
     paths, _ = _setup(tmp_path)
     candidate = paths.storage_root / relative
     candidate.mkdir(parents=True)
     alias = tmp_path / "session-volume"
     alias.symlink_to(candidate, target_is_directory=True)
-    paths = replace(paths, process_env=MappingProxyType({"MINDROOM_SESSION_STORAGE_PATH": str(alias)}))
-    with pytest.raises(StorageFormatError, match="MINDROOM_SESSION_STORAGE_PATH must not be"):
-        check_storage_format(paths)
+    for path in (candidate, alias):
+        paths = replace(paths, process_env={"MINDROOM_SESSION_STORAGE_PATH": str(path)})
+        with pytest.raises(StorageFormatError, match="MINDROOM_SESSION_STORAGE_PATH must not be"):
+            check_storage_format(paths)
+
+
+@pytest.mark.parametrize("layer", ["process_env", "env_file_values"])
+def test_session_volume_rejects_custom_kubernetes_worker_scratch(tmp_path: Path, layer: str) -> None:
+    """Read the effective prefix from either runtime input; neither symlink direction makes it safe."""
+    paths, _ = _setup(tmp_path)
+    # This prefix could also occupy the agents/ namespace of a proposed session volume one level up.
+    prefix = "scratch/agents"
+    mount = paths.storage_root / prefix
+    mount.mkdir(parents=True)
+    candidate = mount / "worker"
+    candidate.mkdir()
+    alias = tmp_path / "session-volume"
+    alias.symlink_to(candidate, target_is_directory=True)
+    paths = replace(paths, **{layer: {"MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": prefix}})
+
+    def rejects(path: Path) -> None:
+        runtime = replace(paths, process_env={**paths.process_env, "MINDROOM_SESSION_STORAGE_PATH": str(path)})
+        with pytest.raises(StorageFormatError, match="MINDROOM_SESSION_STORAGE_PATH must not be"):
+            check_storage_format(runtime)
+
+    for path in (candidate, alias, mount.parent):
+        rejects(path)
+
+    # A path lexically below the mount still fails when a symlink takes it outside the mount.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    leaf = mount / "elsewhere"
+    leaf.symlink_to(outside, target_is_directory=True)
+    rejects(leaf)
+
+    # Conversely, a session path at the canonical target of the mount is unsafe too.
+    mount.rename(mount.with_name("original"))
+    mount.symlink_to(outside, target_is_directory=True)
+    rejects(outside)
 
 
 @pytest.mark.parametrize("link", ["agents", "agents/shared", "agents/shared/workspace"])
@@ -286,7 +335,7 @@ def test_private_state_shares_logical_scope_without_sharing_its_workspace(tmp_pa
     assert owner.is_file()
     assert list(logical.parent.iterdir()) == [logical]
     assert list(logical.iterdir()) == [logical / "data"]
-    assert private.workspace.root == logical / "data/home"
+    assert private.workspace.root == logical / "data/old"
     assert private.state_root == root / "agent_state" / private.scope_path
     transcript = CallTranscript.start(
         agent_name="private",

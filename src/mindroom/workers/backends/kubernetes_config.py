@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, Union, cast, get_args, get
 import pydantic
 
 from mindroom import yaml_io
-from mindroom.constants import runtime_env_values
+from mindroom.constants import DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, runtime_env_values
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
@@ -83,7 +83,6 @@ _DEFAULT_READY_TIMEOUT_SECONDS = 60.0
 _DEFAULT_SETUP_TIMEOUT_SECONDS = 180.0
 _DEFAULT_WORKER_PORT = 8766
 _DEFAULT_IMAGE_PULL_POLICY = "IfNotPresent"
-_DEFAULT_STORAGE_SUBPATH_PREFIX = "workers"
 _DEFAULT_STORAGE_MOUNT_PATH = "/app/worker"
 _DEFAULT_SERVICE_ACCOUNT_NAME = "default"
 _DEFAULT_NAME_PREFIX = "mindroom-worker"
@@ -639,8 +638,7 @@ class KubernetesWorkerBackendConfig:
             storage_pvc_name=storage_pvc_name,
             storage_mount_path=read_env(env, _STORAGE_MOUNT_PATH_ENV, _DEFAULT_STORAGE_MOUNT_PATH)
             or _DEFAULT_STORAGE_MOUNT_PATH,
-            storage_subpath_prefix=read_env(env, _STORAGE_SUBPATH_PREFIX_ENV, _DEFAULT_STORAGE_SUBPATH_PREFIX)
-            or _DEFAULT_STORAGE_SUBPATH_PREFIX,
+            storage_subpath_prefix=read_env(env, _STORAGE_SUBPATH_PREFIX_ENV) or DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
             idle_timeout_seconds=read_float_env(env, _IDLE_TIMEOUT_ENV, DEFAULT_IDLE_TIMEOUT_SECONDS),
             ready_timeout_seconds=read_float_env(env, _READY_TIMEOUT_ENV, _DEFAULT_READY_TIMEOUT_SECONDS),
             name_prefix=read_env(env, _NAME_PREFIX_ENV, _DEFAULT_NAME_PREFIX) or _DEFAULT_NAME_PREFIX,

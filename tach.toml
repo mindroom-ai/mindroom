@@ -13008,7 +13008,7 @@ depends_on = [
     "mindroom.file_locks",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.legacy_state_root_records"
@@ -15379,10 +15379,10 @@ depends_on = [
     "mindroom.config.agent",
     "mindroom.logging_config",
     "mindroom.path_confinement",
+    "mindroom.private_storage.legacy_private_storage",
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.storage_format",
-    "mindroom.tool_system.worker_routing",
 ]
 visibility = ["mindroom.orchestration.storage_preparation"]
 

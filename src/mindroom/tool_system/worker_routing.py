@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
-from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part
+from mindroom.constants import AGENT_NAME_PATTERN, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 
@@ -798,7 +798,7 @@ def worker_dir_name(worker_key: str) -> str:
 
 def worker_root_path(base_storage_path: Path, worker_key: str) -> Path:
     """Return the persistent runtime root path for a worker key."""
-    return _scoped_root(base_storage_path, "workers", worker_dir_name(worker_key))
+    return _scoped_root(base_storage_path, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, worker_dir_name(worker_key))
 
 
 def shared_storage_root(base_storage_path: Path) -> Path:

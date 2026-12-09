@@ -442,8 +442,12 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(
 
 def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_path: Path) -> None:
     """A database from before storage v2 is an error until it is converted; then its runs read, its backup never."""
-    goldens = [store for store in golden_stores() if store.db_path.startswith(("agent_state/agents/", "teams/"))]
-    databases = [store.restore(tmp_path) for store in goldens]
+    goldens = [store for store in golden_stores() if store.db_path.startswith(("agents/", "teams/"))]
+    assert any(store.db_path.startswith("agents/") and store.sessions for store in goldens)
+    databases = [
+        store.restore(tmp_path / "agent_state" if store.db_path.startswith("agents/") else tmp_path)
+        for store in goldens
+    ]
     ids = dataclasses.replace(
         collect_ids(None, event_ids=["$x"]),
         session_ids=frozenset(session_id for store in goldens for session_id in store.sessions),
@@ -468,6 +472,8 @@ def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_p
         for session_id in store.sessions:
             reported = {item["run_id"]: item for item in converted.items if item["session_id"] == session_id}
             runs = stored.list_runs(session_id)
+            if store.db_path.startswith("agents/"):
+                assert reported
             assert sorted(reported) == sorted(run.run_id for run in runs)
             for run in runs:
                 replayed = [message["data"] for message in reported[run.run_id]["messages"] if not message["folded_by"]]

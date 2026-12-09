@@ -25,8 +25,10 @@ from mindroom.matrix.personal_room_store import (
     read_personal_room,
 )
 from mindroom.orchestration import storage_preparation
+from mindroom.orchestration.agent_state_migration import agent_state_migration_complete
+from mindroom.orchestrator import main
 from mindroom.path_confinement import read_regular_file_within_root
-from mindroom.storage_format import finalize_storage_format
+from mindroom.storage_format import StorageFormatError, finalize_storage_format
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -152,11 +154,15 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
     receipt = root / "tracking" / "state_root_records_moved.json"
     denied = PermissionError(13, "denied")
     listdir = type(record).iterdir
-
-    blocked_dir = record.parent / "personal_rooms"
+    room = PersonalRoomRecord(user_id=_ALICE, alias="#personal:example.org", source_room_id="!lobby:example.org")
+    personal = personal_room_record_path(paths, "helper", _ALICE)
+    legacy_personal = root / personal.relative_to(root / "tracking")
+    _write(legacy_personal, room.model_dump_json())
+    old_state = record.parent / "chroma" / "index"
+    _write(old_state, "primary state")
 
     def fail_list(path: Path) -> Iterator[Path]:
-        if path == blocked_dir:
+        if path == legacy_personal.parent:
             raise denied
         return listdir(path)
 
@@ -167,18 +173,26 @@ async def test_retryable_state_root_record_error_withholds_receipt_and_stamp(
 
     with monkeypatch.context() as fault:
         if operation == "list":
-            # The helper is a real directory; make the migration's scan of its personal rooms fail.
-            blocked_dir.mkdir()
             fault.setattr(type(record), "iterdir", fail_list)
         else:
             fault.setattr(legacy_state_root_records, "read_regular_file_within_root", fail_read)
         blockers = await storage_preparation.prepare_runtime_storage(paths)
         assert any(blocker.startswith("state_root_records:") for blocker in blockers)
         assert not receipt.exists()
+        assert not agent_state_migration_complete(root)
+        assert old_state.read_text() == "primary state"
+        assert (legacy_personal if operation == "list" else record).exists()
         assert finalize_storage_format(paths, blockers=blockers)[0].status == "older_supported"
+        with pytest.raises(StorageFormatError, match="state_root_records:"):
+            await main("INFO", paths, api=False)
     blockers = await storage_preparation.prepare_runtime_storage(paths)
     assert not blockers
     assert receipt.exists()
+    assert agent_state_migration_complete(root)
+    assert load_invited_rooms(invited_rooms_path(paths, "helper")) == {"!invited:example.org"}
+    assert read_personal_room(personal) == room
+    assert not record.exists()
+    assert not legacy_personal.exists()
     assert finalize_storage_format(paths)[0].status == "current"
 
 
@@ -210,6 +224,7 @@ async def test_published_state_root_record_is_not_reimported_after_cleanup_failu
     assert (root / "tracking" / "state_root_records_moved.json").exists()
     assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
     assert source.exists()
+    assert not (root / "agent_state" / relative).exists()
     assert read_personal_room(target) == record
     target.unlink()
     assert not await storage_preparation.prepare_runtime_storage(paths)
