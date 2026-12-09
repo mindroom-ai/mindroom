@@ -12,7 +12,7 @@ import socket
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from subprocess import DEVNULL, PIPE
 from typing import TYPE_CHECKING
@@ -32,7 +32,7 @@ from mindroom.previews import listeners
 from mindroom.previews.relay import no_redirects
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Collection
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
 pytestmark = [
@@ -172,11 +172,10 @@ async def _app(
     host: str = "127.0.0.1",
     *,
     port: int = 0,
-    exclude: Collection[int] = (),
     released: asyncio.Event | None = None,
     close_codes: asyncio.Queue[int | None] | None = None,
 ) -> AsyncIterator[int]:
-    """Serve the test app on ``host`` at ``port``, or any free one not in ``exclude``, and yield its port."""
+    """Serve the test app on ``host`` at ``port``, or any free one, and yield its port."""
 
     async def stream(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse()
@@ -192,14 +191,9 @@ async def _app(
     app.router.add_get("/socket", _socket)
     app.router.add_get("/stream", stream)
     app.router.add_route("*", "/{tail:.*}", _echo)
-    with ExitStack() as sockets:
-        # Keep rejected sockets bound so the kernel can't hand the same port back on the next bind.
-        while True:
-            listener = sockets.enter_context(socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET))
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((host, port))
-            if port or listener.getsockname()[1] not in exclude:
-                break
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
         runner = web.AppRunner(app)
         await runner.setup()
         try:
@@ -364,6 +358,8 @@ async def test_port_list_shows_loopback_apps_and_leaves_out_the_runner_and_other
     sibling: bool,
 ) -> None:
     """The list holds apps on loopback or every address, never the runner, a client socket, or another address."""
+    if sibling and os.getpid() == 1:
+        pytest.skip("PID 1 adopts the detached listener, so it cannot be outside the test's process tree.")
     async with (
         AsyncExitStack() as stack,
         _app() as port,
@@ -452,14 +448,17 @@ async def _assert_refused(client: aiohttp.ClientSession, runner: _Runner, port: 
 
 
 @pytest.mark.asyncio
-async def test_relay_refuses_a_port_no_app_listens_on_at_loopback(tmp_path: Path, unused_tcp_port: int) -> None:
+async def test_relay_refuses_a_port_no_app_listens_on_at_loopback(tmp_path: Path) -> None:
     """A closed port, a server only on another address, and no port at all are marked refusals."""
     async with (
+        AsyncExitStack() as stack,
         _runner(tmp_path) as runner,
-        _app("127.0.0.2", exclude={runner.port, unused_tcp_port}) as elsewhere,
         aiohttp.ClientSession() as client,
     ):
-        for port in (unused_tcp_port, elsewhere, 0, 70000):
+        closed = stack.enter_context(socket.socket())
+        closed.bind(("127.0.0.1", 0))
+        elsewhere = _reserve_elsewhere_port(stack).getsockname()[1]
+        for port in (closed.getsockname()[1], elsewhere, 0, 70000):
             await _assert_refused(
                 client,
                 runner,
@@ -481,7 +480,7 @@ async def _wait_listening(port: int) -> None:
 
 
 async def _start_detached(command: list[str], *, pass_fds: tuple[int, ...] = ()) -> int:
-    """Run a command outside the test's process tree once its launching shell exits."""
+    """Start a command and return its PID after the launching shell exits."""
     shell = await asyncio.create_subprocess_shell(
         f"{shlex.join(command)} >/dev/null 2>&1 & echo $!",
         stdout=PIPE,
