@@ -96,7 +96,7 @@ Recheck approval rules and any saved scripts that called the old functions.
 
 ## Upgrading from the `openbb` toolkit
 
-MindRoom removed `openbb` and its optional extra to drop the GPL dependency.
+MindRoom removed the built-in `openbb` toolkit and its optional extra.
 Before upgrading, remove `openbb` from `tools` and `worker_tools`, including defaults and personal agent templates, and update any toolkit allowlists or exclusions that name it.
 If you still need financial data, explicitly configure [`yfinance`](https://docs.mindroom.chat/tools/data-and-databases/#yfinance) or [`financial_datasets_api`](https://docs.mindroom.chat/tools/data-and-databases/#financial_datasets_api) instead.
 Update **Background Scripts → Allowed Tools** in the dashboard if you saved the allowlist there.
