@@ -5,9 +5,14 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
+import re
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import quote
+
+import httpx
 
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.declarations import (
@@ -26,6 +31,8 @@ if TYPE_CHECKING:
 
 __all__ = ["telegram_tools"]
 
+_TELEGRAM_HOST = "api.telegram.org"
+_TELEGRAM_TIMEOUT = 30.0
 _TelegramReadAction = Literal["get_chat", "get_file"]
 _TelegramSendAction = Literal["message", "photo", "document", "video", "audio", "animation", "sticker"]
 _TelegramManageAction = Literal["edit", "delete", "react", "pin"]
@@ -40,6 +47,23 @@ _SEND_FIELDS = {
     "animation": "media_base64 caption",
     "sticker": "media_base64",
 }
+
+
+class _TelegramUrlLogFilter(logging.Filter):
+    """Hide bot tokens in API and file download URLs logged by httpx."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                arg.copy_with(raw_path=re.sub(rb"^(/(?:file/)?bot)[^/?]+", rb"\1[REDACTED]", arg.raw_path))
+                if isinstance(arg, httpx.URL) and arg.host == _TELEGRAM_HOST
+                else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("httpx").addFilter(_TelegramUrlLogFilter())
 
 
 def _save_download(output_directory: Path, remote_path: str, content: bytes) -> Path:
@@ -71,6 +95,15 @@ class _MissingChatIDError(ValueError):
     """A chat operation is missing the configured destination."""
 
 
+class _TelegramApiError(ValueError):
+    """An error reported by the Telegram Bot API."""
+
+    def __init__(self, error_code: int, description: str) -> None:
+        super().__init__(description)
+        self.error_code = error_code
+        self.description = description
+
+
 class _TelegramTools(Toolkit):
     """Send messages/media, manage messages, and read chat or file details via a Telegram bot."""
 
@@ -95,19 +128,15 @@ class _TelegramTools(Toolkit):
         enable_get_file: bool = False,
         all: bool = False,  # noqa: A002
     ) -> None:
-        from telebot import TeleBot
-        from telebot.apihelper import ApiTelegramException
-        from telebot.types import ReactionTypeEmoji
-
         if not token:
             msg = "TELEGRAM_TOKEN not set. Please set the TELEGRAM_TOKEN environment variable."
+            raise ValueError(msg)
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "/\\?#@%" for ch in token):
+            msg = "Invalid Telegram bot token."
             raise ValueError(msg)
 
         self.token = token
         self.chat_id = chat_id or None
-        self.bot = TeleBot(self.token)
-        self._api_error = ApiTelegramException
-        self._reaction_emoji_cls = ReactionTypeEmoji
 
         clean_dir = output_directory.strip() if isinstance(output_directory, str) and output_directory.strip() else None
         self.save_downloads = bool(save_downloads or clean_dir is not None)
@@ -117,37 +146,28 @@ class _TelegramTools(Toolkit):
             else None
         )
 
-        self._read_actions: tuple[_TelegramReadAction, ...] = tuple(
-            action
-            for action, enabled in (
-                ("get_chat", all or enable_get_chat),
-                ("get_file", all or enable_get_file),
-            )
-            if enabled
-        )
-        self._send_actions: tuple[_TelegramSendAction, ...] = tuple(
-            action
-            for action, enabled in (
-                ("message", all or enable_send_message),
-                ("photo", all or enable_send_photo),
-                ("document", all or enable_send_document),
-                ("video", all or enable_send_video),
-                ("audio", all or enable_send_audio),
-                ("animation", all or enable_send_animation),
-                ("sticker", all or enable_send_sticker),
-            )
-            if enabled
-        )
-        self._manage_actions: tuple[_TelegramManageAction, ...] = tuple(
-            action
-            for action, enabled in (
-                ("edit", all or enable_edit_message),
-                ("delete", all or enable_delete_message),
-                ("react", all or enable_react_with_emoji),
-                ("pin", all or enable_pin_message),
-            )
-            if enabled
-        )
+        read_actions: dict[_TelegramReadAction, bool] = {
+            "get_chat": enable_get_chat,
+            "get_file": enable_get_file,
+        }
+        send_actions: dict[_TelegramSendAction, bool] = {
+            "message": enable_send_message,
+            "photo": enable_send_photo,
+            "document": enable_send_document,
+            "video": enable_send_video,
+            "audio": enable_send_audio,
+            "animation": enable_send_animation,
+            "sticker": enable_send_sticker,
+        }
+        manage_actions: dict[_TelegramManageAction, bool] = {
+            "edit": enable_edit_message,
+            "delete": enable_delete_message,
+            "react": enable_react_with_emoji,
+            "pin": enable_pin_message,
+        }
+        self._read_actions = tuple(action for action, enabled in read_actions.items() if all or enabled)
+        self._send_actions = tuple(action for action, enabled in send_actions.items() if all or enabled)
+        self._manage_actions = tuple(action for action, enabled in manage_actions.items() if all or enabled)
 
         super().__init__(name="telegram")
         if not self._read_actions:
@@ -187,20 +207,60 @@ class _TelegramTools(Toolkit):
         return json.dumps({"status": "error", "message": message.replace(self.token, "[REDACTED]")})
 
     def _exception_json(self, exc: Exception) -> str:
-        if isinstance(exc, self._api_error):
+        if isinstance(exc, _TelegramApiError):
             return self._error_json(f"Telegram API error ({exc.error_code}): {exc.description}")
         return self._error_json(f"Telegram request failed: {type(exc).__name__}")
 
+    def _request(
+        self,
+        endpoint: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        files: dict[str, tuple[str, bytes]] | None = None,
+        result_type: type | tuple[type, ...] = dict,
+        download: bool = False,
+    ) -> Any:  # noqa: ANN401
+        prefix = "/file" if download else ""
+        response = httpx.request(
+            "GET" if download else "POST",
+            f"https://{_TELEGRAM_HOST}{prefix}/bot{self.token}/{endpoint}",
+            json=payload if files is None else None,
+            data=payload if files is not None else None,
+            files=files,
+            timeout=_TELEGRAM_TIMEOUT,
+            follow_redirects=False,
+        )
+        if download and response.is_success:
+            return response.content
+        try:
+            body = response.json()
+        except ValueError:
+            response.raise_for_status()
+            raise
+        if isinstance(body, dict) and body.get("ok") is False:
+            code, description = body.get("error_code"), body.get("description")
+            if isinstance(code, int) and isinstance(description, str):
+                raise _TelegramApiError(code, description)
+        response.raise_for_status()
+        if isinstance(body, dict) and body.get("ok") is True and isinstance(result := body.get("result"), result_type):
+            return result
+        msg = "Invalid Telegram API response."
+        raise ValueError(msg)
+
     def _get_file(self, file_id: str) -> str:
-        file_info = self.bot.get_file(file_id)
-        remote_path = file_info.file_path
+        file_info = self._request("getFile", {"file_id": file_id})
+        remote_path = file_info.get("file_path")
         if not isinstance(remote_path, str) or not remote_path:
             return self._error_json("File path not available")
-        file_content = self.bot.download_file(remote_path)
+        # Escape dot segments too, so URL normalization cannot remove the bot prefix.
+        quoted_path = "/".join(
+            part.replace(".", "%2E") if part in {".", ".."} else quote(part, safe="") for part in remote_path.split("/")
+        )
+        file_content = self._request(quoted_path, download=True)
         result: dict[str, Any] = {
             "status": "success",
-            "file_id": file_info.file_id,
-            "file_size": file_info.file_size,
+            "file_id": file_info["file_id"],
+            "file_size": file_info.get("file_size"),
         }
         if self.save_downloads and self.output_directory is not None:
             local_path = _save_download(self.output_directory, remote_path, file_content)
@@ -225,17 +285,16 @@ class _TelegramTools(Toolkit):
             return self._error_json(f"Action '{action}' is disabled.")
         try:
             if action == "get_chat":
-                chat = self.bot.get_chat(self._chat_id)
+                chat = self._request("getChat", {"chat_id": self._chat_id})
                 return json.dumps(
                     {
                         "status": "success",
-                        "id": chat.id,
-                        "type": chat.type,
-                        "title": chat.title,
-                        "username": chat.username,
-                        "first_name": chat.first_name,
-                        "last_name": chat.last_name,
-                        "description": chat.description,
+                        "id": chat["id"],
+                        "type": chat["type"],
+                        **{
+                            key: chat.get(key)
+                            for key in ("title", "username", "first_name", "last_name", "description")
+                        },
                     },
                 )
             if not file_id or not file_id.strip():
@@ -245,42 +304,6 @@ class _TelegramTools(Toolkit):
             raise
         except Exception as exc:
             return self._exception_json(exc)
-
-    def _dispatch_send(
-        self,
-        action: _TelegramSendAction,
-        *,
-        message: str | None,
-        media_base64: str | None,
-        filename: str | None,
-        caption: str | None,
-        title: str | None,
-    ) -> dict[str, Any] | str:
-        if action == "message":
-            if message is None:
-                return "`message` is required for action 'message'."
-            result = self.bot.send_message(self._chat_id, message)
-            return {"status": "success", "message_id": result.message_id}
-
-        media = _decode_media(media_base64, action=action)
-        if isinstance(media, str):
-            return media
-        if action == "document":
-            safe_name = PurePosixPath((filename or "").replace("\\", "/")).name.strip()
-            if not safe_name:
-                return "`filename` is required for action 'document'."
-            result = self.bot.send_document(self._chat_id, (safe_name, media), caption=caption)
-        elif action == "photo":
-            result = self.bot.send_photo(self._chat_id, media, caption=caption)
-        elif action == "video":
-            result = self.bot.send_video(self._chat_id, media, caption=caption)
-        elif action == "audio":
-            result = self.bot.send_audio(self._chat_id, media, caption=caption, title=title)
-        elif action == "animation":
-            result = self.bot.send_animation(self._chat_id, media, caption=caption)
-        else:
-            result = self.bot.send_sticker(self._chat_id, media)
-        return {"status": "success", "message_id": result.message_id}
 
     @tool
     def telegram_send(
@@ -305,48 +328,30 @@ class _TelegramTools(Toolkit):
         if action not in self._send_actions:
             return self._error_json(f"Action '{action}' is disabled.")
         try:
-            outcome = self._dispatch_send(
-                action,
-                message=message,
-                media_base64=media_base64,
-                filename=filename,
-                caption=caption,
-                title=title,
-            )
-            return self._error_json(outcome) if isinstance(outcome, str) else json.dumps(outcome)
+            if action == "message":
+                if message is None:
+                    return self._error_json("`message` is required for action 'message'.")
+                result = self._request("sendMessage", {"chat_id": self._chat_id, "text": message})
+            else:
+                media = _decode_media(media_base64, action=action)
+                if isinstance(media, str):
+                    return self._error_json(media)
+                safe_name = (
+                    PurePosixPath((filename or "").replace("\\", "/")).name.strip() if action == "document" else action
+                )
+                if not safe_name:
+                    return self._error_json("`filename` is required for action 'document'.")
+                data = {"chat_id": self._chat_id}
+                if action != "sticker" and caption is not None:
+                    data["caption"] = caption
+                if action == "audio" and title is not None:
+                    data["title"] = title
+                result = self._request(f"send{action.title()}", data, files={action: (safe_name, media)})
+            return json.dumps({"status": "success", "message_id": result["message_id"]})
         except _MissingChatIDError:
             raise
         except Exception as exc:
             return self._exception_json(exc)
-
-    def _dispatch_manage(
-        self,
-        action: _TelegramManageAction,
-        message_id: int,
-        *,
-        text: str | None,
-        emoji: str | None,
-        disable_notification: bool,
-    ) -> dict[str, Any] | str:
-        if action == "edit":
-            if text is None:
-                return "`text` is required for action 'edit'."
-            self.bot.edit_message_text(text, chat_id=self._chat_id, message_id=message_id)
-            return {"status": "success", "message_id": message_id}
-        if action == "delete":
-            self.bot.delete_message(self._chat_id, message_id)
-            return {"status": "success", "deleted": True}
-        if action == "react":
-            if not emoji or not emoji.strip():
-                return "`emoji` is required for action 'react'."
-            self.bot.set_message_reaction(
-                chat_id=self._chat_id,
-                message_id=message_id,
-                reaction=[self._reaction_emoji_cls(emoji=emoji)],
-            )
-            return {"status": "success", "message_id": message_id, "emoji": emoji}
-        self.bot.pin_chat_message(self._chat_id, message_id, disable_notification=disable_notification)
-        return {"status": "success", "pinned": True, "message_id": message_id}
 
     @tool
     def telegram_manage(
@@ -367,14 +372,27 @@ class _TelegramTools(Toolkit):
         if action not in self._manage_actions:
             return self._error_json(f"Action '{action}' is disabled.")
         try:
-            outcome = self._dispatch_manage(
-                action,
-                message_id,
-                text=text,
-                emoji=emoji,
-                disable_notification=disable_notification,
-            )
-            return self._error_json(outcome) if isinstance(outcome, str) else json.dumps(outcome)
+            if action == "edit" and text is None:
+                return self._error_json("`text` is required for action 'edit'.")
+            if action == "react" and (not emoji or not emoji.strip()):
+                return self._error_json("`emoji` is required for action 'react'.")
+            payload: dict[str, Any] = {"chat_id": self._chat_id, "message_id": message_id}
+            result: dict[str, Any] = {"status": "success"}
+            if action == "edit":
+                self._request("editMessageText", payload | {"text": text}, result_type=(dict, bool))
+                result["message_id"] = message_id
+            elif action == "delete":
+                self._request("deleteMessage", payload, result_type=bool)
+                result["deleted"] = True
+            elif action == "react":
+                payload["reaction"] = [{"type": "emoji", "emoji": emoji}]
+                self._request("setMessageReaction", payload, result_type=bool)
+                result.update(message_id=message_id, emoji=emoji)
+            else:
+                payload["disable_notification"] = disable_notification
+                self._request("pinChatMessage", payload, result_type=bool)
+                result.update(pinned=True, message_id=message_id)
+            return json.dumps(result)
         except _MissingChatIDError:
             raise
         except Exception as exc:
@@ -431,7 +449,7 @@ class _TelegramTools(Toolkit):
         bool_config_field("enable_get_file", "Enable Get File", default=False),
         bool_config_field("all", "All", default=False),
     ],
-    dependencies=["pytelegrambotapi"],
+    dependencies=[],  # httpx already included in main dependencies
     docs_url="https://docs.mindroom.chat/tools/messaging-and-social/#telegram",
     function_names=("telegram_manage", "telegram_read", "telegram_send"),
     action_scoped_grants=("telegram_manage", "telegram_read", "telegram_send"),
