@@ -2891,7 +2891,7 @@
         {
           "authored_override": false,
           "default": null,
-          "description": "Daytona API key",
+          "description": null,
           "env": [
             "DAYTONA_API_KEY"
           ],
@@ -2906,7 +2906,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Daytona API URL",
+          "description": null,
           "env": [
             "DAYTONA_API_URL"
           ],
@@ -2921,7 +2921,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Specific sandbox ID to use instead of finding or creating a sandbox",
+          "description": "Use this sandbox instead of finding or creating one",
           "env": [],
           "label": "Sandbox ID",
           "name": "sandbox_id",
@@ -2933,21 +2933,8 @@
         },
         {
           "authored_override": true,
-          "default": null,
-          "description": "Stable identifier unique to this MindRoom installation; required for automatic persistent reuse",
-          "env": [],
-          "label": "Sandbox Namespace",
-          "name": "sandbox_namespace",
-          "options": null,
-          "placeholder": null,
-          "required": false,
-          "type": "text",
-          "validation": null
-        },
-        {
-          "authored_override": true,
           "default": "python",
-          "description": "Primary language for the sandbox (python, javascript, typescript)",
+          "description": "Language for the code action (python, javascript, typescript)",
           "env": [],
           "label": "Sandbox Language",
           "name": "sandbox_language",
@@ -2960,7 +2947,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Target configuration for the sandbox",
+          "description": null,
           "env": [],
           "label": "Sandbox Target",
           "name": "sandbox_target",
@@ -2973,12 +2960,12 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Operating system for the sandbox",
+          "description": "Accepted but not applied to new sandboxes",
           "env": [],
           "label": "Sandbox OS",
           "name": "sandbox_os",
           "options": null,
-          "placeholder": "ubuntu-20.04",
+          "placeholder": null,
           "required": false,
           "type": "text",
           "validation": null
@@ -2999,7 +2986,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "OS user for the sandbox",
+          "description": null,
           "env": [],
           "label": "Sandbox OS User",
           "name": "sandbox_os_user",
@@ -3038,7 +3025,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Organization ID for the sandbox",
+          "description": null,
           "env": [],
           "label": "Organization ID",
           "name": "organization_id",
@@ -3051,7 +3038,7 @@
         {
           "authored_override": true,
           "default": 300,
-          "description": "Timeout for sandbox operations in seconds",
+          "description": "Timeout in seconds",
           "env": [],
           "label": "Timeout",
           "name": "timeout",
@@ -3064,7 +3051,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Create a persistent sandbox if none matches or the selected sandbox fails to start",
+          "description": "Create a sandbox on a persistent lookup miss or for each non-persistent call",
           "env": [],
           "label": "Auto Create Sandbox",
           "name": "auto_create_sandbox",
@@ -3090,7 +3077,7 @@
         {
           "authored_override": true,
           "default": true,
-          "description": "Reuse a sandbox across replies for the same MindRoom worker when sandbox_namespace is set",
+          "description": "Reuse a sandbox for the same MindRoom worker instead of creating one per call",
           "env": [],
           "label": "Persistent",
           "name": "persistent",
@@ -3103,7 +3090,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Whether the sandbox should be public",
+          "description": "Allow public previews",
           "env": [],
           "label": "Sandbox Public",
           "name": "sandbox_public",
@@ -3116,7 +3103,7 @@
         {
           "authored_override": true,
           "default": null,
-          "description": "Custom instructions for the toolkit",
+          "description": null,
           "env": [],
           "label": "Instructions",
           "name": "instructions",

@@ -143,21 +143,20 @@ agents:
 `daytona` runs code and shell commands in a remote Daytona sandbox.
 It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`).
 Relative file paths resolve from `/home/daytona`, which is also the default directory for `list_files` and shell commands.
-Set `cwd` on a shell call to use a different directory (absolute or relative to `/home/daytona`); the `code` action does not accept `cwd`.
+Set `cwd` on `daytona_run(action="shell")` to use a different directory (absolute or relative to `/home/daytona`); the `code` action does not accept `cwd`.
 A shell `cd` affects only that command, not later tool calls.
 
-With `persistent: true` (the default) and a `sandbox_namespace`, Daytona looks up a sandbox for the same MindRoom worker across replies, so files and installed packages stay.
+Without an explicit `sandbox_id`, `persistent: true` (the default) reuses one sandbox per MindRoom worker scope across replies, approval resumes, and voice turns; `persistent: false` creates a fresh sandbox per tool call.
 Like `boxd`, it follows the agent's `worker_scope`: an unscoped or `shared` agent has its own sandbox, `user` shares one across the requester's agents, and `user_agent` uses one per requester and agent.
-Automatic reuse requires a resolved worker and a `sandbox_namespace`. Set it to a stable, non-secret value unique to this MindRoom installation, such as a generated UUID. Use different values for installations that share a Daytona account.
-Lookup matches the namespace, worker, language, configured target (if any), and all configured `sandbox_labels`. A running match is preferred; ties are resolved by sandbox ID.
-MindRoom reserves the `created_by`, `mindroom_namespace`, `mindroom_worker`, `language`, and `persistent` label keys. Daytona reserves `code-toolbox-language`.
-If no sandbox matches or the selected sandbox fails to start, the tool creates one only when `auto_create_sandbox` is enabled.
+Lookup matches the worker, language, configured target (if any), and all configured `sandbox_labels`.
+If multiple MindRoom installations share one Daytona organization, give each a different value for the same `sandbox_labels` key (for example `{"installation": "prod"}` vs `{"installation": "staging"}`) to keep their sandboxes separate.
+MindRoom reserves the `created_by`, `mindroom_worker`, `language`, and `persistent` label keys; Daytona reserves `code-toolbox-language`.
+If multiple sandboxes match, remove the duplicates or configure an explicit `sandbox_id` before retrying.
 MindRoom refuses to reuse an automatically managed sandbox if its environment variables, preview visibility, or explicitly configured OS user differ from `sandbox_env_vars`, `sandbox_public` (private by default), or `sandbox_os_user`.
-To replace it, back up any needed files and remove the old sandbox, or change `sandbox_namespace` and retire the old sandbox separately. Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
-Without a `sandbox_id`, `persistent: false` creates a fresh sandbox for each reply without looking up a worker. If `persistent: true` has no namespace, MindRoom logs a warning and creates a sandbox for each reply, provided `auto_create_sandbox` is enabled.
-Direct Realtime voice tools have no reply ID: without a namespace, `persistent: true` keeps one sandbox for the voice call, while `persistent: false` creates one per tool call.
+To replace it, back up any needed files and remove the old sandbox, or configure a distinct `sandbox_labels` value and retire the old sandbox separately.
+Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
 If an auto-managed sandbox disappears during a reply, the call fails instead of switching sandboxes. Retry to select a sandbox again.
-Use an explicit `sandbox_id` to keep using a sandbox created before namespaced reuse or to manage the sandbox's settings in Daytona yourself. An explicit sandbox is never replaced, even if it cannot be found or started.
+Use an explicit `sandbox_id` to keep using an existing sandbox or to manage the sandbox's settings in Daytona yourself.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 
 `verify_ssl: false` disables TLS certificate checks for that Daytona toolkit instance, exposing its API key and sandbox traffic to anyone who can intercept the connection.
@@ -168,7 +167,6 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `api_key` | `password` | `null` | Daytona API key. |
 | `api_url` | `url` | `null` | Daytona API URL. |
 | `sandbox_id` | `text` | `null` | Existing sandbox to use for every reply instead of creating one. |
-| `sandbox_namespace` | `text` | `null` | Stable identifier unique to this MindRoom installation; required for automatic persistent reuse. |
 | `sandbox_language` | `text` | `python` | `python`, `javascript`, or `typescript`. |
 | `sandbox_target` | `text` | `null` | Daytona target. |
 | `sandbox_os` | `text` | `null` | Accepted but not applied to created sandboxes. |
@@ -178,9 +176,9 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `sandbox_labels` | `text` | `{}` | JSON object of string labels for new sandboxes, also matched by persistent lookup. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Create a persistent sandbox if none matches or the selected sandbox fails to start. |
+| `auto_create_sandbox` | `boolean` | `true` | Allow creation when no sandbox matches or when `persistent: false`. Never replaces an explicit `sandbox_id` or a matched sandbox that fails to start. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
-| `persistent` | `boolean` | `true` | Reuse a sandbox for the same worker across replies when `sandbox_namespace` is set. |
+| `persistent` | `boolean` | `true` | Reuse a sandbox for the same worker instead of creating one per call. |
 | `sandbox_public` | `boolean` | `null` | Make created sandboxes public only when `true`. |
 | `instructions` | `text` | `null` | Custom toolkit instructions replacing the bundled write, run, and show-results guidance. |
 
@@ -190,7 +188,6 @@ agents:
     tools:
       - daytona:
           api_url: https://api.daytona.io
-          sandbox_namespace: example-remote-dev-installation
           auto_stop_interval: 30
 ```
 
