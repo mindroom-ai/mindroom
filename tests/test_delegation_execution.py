@@ -29,8 +29,9 @@ from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
@@ -2568,6 +2569,64 @@ async def test_native_approval_rechecks_the_model_the_child_switched_to(
             assert "alternate" not in result
             assert report.written == []
             assert len(code.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_after_approval", [False, True], ids=["fresh", "approval-resume"])
+async def test_switched_child_keeps_its_requested_model_on_budget_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    switch_after_approval: bool,
+) -> None:
+    """The fallback is the running model, not the alias the next approval has to authorize."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.models["priced"] = ModelConfig(provider="openai", id="priced-model", pricing=ModelPricing(input=1, output=1))
+    config.models["fallback"] = ModelConfig(provider="openai", id="fallback-model")
+    config.agents["leader"].allowed_subagent_models = ["default", "priced"]
+    config.budgets = BudgetsConfig(fallback_model="fallback", monthly_limit_usd=0)
+    if switch_after_approval:
+        # Even when the effective model stays the same, a switch changes the requested model.
+        config.models["default"].pricing = ModelPricing(input=1, output=1)
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel(
+        [
+            *([calls(tool_call("write_report", "before-switch"))] if switch_after_approval else []),
+            calls(tool_call("thread_model", "switch", action="switch", model_name="priced", when="after-toolcall")),
+            calls(tool_call("write_report", "after-switch")),
+            answer("Child done"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        if switch_after_approval:
+            parent = _parent_record(config, paths, identity, "parent-run")
+            [child] = DelegationState.from_metadata(parent.metadata).children
+            assert (child.requested_model_name, child.model_name) == ("default", "fallback")
+            paused = await _approve_the_child_s_pending_call(config, paths, paused, "card-before-switch")
+            assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        assert (child.requested_model_name, child.model_name) == ("priced", "fallback")
+        assert "priced" not in agents.built_models
+        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-after-switch")
+        assert isinstance(result, CompletedApprovalRun)
+        assert report.written == ["written"] * (2 if switch_after_approval else 1)
+        assert agents.built_models[-1] == "fallback"
 
 
 @pytest.mark.asyncio

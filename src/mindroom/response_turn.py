@@ -300,6 +300,7 @@ class TurnContinuationRunState:
     # The model a switch for the current response moved the turn to, which its team's members run on too.
     active_model_name: str | None
     owner_run: OwnerRun | None = None
+    requested_model_name: str | None = None
 
     @classmethod
     def initial(
@@ -328,7 +329,13 @@ class TurnContinuationRunState:
             owner_run=owner_run,
         )
 
-    def advance(self, *, continuation_prompt: str, active_model_name: str | None) -> TurnContinuationRunState:
+    def advance(
+        self,
+        *,
+        continuation_prompt: str,
+        active_model_name: str | None,
+        requested_model_name: str | None = None,
+    ) -> TurnContinuationRunState:
         """Return a fresh same-turn attempt with a new prompt and the model it should use."""
         return replace(
             self._next_attempt(),
@@ -338,6 +345,7 @@ class TurnContinuationRunState:
             active_current_prompt_is_structured=False,
             active_current_event_id=None,
             active_model_name=active_model_name or self.active_model_name,
+            requested_model_name=requested_model_name if active_model_name is not None else self.requested_model_name,
         )
 
     def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
@@ -506,6 +514,8 @@ class TurnSinks:
     on_failed: Callable[[HandledAttempt], None] | None = None
     # Receives each attempt's run id and configured model name before the attempt starts.
     on_attempt_start: Callable[[str, str], None] | None = None
+    # Receives a switched model's requested alias, if known, immediately before on_attempt_start.
+    on_requested_model: Callable[[str], None] | None = None
     # Receives each attempt's resolved configured model name before streaming starts.
     on_model_resolved: Callable[[str], None] | None = None
     # Reads the active model payload for terminal error metadata when a failure happens without a run record.
@@ -1305,6 +1315,7 @@ def _settle_completed_attempt(
             continuation=continuation.advance(
                 continuation_prompt=next_attempt.prompt,
                 active_model_name=next_attempt.model_name,
+                requested_model_name=next_attempt.requested_model_name,
             ),
         )
     if followup.limit_message is not None:

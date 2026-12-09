@@ -17,7 +17,7 @@ from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.delegation.sessions import load_subagent
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.thread_models import set_thread_model_override
+from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
@@ -33,7 +33,7 @@ from tests.delegation_helpers import (
     native_delegation_config,
     respond,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - agent_cli_api is a pytest fixture
 from tests.room_settings_helpers import set_room_model_override
@@ -154,6 +154,89 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
         )
         assert "From fast" in str(await tools.run_subagent("Review", agent_name="worker"))
     assert providers.built_models == ["fast@high", "fast", "fast@high", "fast@high"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("when", "allowed_ref"), [("after-toolcall", "fast@high"), ("next-turn", "fast")])
+async def test_running_child_can_switch_only_to_allowed_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restricted_config: Config,
+    when: str,
+    allowed_ref: str,
+) -> None:
+    """The live caller's allowlist governs the child's catalog and thread writes, not just admission."""
+    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
+    config.agents["leader"].allowed_subagent_models = ["default", "fast", "plain"]
+    config.agents["worker"].tools = ["thread_model"]
+    live = config
+    entity_ids(config, paths)
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=identity),
+        config_provider=lambda: live,
+    )
+
+    async def reload() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.agents["leader"].allowed_subagent_models = ["fast", "plain"]
+
+    async def check_no_override() -> None:
+        assert not resolve_thread_model_override(paths, "$thread", config=config).active
+
+    child = ScriptedModel(
+        [
+            [
+                Await(reload),
+                *calls(
+                    tool_call("thread_model", "list", action="list"),
+                    tool_call("thread_model", "get", action="get"),
+                    tool_call("thread_model", "denied", action="switch", model_name="default@high", when=when),
+                    tool_call("thread_model", "unknown", action="switch", model_name="missing@high", when=when),
+                    tool_call("thread_model", "bad-level", action="switch", model_name="fast@low", when=when),
+                ),
+            ],
+            [
+                Await(check_no_override),
+                *calls(tool_call("thread_model", "allowed", action="switch", model_name=allowed_ref, when=when)),
+            ],
+            answer("Switched"),
+        ],
+    )
+    providers = ScriptedAgents({"worker": child})
+    providers.install(monkeypatch)
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        tmp_path,
+        identity,
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(context):
+        assert "Switched" in str(await tools.run_subagent("Report", agent_name="worker", model="plain"))
+
+    payloads = {
+        message.tool_call_id: json.loads(message.content)
+        for message in child.requests[1].messages
+        if message.tool_call_id is not None and isinstance(message.content, str)
+    }
+    assert [model["name"] for model in payloads["list"]["models"]] == ["fast", "plain"]
+    assert payloads["get"]["available_models"] == ["fast", "plain"]
+    assert (
+        payloads["denied"]
+        == payloads["unknown"]
+        == {
+            "tool": "thread_model",
+            "status": "error",
+            "action": "switch",
+            "message": "Model is not allowed. Allowed models: fast, plain.",
+            "available_models": ["fast", "plain"],
+        }
+    )
+    assert "unsupported level 'low' for fast; supported: high" in payloads["bad-level"]["message"]
+    assert resolve_thread_model_override(paths, "$thread", config=config).active["worker"] == allowed_ref
+    assert providers.built_models == (["plain", allowed_ref] if when == "after-toolcall" else ["plain"])
 
 
 @pytest.mark.asyncio

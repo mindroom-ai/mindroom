@@ -6,8 +6,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.authorization import addressable_responder_names
-from mindroom.config.models import unsupported_level_message
+from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
     clear_thread_model_override,
@@ -20,6 +21,9 @@ from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from mindroom.config.models import ModelConfig
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -75,6 +79,16 @@ class ThreadModelTools(Toolkit):
             context.require_agent_reply_memberships(),
         )
 
+    @staticmethod
+    def _child_allowed_models(context: ToolRuntimeContext) -> list[str] | None:
+        if (observation := running_child_run()) is None:
+            return None
+        caller_name = observation.child.caller_agent_name
+        caller = context.current_config.agents.get(caller_name)
+        if caller is None:
+            caller = context.config.agents.get(caller_name)
+        return caller.allowed_subagent_models if caller is not None else None
+
     async def thread_model(  # noqa: PLR0911
         self,
         action: _Action,
@@ -117,6 +131,7 @@ class ThreadModelTools(Toolkit):
     async def _list_models(self) -> str:
         if isinstance(context := tool_context_or_error(self._payload, "Thread model"), str):
             return context
+        allowed = self._child_allowed_models(context)
         return self._payload(
             "ok",
             action="list",
@@ -128,6 +143,7 @@ class ThreadModelTools(Toolkit):
                     **({"reasoning": model.reasoning.model_dump()} if model.reasoning else {}),
                 }
                 for name, model in sorted(context.config.models.items())
+                if allowed is None or name in allowed
             ],
         )
 
@@ -137,6 +153,7 @@ class ThreadModelTools(Toolkit):
             return resolved
         context, thread_id = resolved
         override = resolve_thread_model_override(context.runtime_paths, thread_id, config=context.config)
+        allowed = self._child_allowed_models(context)
         stale_fields: dict[str, object] = {}
         if override.stale:
             stale_fields["stale_overrides"] = override.stale
@@ -149,7 +166,7 @@ class ThreadModelTools(Toolkit):
             action="get",
             thread_id=thread_id,
             overrides=override.active,
-            available_models=sorted(context.config.models),
+            available_models=sorted(name for name in context.config.models if allowed is None or name in allowed),
             **stale_fields,
         )
 
@@ -167,12 +184,16 @@ class ThreadModelTools(Toolkit):
         # later turns, and this turn cannot continue on one added since.
         current = context.current_config
         switchable = context.config.models.keys() & current.models.keys()
-        if model_name not in context.config.models or model_name not in current.models:
-            reason = unsupported_level_message(current.models, model_name)
+        allowed = self._child_allowed_models(context)
+        allowed_set = set(allowed) if allowed is not None else None
+        if allowed_set is not None:
+            switchable &= allowed_set
+        refusal = _switch_refusal(model_name, context.config.models, current.models, allowed_set, switchable)
+        if refusal is not None:
             return self._payload(
                 "error",
                 action="switch",
-                message=f"{reason}." if reason else f"Unknown model '{model_name}'.",
+                message=refusal,
                 available_models=sorted(switchable),
             )
         entity_names = self._addressable_entities(context)
@@ -267,3 +288,27 @@ class ThreadModelTools(Toolkit):
             thread_id=thread_id,
             cleared=cleared,
         )
+
+
+def _switch_refusal(
+    model_name: str,
+    original: Mapping[str, ModelConfig],
+    current: Mapping[str, ModelConfig],
+    allowed: set[str] | None,
+    switchable: set[str],
+) -> str | None:
+    if allowed is None:
+        message = f"Unknown model '{model_name}'."
+    else:
+        choices = ", ".join(sorted(switchable))
+        message = (
+            f"Model is not allowed. Allowed models: {choices}."
+            if choices
+            else "Model is not allowed. No allowed models are available for this turn."
+        )
+        if split_model_reference(model_name)[0] not in allowed:
+            return message
+    if model_name in original and model_name in current:
+        return None
+    reason = unsupported_level_message(current, model_name)
+    return f"{reason}." if reason else message

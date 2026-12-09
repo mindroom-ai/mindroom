@@ -336,12 +336,16 @@ def note_child_run_id(
     runtime_paths: RuntimePaths,
     *,
     model_name: str,
+    requested_model_name: str | None = None,
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
     child.run_id = run_id
+    if requested_model_name is not None:
+        child.requested_model_name = requested_model_name
     if model_name != child.model_name:
         # A model switch during the run is what the child's follow-ups ask for next.
-        child.requested_model_name = model_name
+        if requested_model_name is None:
+            child.requested_model_name = model_name
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
     update_subagent_turn_sync(child, runtime_paths)

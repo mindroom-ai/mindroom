@@ -499,7 +499,13 @@ async def _execute_child(
             budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
             if budget.stop_if_exhausted(entity=child.child_agent_name):
                 return _ChildOutcome(response, toolkit_owners)
-            note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
+            note_child_run_id(
+                child,
+                uuid4().hex,
+                runtime_paths,
+                model_name=switched_model,
+                requested_model_name=decision.continuation.requested_model_name,
+            )
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
                 child,
