@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
@@ -85,6 +86,25 @@ MEDIA = EncryptedDesktopMedia(
     size=len(SCREENSHOT.content),
 )
 SAVED_SESSION = DesktopMatrixSession("https://matrix.example.org", "@desktop:example.org", "DESKTOP", "token")
+
+
+def virtual_ax_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], float]:
+    """Share virtual monotonic time between bridge deadlines and AX worker threads."""
+    now = 100.0
+    lock = Lock()
+
+    def monotonic() -> float:
+        with lock:
+            return now
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        with lock:
+            now += seconds
+
+    # Replace only AX's time reference, not the process-wide clock used by asyncio.
+    monkeypatch.setattr("mindroom.desktop.accessibility.time", SimpleNamespace(monotonic=monotonic, sleep=sleep))
+    return monotonic
 
 
 class IdleSource:

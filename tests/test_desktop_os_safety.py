@@ -66,6 +66,7 @@ from tests.desktop_helpers import (
     WINDOW,
     FakeProvider,
     _command,
+    virtual_ax_clock,
 )
 from tests.test_desktop_accessibility import (
     FakeMacServices,
@@ -1398,7 +1399,7 @@ def _make_macos_chunked_input_bridge(
         "mindroom.desktop.provider._macos_window_id",
         lambda _pid, _region, *, expected_window_id=None: 77 if expected_window_id is None else expected_window_id,
     )
-    monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
+    monkeypatch.setattr("mindroom.desktop.macos_input.time", SimpleNamespace(sleep=lambda _delay: None))
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.activate_without_raise", lambda *_args: True)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.post_to_pid", lambda *_args, **_kw: False)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_integer_field", lambda *_args: False)
@@ -1420,6 +1421,7 @@ def _make_macos_chunked_input_bridge(
             allowed_app_ids=allowed_app_ids,
         ),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
         escape_monitor_factory=lambda cb: (captured_callback.append(cb), _FakeMonitor(cb))[1],
     )
     bridge.grant_local_control(computer=True)
@@ -1697,6 +1699,44 @@ async def test_window_typing_stops_at_live_policy_boundary(
             (False, prefix),
         ] * chunks_before_stop
         _assert_typing_blocked(response, expected, input_posted=bool(chunks_before_stop))
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_window_typing_policy_boundary_survives_monotonic_jump(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stall after the bridge sets its deadline must not make the fake AX observation unstable."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
+    backend, services, _ = _fake_mac_backend()
+    bridge.provider._accessibility = backend
+
+    # By the first AX walk, the bridge has already computed the read's deadline.
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + (10.0 if services.collection_count else 0.0))
+
+    def revoke_before_chunk(*_args: object, before_chunk: Callable[[], None], **_kwargs: object) -> None:
+        bridge.revoke_local_control()
+        before_chunk()
+        pytest.fail("Typing guard allowed delivery after revocation")
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.type_text_background", revoke_before_chunk)
+    try:
+        target: dict[str, object] = {"app": APP_ID, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="stall-read", sequence=1, parameters=target)))
+        read = _response(transport)
+        assert read.ok
+        state = read.result["state"]
+        assert state["stability"] == "stable"
+
+        target.update(state_id=state["state_id"], text="draft")
+        await _handle(bridge, _event(_command("type_text", request_id="stall-type", sequence=2, parameters=target)))
+        _assert_typing_blocked(
+            _response(transport),
+            "Desktop control is disabled; this bridge is observe-only.",
+            input_posted=False,
+        )
     finally:
         bridge.close()
 
