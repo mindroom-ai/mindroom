@@ -14,6 +14,7 @@ import pytest_asyncio
 from playwright._impl.transport import PipeTransport
 from playwright.async_api import async_playwright
 
+from mindroom.browser.destination_proxy import RELAY_ONLY_PROXY_BYPASS
 from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir
 from mindroom.desktop.local_browser_runtime import start_local_playwright
 from scripts.testing.pytest_probe import ignore_harness_spawns
@@ -44,20 +45,22 @@ async def _launch_chromium(
     executable_path: str,
     args: tuple[str, ...],
     chromium_sandbox: bool,
+    block_background_network: bool,
 ) -> AsyncIterator[Browser]:
     launch_options: dict[str, Any] = {}
+    if block_background_network:
+        # Per-test contexts override this; Chromium's own requests must fail closed at the process level.
+        launch_options["proxy"] = {"server": "http://127.0.0.1:1", "bypass": RELAY_ONLY_PROXY_BYPASS}
     give_chromium_a_short_tmpdir(launch_options)
     playwright = await start_local_playwright(async_playwright())
     try:
-        # Playwright launches Chromium from its Node driver; no repository code runs in this launch.
-        with ignore_harness_spawns():
-            browser = await playwright.chromium.launch(
-                executable_path=executable_path,
-                args=args,
-                headless=True,
-                chromium_sandbox=chromium_sandbox,
-                **launch_options,
-            )
+        browser = await playwright.chromium.launch(
+            executable_path=executable_path,
+            args=args,
+            headless=True,
+            chromium_sandbox=chromium_sandbox,
+            **launch_options,
+        )
         try:
             yield browser
         finally:
@@ -72,7 +75,7 @@ class SharedChromium:
 
     def __init__(self, lifetime: AsyncExitStack) -> None:
         self._lifetime = lifetime
-        self._browsers: dict[tuple[str, tuple[str, ...], bool], tuple[Browser, AsyncExitStack]] = {}
+        self._browsers: dict[tuple[str, tuple[str, ...], bool, bool], tuple[Browser, AsyncExitStack]] = {}
 
     @asynccontextmanager
     async def context(
@@ -84,7 +87,8 @@ class SharedChromium:
         **options: Any,  # noqa: ANN401 - Playwright's context options
     ) -> AsyncIterator[BrowserContext]:
         """Open and close a fresh context, retiring the browser if context setup or cleanup fails."""
-        key = (executable_path, tuple(args), chromium_sandbox)
+        # Tests without a context proxy still need a direct browser.
+        key = (executable_path, tuple(args), chromium_sandbox, options.get("proxy") is not None)
         cached = self._browsers.get(key)
         if cached is None or not cached[0].is_connected():
             if cached is not None:

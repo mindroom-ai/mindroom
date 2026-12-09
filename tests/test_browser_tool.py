@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from playwright.async_api import Page
 
     from mindroom.browser.destination_proxy import BrowserDestinationProxy
+    from tests.support.playwright_browser import SharedChromium
 
 pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
@@ -2796,6 +2797,40 @@ async def loopback_service() -> AsyncIterator[tuple[int, list[str]]]:
         yield site._server.sockets[0].getsockname()[1], hits
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_shared_chromium_keeps_browser_proxy_fail_closed(
+    loopback_service: tuple[int, list[str]],
+    shared_chromium: SharedChromium,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the per-test context can use its proxy; unproxied tests still get a direct browser."""
+    _clear_proxy_env(monkeypatch)
+    executable = _chromium_executable()
+    port, hits = loopback_service
+    origin = f"http://127.0.0.1:{port}"
+    args = ("--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1",)
+    async with shared_chromium.context(executable, args=args, proxy={"server": origin}) as context:
+        assert context.browser is not None
+        # A context without an override inherits the process proxy, as does Chromium's background traffic.
+        async with await context.browser.new_context() as default_context:
+            page = await default_context.new_page()
+            with pytest.raises(PlaywrightError, match="ERR_PROXY_CONNECTION_FAILED"):
+                await page.goto(f"{origin}/blocked")
+        assert hits == []
+
+        page = await context.new_page()
+        # The origin cannot resolve, so the request can only succeed via the proxy.
+        await page.goto("http://proxy-check.invalid/through-proxy")
+        assert await page.title() == "Internal service"
+        assert "/through-proxy" in hits
+
+    async with shared_chromium.context(executable, args=args) as context:
+        page = await context.new_page()
+        await page.goto(f"{origin}/direct")
+        assert await page.title() == "Internal service"
+        assert "/direct" in hits
 
 
 @pytest.mark.asyncio(loop_scope="module")

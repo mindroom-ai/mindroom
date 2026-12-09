@@ -13,7 +13,7 @@ import socket
 import stat
 import sys
 import time
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, Mock, call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from contextlib import AbstractContextManager
 
     from playwright.async_api import CDPSession, Frame
 
@@ -2156,6 +2157,14 @@ async def _probe_page_fetch(page: Any, url: str) -> str:  # noqa: ANN401
     return result
 
 
+def _ignore_external_chromium_spawn(chromium: str) -> AbstractContextManager[None]:
+    # An explicit executable override may resolve to a checkout-owned wrapper that TIA cannot trace.
+    executable = shutil.which(chromium)
+    if executable is None or Path(executable).resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+        return nullcontext()
+    return ignore_harness_spawns()
+
+
 @pytest.mark.asyncio
 async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in_real_chromium(
     monkeypatch: pytest.MonkeyPatch,
@@ -2197,7 +2206,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     try:
         local_port = tcp_server.sockets[0].getsockname()[1]
-        with cdp_stderr_path.open("wb") as stderr_file, ignore_harness_spawns():
+        with cdp_stderr_path.open("wb") as stderr_file, _ignore_external_chromium_spawn(chromium):
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",
@@ -2462,7 +2471,7 @@ async def _launch_cdp_chromium(
     give_chromium_a_short_tmpdir(launch_kwargs)
     proc = None
     try:
-        with cdp_stderr_path.open("wb") as stderr_file, ignore_harness_spawns():
+        with cdp_stderr_path.open("wb") as stderr_file, _ignore_external_chromium_spawn(chromium):
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",

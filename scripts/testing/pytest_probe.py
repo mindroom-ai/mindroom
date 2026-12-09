@@ -68,7 +68,10 @@ _HARNESS_SPAWNS = ContextVar[int]("harness_spawns", default=0)
 
 @contextmanager
 def ignore_harness_spawns() -> Iterator[None]:
-    """Exclude known harness spawns in this context without silencing other dependency edges."""
+    """Exclude known harness spawns in this context without silencing other dependency edges.
+
+    Do not start long-lived repo tasks inside this block: new tasks inherit the exemption.
+    """
     token = _HARNESS_SPAWNS.set(_HARNESS_SPAWNS.get() + 1)
     try:
         yield
