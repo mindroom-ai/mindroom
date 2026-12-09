@@ -15,6 +15,7 @@ from playwright._impl.transport import PipeTransport
 from playwright.async_api import async_playwright
 
 from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir
+from mindroom.desktop.local_browser_runtime import start_local_playwright
 from scripts.testing.pytest_probe import ignore_harness_spawns
 
 if TYPE_CHECKING:
@@ -46,7 +47,8 @@ async def _launch_chromium(
 ) -> AsyncIterator[Browser]:
     launch_options: dict[str, Any] = {}
     give_chromium_a_short_tmpdir(launch_options)
-    async with async_playwright() as playwright:
+    playwright = await start_local_playwright(async_playwright())
+    try:
         # Playwright launches Chromium from its Node driver; no repository code runs in this launch.
         with ignore_harness_spawns():
             browser = await playwright.chromium.launch(
@@ -61,6 +63,8 @@ async def _launch_chromium(
         finally:
             if browser.is_connected():
                 await browser.close()
+    finally:
+        await playwright.stop()
 
 
 class SharedChromium:
@@ -84,13 +88,17 @@ class SharedChromium:
         cached = self._browsers.get(key)
         if cached is None or not cached[0].is_connected():
             if cached is not None:
+                del self._browsers[key]
                 await cached[1].aclose()
-            process = await self._lifetime.enter_async_context(AsyncExitStack())
-            # The driver's long-lived reader must not inherit the first test's request/input context.
-            browser = await asyncio.create_task(
-                process.enter_async_context(_launch_chromium(*key)),
-                context=Context(),
-            )
+            # Keep ownership here until startup returns, even if cancellation arrives just after task completion.
+            async with AsyncExitStack() as startup:
+                # The driver's long-lived reader must not inherit the first test's request/input context.
+                browser = await asyncio.create_task(
+                    startup.enter_async_context(_launch_chromium(*key)),
+                    context=Context(),
+                )
+                process = startup.pop_all()
+            self._lifetime.push_async_callback(process.aclose)
             self._browsers[key] = (browser, process)
         else:
             browser, process = cached
