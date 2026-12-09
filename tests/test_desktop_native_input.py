@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as c
 import select
 import shutil
+import signal
 import subprocess
 import sys
 from itertools import product
@@ -166,6 +167,64 @@ def test_x11_disconnect_during_input_leaves_caller_alive(monkeypatch: pytest.Mon
         finally:
             server.kill()
             server.wait(timeout=10)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux X11 worker processes")
+def test_x11_drag_releases_button_when_bridge_exits() -> None:
+    """SIGTERM of just the bridge stops the helper's drag without leaving the button down."""
+    worker = """
+import os
+import sys
+import time
+from unittest.mock import Mock
+from mindroom.desktop import _x11_worker
+
+bridge_pid = os.getppid()
+
+def motion(_display, _screen, x, y, _delay):
+    print(f'move {x} {y}', file=sys.stderr, flush=True)
+    return 1
+
+def button(_display, _number, down, _delay):
+    print('down' if down else 'up', file=sys.stderr, flush=True)
+    if down:
+        # Do not resume the drag until the test terminates the bridge.
+        deadline = time.monotonic() + 5
+        while os.getppid() == bridge_pid and time.monotonic() < deadline:
+            time.sleep(0.01)
+    return 1
+
+_x11_worker._libraries = lambda: (Mock(), Mock(XTestFakeMotionEvent=motion, XTestFakeButtonEvent=button))
+_x11_worker._main()
+"""
+    bridge = """
+import os
+import subprocess
+import sys
+from mindroom.desktop import x11_input
+
+spawn = subprocess.Popen
+x11_input.subprocess.Popen = lambda _args, **kwargs: spawn([sys.executable, '-P', '-c', sys.argv[1]], **kwargs)
+os.environ['DISPLAY'] = ':7'
+x11_input.drag((0, 0), (100, 100), duration=0.2, before_press=lambda: None)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-P", "-c", bridge, worker],
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    ) as process:
+        try:
+            assert process.stderr is not None
+            for expected in (b"move 0 0\n", b"down\n"):
+                assert select.select([process.stderr], [], [], 10)[0]
+                assert process.stderr.readline() == expected
+            process.terminate()
+            # The helper inherits stderr, so reading to EOF also verifies the helper exited.
+            _, events = process.communicate(timeout=10)
+            assert process.returncode == -signal.SIGTERM
+            assert events == b"up\n"
+        finally:
+            process.kill()
 
 
 def test_x11_rejects_missing_xtest_and_closes_display(x11: SimpleNamespace) -> None:

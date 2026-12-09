@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ctypes as c
 import json
+import select
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from functools import cache
 from itertools import batched
@@ -45,6 +46,7 @@ _PTR, _INT, _UINT, _ULONG = c.c_void_p, c.c_int, c.c_uint, c.c_ulong
 _PINT, _PULONG = c.POINTER(_INT), c.POINTER(_ULONG)
 _ERROR_HANDLER = c.CFUNCTYPE(_INT, _PTR, _PTR)
 _XKB_USE_CORE_KBD = 0x0100
+_bridge_pipe: select.poll | None = None
 
 
 class _XkbState(c.Structure):
@@ -124,6 +126,15 @@ class _Display:
     screen: int
 
     def send(self, operation: Callable[..., int], *args: int) -> None:
+        if _bridge_pipe is not None and _bridge_pipe.poll(0):
+            raise _InputCancelledError
+        self._post(operation, *args)
+
+    def release(self, operation: Callable[..., int], code: int) -> None:
+        # Always release held input, even after the bridge has gone away.
+        self._post(operation, code, 0)
+
+    def _post(self, operation: Callable[..., int], *args: int) -> None:
         if not operation(self.handle, *args, 0):
             msg = "XTEST could not send an input event."
             raise DesktopGUIError(msg)
@@ -138,7 +149,7 @@ class _Display:
         try:
             yield
         finally:
-            self.send(self.xtst.XTestFakeButtonEvent, number, 0)
+            self.release(self.xtst.XTestFakeButtonEvent, number)
 
     def keys(self, keys: Sequence[str]) -> list[int]:
         codes = []
@@ -243,7 +254,7 @@ def click(
         d.move(x, y)
         for code in codes:
             d.send(d.xtst.XTestFakeKeyEvent, code, 1)
-            held.callback(d.send, d.xtst.XTestFakeKeyEvent, code, 0)
+            held.callback(d.release, d.xtst.XTestFakeKeyEvent, code)
         for index in range(count):
             if index:
                 time.sleep(0.1)
@@ -279,7 +290,7 @@ def _press(d: _Display, codes: Sequence[int]) -> None:
     with ExitStack() as held:
         for code in codes:
             d.send(d.xtst.XTestFakeKeyEvent, code, 1)
-            held.callback(d.send, d.xtst.XTestFakeKeyEvent, code, 0)
+            held.callback(d.release, d.xtst.XTestFakeKeyEvent, code)
 
 
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
@@ -307,29 +318,36 @@ def type_text(text: str, *, before_chunk: Callable[[], None] | None = None) -> N
 _OPERATIONS = {op.__name__: op for op in (screen_size, cursor_position, move, click, drag, scroll, keypress, type_text)}
 
 
-class _GuardRejectedError(Exception):
-    """The parent refused delivery; unwind held input before exiting."""
+class _InputCancelledError(Exception):
+    """The bridge refused delivery or closed its pipe; unwind held input."""
 
 
 def _check(point: tuple[int, int] | None = None) -> None:
     print(json.dumps(["guard", point]), flush=True)
     if sys.stdin.readline() != "true\n":
-        raise _GuardRejectedError
+        raise _InputCancelledError
 
 
 def _main() -> None:
-    operation, args, kwargs, guard = json.loads(sys.stdin.readline())
+    global _bridge_pipe
+    # The bridge owns the write end of stdin. Watch for hangup without consuming guard replies.
+    _bridge_pipe = select.poll()
+    _bridge_pipe.register(sys.stdin, select.POLLHUP)
+    if not (request := sys.stdin.readline()):
+        return
+    operation, args, kwargs, guard = json.loads(request)
     if guard is not None:
         kwargs[guard] = _check
     try:
         result = _OPERATIONS[operation](*args, **kwargs)
     except DesktopGUIError as exc:
         print(json.dumps(["error", str(exc)]), flush=True)
-    except _GuardRejectedError:
-        pass  # The bridge already has the original guard exception.
+    except _InputCancelledError:
+        pass  # The bridge is gone or already has the original guard exception.
     else:
         print(json.dumps(["result", result]), flush=True)
 
 
 if __name__ == "__main__":
-    _main()
+    with suppress(BrokenPipeError):
+        _main()
