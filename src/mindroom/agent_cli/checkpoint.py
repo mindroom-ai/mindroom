@@ -45,8 +45,9 @@ class _Batch:
 class BatchCheckpoint:
     """Own the snapshot of the provider batch whose Bash calls are running, keyed by provider call id."""
 
-    def __init__(self, catalog: PreparedAgentToolCatalog) -> None:
+    def __init__(self, catalog: PreparedAgentToolCatalog, *, allow_toolkit_checkpoint_io: bool = True) -> None:
         self.catalog = catalog
+        self.allow_toolkit_checkpoint_io = allow_toolkit_checkpoint_io
         self._batch: _Batch | None = None
         self._lock = asyncio.Lock()
         self._saved_parent: str | None = None
@@ -155,11 +156,14 @@ class BatchCheckpoint:
             msg = "CLI history requires persisted session storage"
             raise RuntimeError(msg)
         assert run.session_id is not None
-        runtime_paths = self.catalog.runtime_paths
-        if (self.catalog.has_stateful_toolkits or self.catalog.has_deferred_toolkits) and not self._approval_handed_off:
+        if (
+            self.allow_toolkit_checkpoint_io
+            and not self._approval_handed_off
+            and (self.catalog.has_stateful_toolkits or self.catalog.has_deferred_toolkits)
+        ):
             captured = self.catalog.capture_initial_state()
             await asave_toolkit_run_state(
-                runtime_paths,
+                self.catalog.runtime_paths,
                 session_id=run.session_id,
                 run_id=run.run_id,
                 agent_id=self.catalog.agent_name,

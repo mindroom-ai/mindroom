@@ -324,7 +324,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                     # LEGACY_COMPAT: retained subagent handles without a parent binding.
                     # Legacy format: subagent_sessions/<handle>.json omitted parent_run_id.
                     # Last legacy release: v2026.12.315; the new writer always includes the binding.
-                    # Handling: resume without checkpoint I/O so stateful toolkits fail closed. Reject null/mismatch.
+                    # Handling: resume without checkpoint I/O if omitted; an explicit null binds a parentless workflow.
                     # Coverage: tests/test_delegation_execution.py::test_legacy_stateless_child_approval_survives_reconstruction
                     # and test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io.
                     has_parent_binding = "parent_run_id" in payload
@@ -332,7 +332,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                         msg = "Delegation child no longer matches its parent run"
                         raise RuntimeError(msg)
                     # The retained attempt supplies the run ID; the parent's snapshot may be stale.
-                    return previous, parent_run_id is None or has_parent_binding
+                    return previous, has_parent_binding
                 if not allow_create:
                     msg = "Delegation child no longer matches its retained turn"
                     raise RuntimeError(msg)

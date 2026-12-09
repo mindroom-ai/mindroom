@@ -240,13 +240,15 @@ class LiveTurnTools(TurnToolBridge):
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         sandbox_only: bool = False,
         run_child: ChildResponseRunner | None = None,
+        allow_toolkit_checkpoint_io: bool = True,
     ) -> None:
         if owner.execution_identity != catalog.effective_execution_identity:
             msg = "CLI catalog execution identity does not match its turn owner"
             raise ValueError(msg)
         super().__init__(owner)
         self.catalog = catalog
-        self.checkpoint = BatchCheckpoint(catalog)
+        self._allow_toolkit_checkpoint_io = allow_toolkit_checkpoint_io
+        self.checkpoint = BatchCheckpoint(catalog, allow_toolkit_checkpoint_io=self._allow_toolkit_checkpoint_io)
         # Set once the response's grant exists, before any Bash call (remains None when sandbox_only=True).
         self.shell_env: AgentCliShellEnv | None = None
         self._sandbox_only = sandbox_only
@@ -1363,7 +1365,7 @@ class LiveTurnTools(TurnToolBridge):
         self.catalog = catalog
         if context is not None:
             self._context = dict(context)
-        self.checkpoint = BatchCheckpoint(catalog)
+        self.checkpoint = BatchCheckpoint(catalog, allow_toolkit_checkpoint_io=self._allow_toolkit_checkpoint_io)
         self.control_calls = []
         self._binding_retired = False
 

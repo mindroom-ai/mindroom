@@ -5,17 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
 
+from mindroom.approval import manager as approval_manager
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.constants import subagent_sessions_dir
+from mindroom.delegation.background import delegation_child
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY
+from mindroom.tool_system import toolkit_run_state
+from mindroom.tool_system.toolkit_run_state import aload_toolkit_run_state, asave_toolkit_run_state
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowNodeState
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.tool_job_helpers import JobApprovalCards
 from tests.workflow_helpers import WorkflowStack, workflow_stack
 
 if TYPE_CHECKING:
@@ -149,6 +158,41 @@ async def test_child_question_waits_while_another_lane_keeps_running(stack: Work
     )
     assert res == "chose:main"
     assert len(_card_posts(stack)) == 1
+
+
+@pytest.mark.asyncio
+async def test_workflow_child_recovers_an_approval_without_legacy_checkpoint_io(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A paused workflow child can finish its job without opening or removing its legacy checkpoint."""
+    paths = stack.context.runtime_paths
+    stack.context.config.tool_approval.rules = [ApprovalRuleConfig(match="append", action="require_approval")]
+    cards = JobApprovalCards(asyncio.get_running_loop().create_future())
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+    stack.child_script(calls(tool_call("append", "gated", line="approved")), answer("Finished"))
+    await stack.submit("@0", "agent", {"prompt": "Work"})
+    await asyncio.wait_for(cards.posted.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+    child = delegation_child(stack.node_job("@0"))
+    assert child.run_id is not None
+    handle = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    payload = json.loads(handle.read_text())
+    assert payload.pop("parent_run_id") is None
+    handle.write_text(json.dumps(payload))
+    identity = {"session_id": child.session_id, "run_id": child.run_id, "agent_id": child.child_agent_name}
+    await asave_toolkit_run_state(paths, **identity, states={})
+
+    try:
+        await stack.restart()
+        await stack.recover()
+        with patch.object(toolkit_run_state, "_checkpoint_path", wraps=toolkit_run_state._checkpoint_path) as access:
+            await stack.continue_agents()
+            cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+            assert await stack.result("@0", "agent", {"prompt": "Work"}) == "Finished"
+        access.assert_not_called()
+        assert await aload_toolkit_run_state(paths, **identity) == {}
+    finally:
+        cards.decision.cancel()
 
 
 @pytest.mark.asyncio

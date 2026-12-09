@@ -282,6 +282,7 @@ async def prepare_minimal_catalog(
     record: RunRecord | None = None,
     initial_toolkit_state: InitialToolkitState | None = None,
     defer_connect: bool = False,
+    allow_toolkit_checkpoint_io: bool = True,
 ) -> PreparedAgentToolCatalog:
     """Prepare the build's tools behind Bash, without starting a shell worker.
 
@@ -298,12 +299,14 @@ async def prepare_minimal_catalog(
                 catalog.add_deferred(deferred)
         # A deferred plugin can expose checkpoint callbacks at bind time without declaring them in metadata.
         if record is not None:
-            states = await aload_toolkit_run_state(
-                catalog.runtime_paths,
-                session_id=run.session_id,
-                run_id=run.run_id,
-                agent_id=build.spec.id,
-            )
+            states = None
+            if allow_toolkit_checkpoint_io:
+                states = await aload_toolkit_run_state(
+                    catalog.runtime_paths,
+                    session_id=run.session_id,
+                    run_id=run.run_id,
+                    agent_id=build.spec.id,
+                )
             catalog.restore_run_state(states)
         elif initial_toolkit_state is not None:
             catalog.restore_initial_state(initial_toolkit_state)
@@ -381,6 +384,7 @@ async def minimal_attempt(
         delegation_depth=delegation_depth,
         initial_toolkit_state=response_context.initial_toolkit_state,
         defer_connect=True,
+        allow_toolkit_checkpoint_io=response_context.allow_toolkit_checkpoint_io,
     )
     try:
         owner = bind_minimal_owner(

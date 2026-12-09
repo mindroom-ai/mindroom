@@ -205,6 +205,7 @@ def bind_response_owner(
         refresh_scheduler=refresh_scheduler,
         sandbox_only=sandbox_only,
         run_child=run_child,
+        allow_toolkit_checkpoint_io=response_context.allow_toolkit_checkpoint_io,
     )
     if sandbox_only:
         lifetime.register(new_owner, None)

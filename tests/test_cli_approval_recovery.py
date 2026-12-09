@@ -90,6 +90,7 @@ from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_system import toolkit_run_state
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
     AgentToolCallWaiting,
@@ -107,6 +108,7 @@ from mindroom.tool_system.toolkit_run_state import (
     InitialToolkitState,
     adelete_toolkit_run_state,
     aload_toolkit_run_state,
+    asave_toolkit_run_state,
 )
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
@@ -1663,6 +1665,39 @@ async def test_deferred_daytona_restore_distinguishes_missing_and_empty_checkpoi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allow_io", [False, True], ids=["unverified", "verified"])
+async def test_minimal_catalog_only_restores_a_checkpoint_when_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_io: bool,
+) -> None:
+    """Skipping the read treats saved Daytona state as missing, not as an empty, valid checkpoint."""
+    FakeDaytona(monkeypatch)
+    runtime = _daytona_runtime(tmp_path, require_approval=False)
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    identity = {"session_id": session.session_id, "run_id": run.run_id, "agent_id": "helper"}
+    await asave_toolkit_run_state(runtime.runtime_paths, **identity, states={})
+    access = Mock(wraps=toolkit_run_state._checkpoint_path)
+    monkeypatch.setattr(toolkit_run_state, "_checkpoint_path", access)
+    with tool_runtime_context(runtime):
+        catalog = await prepare_minimal_catalog(
+            _minimal_build(runtime),
+            run=run,
+            storage=RunStorage(store, session, None),
+            delegation_depth=0,
+            record=RunRecord(**identity),
+            allow_toolkit_checkpoint_io=allow_io,
+        )
+        try:
+            assert catalog.refused_run_state_keys() == (frozenset() if allow_io else {"daytona"})
+        finally:
+            await catalog.close()
+    assert access.call_count == int(allow_io)
+
+
+@pytest.mark.asyncio
 async def test_deferred_toolkit_restores_saved_state_even_without_registration_flag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1969,6 +2004,50 @@ async def test_minimal_model_switch_does_not_refuse_unused_deferred_plugin(
     assert "cwd=/workspace" in str(other.requests[-1].messages)
     assert "preserved Daytona cwd" in str(other.requests[-1].messages)
     assert remote.created == remote.lookups == ["auto1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_unverified_minimal_bash_saves_history_but_not_toolkit_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bash must save its provider batch before dispatch even when toolkit checkpoint I/O is forbidden."""
+    FakeDaytona(monkeypatch)
+    registry = TurnToolRegistry()
+    runtime = _daytona_runtime(tmp_path, cli_registry=registry, require_approval=False)
+    observed = []
+
+    async def shell(args: str) -> str:
+        catalog = shell_cli_owner(registry).catalog
+        assert catalog.store is not None
+        record = catalog.store.get_run(catalog.run.run_id)
+        toolkit_state = await aload_toolkit_run_state(
+            runtime.runtime_paths,
+            session_id=catalog.session.session_id,
+            run_id=catalog.run.run_id,
+            agent_id="helper",
+        )
+        observed.append((record, toolkit_state))
+        return args
+
+    install_scripted_shell(monkeypatch, shell)
+    provider = ScriptedProvider(steps=[[("bash", {"command": "show history"})], "Finished"])
+    install_model_providers(monkeypatch, {"default": provider})
+    ctx = replace(
+        _turn_context(),
+        prompt="Save this turn",
+        execution_identity=runtime.execution_identity,
+        agent_mode="minimal",
+        allow_toolkit_checkpoint_io=False,
+    )
+    with tool_runtime_context(runtime):
+        result = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+    assert result.text.endswith("Finished")
+    [(record, toolkit_state)] = observed
+    assert isinstance(record, RunRecord)
+    assert [tool.tool_name for tool in record.tools or ()] == ["bash"]
+    assert toolkit_state is None
 
 
 @pytest.mark.asyncio

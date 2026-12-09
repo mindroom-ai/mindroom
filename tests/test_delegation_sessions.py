@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -43,6 +44,29 @@ async def _refusal(call: Awaitable[object], *, hint: bool) -> str:
         await call
     assert (exc_info.value.unavailable, exc_info.value.hint) == (True, hint)
     return str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [False, True], ids=["legacy", "explicit-null"])
+async def test_parentless_workflow_recovery_requires_a_written_parent_binding(tmp_path: Path, verified: bool) -> None:
+    """A missing key is not evidence of a parentless workflow turn, but an explicit null is."""
+    paths = _runtime_paths(tmp_path)
+    config = Config(agents={"leader": AgentConfig(display_name="Leader")})
+    owner = _identity()
+    child = replace(_self_child(config, owner), workflow_run_id="workflow", status="paused")
+    options = {"owner": owner, "runtime_paths": paths, "parent_run_id": None}
+    assert await reserve_subagent_turn(child, **options) == (None, True)
+    handle = subagent_sessions_dir(paths) / f"{child.subagent_id}.json"
+    payload = json.loads(handle.read_text())
+    assert payload["parent_run_id"] is None
+    if not verified:
+        del payload["parent_run_id"]
+        handle.write_text(json.dumps(payload))
+
+    retained, allowed = await reserve_subagent_turn(child, allow_create=False, **options)
+    assert retained == child
+    assert allowed is verified
+    assert await reserve_child_turn(child, allow_create=False, **options) is verified
 
 
 @pytest.mark.asyncio
