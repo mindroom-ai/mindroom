@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import os
 import shlex
@@ -330,6 +331,31 @@ async def test_relay_reaches_an_app_on_an_ipv6_socket_that_takes_loopback(tmp_pa
             assert (await websocket.receive_json())["path"] == "/socket"
 
 
+def _reserve_elsewhere_port(stack: AsyncExitStack) -> socket.socket:
+    """Listen on 127.0.0.2 and return a socket bound to the same port on 127.0.0.1."""
+    while True:
+        # Keep rejected loopback ports reserved so a retry picks a different one.
+        loopback = stack.enter_context(socket.socket())
+        loopback.bind(("127.0.0.1", 0))
+        elsewhere = stack.enter_context(socket.socket())
+        try:
+            elsewhere.bind(("127.0.0.2", loopback.getsockname()[1]))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            elsewhere.close()
+            continue
+        elsewhere.listen()
+        return loopback
+
+
+def _fixture_listeners(pids: set[int]) -> list[listeners._Listener]:
+    """Keep only real listeners held by the processes in this test."""
+    found = listeners.listening_sockets()
+    holders = listeners._holders(frozenset(item.inode for item in found))
+    return [item for item in found if holders[item.inode] & pids]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sibling", [False, True], ids=["local-only", "cached-sibling"])
 async def test_port_list_shows_loopback_apps_and_leaves_out_the_runner_and_other_addresses(
@@ -343,20 +369,25 @@ async def test_port_list_shows_loopback_apps_and_leaves_out_the_runner_and_other
         _app() as port,
         _app("0.0.0.0") as everywhere,  # noqa: S104 - a server on every address is reached at loopback too
         _runner(tmp_path) as runner,
-        _app("127.0.0.2", exclude={port, everywhere, runner.port}) as elsewhere,
         aiohttp.ClientSession() as client,
     ):
+        loopback = _reserve_elsewhere_port(stack)
+        elsewhere = loopback.getsockname()[1]
+        # A foreign listener on another address can otherwise veto a fixture app at the same port.
+        fixture_pids = {os.getpid()}
+        monkeypatch.setattr(worker_preview, "listening_sockets", lambda: _fixture_listeners(fixture_pids))
+        monkeypatch.setattr(worker_preview, "_found_workers_sockets", {})
         if sibling:
-            monkeypatch.setattr(worker_preview, "_found_workers_sockets", {})
-            pid = await stack.enter_async_context(_python_server(tmp_path, elsewhere, detached=True))
+            pid = await stack.enter_async_context(_detached_listener(loopback))
             assert not listeners._of_this_worker(pid, os.getpid(), cgroup=None)
+            fixture_pids.add(pid)
             async with client.get(runner.root, headers=_AUTH) as response:
                 assert response.status == 200
                 assert elsewhere in await response.json()
         # Sibling pytest workers share our cgroup. Use the real PID tree and discard any earlier ownership decisions.
         owns = listeners._of_this_worker
         monkeypatch.setattr(listeners, "_of_this_worker", lambda pid, runner, _: owns(pid, runner, cgroup=None))
-        monkeypatch.setattr(worker_preview, "_found_workers_sockets", {})
+        worker_preview._found_workers_sockets.clear()
         _, connected = await asyncio.open_connection("127.0.0.1", port)
         try:
             async with client.get(runner.root, headers=_AUTH) as response:
@@ -449,13 +480,38 @@ async def _wait_listening(port: int) -> None:
             await asyncio.sleep(0.05)
 
 
+async def _start_detached(command: list[str], *, pass_fds: tuple[int, ...] = ()) -> int:
+    """Run a command outside the test's process tree once its launching shell exits."""
+    shell = await asyncio.create_subprocess_shell(
+        f"{shlex.join(command)} >/dev/null 2>&1 & echo $!",
+        stdout=PIPE,
+        pass_fds=pass_fds,
+    )
+    return int((await shell.communicate())[0])
+
+
+@asynccontextmanager
+async def _detached_listener(listener: socket.socket) -> AsyncIterator[int]:
+    """Hand a previously reserved port to a detached process without releasing the bind."""
+    listener.listen()
+    fd = listener.fileno()
+    inode = os.fstat(fd).st_ino
+    pid = await _start_detached([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=(fd,))
+    try:
+        listener.close()
+        assert listeners._holders(frozenset({inode}))[inode] == {pid}
+        yield pid
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+
+
 @asynccontextmanager
 async def _python_server(root: Path, port: int, *, detached: bool) -> AsyncIterator[int]:
     """Run Python's HTTP server for ``root`` on ``port``, as the runner's child or left behind by the shell that started it."""
     command = [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", "--directory", str(root), str(port)]
     if detached:
-        shell = await asyncio.create_subprocess_shell(f"{shlex.join(command)} >/dev/null 2>&1 & echo $!", stdout=PIPE)
-        pid = int((await shell.communicate())[0])
+        pid = await _start_detached(command)
     else:
         server = await asyncio.create_subprocess_exec(*command, stdout=DEVNULL, stderr=DEVNULL)
         pid = server.pid
