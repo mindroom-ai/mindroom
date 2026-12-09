@@ -16,6 +16,7 @@ from mindroom.api.connection_agents import (
 )
 from mindroom.api.connections_model_accounts import ModelAccountEntry
 from mindroom.providers.openai.codex_auth import (
+    CodexLoginStatus,
     codex_login_status,
     resolve_shared_codex_home,
     uses_dashboard_shared_codex,
@@ -68,10 +69,13 @@ async def model_accounts(snapshot: _CurrentSnapshot) -> dict[str, list[_SharedCo
     paths = snapshot.runtime_paths
     try:
         status, challenge = await CODEX_LOGINS.shared_snapshot(paths)
-        host_home = resolve_shared_codex_home(paths, allow_dashboard=False).codex_home
-        host = await asyncio.to_thread(codex_login_status, codex_home=host_home)
     except (OSError, ValueError):
         raise HTTPException(503, "Could not read shared Codex status.") from None
+    try:
+        host_home = resolve_shared_codex_home(paths, allow_dashboard=False).codex_home
+        host = await asyncio.to_thread(codex_login_status, codex_home=host_home)
+    except (OSError, ValueError, RuntimeError):
+        host = CodexLoginStatus(signed_in=False)
     models = snapshot.runtime_config.models if snapshot.runtime_config is not None else {}
     account = _SharedCodexAccount(
         models=[model.display_name or name for name, model in models.items() if uses_dashboard_shared_codex(model)],

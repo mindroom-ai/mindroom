@@ -194,8 +194,15 @@ class ResponsesAdapter:
     codex_auth: Callable[[], CodexClientAuth] | None = None
     client_auth: Callable[[AsyncOpenAI], CodexClientAuth | None] | None = None
 
+    def _planned_codex_auth(self) -> CodexClientAuth | None:
+        # Let dispatch surface auth failures so the fallback pipeline can handle them.
+        if self.codex_auth is not None:
+            with suppress(AuthenticationFailed):
+                return self.codex_auth()
+        return None
+
     def _planned_encrypted_owner(self) -> str | None:
-        auth = self.codex_auth() if self.codex_auth is not None else None
+        auth = self._planned_codex_auth()
         if auth is None or auth.manager is None:
             return None
         return codex_login_owner(codex_home=auth.home, credentials_manager=auth.manager)
@@ -231,7 +238,7 @@ class ResponsesAdapter:
         )
         account = None
         if defaults is None and self.codex_auth is not None:
-            auth = self.codex_auth()
+            auth = self._planned_codex_auth()
         managed = auth is not None and auth.manager is not None
         if (
             auth is not None
@@ -441,8 +448,8 @@ class ResponsesAdapter:
         *,
         auth: CodexClientAuth | None = None,
     ) -> dict[str, Any]:
-        if auth is None and self.codex_auth is not None:
-            auth = self.codex_auth()
+        if auth is None:
+            auth = self._planned_codex_auth()
         return responses_request_kwargs(
             model_id=self.identity.id,
             request=request,

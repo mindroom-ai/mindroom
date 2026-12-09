@@ -1283,3 +1283,39 @@ async def test_inaccessible_dashboard_home_does_not_abort_planning_or_borrow_hos
     assert raised.value.code is None
     assert str(tmp_path) not in str(raised.value)
     upstream.assert_not_called()
+
+
+def test_dangling_dashboard_auth_shadows_host_until_disconnected(tmp_path: Path) -> None:
+    host = tmp_path / "host"
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    _save_account(paths, "host", shared_home=host)
+    home = shared_codex_home(paths.storage_root)
+    home.mkdir(parents=True)
+    auth_path = home / "auth.json"
+    auth_path.symlink_to(home / "missing.json")
+
+    assert resolve_shared_codex_home(paths).source == "dashboard"
+    status = codex_login_status(codex_home=home, credentials_manager=get_runtime_credentials_manager(paths))
+    assert status.has_credentials
+    assert not status.signed_in
+    assert delete_codex_auth(home)
+    assert not auth_path.is_symlink()
+    assert resolve_shared_codex_home(paths).source == "host"
+
+
+@pytest.mark.asyncio
+async def test_shared_credential_manager_failure_is_deferred_to_dispatch(tmp_path: Path) -> None:
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"})
+    _save_account(paths, "dashboard", shared_home=shared_codex_home(paths.storage_root))
+    upstream = Mock(side_effect=AssertionError("Unavailable dashboard credentials must not reach the upstream"))
+    model = ModelConfig(provider="codex", id="gpt-6.2-sol")
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(model, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        assert adapter.cache_route_key
+        assert adapter.context_key(_REQUEST)
+        assert adapter.request_tokens(_REQUEST) > 0
+        with pytest.raises(AuthenticationFailed, match="administrator must reconnect shared Codex") as raised:
+            await complete(adapter, _REQUEST)
+    assert raised.value.code is None
+    upstream.assert_not_called()

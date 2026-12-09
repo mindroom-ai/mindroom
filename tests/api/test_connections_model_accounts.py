@@ -8,7 +8,7 @@ import base64
 import errno
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -83,6 +83,47 @@ async def test_shared_status_with_unresolvable_host_home(tmp_path: Path) -> None
     [account] = response.json()["accounts"]
     assert account["host_fallback_connected"] is False
     assert account["active_source"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_broken_host_secret_file_does_not_hide_dashboard_status(tmp_path: Path) -> None:
+    paths = _runtime_paths(
+        tmp_path,
+        trusted_upstream_env() | {"CODEX_HOME_FILE": "~definitely_nonexistent_mindroom_user/codex_home"},
+    )
+    write_codex_auth(
+        shared_codex_home(paths.storage_root),
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    publish_api_payload(main.app, {"administrators": [_ALICE]})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        response = await client.get(_SHARED_PATH, headers=trusted_upstream_headers())
+    assert response.status_code == 200
+    [account] = response.json()["accounts"]
+    assert account["connected"] is True
+    assert account["active_source"] == "dashboard"
+    assert account["host_fallback_connected"] is False
+
+
+@pytest.mark.asyncio
+async def test_personal_disconnect_reports_inaccessible_credentials(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, headers = portal
+    publish_api_payload(main.app, {"models": {"default": _CODEX}})
+    disconnect = AsyncMock(side_effect=PermissionError(errno.EACCES, "Permission denied", "/private/auth.json"))
+    monkeypatch.setattr(CODEX_LOGINS, "disconnect", disconnect)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        response = await client.post(f"{_PATH}/codex/disconnect", headers=headers["alice"])
+    disconnect.assert_awaited_once_with(paths, _ALICE)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Could not disconnect Codex."}
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
 
 
 @pytest.mark.parametrize("deny_home", [True, False])

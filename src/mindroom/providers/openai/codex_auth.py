@@ -137,7 +137,7 @@ class ResolvedCodexHome:
 
 def _auth_file_present(auth_path: Path) -> bool:
     try:
-        auth_path.stat()
+        auth_path.lstat()
     except FileNotFoundError:
         return False
     except OSError:
@@ -315,7 +315,7 @@ def delete_codex_auth(
     try:
         codex_home.stat()
         with advisory_file_lock(codex_home / _AUTH_LOCK_NAME):
-            auth_path.stat()
+            auth_path.lstat()
             if rejected_access_token is not None:
                 _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
                 if tokens is None or tokens["access_token"] != rejected_access_token:

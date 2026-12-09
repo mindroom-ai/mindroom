@@ -114,5 +114,8 @@ async def cancel(request: Request, owner: _CurrentOwner, _body: EmptyMutation | 
 async def disconnect(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> Response:
     """Forget the signed-in account and allow a new disconnected notice on the next eligible turn."""
     require_connections_same_origin(request, owner.paths)
-    await CODEX_LOGINS.disconnect(owner.paths, owner.user_id)
+    try:
+        await CODEX_LOGINS.disconnect(owner.paths, owner.user_id)
+    except OSError:
+        raise HTTPException(503, "Could not disconnect Codex.", headers=CONNECTIONS_HEADERS) from None
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)
