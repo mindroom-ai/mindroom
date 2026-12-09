@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
-from mindroom.config.legacy_fields import retired_stored_tool_setting, retired_tool_override
+from mindroom.config.legacy_fields import retired_stored_tool_setting, retired_tool_message, retired_tool_override
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.credentials.manager import get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.mcp.config import validate_mcp_agent_overrides
@@ -361,6 +361,11 @@ def _run_authored_override_validator(
     """Run one tool-specific authored-override validator against normalized overrides."""
     if tool_name == "shell":
         _validate_shell_sandbox_options(overrides)
+    if tool_name == "script" and isinstance(names := overrides.get("allowed_tools"), list):
+        for name in names:
+            if guidance := retired_tool_message(name):
+                msg = f"script.allowed_tools: {guidance}"
+                raise ValueError(msg)
     if overrides and validator == ToolAuthoredOverrideValidator.MCP:
         validate_mcp_agent_overrides(tool_name, overrides)
 

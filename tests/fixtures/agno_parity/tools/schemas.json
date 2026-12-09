@@ -10210,46 +10210,6 @@
       }
     ]
   },
-  "openbb": {
-    "instructions": null,
-    "guidance": null,
-    "functions": [
-      {
-        "name": "openbb_get",
-        "description": "Fetch equity data from the configured OpenBB provider.\nActions:\n- `stock_price`: quotes for `symbol` (comma-separated allowed, e.g. `AAPL,MSFT`).",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string",
-              "enum": [
-                "stock_price"
-              ]
-            },
-            "symbol": {
-              "type": "string"
-            },
-            "mindroom_output_path": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "action"
-          ]
-        },
-        "strict": false,
-        "gate": null,
-        "stop_after_tool_call": false
-      }
-    ]
-  },
   "openclaw_compat": {
     "instructions": null,
     "guidance": null,

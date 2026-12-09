@@ -292,6 +292,12 @@ _RETIRED_TOOL_REPLACEMENTS = {
     "jira": "configure the `atlassian` tool and connect an Atlassian account",
     "confluence": "configure the `atlassian` tool and connect an Atlassian account",
     "python": "use `shell` to run Python and `filesystem` to read and write files",
+    # LEGACY_COMPAT: Retired financial data toolkit.
+    # Legacy format: Authored tool lists accepted `openbb`.
+    # Last legacy release: v2026.12.307; replacement: unreleased; use `yfinance` or `financial_datasets_api`.
+    # Handling: Reject the old name; do not enable either replacement implicitly.
+    # Coverage: tests/test_retired_tools.py.
+    "openbb": "remove it, or configure `yfinance` or `financial_datasets_api` if you want financial data",
     # LEGACY_COMPAT: Dynamic Workflows and the alias that replaced them.
     # Legacy format: `dynamic_workflow` selected YAML workflows (optionally scoped by `allowed_tools`),
     #   then selected the Python `workflow` toolkit as an alias.

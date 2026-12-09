@@ -18469,7 +18469,6 @@ visibility = [
     "mindroom.tools.mem0",
     "mindroom.tools.neo4j",
     "mindroom.tools.notion",
-    "mindroom.tools.openbb",
     "mindroom.tools.openweather",
     "mindroom.tools.oxylabs",
     "mindroom.tools.pandas",
@@ -18526,17 +18525,6 @@ depends_on = [
     "mindroom.custom_tools.oauth_connections",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
-]
-
-[[modules]]
-path = "mindroom.tools.openbb"
-depends_on = [
-    "mindroom.tool_system.authoring",
-    "mindroom.tool_system.declarations",
-    "mindroom.tool_system.registration",
-    "mindroom.tools.native_helpers",
-    "mindroom.file_locks",
-    "mindroom.logging_config",
 ]
 
 [[modules]]
@@ -20161,7 +20149,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.config.triggers"
-depends_on = ["mindroom.config.schema_hints"]
+depends_on = ["mindroom.config.legacy_fields", "mindroom.config.schema_hints"]
 
 [[modules]]
 path = "mindroom.config.validation"

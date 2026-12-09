@@ -56,7 +56,6 @@ IGNORED_AGNO_PARAMS = {
     "yfinance": {"session"},
     "csv": {"duckdb_connection", "duckdb_kwargs"},
     "duckdb": {"config", "connection"},
-    "openbb": {"obb"},
     "postgres": {"connection"},
     "reddit": {"reddit_instance"},
     "sql": {"db_engine", "tables"},

@@ -26,6 +26,7 @@ _LEGACY_TOOL_ENTRY = {"dynamic_workflow": {"allowed_tools": ["calculator"]}}
         ("jira", r"`atlassian`"),
         ("confluence", r"`atlassian`"),
         ("python", r"`shell`.*`filesystem`"),
+        ("openbb", r"`yfinance`.*`financial_datasets_api`"),
         ("dynamic_workflow", _DYNAMIC_WORKFLOW_GUIDANCE),
     ],
 )
@@ -52,6 +53,63 @@ def test_retired_tool_points_to_explicit_replacement(tmp_path: Path, name: str, 
             paths,
         )
     assert name not in builtin_tool_registry().entries
+
+
+@pytest.mark.parametrize(
+    ("overrides", "location", "error"),
+    [
+        (
+            {"defaults": {"worker_tools": ["openbb.openbb_get"]}},
+            r"defaults\.worker_tools\[0\]",
+            ConfigRuntimeValidationError,
+        ),
+        (
+            {"listen": {"rooms": ["lobby"], "tools": ["openbb.openbb_get"]}},
+            r"agents\.helper\.listen\.tools\[0\]",
+            ConfigRuntimeValidationError,
+        ),
+        ({"contacts": {"tools": ["openbb.openbb_get"]}}, r"contacts\.tools", ValidationError),
+        (
+            {"personal_agents": {"personal": {"agent": {"display_name": "Helper", "tools": ["openbb.openbb_get"]}}}},
+            "personal_agents would generate an invalid agent",
+            ConfigRuntimeValidationError,
+        ),
+        (
+            {"background_tool_jobs": {"exclude_toolkits": ["openbb.openbb_get"]}},
+            r"background_tool_jobs\.exclude_toolkits",
+            ValidationError,
+        ),
+        (
+            {"triggers": {"script_check_allowed_tools": ["openbb.openbb_get"]}},
+            r"triggers\.script_check_allowed_tools",
+            ValidationError,
+        ),
+        (
+            {"tools": ["yfinance", {"script": {"allowed_tools": ["openbb.openbb_get"]}}]},
+            r"script\.allowed_tools",
+            ConfigRuntimeValidationError,
+        ),
+    ],
+)
+def test_retired_openbb_is_rejected_in_tool_restrictions_and_templates(
+    tmp_path: Path,
+    overrides: dict[str, object],
+    location: str,
+    error: type[Exception],
+) -> None:
+    """A qualified function name still identifies the retired toolkit even with a replacement already enabled."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    agent: dict[str, object] = {"display_name": "Helper", "rooms": ["lobby"], "tools": ["yfinance"]}
+    data: dict[str, object] = {
+        "models": {"default": {"provider": "openai", "id": "fake-model"}},
+        "agents": {"helper": agent},
+    }
+    for key, value in overrides.items():
+        (agent if key in {"listen", "contacts", "tools"} else data)[key] = value
+
+    guidance = r"Tool 'openbb' was removed; .*`yfinance`.*`financial_datasets_api`"
+    with pytest.raises(error, match=rf"(?s){location}.*{guidance}"):
+        validate_config_with_runtime(data, paths)
 
 
 @pytest.mark.parametrize("scope", ["listen", "template", "alongside-workflow"])

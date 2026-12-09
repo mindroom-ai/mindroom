@@ -13087,7 +13087,6 @@ Use it to pick a tool, configure its connection, and understand why a tool is un
 | [`google_drive`](#google_drive) | Listing, searching, reading, downloading, uploading, and organizing Drive files | Google Drive OAuth |
 | [`google_docs`](#google_docs) | Creating, reading, and editing Google Docs | Google Docs OAuth |
 | [`google_sheets`](#google_sheets) | Reading, creating, updating, and formatting spreadsheets | Google Sheets OAuth |
-| [`openbb`](#openbb) | Stock quotes, symbol search, news, profiles, and price targets from switchable providers | Optional OpenBB PAT |
 | [`yfinance`](#yfinance) | Yahoo Finance quotes, fundamentals, statements, news, and history | None |
 | [`financial_datasets_api`](#financial_datasets_api) | Financial statements, filings, ownership, earnings, and crypto prices | API key |
 
@@ -13415,33 +13414,6 @@ agents:
       - google_sheets:
           spreadsheet_id: 1AbCdEfGhIjKlMnOpQrStUvWxYz
           spreadsheet_range: Sheet1!A1:G200
-```
-
-## [`openbb`]
-
-`openbb` provides `openbb_get(action, symbol=None, company_name=None, num_stories=10)` with actions `stock_price`, `search_symbol`, `company_news`, `company_profile`, and `price_targets`.
-Symbols can be comma-separated, such as `AAPL,MSFT`.
-The default `yfinance` provider works out of the box without credentials; credentialed providers are not supported via `openbb_pat` (or `OPENBB_PAT`) in OpenBB 4.7.2 (which removed `obb.account.login`) and fail closed rather than reading host environment variables or `~/.openbb_platform/user_settings.json`.
-Choose `openbb` over [`yfinance`](#yfinance) when you need to switch data providers.
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `provider` | `text` | `yfinance` | One of `yfinance`, `benzinga`, `fmp`, `intrinio`, `polygon`, `tiingo`, or `tmx`. |
-| `openbb_pat` | `password` | `null` | OpenBB personal access token for premium providers. |
-| `enable_get_stock_price` | `boolean` | `true` | Enable the `stock_price` action. |
-| `enable_search_company_symbol` | `boolean` | `false` | Enable the `search_symbol` action. |
-| `enable_get_company_news` | `boolean` | `false` | Enable the `company_news` action. |
-| `enable_get_company_profile` | `boolean` | `false` | Enable the `company_profile` action. |
-| `enable_get_price_targets` | `boolean` | `false` | Enable the `price_targets` action. |
-| `all` | `boolean` | `false` | Enable every action. |
-
-```yaml
-agents:
-  market:
-    tools:
-      - openbb:
-          enable_search_company_symbol: true
-          enable_get_company_news: true
 ```
 
 ## [`yfinance`]
@@ -29768,6 +29740,14 @@ Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom 
 - Run Python through a worker-routed [`shell`](https://docs.mindroom.chat/tools/execution-and-coding/#shell), and use [`filesystem`](https://docs.mindroom.chat/tools/execution-and-coding/#filesystem) to read and write files.
 
 Recheck approval rules and any saved scripts that called the old functions.
+
+## Upgrading from the `openbb` toolkit
+
+MindRoom removed `openbb` and its optional extra to drop the GPL dependency.
+Before upgrading, remove `openbb` from `tools` and `worker_tools`, including defaults and personal agent templates, and update any toolkit allowlists or exclusions that name it.
+If you still need financial data, explicitly configure [`yfinance`](https://docs.mindroom.chat/tools/data-and-databases/#yfinance) or [`financial_datasets_api`](https://docs.mindroom.chat/tools/data-and-databases/#financial_datasets_api) instead.
+An empty `script.allowed_tools` list does not restrict script tool calls, so if it listed only `openbb`, name the toolkits you intend to allow or remove `script` from the agent.
+If you relied on the removed extra to install the Excel readers for knowledge indexing, install `openpyxl` for `.xlsx` or `xlrd` for `.xls` in the MindRoom environment.
 
 ## Upgrading to the `filesystem` toolkit
 

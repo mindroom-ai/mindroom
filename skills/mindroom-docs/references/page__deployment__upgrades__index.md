@@ -94,6 +94,14 @@ Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom 
 
 Recheck approval rules and any saved scripts that called the old functions.
 
+## Upgrading from the `openbb` toolkit
+
+MindRoom removed `openbb` and its optional extra to drop the GPL dependency.
+Before upgrading, remove `openbb` from `tools` and `worker_tools`, including defaults and personal agent templates, and update any toolkit allowlists or exclusions that name it.
+If you still need financial data, explicitly configure [`yfinance`](https://docs.mindroom.chat/tools/data-and-databases/#yfinance) or [`financial_datasets_api`](https://docs.mindroom.chat/tools/data-and-databases/#financial_datasets_api) instead.
+An empty `script.allowed_tools` list does not restrict script tool calls, so if it listed only `openbb`, name the toolkits you intend to allow or remove `script` from the agent.
+If you relied on the removed extra to install the Excel readers for knowledge indexing, install `openpyxl` for `.xlsx` or `xlrd` for `.xls` in the MindRoom environment.
+
 ## Upgrading to the `filesystem` toolkit
 
 The `file` and `coding` tools are now one toolkit, [`filesystem`](https://docs.mindroom.chat/tools/execution-and-coding/#filesystem), with the functions `coding` had.
