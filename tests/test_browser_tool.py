@@ -89,6 +89,11 @@ from tests.browser_egress_helpers import (
 from tests.browser_lifecycle_helpers import UNCOMPARED_LAUNCH_SETTINGS, LifecycleBrowser, LifecyclePage
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.playwright_browser import (  # noqa: F401 - pytest fixtures
+    playwright_driver_only,
+    reuse_chromium_profiles,
+    shared_chromium_fixture,
+)
 from tests.test_desktop_client import FakeClient
 from tests.test_worker_computer_runtime import FakeDisplay
 
@@ -99,6 +104,9 @@ if TYPE_CHECKING:
     from playwright.async_api import Page
 
     from mindroom.browser.destination_proxy import BrowserDestinationProxy
+    from tests.support.playwright_browser import SharedChromium
+
+pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
 TEST_RUNTIME_PATHS = resolve_primary_runtime_paths(config_path=Path("config.yaml"))
 # A load the relay or egress proxy refuses keeps Chromium's error and says the destination may not be allowed.
@@ -891,7 +899,8 @@ async def test_browser_open_file_needs_one_workspace_file_on_the_host(
     open_tab.assert_not_called()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_browser_opens_a_workspace_html_file_without_reaching_local_files(tmp_path: Path) -> None:
     """An agent previews a page it wrote; the page cannot load or navigate to other local files."""
     executable = _chromium_executable()
@@ -2763,7 +2772,7 @@ def _chromium_executable() -> str:
     return executable
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def loopback_service() -> AsyncIterator[tuple[int, list[str]]]:
     """Serve an observable loopback page and WebSocket endpoint standing in for an internal service."""
     hits: list[str] = []
@@ -2790,7 +2799,42 @@ async def loopback_service() -> AsyncIterator[tuple[int, list[str]]]:
         await runner.cleanup()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+async def test_shared_chromium_keeps_browser_proxy_fail_closed(
+    loopback_service: tuple[int, list[str]],
+    shared_chromium: SharedChromium,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the per-test context can use its proxy; unproxied tests still get a direct browser."""
+    _clear_proxy_env(monkeypatch)
+    executable = _chromium_executable()
+    port, hits = loopback_service
+    origin = f"http://127.0.0.1:{port}"
+    args = ("--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1",)
+    async with shared_chromium.context(executable, args=args, proxy={"server": origin}) as context:
+        assert context.browser is not None
+        # A context without an override inherits the process proxy, as does Chromium's background traffic.
+        async with await context.browser.new_context() as default_context:
+            page = await default_context.new_page()
+            with pytest.raises(PlaywrightError, match="ERR_PROXY_CONNECTION_FAILED"):
+                await page.goto(f"{origin}/blocked")
+        assert hits == []
+
+        page = await context.new_page()
+        # The origin cannot resolve, so the request can only succeed via the proxy.
+        await page.goto("http://proxy-check.invalid/through-proxy")
+        assert await page.title() == "Internal service"
+        assert "/through-proxy" in hits
+
+    async with shared_chromium.context(executable, args=args) as context:
+        page = await context.new_page()
+        await page.goto(f"{origin}/direct")
+        assert await page.title() == "Internal service"
+        assert "/direct" in hits
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_headless_host_browser_dials_only_validated_addresses(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -2907,7 +2951,7 @@ def _headless_real_browser(
     return tool
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize(("binding", "expected"), [("unbound", "error"), ("headless", "error"), ("computer", "open")])
 async def test_page_websockets_follow_browser_destination_policy(
     binding: str,
@@ -3001,7 +3045,7 @@ async def _socks_connect_status(proxy: BrowserDestinationProxy, host: str, port:
     return status
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("allow_private_networks", [False, True])
 async def test_host_browser_launches_through_connect_time_destination_proxy(
     allow_private_networks: bool,
@@ -3112,7 +3156,7 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
         writer.write_eof()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_egress_proxy_cannot_rebind_a_validated_hostname_to_loopback(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -3151,7 +3195,8 @@ async def test_egress_proxy_cannot_rebind_a_validated_hostname_to_loopback(
         await forwarder.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_page_websocket_to_loopback_is_refused_beside_an_egress_proxy(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -3175,7 +3220,8 @@ async def test_page_websocket_to_loopback_is_refused_beside_an_egress_proxy(
         await forwarder.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_primary_browser_uses_scheme_proxies_beside_an_unused_socks_all_proxy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3232,7 +3278,8 @@ async def test_per_scheme_proxies_are_chained_only_outside_sandbox_runners(
         await tool.aclose()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_private_network_browser_reaches_loopback_directly_beside_an_egress_proxy(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
