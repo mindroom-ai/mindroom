@@ -24,7 +24,6 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.teams.members import resolve_exact_team_members
-from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call
@@ -35,6 +34,7 @@ from tests.team_turn_helpers import (
     ROOM_ID,
     SESSION_ID,
     ProbeToolkit,
+    ProjectToolkit,
     TeamTurn,
     authored_team_config,
     build_team_turn,
@@ -44,7 +44,7 @@ from tests.team_turn_helpers import (
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
 PROMPT = "Switch to the large model and finish the task."
@@ -290,37 +290,6 @@ async def test_a_member_keeps_its_daytona_sandbox_and_directory_after_a_model_sw
     assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/state.txt": "written"}
 
 
-class _ProjectTools(Toolkit):
-    requires_connect = True
-
-    def __init__(self) -> None:
-        super().__init__(name="project", tools=[self.project_directory])
-        self.cwd = "/workspace"
-        self.refused = False
-
-    def project_directory(self, path: str | None = None, *, refuse: bool = False) -> str:
-        """Change or report the working directory unless a restore was refused."""
-        if path is not None:
-            self.cwd = path
-        self.refused |= refuse
-        return "project refused" if self.refused else self.cwd
-
-    def snapshot_run_state(self) -> dict[str, str]:
-        return {"cwd": self.cwd}
-
-    def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
-        self.refused = state is None
-        if state is not None:
-            self.cwd = state["cwd"]
-
-    def run_state_refused(self) -> bool:
-        return self.refused
-
-    def close(self) -> None:
-        self.cwd = "closed"
-        self.refused = False
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refused", [False, True], ids=["cwd", "refusal"])
 async def test_a_member_carries_pre_close_state_across_delegations_and_a_model_switch(
@@ -329,29 +298,40 @@ async def test_a_member_carries_pre_close_state_across_delegations_and_a_model_s
     *,
     refused: bool,
 ) -> None:
-    with registered_toolkit("project", _ProjectTools):
+    sdk = FakeDaytona(monkeypatch)
+    with registered_toolkit("project", ProjectToolkit):
         team = _team(
             tmp_path,
             monkeypatch,
-            extra_tools=("project",),
+            extra_tools=("project", "daytona"),
             default=[
                 delegate("open", "general", "Open project"),
                 delegate("check", "general", "Check and switch"),
                 answer("Switching."),
             ],
             general=[
-                calls(tool_call("project_directory", "cd", path="/workspace/project", refuse=refused)),
+                calls(
+                    tool_call("project_directory", "cd", path="/workspace/project", refuse=refused),
+                    tool_call("daytona_files", "cd-daytona", action="change_directory", path="project"),
+                ),
                 answer("Opened"),
-                calls(tool_call("project_directory", "before-switch")),
+                calls(
+                    tool_call("project_directory", "before-switch"),
+                    tool_call("daytona_files", "write", action="create_file", path="state.txt", content="kept"),
+                ),
                 calls(_switch("after-toolcall")),
             ],
             large=[
                 delegate("check-again", "general", "Check project"),
-                calls(tool_call("project_directory", "after-switch")),
+                calls(
+                    tool_call("project_directory", "after-switch"),
+                    tool_call("daytona_inspect", "read", action="read_file", path="state.txt"),
+                ),
                 answer("Checked"),
                 answer("Finished with the new model."),
             ],
         )
+        get_runtime_credentials_manager(team.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
         text = await team.respond(message=PROMPT)
 
     assert text.endswith("Finished with the new model.")
@@ -362,10 +342,11 @@ async def test_a_member_carries_pre_close_state_across_delegations_and_a_model_s
         for run in session.runs
         if isinstance(run, RunRecord)
         for tool in run.tools or ()
-        if tool.tool_name == "project_directory"
+        if tool.tool_name in {"project_directory", "daytona_inspect"}
     }
     expected = "project refused" if refused else "/workspace/project"
-    assert results == dict.fromkeys(("cd", "before-switch", "after-switch"), expected)
+    assert results == {**dict.fromkeys(("cd", "before-switch", "after-switch"), expected), "read": "kept"}
+    assert sdk.created == ["auto1"]
 
 
 @pytest.mark.asyncio

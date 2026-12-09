@@ -40,38 +40,41 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class InitialToolkitState:
-    """State handed to a fresh build within this reply; None inside the wrapper means restore must fail closed."""
+    """State carried within a reply: a missing envelope or a null entry must fail closed."""
 
     states: dict[str, Any] | None
-    refused: bool = False
-
-    @property
-    def is_refused(self) -> bool:
-        """Whether the next build must fail closed, even if a snapshot exists."""
-        return self.refused or self.states is None
+    refused_keys: frozenset[str] = frozenset()
 
     @classmethod
     def capture(cls, checkpoints: tuple[ToolkitRunState, ...]) -> InitialToolkitState | None:
         """Carry the live state only when this build has stateful toolkits."""
         states = snapshot_toolkit_states(checkpoints)
-        refused = any(checkpoint.is_refused() for checkpoint in checkpoints)
-        if states is None and not refused:
+        refused_keys = frozenset().union(*(checkpoint.refused_keys() for checkpoint in checkpoints))
+        if states is None and not refused_keys:
             return None
-        return cls(_json_states(states) if states is not None else None, refused=refused)
+        return cls(_json_states(states) if states is not None else None, refused_keys)
 
     def restore(self, checkpoints: Iterable[ToolkitRunState]) -> None:
         """Restore a fresh build without sharing mutable state or losing an existing refusal."""
         checkpoints = tuple(checkpoints)
         _restore_toolkit_states(checkpoints, deepcopy(self.states))
-        if self.refused and self.states is not None:
+        if self.states is not None and self.refused_keys:
             # Some toolkits encode an exact refusal reason in their snapshot; preserve it when they do.
             for checkpoint in checkpoints:
-                if not checkpoint.is_refused():
+                if checkpoint.key in self.refused_keys and not checkpoint.refused_keys():
                     checkpoint.restore(None)
 
+    def merge(self, other: InitialToolkitState) -> InitialToolkitState:
+        """Take the latest snapshots without replacing an earlier refusal with healthy state."""
+        if self.states is None or other.states is None:
+            return InitialToolkitState(None)
+        keep = self.refused_keys - other.refused_keys
+        updates = {key: value for key, value in other.states.items() if key not in keep}
+        return InitialToolkitState(self.states | updates, self.refused_keys | other.refused_keys)
 
-def _not_refused() -> bool:
-    return False
+
+def _no_refused_keys() -> frozenset[str]:
+    return frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +84,7 @@ class ToolkitRunState:
     key: str | None
     snapshot: Callable[[], Mapping[str, Any] | None]
     restore: Callable[[Mapping[str, Any] | None], None]
-    is_refused: Callable[[], bool] = _not_refused
+    refused_keys: Callable[[], frozenset[str]] = _no_refused_keys
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,15 +145,16 @@ def run_state_checkpoint(
         registered_name,
         toolkit.snapshot_run_state,
         toolkit.restore_run_state,
-        toolkit.run_state_refused,
+        lambda: frozenset({registered_name}) if toolkit.run_state_refused() else frozenset(),
     )
 
 
 def _json_states(states: Mapping[str, Any]) -> dict[str, Any]:
-    if not all(isinstance(key, str) and isinstance(state, Mapping) for key, state in states.items()):
+    if not all(isinstance(key, str) and (state is None or isinstance(state, Mapping)) for key, state in states.items()):
         msg = "Toolkit checkpoint snapshots must be JSON mappings"
         raise TypeError(msg)
-    return json.loads(json.dumps({key: dict(state) for key, state in states.items()}, allow_nan=False))
+    snapshots = {key: None if state is None else dict(state) for key, state in states.items()}
+    return json.loads(json.dumps(snapshots, allow_nan=False))
 
 
 def snapshot_toolkit_states(checkpoints: Iterable[ToolkitRunState]) -> dict[str, Any] | None:
@@ -159,10 +163,8 @@ def snapshot_toolkit_states(checkpoints: Iterable[ToolkitRunState]) -> dict[str,
     for checkpoint in checkpoints:
         state = checkpoint.snapshot()
         if checkpoint.key is not None:
-            if states is None:
-                states = {}
-            if state is not None:
-                states[checkpoint.key] = state
+            states = {} if states is None else states
+            states[checkpoint.key] = state
         elif state is not None:
             states = {**(states or {}), **state}
     return states

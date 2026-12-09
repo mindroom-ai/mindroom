@@ -764,7 +764,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         )
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
     # Recovery doesn't bind the plugin, but the missing checkpoint must fail closed if the follow-up does.
-    assert follow_up.ctx.initial_toolkit_state == InitialToolkitState(None, refused=True)
+    refused = frozenset({"project"} if approved and not no_tools else ())
+    assert follow_up.ctx.initial_toolkit_state == InitialToolkitState(None, refused_keys=refused)
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
@@ -939,7 +940,14 @@ def _outer_bash_approval(arguments: dict[str, object]) -> RunRequirement:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("approved", "reason", "denial", "checkpoint"),
-    [(*APPROVED, None), (*DENIED, None), (*DENIED_WITHOUT_A_REASON, None), (*DENIED, "empty"), (*DENIED, "missing")],
+    [
+        (*APPROVED, None),
+        (*DENIED, None),
+        (*DENIED_WITHOUT_A_REASON, None),
+        (*DENIED, "empty"),
+        (*DENIED, "missing"),
+        (*DENIED, "bound-null"),
+    ],
 )
 async def test_restart_settles_outer_bash_approval_without_running_it(
     tmp_path: Path,
@@ -950,7 +958,7 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
     checkpoint: str | None,
 ) -> None:
     """An outer Bash is never replayed; the follow-up can trust only a saved toolkit checkpoint."""
-    tools = ["shell", {"project": {"defer": True}}] if checkpoint else ["shell"]
+    tools = ["shell", {"project": {"defer": True}}, {"scratch": {"defer": True}}] if checkpoint else ["shell"]
     runtime = _helper_runtime(tmp_path, tools=tools)
     if checkpoint is not None:
         runtime.config.plugins = [project_plugin]
@@ -967,6 +975,11 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
         RunRecord(run_id="run", session_id="session", agent_id="helper", status=RunStatus.cancelled),
     )
     storage = RunStorage(store, session, None)
+    expected = {
+        "empty": {},
+        "missing": {"project": {"working_directory": "/workspace/project"}},
+        "bound-null": {"project": None},
+    }
     if checkpoint is not None:
         run = RunContext(run_id=persisted.run_id, user_id=runtime.requester_id, session=session)
         identity = {"session_id": session.session_id, "run_id": run.run_id}
@@ -974,11 +987,13 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
             catalog = await prepare_minimal_catalog(build, run=run, storage=storage, delegation_depth=0)
             try:
                 assert catalog.is_deferred("project")
-                if checkpoint == "missing":
+                if checkpoint != "empty":
                     binding = await catalog.bind(ToolKey("project", "project_directory"))
-                    _ = [
-                        event async for event in execute_agent_tool_call(binding, "cd", {"path": "/workspace/project"})
-                    ]
+                    if checkpoint == "missing":
+                        _ = [
+                            event
+                            async for event in execute_agent_tool_call(binding, "cd", {"path": "/workspace/project"})
+                        ]
                 batch = BatchCheckpoint(catalog)
                 [bash] = minimal_bash_toolkit().functions
                 planned = PlannedCall(function=bash, execution=bash.planned_execution("bash", arguments))
@@ -987,8 +1002,9 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
                 await batch.persist_approval("bash")
             finally:
                 await catalog.close()
-        expected = {} if checkpoint == "empty" else {"project": {"working_directory": "/workspace/project"}}
-        assert await aload_toolkit_run_state(runtime.runtime_paths, agent_id="helper", **identity) == expected
+        assert (
+            await aload_toolkit_run_state(runtime.runtime_paths, agent_id="helper", **identity) == expected[checkpoint]
+        )
         if checkpoint == "missing":
             await adelete_toolkit_run_state(runtime.runtime_paths, **identity)
     presentation = CollectedStreamPresentation(show_tool_calls=True, track_hidden_tools=True)
@@ -1043,13 +1059,14 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
     assert ("saved command was not resumed" if approved else denial) in follow_up.ctx.transient_enrichment_items[0].text
     if checkpoint is not None:
         state = follow_up.ctx.initial_toolkit_state
-        assert state == (
-            InitialToolkitState(None, refused=True) if checkpoint == "missing" else InitialToolkitState({})
-        )
-        directory = await _project_directory_after_recovery(runtime, storage, state)
-        assert directory.call.is_error == (checkpoint == "missing")
-        result = "Missing project checkpoint" if checkpoint == "missing" else "cwd=/workspace"
+        assert state == InitialToolkitState(None if checkpoint == "missing" else expected[checkpoint])
+        directory, scratch = await _directories_after_recovery(runtime, storage, state, "project", "scratch")
+        assert directory.call.is_error == (checkpoint != "empty")
+        result = "Missing project checkpoint" if checkpoint != "empty" else "cwd=/workspace"
         assert result in str(directory.call.result)
+        assert scratch.call.is_error == (checkpoint == "missing")
+        if checkpoint != "missing":
+            assert scratch.call.result == "cwd=/workspace"
 
 
 @pytest.mark.asyncio
@@ -1515,8 +1532,9 @@ async def test_deferred_daytona_restore_distinguishes_missing_and_empty_checkpoi
         try:
             assert catalog.has_stateful_toolkits
             assert catalog.is_deferred("daytona")
-            assert catalog.capture_initial_state() == InitialToolkitState(states, refused=states is None)
-            assert catalog.has_refused_run_state() == (states is None)
+            refused = frozenset({"daytona"} if states is None else ())
+            assert catalog.capture_initial_state() == InitialToolkitState(states, refused_keys=refused)
+            assert catalog.refused_run_state_keys() == refused
             await catalog.bind(ToolKey("daytona", "daytona_run"))
             assert catalog.snapshot_run_state() == {"daytona": {"version": 1, "legacy_missing": True}}
         finally:
@@ -1601,7 +1619,7 @@ class ProjectTools(Toolkit):
         return f"cwd={self.cwd}"
 
     def snapshot_run_state(self):
-        return {"working_directory": self.cwd}
+        return None if self.cwd == "/workspace" else {"working_directory": self.cwd}
 
     def restore_run_state(self, state):
         self.cwd = None if state is None else state["working_directory"]
@@ -1616,17 +1634,28 @@ class ProjectTools(Toolkit):
     category=ToolCategory.DEVELOPMENT, file_access=ToolFileAccess.NONE)
 def project():
     return ProjectTools
+
+class ScratchTools(ProjectTools):
+    def __init__(self):
+        super().__init__()
+        self.name = "scratch"
+
+@register_tool_with_metadata(name="scratch", display_name="Scratch", description="Scratch paths",
+    category=ToolCategory.DEVELOPMENT, file_access=ToolFileAccess.NONE)
+def scratch():
+    return ScratchTools
 ''',
         encoding="utf-8",
     )
     return PluginEntryConfig(path=str(plugin))
 
 
-async def _project_directory_after_recovery(
+async def _directories_after_recovery(
     runtime: ToolRuntimeContext,
     storage: RunStorage,
     state: InitialToolkitState | None,
-) -> AgentToolCallStep:
+    *toolkits: str,
+) -> list[AgentToolCallStep]:
     run = RunContext(run_id="follow-up", user_id=runtime.requester_id, session=storage.session)
     with tool_runtime_context(runtime):
         catalog = await prepare_minimal_catalog(
@@ -1637,10 +1666,13 @@ async def _project_directory_after_recovery(
             initial_toolkit_state=state,
         )
         try:
-            binding = await catalog.bind(ToolKey("project", "project_directory"))
-            [_, completed] = [event async for event in execute_agent_tool_call(binding, "pwd", {})]
-            assert isinstance(completed, AgentToolCallStep)
-            return completed
+            results = []
+            for toolkit in toolkits:
+                binding = await catalog.bind(ToolKey(toolkit, "project_directory"))
+                [_, completed] = [event async for event in execute_agent_tool_call(binding, toolkit, {})]
+                assert isinstance(completed, AgentToolCallStep)
+                results.append(completed)
+            return results
         finally:
             await catalog.close()
 
@@ -1996,7 +2028,7 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
     assert follow_up.ctx.matrix_run_metadata == {"source": "test"}
     assert follow_up.ctx.initial_toolkit_state == InitialToolkitState(states)
-    directory = await _project_directory_after_recovery(runtime, storage, follow_up.ctx.initial_toolkit_state)
+    [directory] = await _directories_after_recovery(runtime, storage, follow_up.ctx.initial_toolkit_state, "project")
     assert not directory.call.is_error
     assert directory.call.result == "cwd=/workspace"
     replay = store.get_run(run.run_id)

@@ -68,8 +68,8 @@ class TeamMember:
     ``id`` is the member id the leader delegates to and the stored ``agent_id``, ``name`` the roster name and stored
     ``agent_name``, and ``role`` the member's authored role, which the leader's roster shows; all three come from
     config, so the leader's prompt needs no member built. ``build`` builds the member for this team, blocking; the
-    first delegation builds it (``build_for_run``). Members with stateful toolkits get isolated builds for later
-    runs and resumes; only their captured pre-close state carries over. An unused member is never built.
+    first delegation builds it and later delegations reuse it. Resuming a paused run isolates its checkpoint restore
+    on a separate build when needed. An unused member is never built.
     """
 
     id: str
@@ -79,26 +79,24 @@ class TeamMember:
     built: MemberBuild | None = field(default=None, init=False, repr=False)
     _building: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _toolkit_state: InitialToolkitState | None = field(default=None, init=False, repr=False)
+    _active_runs: int = field(default=0, init=False, repr=False)
 
     def record_toolkit_state(self, state: InitialToolkitState | None) -> None:
         """Record pre-close state, letting a refusal win across runs of this member."""
-        if state is None:
-            return
-        if self._toolkit_state is not None and self._toolkit_state.is_refused and not state.is_refused:
-            return
-        self._toolkit_state = state
+        if state is not None:
+            self._toolkit_state = self._toolkit_state.merge(state) if self._toolkit_state is not None else state
 
     def set_restored_state(self, state: InitialToolkitState) -> None:
         """Restore saved state now if already built, or defer to the member's next delegation."""
         self._toolkit_state = state
-        if self.built is not None:
+        if self.built is not None and self._active_runs == 0:
             state.restore(self.built.spec.toolkit_checkpoints)
 
     def snapshot_reusable_state(self) -> dict[str, Any] | None:
         """Return only healthy toolkit state for the team's durable checkpoint."""
-        if self._toolkit_state is None or self._toolkit_state.is_refused:
+        if (state := self._toolkit_state) is None or state.states is None:
             return None
-        return self._toolkit_state.states
+        return {key: None if key in state.refused_keys else value for key, value in state.states.items()}
 
     def capture_continuation_state(self) -> InitialToolkitState | None:
         """Carry the member's state or refusal to the next attempt."""
@@ -116,18 +114,21 @@ class TeamMember:
         async with self._building:
             return self.built if self.built is not None else await self._build_initial()
 
-    async def build_for_run(self) -> MemberBuild:
-        """Build for a delegation, never sharing a stateful instance between runs."""
+    async def acquire_run_build(self) -> MemberBuild:
+        """Share the cached build, restoring pre-close state only before the first active run."""
         async with self._building:
             built = self.built
             if built is None:
-                return await self._build_initial()
-        if not built.spec.toolkit_checkpoints:
+                built = await self._build_initial()
+            elif self._active_runs == 0 and self._toolkit_state is not None:
+                self._toolkit_state.restore(built.spec.toolkit_checkpoints)
+            self._active_runs += 1
             return built
-        fresh = await self.build_for_resume(built)
-        if self._toolkit_state is not None:
-            self._toolkit_state.restore(fresh.spec.toolkit_checkpoints)
-        return fresh
+
+    def release_run_build(self) -> None:
+        """Release one ordinary delegation after its toolkits have closed."""
+        self._active_runs -= 1
+        assert self._active_runs >= 0
 
     async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
         """Isolate each checkpoint restore from other runs without resetting the resumed run's hooks."""

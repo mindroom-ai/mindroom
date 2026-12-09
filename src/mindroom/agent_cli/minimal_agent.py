@@ -410,7 +410,7 @@ async def minimal_attempt(
             None,
             catalog.snapshot_run_state,
             catalog.restore_run_state,
-            catalog.has_refused_run_state,
+            catalog.refused_run_state_keys,
         )
         if catalog.has_stateful_toolkits or catalog.has_deferred_toolkits
         else None,

@@ -42,9 +42,19 @@ def test_captured_state_owns_its_nested_json() -> None:
 @pytest.mark.parametrize("states", [None, {"project": {"cwd": "project"}}])
 def test_capture_does_not_drop_a_composite_refusal(states: dict | None) -> None:
     """Even a composite with no snapshot, or a snapshot that looks healthy, can be refused."""
-    checkpoint = ToolkitRunState(None, lambda: states, Mock(), lambda: True)
+    refused = frozenset({"project"})
+    checkpoint = ToolkitRunState(None, lambda: states, Mock(), lambda: refused)
     state = InitialToolkitState.capture((checkpoint,))
-    assert state == InitialToolkitState(states, refused=True)
+    assert state == InitialToolkitState(states, refused_keys=refused)
+
+
+def test_merging_snapshots_keeps_the_refusal_reason_and_updates_healthy_siblings() -> None:
+    """A later healthy snapshot must not replace a self-describing refusal."""
+    reason = {"daytona": {"config_changed": True}}
+    refused = InitialToolkitState(reason, frozenset({"daytona"}))
+    healthy = InitialToolkitState({"daytona": {"cwd": "/"}, "project": {"cwd": "/work"}})
+    assert refused.merge(healthy) == InitialToolkitState(reason | {"project": {"cwd": "/work"}}, refused.refused_keys)
+    assert refused.merge(InitialToolkitState(None)) == InitialToolkitState(None)
 
 
 @pytest.mark.asyncio

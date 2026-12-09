@@ -319,7 +319,7 @@ def _leader_spec(spec: TeamSpec, record: TeamRunRecord, run_member: MemberRunner
                 member.set_restored_state(InitialToolkitState(dict(state) if isinstance(state, Mapping) else None))
             elif member.id in prior_completed:
                 # A member that already ran cannot assume a missing snapshot means untouched toolkits.
-                member.set_restored_state(InitialToolkitState(None, refused=True))
+                member.set_restored_state(InitialToolkitState(None))
 
     leader = spec.leader
     delegation = delegate_functions(spec.members, spec.mode, record=record, run_member=run_member)
@@ -385,14 +385,14 @@ class _MemberRuns:
     async def run(self, member: TeamMember, task: str) -> RunRecord:
         """Run ``member`` on the leader's task as a child of the team run; the task text is its whole input.
 
-        The member's first run builds it (``TeamMember.build_for_run``). A member that cannot be built ends the run as
+        The member's first run builds it. A member that cannot be built ends the run as
         failed with why (``fail_unbuilt_run``), so the leader reads the reason as it reads a failed run's, and the team
         run goes on. The member's tools read the team run's metadata, which only the team's record stores.
         """
         ctx = self._member_context(str(uuid4()))
         run_input = [Message(role="user", content=task)]
         try:
-            build = await member.build_for_run()
+            build = await member.acquire_run_build()
         except Exception as error:
             logger.warning(
                 "team_member_build_failed",
@@ -409,15 +409,18 @@ class _MemberRuns:
                 error=error,
                 persist=self._persist,
             )
-        stream = run_agent(
-            build.spec,
-            run_input,
-            ctx=ctx,
-            hooks=self._member_hooks(member, build, ctx.run_id),
-            persist=self._persist,
-            request_template=build.request_template,
-        )
-        return await self._finish(member, ctx.run_id, stream)
+        try:
+            stream = run_agent(
+                build.spec,
+                run_input,
+                ctx=ctx,
+                hooks=self._member_hooks(member, build, ctx.run_id),
+                persist=self._persist,
+                request_template=build.request_template,
+            )
+            return await self._finish(member, ctx.run_id, stream)
+        finally:
+            member.release_run_build()
 
     async def resume(self, planned: _MemberResume, build: MemberBuild) -> RunRecord:
         """Resume a member's paused run, under that run's hooks, from its stored messages, which hold no history."""

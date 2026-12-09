@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -31,6 +32,7 @@ from mindroom.tools.daytona import _DaytonaTools
 from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.team_turn_helpers import ProjectToolkit
 from tests.teams.squad import (
     REQUESTER,
     SQUAD,
@@ -47,6 +49,7 @@ from tests.teams.squad import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.agent_loop.model_loop import LoopState
     from mindroom.agent_loop.tools import ToolBatch
@@ -55,7 +58,13 @@ if TYPE_CHECKING:
     from tests.fakes.scripted_model import ScriptedModel
 
 
-def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated_action: str | None = None) -> TeamMember:
+def _checker(
+    model: ScriptedModel,
+    *,
+    sandbox_id: str | None = None,
+    gated_action: str | None = None,
+    project: Literal["in_memory", "checkpointed"] | None = None,
+) -> TeamMember:
     async def plan_batch(_state: LoopState, batch: ToolBatch) -> ToolBatch:
         for call in batch.planned:
             execution = call.execution
@@ -80,8 +89,13 @@ def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated_actio
             connect=connect,
             run_state=run_state_checkpoint(daytona, registered_name="daytona"),
         )
+        toolkits = (adapted,)
+        if project is not None:
+            toolkit = ProjectToolkit()
+            checkpoint = run_state_checkpoint(toolkit, registered_name="project") if project == "checkpointed" else None
+            toolkits += (replace(adapt_toolkit(toolkit, key="project"), run_state=checkpoint),)
         return MemberBuild(
-            spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=(adapted,)),
+            spec=AgentSpec(id="checker", name="Checker", model=model, system_messages=(), toolkits=toolkits),
             new_hooks=lambda: replace(NO_HOOKS, plan_tool_batch=plan_batch) if gated_action is not None else NO_HOOKS,
             request_template=EMPTY_REQUEST,
             toolkit_owners={("checker", fn.name): "daytona" for fn in adapted.functions},
@@ -215,7 +229,7 @@ async def test_team_member_daytona_resume(  # noqa: PLR0915 - two approvals in t
 
 @pytest.mark.asyncio
 async def test_two_fresh_member_runs_share_the_same_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A new delegation within the team reply reuses the fresh member's cwd and sandbox."""
+    """Ordinary delegations share both the checkpointed sandbox and unrelated in-memory state."""
     sdk = FakeDaytona(monkeypatch)
     leader = scripted(
         "leader",
@@ -225,20 +239,64 @@ async def test_two_fresh_member_runs_share_the_same_sandbox(monkeypatch: pytest.
     )
     checker = scripted(
         "checker",
-        calls(tool_call("daytona_run", "cd", action="shell", command="cd project")),
+        calls(
+            tool_call("daytona_run", "cd", action="shell", command="cd project"),
+            tool_call("project_directory", "open-local", path="/workspace/draft"),
+        ),
         answer("Opened."),
-        calls(tool_call("daytona_files", "write", action="create_file", path="fresh.txt", content="written")),
+        calls(
+            tool_call("daytona_files", "write", action="create_file", path="fresh.txt", content="written"),
+            tool_call("project_directory", "read-local"),
+        ),
         answer("Written."),
     )
 
-    team = team_spec("squad", "Squad", leader, "You lead.", (_checker(checker),))
+    team = team_spec("squad", "Squad", leader, "You lead.", (_checker(checker, project="in_memory"),))
     scope = HistoryScope(kind="team", scope_id="squad")
     session = new_scope_session(session_id=SQUAD, scope=scope)
     _, completed = await collect(start_team(team, prompt("Go"), ctx=RunContext(run_id="team-run", session=session)))
 
     assert completed.status is RunStatus.completed
+    assert [
+        tool.result for tool in completed.ended_member_runs[-1].tools or () if tool.tool_call_id == "read-local"
+    ] == [
+        "/workspace/draft",
+    ]
     [sandbox_id] = sdk.created
     assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/fresh.txt": "written"}
+
+
+@pytest.mark.asyncio
+async def test_parallel_delegations_to_one_member_share_one_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both delegations in the same batch use the same unpinned Daytona instance."""
+    sdk = FakeDaytona(monkeypatch)
+    leader = scripted(
+        "leader",
+        calls(*(tool_call("delegate_task_to_member", name, member_id="checker", task=name) for name in ("a", "b"))),
+        answer("Done."),
+    )
+    barrier = asyncio.Barrier(2)
+
+    async def rendezvous() -> None:
+        await barrier.wait()
+
+    finished = [Await(rendezvous), *answer("Written.")]
+    checker = scripted(
+        "checker",
+        *(
+            [Await(rendezvous), *calls(tool_call("daytona_files", name, action="create_file", path=name, content=name))]
+            for name in ("a", "b")
+        ),
+        finished,
+        finished,
+    )
+    team = team_spec("squad", "Squad", leader, "You lead.", (_checker(checker),))
+    session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
+    _, result = await collect(start_team(team, prompt("Go"), ctx=RunContext(run_id="team-run", session=session)))
+
+    assert result.status is RunStatus.completed
+    [sandbox] = sdk.created
+    assert sdk.sandboxes[sandbox].files == {"/home/daytona/a": "a", "/home/daytona/b": "b"}
 
 
 @pytest.mark.asyncio
@@ -249,7 +307,7 @@ async def test_completed_member_state_survives_another_members_approval(
     pauses: int,
     legacy: bool,
 ) -> None:
-    """A completed Daytona delegation carries its state through other members' pauses without building early."""
+    """A completed member carries both its Daytona cwd and a sibling refusal through another member's pause."""
     sdk = FakeDaytona(monkeypatch)
     leader = scripted(
         "leader",
@@ -260,9 +318,15 @@ async def test_completed_member_state_survives_another_members_approval(
     )
     checker = scripted(
         "checker",
-        calls(tool_call("daytona_run", "cd", action="shell", command="cd project")),
+        calls(
+            tool_call("daytona_run", "cd", action="shell", command="cd project"),
+            tool_call("project_directory", "refuse", refuse=True),
+        ),
         answer("Opened."),
-        calls(tool_call("daytona_files", "write", action="create_file", path="state.txt", content="written")),
+        calls(
+            tool_call("daytona_files", "write", action="create_file", path="state.txt", content="written"),
+            tool_call("project_directory", "check-refusal"),
+        ),
         answer("Finished."),
     )
     arguments = {"a": 2, "b": 3}
@@ -276,7 +340,7 @@ async def test_completed_member_state_survives_another_members_approval(
         "Squad",
         leader,
         "You lead.",
-        (_checker(checker), member("math", "Math", math, calculator(gate_multiply=True))),
+        (_checker(checker, project="checkpointed"), member("math", "Math", math, calculator(gate_multiply=True))),
     )
     scope = HistoryScope(kind="team", scope_id="squad")
     store = create_state_storage(TableNames.of_team(scope).storage_name, tmp_path, scope)
@@ -298,6 +362,7 @@ async def test_completed_member_state_survives_another_members_approval(
         checkpoint = await aload_toolkit_run_state(paths, session_id=SQUAD, run_id=paused.run_id, agent_id=None)
         assert checkpoint is not None
         assert checkpoint["team:members"]["checker"]["daytona"]["working_directory"] == "/home/daytona/project"
+        assert checkpoint["team:members"]["checker"]["project"] is None
         if legacy:
             await adelete_toolkit_run_state(paths, session_id=SQUAD, run_id=paused.run_id)
         call_id = f"multiply-{i}"
@@ -314,12 +379,13 @@ async def test_completed_member_state_survives_another_members_approval(
 
     assert result.status is RunStatus.completed
     assert sdk.created == ["auto1"]
+    outcomes = {tool.tool_call_id: tool.result for tool in result.ended_member_runs[-1].tools or ()}
+    assert outcomes["check-refusal"] == "project refused"
     files = sdk.sandboxes["auto1"].files
     if legacy:
         assert not files
         assert not sdk.lookups
-        [write] = result.ended_member_runs[-1].tools or ()
-        assert "no valid sandbox state checkpoint" in json.loads(str(write.result))["message"]
+        assert "no valid sandbox state checkpoint" in json.loads(str(outcomes["write"]))["message"]
     else:
         assert files == {"/home/daytona/project/state.txt": "written"}
         assert sdk.lookups == ["auto1"]

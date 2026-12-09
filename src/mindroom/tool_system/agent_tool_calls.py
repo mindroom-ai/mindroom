@@ -209,10 +209,6 @@ class PreparedAgentToolCatalog:
     _restored_states: InitialToolkitState | None = field(default=None, init=False)
 
     @property
-    def _has_deferred_checkpoints(self) -> bool:
-        return any(toolkit.checkpoints_run_state for toolkit in self._deferred.values())
-
-    @property
     def has_deferred_toolkits(self) -> bool:
         """Whether any toolkit is still waiting to be bound."""
         return bool(self._deferred)
@@ -220,11 +216,11 @@ class PreparedAgentToolCatalog:
     @property
     def has_stateful_toolkits(self) -> bool:
         """Whether this catalog holds local run state, including toolkits not yet bound."""
-        states = self._restored_states.states if self._restored_states is not None else None
+        state = self._restored_states
         return bool(
             self._checkpoints
-            or self._has_deferred_checkpoints
-            or (states is not None and any(name in states for name in self._deferred)),
+            or any(toolkit.checkpoints_run_state for toolkit in self._deferred.values())
+            or (state is not None and self._deferred.keys() & ((state.states or {}).keys() | state.refused_keys)),
         )
 
     def restore_run_state(self, states: Mapping[str, Any] | None) -> None:
@@ -236,33 +232,36 @@ class PreparedAgentToolCatalog:
         state.restore(self._checkpoints.values())
         self._restored_states = state
 
-    def has_refused_run_state(self) -> bool:
-        """Whether a bound toolkit refused restore or deferred toolkits must fail closed on bind."""
-        return any(checkpoint.is_refused() for checkpoint in self._checkpoints.values()) or (
-            self.has_deferred_toolkits and self._restored_states is not None and self._restored_states.is_refused
-        )
+    def refused_run_state_keys(self) -> frozenset[str]:
+        """Name toolkits that refused restore or must fail closed on bind."""
+        refused = {name for name, checkpoint in self._checkpoints.items() if checkpoint.refused_keys()}
+        if (state := self._restored_states) is not None:
+            deferred = self._deferred.keys()
+            refused.update(deferred if state.states is None else state.refused_keys & deferred)
+        return frozenset(refused)
 
     def capture_initial_state(self) -> InitialToolkitState | None:
         """Carry a checkpoint (even an empty one) if a toolkit could hold state."""
         if not (self.has_stateful_toolkits or self.has_deferred_toolkits):
             return None
-        checkpoint = ToolkitRunState(None, self.snapshot_run_state, self.restore_run_state, self.has_refused_run_state)
+        checkpoint = ToolkitRunState(None, self.snapshot_run_state, self.restore_run_state, self.refused_run_state_keys)
         return InitialToolkitState.capture((checkpoint,))
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Carry state of both bound and still-deferred toolkits through a checkpoint."""
         if not (self.has_stateful_toolkits or self.has_deferred_toolkits):
             return None
-        if self._restored_states is not None:
-            states = self._restored_states.states
-            if states is None and self.has_deferred_toolkits:
+        if (state := self._restored_states) is not None:
+            if state.states is None and self.has_deferred_toolkits:
                 return None
-            deferred_states = {name: states[name] for name in self._deferred if states is not None and name in states}
+            states = state.states or {}
+            carried = states.keys() | state.refused_keys
+            deferred_states = {name: states.get(name) for name in self._deferred if name in carried}
         else:
             deferred_states = {
-                toolkit.name: snapshot
+                toolkit.name: toolkit.initial_snapshot()
                 for toolkit in self._deferred.values()
-                if toolkit.initial_snapshot is not None and (snapshot := toolkit.initial_snapshot()) is not None
+                if toolkit.initial_snapshot is not None
             }
         return {**deferred_states, **(snapshot_toolkit_states(self._checkpoints.values()) or {})}
 
@@ -523,9 +522,9 @@ class PreparedAgentToolCatalog:
                     # A trusted snapshot can omit a flagless toolkit that was not bound in the previous run.
                     if (
                         restored is None
-                        or state.is_refused
                         or deferred.checkpoints_run_state
                         or deferred.name in restored
+                        or deferred.name in state.refused_keys
                     ):
                         state.restore((checkpoint,))
                 with rebind_ai_policy_scope(self._ai_policy_scope):

@@ -337,9 +337,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 agent_id=build.spec.id,
             )
             may_have_state = bool(build.spec.toolkit_checkpoints or build.surface.deferred)
-            carry_state = (
-                InitialToolkitState(carry, refused=carry is None) if carry is not None or may_have_state else None
-            )
+            carry_state = InitialToolkitState(carry) if carry is not None or may_have_state else None
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:

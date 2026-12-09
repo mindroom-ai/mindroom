@@ -117,6 +117,43 @@ class ProbeToolkit(Toolkit):
         return name or "no model"
 
 
+class ProjectToolkit(Toolkit):
+    """A connected checkpointing toolkit whose snapshot does not encode its refusal."""
+
+    requires_connect = True
+
+    def __init__(self) -> None:
+        super().__init__(name="project", tools=[self.project_directory])
+        self.cwd = "/workspace"
+        self.refused = False
+
+    def project_directory(self, path: str | None = None, *, refuse: bool = False) -> str:
+        """Change or report the working directory unless a restore was refused."""
+        if path is not None:
+            self.cwd = path
+        self.refused |= refuse
+        return "project refused" if self.refused else self.cwd
+
+    def snapshot_run_state(self) -> dict[str, str]:
+        """Save the cwd without encoding the refusal flag."""
+        return {"cwd": self.cwd}
+
+    def restore_run_state(self, state: Mapping[str, Any] | None) -> None:
+        """Restore the cwd or refuse a missing checkpoint."""
+        self.refused = state is None
+        if state is not None:
+            self.cwd = state["cwd"]
+
+    def run_state_refused(self) -> bool:
+        """Report whether the toolkit is refusing calls."""
+        return self.refused
+
+    def close(self) -> None:
+        """Clear live state so continuations must capture it before close."""
+        self.cwd = "closed"
+        self.refused = False
+
+
 @contextmanager
 def registered_probe() -> Iterator[type[ProbeToolkit]]:
     """Register the probe toolkit as ``PROBE_TOOL`` with cleared records, and restore the built-in tools afterwards."""
@@ -537,6 +574,7 @@ __all__ = [
     "TEAM_SCOPE",
     "THREAD_ID",
     "ProbeToolkit",
+    "ProjectToolkit",
     "TeamTurn",
     "authored_team_config",
     "build_team_turn",
