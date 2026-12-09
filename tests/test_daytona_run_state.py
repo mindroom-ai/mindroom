@@ -90,6 +90,29 @@ def test_daytona_untouched_snapshot_detects_sandbox_config_change(change: dict[s
     _assert_latched(original.snapshot_run_state(), "config_changed", **(config | change))
 
 
+@pytest.mark.parametrize(("initial_language", "equivalent_language"), [(None, "python"), ("python", None)])
+def test_daytona_first_code_call_binds_sandbox_language(
+    initial_language: str | None,
+    equivalent_language: str | None,
+) -> None:
+    """Approval binds the first code call to the effective language, not how Python was configured."""
+    sandbox = _sandbox()
+    sandbox.process.code_run = Mock(return_value=SimpleNamespace(result="approved"))
+    client = Mock(create=Mock(return_value=sandbox))
+    saved = _tool(client, sandbox_language=initial_language).snapshot_run_state()
+    assert saved["established_sandbox_id"] is None
+
+    changed = _tool(client, sandbox_language="javascript")
+    changed.restore_run_state(saved)
+    code = "print('approved')"
+    assert "sandbox configuration changed" in changed.daytona_run("code", code=code)
+    assert client.mock_calls == []
+
+    equivalent = _tool(client, sandbox_language=equivalent_language)
+    equivalent.restore_run_state(saved)
+    assert equivalent.daytona_run("code", code=code) == "approved"
+
+
 @pytest.mark.parametrize("sandbox_id", [None, "named-sandbox"])
 def test_daytona_round_trip_reconnects_to_actual_sandbox_id(sandbox_id: str | None) -> None:
     """A rebuilt toolkit uses the original sandbox ID and cwd, including when config used a name."""

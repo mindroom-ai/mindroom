@@ -162,6 +162,7 @@ class _DaytonaTools(Toolkit):
             "organization_id": self.organization_id,
             "sandbox_target": self.sandbox_target,
             "sandbox_id": self.sandbox_id,
+            "sandbox_language": self.sandbox_language or "python",
             "sandbox_os_user": self.sandbox_os_user,
             "sandbox_public": self.sandbox_public,
             "verify_ssl": self.verify_ssl,
