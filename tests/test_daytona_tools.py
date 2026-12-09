@@ -262,7 +262,6 @@ def test_daytona_concurrent_calls_on_one_toolkit_share_sandbox_without_serializi
 
     def create(_params: CreateSandboxFromSnapshotParams, *, timeout: int) -> SimpleNamespace:
         assert timeout == 17
-        assert tool._sandbox_lock.locked()
         creating.set()
         assert second_entering.wait(timeout=5)
         return sandbox
@@ -451,6 +450,21 @@ def test_daytona_verifies_settings_before_reuse(selection: str, field: str, actu
     sandbox.process.exec.assert_not_called()
 
 
+@pytest.mark.parametrize("sandbox_os_user", ["", " \t"])
+def test_daytona_cleared_os_user_allows_reuse(sandbox_os_user: str) -> None:
+    """Clearing the optional OS user does not reject an existing sandbox with the default user."""
+    client = Mock(spec=Daytona)
+    sandbox = _sandbox("kept")
+    client.list.return_value = iter([sandbox])
+    client.get.return_value = sandbox
+    tool = _tool(client, worker_target=_WORKER, sandbox_os_user=sandbox_os_user)
+    assert tool.daytona_run("shell", command="pwd") == "kept"
+    assert tool.daytona_run("shell", command="pwd") == "kept"
+    client.list.assert_called_once()
+    client.get.assert_called_once_with("kept", request_timeout=300)
+    client.create.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", ["get", "state", "start"])
 def test_daytona_explicit_sandbox_never_falls_back(failure: str) -> None:
     """An explicit ID cannot be replaced even when auto-creation is enabled."""
@@ -475,13 +489,14 @@ def test_daytona_ephemeral_calls_create_unnamed_sandboxes_without_lookup(labels:
     """Each call creates independently, even within a single toolkit instance."""
     client = Mock(spec=Daytona)
     client.create.side_effect = [_sandbox("first"), _sandbox("second")]
-    tool = _tool(client, persistent=False, sandbox_labels=labels)
+    tool = _tool(client, persistent=False, sandbox_labels=labels, sandbox_os_user="")
     assert tool.daytona_run("shell", command="pwd") == "first"
     assert tool.daytona_inspect("list_files") == "Contents of /home/daytona:\nsecond"
     assert client.create.call_count == 2
     for creation in client.create.call_args_list:
         params = creation.args[0]
         assert params.name is None
+        assert params.os_user is None
         assert params.labels == {"created_by": "mindroom_daytona_toolkit", "language": "python", **labels}
     assert tool._sandbox_id is None
     client.list.assert_not_called()

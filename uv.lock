@@ -4372,7 +4372,7 @@ requires-dist = [
     { name = "cron-descriptor", specifier = ">=1.4.5" },
     { name = "croniter", specifier = ">=7" },
     { name = "cryptography", specifier = ">=47" },
-    { name = "daytona", marker = "extra == 'daytona'", specifier = "<1" },
+    { name = "daytona", marker = "extra == 'daytona'", specifier = ">=0.234.1,<1" },
     { name = "ddgs", marker = "extra == 'duckduckgo'" },
     { name = "ddgs", marker = "extra == 'googlesearch'" },
     { name = "docker", marker = "extra == 'docker'" },

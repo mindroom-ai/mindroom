@@ -116,7 +116,7 @@ class _DaytonaTools(Toolkit):
         self.sandbox_target = _optional_text(sandbox_target)
         self.sandbox_os = sandbox_os
         self.auto_stop_interval = auto_stop_interval
-        self.sandbox_os_user = sandbox_os_user
+        self.sandbox_os_user = _optional_text(sandbox_os_user)
         self.sandbox_env_vars = parse_string_mapping(sandbox_env_vars, field_name="sandbox_env_vars")
         self.sandbox_labels = parse_string_mapping(sandbox_labels, field_name="sandbox_labels")
         self.persistent = resolve_bool_toggle(persistent, default=True)
@@ -327,9 +327,7 @@ class _DaytonaTools(Toolkit):
             identity = json.dumps([labels, self.sandbox_target], sort_keys=True)
             name = f"mindroom-{hashlib.sha256(identity.encode()).hexdigest()[:24]}"
             sandbox = self._find_sandbox(client, labels, name)
-            if sandbox is not None:
-                self._ensure_started(client, sandbox)
-            else:
+            if sandbox is None:
                 if not self.auto_create_sandbox:
                     msg = "No matching daytona sandbox found and auto_create_sandbox is disabled."
                     raise RuntimeError(msg)
@@ -339,7 +337,7 @@ class _DaytonaTools(Toolkit):
                     sandbox = self._find_sandbox(client, labels, name)
                     if sandbox is None:
                         raise
-                    self._ensure_started(client, sandbox)
+            self._ensure_started(client, sandbox)
             self._sandbox_id = sandbox.id
             return sandbox
 
