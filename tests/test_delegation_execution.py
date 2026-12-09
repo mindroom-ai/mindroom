@@ -2510,7 +2510,7 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
 
 
 def _change_retained_model_during_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
-    reserve = execution.reserve_child_turn
+    reserve = lifecycle.reserve_child_turn
 
     async def switch_and_reserve(
         child: DelegationChild,
