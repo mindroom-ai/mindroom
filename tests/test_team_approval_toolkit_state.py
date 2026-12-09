@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.schema import TableNames
 from mindroom.session_storage.store import persist_to
+from mindroom.teams.resume import hydrate_team_member_runs
 from mindroom.teams.spec import MemberBuild, TeamMember
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkit_run_state import (
@@ -28,7 +30,19 @@ from mindroom.tools.daytona import _DaytonaTools
 from tests.daytona_helpers import FakeDaytona
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
-from tests.teams.squad import REQUESTER, SQUAD, approval, collect, prompt, resume_team, scripted, start_team, team_spec
+from tests.teams.squad import (
+    REQUESTER,
+    SQUAD,
+    approval,
+    calculator,
+    collect,
+    member,
+    prompt,
+    resume_team,
+    scripted,
+    start_team,
+    team_spec,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,9 +73,9 @@ def _checker(model: ScriptedModel, *, sandbox_id: str | None = None, gated: bool
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True], ids=["checkpoint", "legacy"])
-async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
-    """Later delegations inherit a resumed child's cwd, but not a restore refusal."""
+@pytest.mark.parametrize("missing", [None, "member", "legacy"], ids=["checkpoint", "missing-member", "legacy"])
+async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str | None) -> None:
+    """A paused member uses its own checkpoint; later delegations only reuse healthy state."""
     sdk = FakeDaytona(monkeypatch)
     sandbox = sdk.add_sandbox("checker-sandbox")
     root, project = "/home/daytona/state.txt", "/home/daytona/project/state.txt"
@@ -82,8 +96,8 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
         answer("Read."),
     )
 
-    member = _checker(checker, sandbox_id=sandbox.id, gated=True)
-    team = team_spec("squad", "Squad", leader, "You lead.", (member,))
+    checker_member = _checker(checker, sandbox_id=sandbox.id, gated=True)
+    team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
     scope = HistoryScope(kind="team", scope_id="squad")
     store = create_state_storage(TableNames.of_team(scope).storage_name, tmp_path, scope)
     session = new_scope_session(session_id=SQUAD, scope=scope)
@@ -102,13 +116,15 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
     checkpoint = await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker")
     assert checkpoint is not None
     assert checkpoint["daytona"]["working_directory"] == "/home/daytona/project"
-    if legacy:
+    if missing:
         await adelete_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id)
+    if missing == "legacy":
+        await adelete_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=paused.run_id)
 
     approved = replace(approval("write", "daytona_files", write, agent="checker"), toolkit_name="daytona")
     _, completed = await collect(
         resume_team(
-            replace(team, members=(replace(member),)),
+            replace(team, members=(replace(checker_member),)),
             paused,
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             context=context,
@@ -125,10 +141,14 @@ async def test_team_member_daytona_resume(tmp_path: Path, monkeypatch: pytest.Mo
     assert (
         await aload_toolkit_run_state(runtime_paths, session_id=SQUAD, run_id=child.run_id, agent_id="checker") is None
     )
+    write_result = next(tool for tool in stored.tools or () if tool.tool_call_id == "write")
+    if missing:
+        assert "no valid sandbox state checkpoint" in json.loads(str(write_result.result))["message"]
     _, fresh = completed.ended_member_runs
-    assert [tool.result for tool in fresh.tools or ()] == ["root" if legacy else "updated"]
-    assert sandbox.files == {root: "root", project: "before" if legacy else "updated"}
-    assert sdk.lookups == [sandbox.id] * (2 if legacy else 3)
+    project_content = "before" if missing else "updated"
+    assert [tool.result for tool in fresh.tools or ()] == ["root" if missing == "legacy" else project_content]
+    assert sandbox.files == {root: "root", project: project_content}
+    assert sdk.lookups == [sandbox.id] * (2 if missing else 3)
     assert not sdk.created
 
 
@@ -150,8 +170,7 @@ async def test_two_fresh_member_runs_share_the_same_sandbox(monkeypatch: pytest.
         answer("Written."),
     )
 
-    member = _checker(checker)
-    team = team_spec("squad", "Squad", leader, "You lead.", (member,))
+    team = team_spec("squad", "Squad", leader, "You lead.", (_checker(checker),))
     scope = HistoryScope(kind="team", scope_id="squad")
     session = new_scope_session(session_id=SQUAD, scope=scope)
     _, completed = await collect(start_team(team, prompt("Go"), ctx=RunContext(run_id="team-run", session=session)))
@@ -159,6 +178,90 @@ async def test_two_fresh_member_runs_share_the_same_sandbox(monkeypatch: pytest.
     assert completed.status is RunStatus.completed
     [sandbox_id] = sdk.created
     assert sdk.sandboxes[sandbox_id].files == {"/home/daytona/project/fresh.txt": "written"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pauses", "legacy"), [(1, False), (2, False), (1, True)], ids=["single", "chained", "legacy"])
+async def test_completed_member_state_survives_another_members_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pauses: int,
+    legacy: bool,
+) -> None:
+    """A completed Daytona delegation carries its state through other members' pauses without building early."""
+    sdk = FakeDaytona(monkeypatch)
+    leader = scripted(
+        "leader",
+        calls(tool_call("delegate_task_to_member", "open", member_id="checker", task="Open the project.")),
+        calls(tool_call("delegate_task_to_member", "math", member_id="math", task="Multiply.")),
+        calls(tool_call("delegate_task_to_member", "write", member_id="checker", task="Write the file.")),
+        answer("Done."),
+    )
+    checker = scripted(
+        "checker",
+        calls(tool_call("daytona_run", "cd", action="shell", command="cd project")),
+        answer("Opened."),
+        calls(tool_call("daytona_files", "write", action="create_file", path="state.txt", content="written")),
+        answer("Finished."),
+    )
+    arguments = {"a": 2, "b": 3}
+    math = scripted(
+        "math",
+        *(calls(tool_call("multiply", f"multiply-{i}", **arguments)) for i in range(pauses)),
+        answer("Done."),
+    )
+    team = team_spec(
+        "squad",
+        "Squad",
+        leader,
+        "You lead.",
+        (_checker(checker), member("math", "Math", math, calculator(gate_multiply=True))),
+    )
+    scope = HistoryScope(kind="team", scope_id="squad")
+    store = create_state_storage(TableNames.of_team(scope).storage_name, tmp_path, scope)
+    session = new_scope_session(session_id=SQUAD, scope=scope)
+    persist = persist_to(store, session)
+    paths = test_runtime_paths(tmp_path)
+
+    def context(run_id: str) -> RunContext:
+        return RunContext(run_id=run_id, session=session, user_id=REQUESTER, runtime_paths=paths)
+
+    _, result = await collect(start_team(team, prompt("Go"), ctx=context("team-run"), persist=persist))
+    for i in range(pauses):
+        assert result.status is RunStatus.paused
+        stored = store.load_session(SQUAD)
+        assert stored is not None
+        paused = next(run for run in stored.runs if isinstance(run, TeamRunRecord) and run.run_id == result.run_id)
+        paused, _ = hydrate_team_member_runs(paused, stored.runs)
+        assert sdk.created == ["auto1"]
+        checkpoint = await aload_toolkit_run_state(paths, session_id=SQUAD, run_id=paused.run_id, agent_id=None)
+        assert checkpoint is not None
+        assert checkpoint["team:members"]["checker"]["daytona"]["working_directory"] == "/home/daytona/project"
+        if legacy:
+            await adelete_toolkit_run_state(paths, session_id=SQUAD, run_id=paused.run_id)
+        call_id = f"multiply-{i}"
+        _, result = await collect(
+            resume_team(
+                replace(team, members=tuple(replace(item) for item in team.members)),
+                paused,
+                build_resume_request(paused=paused.messages, summary=None, history=[]),
+                context=context,
+                approved={("math", call_id): approval(call_id, "multiply", arguments, agent="math")},
+                persist=persist,
+            ),
+        )
+
+    assert result.status is RunStatus.completed
+    assert sdk.created == ["auto1"]
+    files = sdk.sandboxes["auto1"].files
+    if legacy:
+        assert not files
+        assert not sdk.lookups
+        [write] = result.ended_member_runs[-1].tools or ()
+        assert "no valid sandbox state checkpoint" in json.loads(str(write.result))["message"]
+    else:
+        assert files == {"/home/daytona/project/state.txt": "written"}
+        assert sdk.lookups == ["auto1"]
 
 
 @pytest.mark.asyncio
@@ -182,8 +285,8 @@ async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
         calls(tool_call("daytona_inspect", "read", action="read_file", path="state.txt")),
         answer("Read."),
     )
-    member = _checker(checker, gated=True)
-    team = team_spec("squad", "Squad", leader, "You lead.", (member,))
+    checker_member = _checker(checker, gated=True)
+    team = team_spec("squad", "Squad", leader, "You lead.", (checker_member,))
     session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
     paths = test_runtime_paths(tmp_path)
     paths.storage_root.mkdir(exist_ok=True)
@@ -197,7 +300,7 @@ async def test_first_approved_member_call_shares_sandbox_with_next_delegation(
     approved = replace(approval("write", "daytona_files", write, agent="checker"), toolkit_name="daytona")
     _, completed = await collect(
         resume_team(
-            replace(team, members=(replace(member),)),
+            replace(team, members=(replace(checker_member),)),
             paused,
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             context=context,

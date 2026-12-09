@@ -18,6 +18,7 @@ from mindroom.config.main import Config
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation import records
 from mindroom.delegation.audit import start_child_record
+from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -185,6 +186,7 @@ async def setup_resume(
             caller_execution_identity=identity,
             parent_delegation_id=None,
         )
+        await reserve_child_turn(child, owner=identity, runtime_paths=paths, parent_run_id=run_id)
     helper = helper or scripted("helper-model")
     ScriptedAgents({"code": code, "helper": helper}).install(monkeypatch)
     executed: list[tuple[float, float]] = []

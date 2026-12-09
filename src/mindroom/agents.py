@@ -1742,6 +1742,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     )
     worker_routed_tool_names = tuple(name for name, in_worker in configured_routes.items() if in_worker)
 
+    def snapshot_initial_state(tool_entry: EffectiveToolConfig) -> Mapping[str, Any] | None:
+        try:
+            entry = build_entry(tool_entry)
+        except Exception:
+            # An unavailable toolkit has no trustworthy snapshot; resume will see missing state.
+            return None
+        return entry.adapted.run_state.snapshot() if entry is not None and entry.adapted.run_state is not None else None
+
     cli_deferred = []
     for deferred_entry in deferred_configs.values():
 
@@ -1763,15 +1771,19 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             return adapted
 
         metadata = agent_tools.tools.get(deferred_entry.name)
+        checkpoints_run_state = bool(
+            metadata
+            and metadata.checkpoints_run_state
+            and not agent_tools.runs_in_worker(deferred_entry.name, placement),
+        )
         cli_deferred.append(
             DeferredAgentToolkit(
                 deferred_entry.name,
                 metadata.description if metadata else "",
                 materialize,
-                checkpoints_run_state=bool(
-                    metadata
-                    and metadata.checkpoints_run_state
-                    and not agent_tools.runs_in_worker(deferred_entry.name, placement),
+                checkpoints_run_state=checkpoints_run_state,
+                initial_snapshot=(
+                    functools.cache(partial(snapshot_initial_state, deferred_entry)) if checkpoints_run_state else None
                 ),
             ),
         )

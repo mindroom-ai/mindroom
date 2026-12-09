@@ -296,17 +296,17 @@ async def prepare_minimal_catalog(
         for deferred in build.surface.deferred:
             if deferred.name not in loaded:
                 catalog.add_deferred(deferred)
-        if catalog.has_stateful_toolkits:
-            if record is not None:
-                states = await aload_toolkit_run_state(
-                    catalog.runtime_paths,
-                    session_id=run.session_id,
-                    run_id=run.run_id,
-                    agent_id=build.spec.id,
-                )
-                catalog.restore_run_state(states)
-            elif initial_toolkit_state is not None:
-                catalog.restore_run_state(initial_toolkit_state.states)
+        # A deferred plugin can expose checkpoint callbacks at bind time without declaring them in metadata.
+        if record is not None:
+            states = await aload_toolkit_run_state(
+                catalog.runtime_paths,
+                session_id=run.session_id,
+                run_id=run.run_id,
+                agent_id=build.spec.id,
+            )
+            catalog.restore_run_state(states)
+        elif initial_toolkit_state is not None:
+            catalog.restore_run_state(initial_toolkit_state.states)
         if not defer_connect:
             await catalog.connect(build.spec.toolkits)
         try:

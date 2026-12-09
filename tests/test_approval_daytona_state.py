@@ -33,7 +33,9 @@ _CWD = "/home/daytona/project"
 _ROOT_FILE = "/home/daytona/state.txt"
 _PROJECT_FILE = f"{_CWD}/state.txt"
 _IGNORED_METADATA_KEY = "mindroom_toolkit_state"
-_INVALID_CHECKPOINTS = frozenset({"deleted", "corrupt", "version", "session_id", "run_id", "agent_id", "symlink"})
+_INVALID_CHECKPOINTS = frozenset(
+    {"deleted", "empty-toolkit-state", "corrupt", "version", "session_id", "run_id", "agent_id", "symlink"},
+)
 _IDENTITY = ToolExecutionIdentity(
     channel="matrix",
     agent_name="general",
@@ -107,6 +109,8 @@ def _assert_file_results(record: RunRecord, files: dict[str, str], *, scenario: 
         if scenario != "missing":
             assert "Cannot safely resume Daytona call" in failure["message"]
             assert json.loads(str(results["calc"]))["result"] == 5
+            if scenario == "empty-toolkit-state":
+                assert "no valid sandbox state checkpoint" in failure["message"]
         else:
             assert "Cannot reconnect" in failure["message"]
 
@@ -139,6 +143,8 @@ def _tamper(
         paused.metadata = {**(paused.metadata or {}), _IGNORED_METADATA_KEY: envelope}
     elif scenario == "corrupt":
         checkpoint.write_text("{", encoding="utf-8")
+    elif scenario == "empty-toolkit-state":
+        checkpoint.write_text(json.dumps({**envelope, "toolkits": {}}), encoding="utf-8")
     elif scenario == "symlink":
         checkpoint.rename(replacement)
         checkpoint.symlink_to(replacement)

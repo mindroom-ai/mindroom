@@ -295,7 +295,7 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
     """Reserve a fresh turn or recover an exact retained turn without creating one on resume."""
     path = _path(child.subagent_id, runtime_paths)
 
-    def reserve() -> DelegationChild | None:  # noqa: C901 - all checks share the reservation lock
+    def reserve() -> DelegationChild | None:  # noqa: C901, PLR0912 - all checks share the reservation lock
         create_directory_durable(path.parent, mode=0o700)
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
@@ -317,6 +317,12 @@ async def reserve_subagent_turn(  # noqa: C901 - the nested reservation is check
                         raise RuntimeError(msg)
                     if previous.session_id != child.session_id:
                         msg = "Delegation child session no longer matches its retained session"
+                        raise RuntimeError(msg)
+                    if previous.child_agent_name != child.child_agent_name:
+                        msg = "Delegation child target no longer matches its retained session"
+                        raise RuntimeError(msg)
+                    if previous.run_id is not None and child.run_id is not None and previous.run_id != child.run_id:
+                        msg = "Delegation child run no longer matches its retained session"
                         raise RuntimeError(msg)
                     # LEGACY_COMPAT: retained subagent handles without a parent binding.
                     # Legacy format: subagent_sessions/<handle>.json omitted parent_run_id.
@@ -371,14 +377,22 @@ def update_subagent_turn_sync(
     child: DelegationChild,
     runtime_paths: RuntimePaths,
     paused_tools: PausedChildTools | None = None,
+    *,
+    allow_run_id_change: bool = False,
 ) -> None:
-    """Retain the exact attempt before execution; never overwrite a newer follow-up."""
+    """Update only the matching retained attempt, except when binding a new run ID at attempt start."""
     path = _path(child.subagent_id, runtime_paths)
     with advisory_file_lock(path.with_suffix(".lock")):
         if not path.exists():
             return
         payload = json.loads(path.read_text())
-        if payload["child"]["delegation_id"] != child.delegation_id:
+        stored = payload["child"]
+        if (
+            stored["delegation_id"] != child.delegation_id
+            or stored["session_id"] != child.session_id
+            or stored["child_agent_name"] != child.child_agent_name
+            or (not allow_run_id_change and stored.get("run_id") != child.run_id)
+        ):
             return
         payload["child"] = asdict(child)
         if paused_tools is not None:

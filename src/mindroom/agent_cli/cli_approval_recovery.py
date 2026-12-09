@@ -328,7 +328,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 controls = recovery_owner.control_calls
         if catalog is not None:
             carry = catalog.snapshot_run_state()
-        elif build.spec.toolkit_checkpoints or any(toolkit.checkpoints_run_state for toolkit in build.surface.deferred):
+        else:
             # Denying a call or refusing to replay the outer Bash did not build a live catalog.
             carry = await aload_toolkit_run_state(
                 runtime_context.runtime_paths,
@@ -336,8 +336,6 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                 run_id=run.run_id,
                 agent_id=build.spec.id,
             )
-        else:
-            carry = None
     except ResponsePausedForApproval as pause:
         return replace(pause.paused, continuation_count=continuation.continuation_count)
     finally:

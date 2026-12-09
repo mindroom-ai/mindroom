@@ -243,7 +243,7 @@ class Toolkit:
         """Close a run-scoped connection when ``requires_connect`` is True."""
 
     def snapshot_run_state(self) -> Mapping[str, Any] | None:
-        """Snapshot non-secret JSON state when a run pauses, or return None for untouched defaults."""
+        """Snapshot non-secret JSON state when a run pauses, or return None to omit the toolkit's state."""
         return None
 
     def restore_run_state(self, state: Mapping[str, Any] | None) -> None:

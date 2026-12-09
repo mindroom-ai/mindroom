@@ -134,7 +134,7 @@ def _json_states(states: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def snapshot_toolkit_states(checkpoints: Iterable[ToolkitRunState]) -> dict[str, Any] | None:
-    """Collect snapshots; an untouched stateful toolkit still requires an empty v1 envelope."""
+    """Collect snapshots, distinguishing an empty envelope from having no checkpoint callbacks."""
     states = None
     for checkpoint in checkpoints:
         state = checkpoint.snapshot()
@@ -153,8 +153,8 @@ def restore_toolkit_states(checkpoints: Iterable[ToolkitRunState], states: Mappi
     for checkpoint in checkpoints:
         if checkpoint.key is None or states is None:
             checkpoint.restore(states)
-        elif checkpoint.key in states:
-            checkpoint.restore(states[checkpoint.key])
+        else:
+            checkpoint.restore(states.get(checkpoint.key))
 
 
 def _checkpoint_path(runtime_paths: RuntimePaths, session_id: str, run_id: str, *, create: bool = False) -> Path:

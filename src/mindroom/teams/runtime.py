@@ -11,8 +11,9 @@ usage in ``metrics``; ``team_usage`` adds the member runs' usage once.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.agent_loop.run import (
@@ -38,9 +39,10 @@ from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.teams.delegate_tools import DELEGATION_TOOLS, answer_delegation, delegate_functions
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
+from mindroom.tool_system.toolkit_run_state import InitialToolkitState, ToolkitRunState
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TurnProgressHook
     from mindroom.agent_loop.run import ApprovedCall
@@ -303,8 +305,27 @@ def _answer_delegation(
 
 def _leader_spec(spec: TeamSpec, record: TeamRunRecord, run_member: MemberRunner) -> AgentSpec:
     """Return the leader as the loop runs it: the team's own tools, then the delegation tool bound to this run."""
+
+    def snapshot_members() -> dict[str, Any]:
+        return {member.id: state for member in spec.members if (state := member.snapshot_reusable_state()) is not None}
+
+    def restore_members(saved: Mapping[str, Any] | None) -> None:
+        prior_completed = {
+            run.agent_id
+            for run in record.ended_member_runs
+            if run.status is not RunStatus.paused and run.agent_id is not None
+        }
+        for member in spec.members:
+            if saved is not None and member.id in saved:
+                state = saved[member.id]
+                member.set_restored_state(InitialToolkitState(dict(state) if isinstance(state, Mapping) else None))
+            elif member.id in prior_completed:
+                # A member that already ran cannot assume a missing snapshot means untouched toolkits.
+                member.set_restored_state(InitialToolkitState(None))
+
     leader = spec.leader
     delegation = delegate_functions(spec.members, spec.mode, record=record, run_member=run_member)
+    delegation = replace(delegation, run_state=ToolkitRunState("team:members", snapshot_members, restore_members))
     return replace(leader, toolkits=(*leader.toolkits, delegation))
 
 

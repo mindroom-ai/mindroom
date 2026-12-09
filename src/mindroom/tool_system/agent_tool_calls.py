@@ -48,7 +48,12 @@ from mindroom.tool_system.tool_function import (
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
-from mindroom.tool_system.toolkit_run_state import ToolkitRunState, restore_toolkit_states, snapshot_toolkit_states
+from mindroom.tool_system.toolkit_run_state import (
+    InitialToolkitState,
+    ToolkitRunState,
+    restore_toolkit_states,
+    snapshot_toolkit_states,
+)
 from mindroom.workers.named import named_workers_refusal
 from mindroom.workers.placements import placement_for_session
 
@@ -96,6 +101,7 @@ class DeferredAgentToolkit:
     description: str
     materialize: Callable[[], Awaitable[AdaptedToolkit]]
     checkpoints_run_state: bool = False
+    initial_snapshot: Callable[[], Mapping[str, Any] | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +207,7 @@ class PreparedAgentToolCatalog:
     _closes: list[ToolkitClose] = field(default_factory=list, init=False)
 
     _checkpoints: dict[str, ToolkitRunState] = field(default_factory=dict, init=False)
-    _pending_states: dict[str, Any] | None = field(default_factory=dict, init=False)
+    _restored_states: InitialToolkitState | None = field(default=None, init=False)
 
     @property
     def _has_deferred_checkpoints(self) -> bool:
@@ -210,29 +216,34 @@ class PreparedAgentToolCatalog:
     @property
     def has_stateful_toolkits(self) -> bool:
         """Whether this catalog holds local run state, including toolkits not yet bound."""
-        return bool(self._checkpoints) or self._has_deferred_checkpoints
+        states = self._restored_states.states if self._restored_states is not None else None
+        return bool(
+            self._checkpoints
+            or self._has_deferred_checkpoints
+            or (states is not None and any(name in states for name in self._deferred)),
+        )
 
     def restore_run_state(self, states: Mapping[str, Any] | None) -> None:
         """Restore eager toolkits and hold deferred state until an approved call or a Bash CLI call binds it."""
         restore_toolkit_states(self._checkpoints.values(), states)
-        self._pending_states = (
-            None
-            if states is None
-            else {
-                toolkit.name: states[toolkit.name]
-                for toolkit in self._deferred.values()
-                if toolkit.checkpoints_run_state and toolkit.name in states
-            }
-        )
+        self._restored_states = InitialToolkitState(None if states is None else dict(states))
 
     def snapshot_run_state(self) -> dict[str, Any] | None:
         """Carry state of both bound and still-deferred toolkits through a checkpoint."""
         if not self.has_stateful_toolkits:
             return None
-        if self._pending_states is None and self._has_deferred_checkpoints:
-            # An empty snapshot would turn a deferred refusal into an untouched toolkit on the next restore.
-            return None
-        return {**(self._pending_states or {}), **(snapshot_toolkit_states(self._checkpoints.values()) or {})}
+        if self._restored_states is not None:
+            states = self._restored_states.states
+            if states is None and self._has_deferred_checkpoints:
+                return None
+            deferred_states = {name: states[name] for name in self._deferred if states is not None and name in states}
+        else:
+            deferred_states = {
+                toolkit.name: snapshot
+                for toolkit in self._deferred.values()
+                if toolkit.initial_snapshot is not None and (snapshot := toolkit.initial_snapshot()) is not None
+            }
+        return {**deferred_states, **(snapshot_toolkit_states(self._checkpoints.values()) or {})}
 
     def __post_init__(self) -> None:
         """Refuse a run outside a stored session, since the catalog's checkpoints and delegations write its session."""
@@ -486,15 +497,13 @@ class PreparedAgentToolCatalog:
             if deferred is not None:
                 with self.tool_scope():
                     toolkit = await deferred.materialize()
-                if (checkpoint := toolkit.run_state) is not None:
-                    restore_toolkit_states((checkpoint,), self._pending_states)
+                if self._restored_states is not None and (checkpoint := toolkit.run_state) is not None:
+                    restore_toolkit_states((checkpoint,), self._restored_states.states)
                 with rebind_ai_policy_scope(self._ai_policy_scope):
                     await connect_toolkits((toolkit,), self._closes)
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
                 # build gives as the registered tool they come from.
                 self._prepare(toolkit, toolkit.functions, deferred.name)
-                if self._pending_states is not None and checkpoint is not None and checkpoint.key is not None:
-                    self._pending_states.pop(checkpoint.key, None)
                 del self._deferred[toolkit_name]
             return self._lookup_binding(key)
 

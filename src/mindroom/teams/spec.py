@@ -8,13 +8,16 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.tool_system.toolkit_run_state import restore_toolkit_states, snapshot_toolkit_states
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from typing import Any
 
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.llm.provider import ModelRequest
+    from mindroom.tool_system.toolkit_run_state import InitialToolkitState
 
 
 class TeamMode(StrEnum):
@@ -76,6 +79,24 @@ class TeamMember:
     build: Callable[[], MemberBuild] = field(repr=False)
     built: MemberBuild | None = field(default=None, init=False, repr=False)
     _building: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _restored_state: InitialToolkitState | None = field(default=None, init=False, repr=False)
+
+    def snapshot_reusable_state(self) -> dict[str, Any] | None:
+        """Keep healthy toolkit state for this member's next delegation, even if still unbuilt on this leg."""
+        if self.built is not None:
+            checkpoints = self.built.spec.toolkit_checkpoints
+            if not checkpoints or any(checkpoint.is_refused() for checkpoint in checkpoints):
+                return None
+            return snapshot_toolkit_states(checkpoints)
+        return self._restored_state.states if self._restored_state is not None else None
+
+    def set_restored_state(self, state: InitialToolkitState) -> None:
+        """Restore the reusable build now if available, or defer to the member's next delegation."""
+        if self.built is None:
+            self._restored_state = state
+        else:
+            restore_toolkit_states(self.built.spec.toolkit_checkpoints, state.states)
+            self._restored_state = None
 
     async def ensure_built(self) -> MemberBuild:
         """Return the cached build for fresh runs and approval checks, building off the event loop if needed.
@@ -85,7 +106,11 @@ class TeamMember:
         """
         async with self._building:
             if self.built is None:
-                self.built = await run_blocking_until_complete(self.build)
+                built = await run_blocking_until_complete(self.build)
+                if self._restored_state is not None:
+                    restore_toolkit_states(built.spec.toolkit_checkpoints, self._restored_state.states)
+                    self._restored_state = None
+                self.built = built
             return self.built
 
     async def build_for_resume(self, built: MemberBuild) -> MemberBuild:
@@ -101,6 +126,7 @@ class TeamMember:
         """Carry a healthy resumed member build into later delegations of the same team reply."""
         if not any(checkpoint.is_refused() for checkpoint in build.spec.toolkit_checkpoints):
             self.built = build
+            self._restored_state = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

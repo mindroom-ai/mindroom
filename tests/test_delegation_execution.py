@@ -40,7 +40,7 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn_sync
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
@@ -305,6 +305,8 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
         ("absent", "no retained turn to resume"),
         ("other-parent", "no longer matches its parent run"),
         ("wrong-session", "session no longer matches its retained session"),
+        ("terminal-session", "session no longer matches its retained session"),
+        ("terminal-run", "run no longer matches its retained session"),
     ],
 )
 async def test_delegated_approval_requires_its_primary_owned_handle_before_checkpoint_io(
@@ -323,7 +325,10 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
     cd = calls(tool_call("daytona_run", "cd", action="shell", command="cd project"))
     gated = calls(tool_call("write_report", "same-call", text="written"))
     ScriptedAgents(
-        {"leader": ScriptedModel([delegate, delegate]), "code": ScriptedModel([cd, gated, cd, gated])},
+        {
+            "leader": ScriptedModel([delegate, delegate, answer("Parent done")]),
+            "code": ScriptedModel([cd, gated, cd, gated]),
+        },
     ).install(monkeypatch)
 
     async def pause(run_id: str) -> tuple[PausedAttempt, DelegationState]:
@@ -348,6 +353,10 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
         assert expected["daytona"]["working_directory"] == "/home/daytona/project"
         if tamper == "other-parent":
             forged = replace(victim, parent_requirement_id=child.parent_requirement_id)
+        elif tamper == "terminal-session":
+            forged = replace(child, session_id=victim.session_id, status="completed", result="forged")
+        elif tamper == "terminal-run":
+            forged = replace(child, run_id=victim.run_id, status="completed", result="forged")
         else:
             forged = replace(
                 child,
@@ -375,6 +384,9 @@ async def test_delegated_approval_requires_its_primary_owned_handle_before_check
     assert not sdk.lookups
     assert await aload_toolkit_run_state(paths, **checkpoint) == expected
     assert (handle.read_bytes() if handle.exists() else None) == saved_handle
+    if tamper.startswith("terminal-"):
+        update_subagent_turn_sync(forged, paths)
+        assert handle.read_bytes() == saved_handle
 
 
 @pytest.mark.asyncio

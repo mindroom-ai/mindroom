@@ -220,6 +220,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
+Plugin API 1.60 adds [toolkit state across approval pauses](#toolkit-run-state).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.
@@ -422,6 +423,14 @@ Set `requires_primary_runtime=True` when the toolkit depends on primary-process 
 A worker builds a fresh toolkit for every call and accepts only JSON values and paths as arguments.
 Tool functions cannot accept reserved framework parameters (`agent`, `team`, `run_context`); read call context through `current_call()` instead.
 `requires_room_context` and `requires_primary_runtime` describe where a tool can run; they do not grant or replace tool authorization.
+
+### Toolkit run state
+
+A primary-process toolkit can carry state, such as a remote working directory, across an approval pause.
+Implement `Toolkit.snapshot_run_state()` to return a JSON-serializable mapping with no credentials or other secrets, or `None` to omit its state.
+Implement `Toolkit.restore_run_state(state)` to validate and restore that mapping in memory before any resumed calls; `None` means the checkpoint or toolkit entry is missing or invalid, not that it is safe to start fresh.
+If the toolkit refuses an unsafe restore, its calls should report the refusal and `Toolkit.run_state_refused()` should return `True` so MindRoom does not reuse that instance in later team delegations.
+For deferred tools, use `@register_tool_with_metadata(..., checkpoints_run_state=True)` so a pause captures their initial state even before the first call; the snapshot must work without connecting to a service.
 
 ### Approval aliases
 

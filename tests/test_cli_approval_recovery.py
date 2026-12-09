@@ -1437,13 +1437,13 @@ def _daytona_runtime(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("states", [None, {}], ids=["missing-checkpoint", "paused-before-binding"])
+@pytest.mark.parametrize("states", [None, {}], ids=["missing-checkpoint", "missing-daytona-key"])
 async def test_deferred_daytona_restore_distinguishes_missing_and_empty_checkpoints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     states: dict | None,
 ) -> None:
-    """A shell pause before Daytona was bound must not make Daytona refuse its first call on resume."""
+    """A missing key stays missing across checkpoints and refuses the first Daytona bind on resume."""
     remote = FakeDaytona(monkeypatch)
     runtime = _daytona_runtime(tmp_path, require_approval=False)
     store = create_agent_state_storage("helper", tmp_path)
@@ -1462,13 +1462,52 @@ async def test_deferred_daytona_restore_distinguishes_missing_and_empty_checkpoi
             assert catalog.is_deferred("daytona")
             assert catalog.snapshot_run_state() == states
             await catalog.bind(ToolKey("daytona", "daytona_run"))
-            snapshot = catalog.snapshot_run_state()
-            assert snapshot is not None
-            if states is None:
-                assert snapshot == {"daytona": {"version": 1, "legacy_missing": True}}
-            else:
-                assert snapshot["daytona"]["working_directory"] == "/home/daytona"
-                assert snapshot["daytona"]["established_sandbox_id"] is None
+            assert catalog.snapshot_run_state() == {"daytona": {"version": 1, "legacy_missing": True}}
+        finally:
+            await catalog.close()
+    assert not remote.created
+    assert not remote.lookups
+
+
+@pytest.mark.asyncio
+async def test_deferred_toolkit_restores_saved_state_even_without_registration_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deferred toolkit's actual checkpoint callbacks still govern its bind without a metadata opt-in."""
+    remote = FakeDaytona(monkeypatch)
+    runtime = _daytona_runtime(tmp_path, require_approval=False)
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    run = RunContext(run_id="run", user_id=runtime.requester_id, session=session)
+    with tool_runtime_context(runtime):
+        build = _minimal_build(runtime)
+        [daytona] = [toolkit for toolkit in build.surface.deferred if toolkit.name == "daytona"]
+        assert daytona.initial_snapshot is not None
+        initial = daytona.initial_snapshot()
+        assert initial is not None
+        states = {
+            "daytona": {**initial, "established_sandbox_id": "restored", "working_directory": "/home/daytona/project"},
+        }
+        surface = replace(
+            build.surface,
+            deferred=tuple(
+                replace(toolkit, checkpoints_run_state=False, initial_snapshot=None) if toolkit is daytona else toolkit
+                for toolkit in build.surface.deferred
+            ),
+        )
+        catalog = await prepare_minimal_catalog(
+            replace(build, surface=surface),
+            run=run,
+            storage=RunStorage(store, session, None),
+            delegation_depth=0,
+            initial_toolkit_state=InitialToolkitState(states),
+        )
+        try:
+            assert catalog.is_deferred("daytona")
+            assert catalog.snapshot_run_state() == states
+            await catalog.bind(ToolKey("daytona", "daytona_inspect"))
+            assert catalog.snapshot_run_state() == states
         finally:
             await catalog.close()
     assert not remote.created
@@ -1554,7 +1593,14 @@ async def test_a_deferred_daytona_tool_recovers_its_sandbox_and_directory_from_a
         untouched = store.get_run(run.run_id)
         assert isinstance(untouched, RunRecord)
         assert untouched.metadata == record.metadata
-        assert await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity) == {}
+        initial = await aload_toolkit_run_state(runtime.runtime_paths, **checkpoint_identity)
+        assert initial is not None
+        assert initial["daytona"]["working_directory"] == "/home/daytona"
+        assert initial["daytona"]["established_sandbox_id"] is None
+        assert initial["daytona"]["config_binding"]["sandbox_id"] is None
+        assert catalog.is_deferred("daytona")
+        assert not remote.lookups
+        assert not remote.created
         cd = await catalog.bind(ToolKey("daytona", "daytona_run"))
         chdir = {"action": "shell", "command": "cd /home/daytona/project"}
         _ = [event async for event in execute_agent_tool_call(cd, "cd", chdir)]
@@ -2329,6 +2375,122 @@ async def test_generated_cli_approval_rebuilds_and_authorizes_exact_function(
             await recover()
         assert searches == []
         response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_first_deferred_daytona_call_refuses_reloaded_config_after_unrelated_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume a minimal reply after approving a calculator call; Daytona must not contact the new sandbox."""
+    remote = FakeDaytona(monkeypatch)
+    for sandbox_id in ("sandbox-a", "sandbox-b"):
+        remote.add_sandbox(sandbox_id)
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell", "calculator", {"daytona": {"defer": True, "sandbox_id": "sandbox-a"}}],
+    )
+    get_runtime_credentials_manager(runtime.runtime_paths).save_credentials("daytona", {"api_key": "daytona-test-key"})
+    runtime.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+    )
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+        owner = shell_cli_owner(registry)
+        if args == "calculate":
+            toolkit, function, arguments = "calculator", "calculate", {"action": "add", "a": 2, "b": 3}
+        else:
+            assert args == "first Daytona call"
+            toolkit, function, arguments = "daytona", "daytona_run", {"action": "shell", "command": "cd project"}
+        queued = await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=uuid4(),
+                toolkit=toolkit,
+                function=function,
+                arguments=arguments,
+            ),
+        )
+        receipt = await settled_receipt(owner, queued["call_id"])
+        return str(receipt["outcome"])
+
+    async def stop_waiting(paused: PausedAttempt) -> None:
+        error = ResponsePausedForApproval(paused)
+        emit_cli_suspension(error)
+        raise error
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    provider = ScriptedProvider(
+        steps=[[("bash", {"command": "calculate"})], [("bash", {"command": "first Daytona call"})], "Done"],
+    )
+    provider.install(monkeypatch)
+    ctx = replace(
+        _turn_context(),
+        run_id=None,
+        agent_mode="minimal",
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
+    )
+    with (
+        tool_runtime_context(replace(runtime, cli_approval_handler=stop_waiting)),
+        pytest.raises(ResponsePausedForApproval) as raised,
+    ):
+        await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+
+    paused = raised.value.paused
+    states = await aload_toolkit_run_state(
+        runtime.runtime_paths,
+        session_id=paused.session_id,
+        run_id=paused.run_id,
+        agent_id="helper",
+    )
+    assert states is not None
+    assert states["daytona"]["config_binding"]["sandbox_id"] == "sandbox-a"
+    assert not remote.lookups
+    [waiting] = paused.requirements
+    continuation = approval_continuation(
+        state="claimed",
+        run_id=paused.run_id,
+        session_id=paused.session_id,
+        entity_name="helper",
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        requester_id=runtime.requester_id,
+        request_body=ctx.prompt,
+        cli_call=paused.cli_call,
+        calls=approval_calls_for_cli_pause(
+            paused,
+            "helper",
+            (RunRequirement(replace(waiting.tool_execution, confirmed=True)),),
+        ),
+    )
+    reloaded = replace(runtime, config=runtime.config.model_copy(deep=True))
+    reloaded.config.agents["helper"].tools = [
+        "shell",
+        "calculator",
+        {"daytona": {"defer": True, "sandbox_id": "sandbox-b"}},
+    ]
+    execution = _approval_execution(tmp_path, reloaded, monkeypatch, None)
+    with tool_runtime_context(reloaded):
+        result = await execution.continue_run(
+            continuation,
+            paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+            tool_context=reloaded,
+            tool_trace_collector=[],
+            quiet=False,
+            progress=None,
+            system_enrichment_items=(),
+        )
+
+    assert result.response_text.endswith("\n\nDone")
+    assert "sandbox configuration changed" in str(provider.requests[-1].messages)
+    assert not remote.lookups
+    assert not remote.created
 
 
 @pytest.mark.asyncio

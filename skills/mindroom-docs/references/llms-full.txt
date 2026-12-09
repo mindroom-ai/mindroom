@@ -18373,10 +18373,18 @@ agents:
 
 `daytona` runs code and shell commands in a remote Daytona sandbox.
 It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
-With `persistent: true`, the same sandbox is reused across calls within one reply, and each new reply creates a new sandbox unless `sandbox_id` is set.
-The working directory persists only within one reply, so later relative paths in that reply resolve from it and the next reply starts in `/home/daytona`.
+With `persistent: true`, Daytona reuses the same sandbox across calls within one reply, including after an approval pause.
+An explicit `sandbox_id` selects an existing sandbox even with `persistent: false`; without a `sandbox_id`, `persistent: false` creates a new sandbox for each call.
+The working directory also survives approval pauses in the same reply, so relative paths still resolve from it.
 Change it with `daytona_files(action="change_directory", ...)` or a standalone `daytona_run(action="shell", command="cd <directory>")` call.
-When no reusable sandbox is found, the tool creates one, even with `auto_create_sandbox: false`.
+A new reply starts in `/home/daytona`.
+Native and `mindroom-agent` CLI approvals preserve the reply's sandbox and working directory.
+After an approval pause, Daytona can reconnect only to an HTTP or HTTPS `api_url` without userinfo, a query, or a fragment.
+Calls waiting for approval in a background tool job continue in that same job.
+Without an explicit or previously selected sandbox ID, Daytona attempts to create a sandbox even when `auto_create_sandbox: false`.
+`auto_create_sandbox` controls whether Daytona tries a fallback if that initial creation or start fails.
+If an explicit or previously selected sandbox cannot be found or started, the tool returns an error instead of creating a replacement.
+If a paused reply's saved state is missing, invalid, or incompatible with the current sandbox configuration, retry the Daytona call in a new reply.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 
 `verify_ssl: false` disables TLS certificate checks for that Daytona toolkit instance, exposing its API key and sandbox traffic to anyone who can intercept the connection.
@@ -18396,7 +18404,7 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `sandbox_labels` | `text` | `{}` | JSON object of string label names and values. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Create a replacement sandbox when finding, creating, or starting one fails. |
+| `auto_create_sandbox` | `boolean` | `true` | Try a fallback sandbox if initial creation or startup fails. Without a sandbox ID, initial creation happens even when `false`. Never replace an explicit or established sandbox, including one restored on resume. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
 | `persistent` | `boolean` | `true` | Reuse one sandbox across calls within one reply. |
 | `sandbox_public` | `boolean` | `null` | Make created sandboxes public. |
@@ -20101,8 +20109,10 @@ The config sent to runners with each request, and the config file projected into
 
 Of the agents' data, dedicated Docker and Kubernetes workers mount only workspaces and shared directories, never the agent state roots around them, so sessions, memory, Mem0 data, and private-instance identity records stay out of every worker.
 The Kubernetes `static_runner` sidecar still mounts `agents`, `private_instances`, and `shared_directories` read-write, so records the primary treats as authority live below the primary-only `tracking/` directory instead: the invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, the shared-directory membership ledger, the contacts store, and the primary's copy of each private-instance owner record, together with their locks.
+Paused runs keep primary-process toolkit state in `tracking/toolkit_run_state/`; worker-writable conversation rows are never a source of sandbox state.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
+The primary checks the saved child's identity against its retained handle before resuming or settling a delegation; a worker-writable snapshot cannot change the handle's agent, session, or run identity.
 Agent and private-instance conversation databases stay in those directories, so opening a conversation store refuses a `sessions` directory or database file that is a link; the store's later operations do not check again (see [Known gaps](#known-gaps)).
 The runtime images link SQLite 3.53.3 or later instead of Debian's 3.46, which plays back a journal file planted beside a database and deletes whatever file the journal names as its super-journal; the newer library deletes only real super-journals, so a journal written beside a database the primary opens through Python's `sqlite3` cannot make the primary delete other files.
 Team memory lives in `team_memory/`, which no worker mounts; the one-time merge of the per-member team copies earlier releases kept below `agents/` reads file copies without following links, and opens only the Mem0 stores the runtime itself opens, and only when they hold nothing but directories and regular files.
@@ -20983,6 +20993,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
+Plugin API 1.60 adds [toolkit state across approval pauses](#toolkit-run-state).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
 The hook filter `agents=(ROUTER_AGENT_NAME,)` is deprecated since plugin API 1.33 and may go from 2027-01-01; a hook says [`scope="room"` or `scope="service"`](https://docs.mindroom.chat/hooks/#the-hook-decorator) instead.
@@ -21185,6 +21196,14 @@ Set `requires_primary_runtime=True` when the toolkit depends on primary-process 
 A worker builds a fresh toolkit for every call and accepts only JSON values and paths as arguments.
 Tool functions cannot accept reserved framework parameters (`agent`, `team`, `run_context`); read call context through `current_call()` instead.
 `requires_room_context` and `requires_primary_runtime` describe where a tool can run; they do not grant or replace tool authorization.
+
+### Toolkit run state
+
+A primary-process toolkit can carry state, such as a remote working directory, across an approval pause.
+Implement `Toolkit.snapshot_run_state()` to return a JSON-serializable mapping with no credentials or other secrets, or `None` to omit its state.
+Implement `Toolkit.restore_run_state(state)` to validate and restore that mapping in memory before any resumed calls; `None` means the checkpoint or toolkit entry is missing or invalid, not that it is safe to start fresh.
+If the toolkit refuses an unsafe restore, its calls should report the refusal and `Toolkit.run_state_refused()` should return `True` so MindRoom does not reuse that instance in later team delegations.
+For deferred tools, use `@register_tool_with_metadata(..., checkpoints_run_state=True)` so a pause captures their initial state even before the first call; the snapshot must work without connecting to a service.
 
 ### Approval aliases
 

@@ -1341,19 +1341,19 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     channel = ParentChannelState()
     # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
     async with subagent_liveness(child, runtime_paths):
+        reserve = partial(
+            reserve_child_turn,
+            child,
+            owner=caller_identity,
+            runtime_paths=runtime_paths,
+            parent_run_id=caller_run_id,
+        )
+        # Validate the primary-owned handle before either running or settling a retained child.
+        if not fresh:
+            await reserve(allow_create=False)
         if child.result is None:
             # Scope violations must propagate; they are not ordinary child failures.
             _validate_child_scope(child, target, caller_identity=caller_identity, config=config, depth=delegation_depth)
-            reserve = partial(
-                reserve_child_turn,
-                child,
-                owner=caller_identity,
-                runtime_paths=runtime_paths,
-                parent_run_id=caller_run_id,
-            )
-            # A resumed wait must resolve to its primary-owned handle before execution or failure settlement.
-            if not fresh:
-                await reserve(allow_create=False)
             try:
                 if fresh:
                     await start_child_turn(

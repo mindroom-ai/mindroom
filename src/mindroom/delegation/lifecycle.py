@@ -352,7 +352,7 @@ def note_child_run_id(
         child.requested_model_name = model_name
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
-    update_subagent_turn_sync(child, runtime_paths)
+    update_subagent_turn_sync(child, runtime_paths, allow_run_id_change=True)
 
 
 async def start_child_turn(

@@ -171,7 +171,7 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `sandbox_labels` | `text` | `{}` | JSON object of string label names and values. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Allow creating a sandbox when no explicit or previously selected sandbox ID is available. Never replace one on error. |
+| `auto_create_sandbox` | `boolean` | `true` | Try a fallback sandbox if initial creation or startup fails. Without a sandbox ID, initial creation happens even when `false`. Never replace an explicit or established sandbox, including one restored on resume. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
 | `persistent` | `boolean` | `true` | Reuse one sandbox across calls within one reply. |
 | `sandbox_public` | `boolean` | `null` | Make created sandboxes public. |
