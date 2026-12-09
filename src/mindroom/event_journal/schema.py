@@ -505,6 +505,21 @@ _TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS workflow_delegation_provenance (
+        root_job_id TEXT NOT NULL REFERENCES tool_jobs (job_id),
+        parent_delegation_id TEXT NOT NULL,
+        delegation_id TEXT NOT NULL,
+        child_agent_name TEXT NOT NULL,
+        child_run_id TEXT NOT NULL,
+        child_execution_identity_json TEXT NOT NULL,
+        storage_bindings_json TEXT NOT NULL,
+        spent_run_ids_json TEXT NOT NULL,
+        received BOOLEAN NOT NULL,
+        cost_unknown BOOLEAN NOT NULL,
+        PRIMARY KEY (root_job_id, parent_delegation_id, delegation_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS reply_messages (
         -- One agent or team reply: the single owner of what it shows, which
         -- span may change it, and the Stop facts that reach it. Presentations
@@ -957,6 +972,10 @@ _INDEXES = (
     ),
     # Interrupted-turn cost recovery resolves only the delegation IDs referenced by run receipts.
     "CREATE INDEX IF NOT EXISTS tool_jobs_delegation ON tool_jobs (delegation_id) WHERE delegation_id IS NOT NULL",
+    (
+        "CREATE INDEX IF NOT EXISTS workflow_delegation_received "
+        "ON workflow_delegation_provenance (root_job_id, parent_delegation_id) WHERE received"
+    ),
     # Prefix lookups seek cold non-inline jobs in byte order on both SQLite and PostgreSQL.
     ("CREATE INDEX IF NOT EXISTS tool_jobs_prefix ON tool_jobs (job_id/*bytes*/) WHERE cold AND NOT returned_inline"),
 )

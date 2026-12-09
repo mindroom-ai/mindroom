@@ -20,6 +20,7 @@ from mindroom.delegation.lifecycle import (
     budget_for_child_admission,
     child_budget_result,
     delegation_cost_limit,
+    mark_workflow_child_received,
     prepare_child_turn,
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
@@ -557,6 +558,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         except SubagentSessionError as error:
             return ToolOutcome(content=str(error), is_error=True)
         # The turn that made this call receives what the settled child cost.
+        await mark_workflow_child_received(child)
         direct = child if self._delegation_depth else None
         receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown, direct=direct)
         # The stable child record reference follows the child's answer.

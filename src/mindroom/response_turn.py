@@ -505,7 +505,7 @@ class TurnSinks:
     # Receives the failure the turn answered with a reply text, an attempt's or one no attempt handled.
     on_failed: Callable[[HandledAttempt], None] | None = None
     # Receives each attempt's run id and configured model name before the attempt starts.
-    on_attempt_start: Callable[[str, str], None] | None = None
+    on_attempt_start: Callable[[str, str], Awaitable[None]] | None = None
     # Receives each attempt's resolved configured model name before streaming starts.
     on_model_resolved: Callable[[str], None] | None = None
     # Reads the active model payload for terminal error metadata when a failure happens without a run record.

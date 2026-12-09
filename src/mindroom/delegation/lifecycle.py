@@ -62,6 +62,7 @@ from mindroom.delegation.state import (
 from mindroom.delegation.steering import format_steering_message
 from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
 from mindroom.delegation.workers import child_placement
+from mindroom.event_journal.tool_jobs import WorkflowChildBinding, WorkflowDelegationKey
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
@@ -104,6 +105,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
@@ -129,6 +131,7 @@ __all__ = [
     "detached_child_run_scope",
     "finish_child_turn",
     "live_delegation_config",
+    "mark_workflow_child_received",
     "note_child_run_id",
     "observe_child_event",
     "original_prompt",
@@ -142,6 +145,7 @@ __all__ = [
     "settle_child_response",
     "start_child_turn",
     "workflow_call_prompt",
+    "workflow_provenance_scope",
     "workflow_runs_agent",
 ]
 
@@ -214,6 +218,8 @@ class ChildRunObservation:
 
 
 _CHILD_RUN: ContextVar[ChildRunObservation | None] = ContextVar("delegation_child_run", default=None)
+type _WorkflowRoot = tuple[str, ToolJobRuntime]
+_WORKFLOW_ROOT: ContextVar[_WorkflowRoot | None] = ContextVar("workflow_delegation_root", default=None)
 
 
 def running_child_run() -> ChildRunObservation | None:
@@ -232,9 +238,19 @@ def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
 
 
 @contextmanager
+def workflow_provenance_scope(root: _WorkflowRoot | None) -> Iterator[None]:
+    """Record descendant admissions and handoffs against one workflow node job."""
+    token = _WORKFLOW_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _WORKFLOW_ROOT.reset(token)
+
+
+@contextmanager
 def detached_child_run_scope() -> Iterator[None]:
     """Begin an independent library invocation without the caller's delegation ancestry."""
-    with bind_child_run(None):
+    with bind_child_run(None), workflow_provenance_scope(None):
         yield
 
 
@@ -330,7 +346,38 @@ async def reserve_child_turn(
         child.adopt_retained_attempt(retained)
 
 
-def note_child_run_id(
+def _workflow_child(
+    child: DelegationChild,
+    parent_id: str | None,
+) -> tuple[ToolJobRuntime, WorkflowDelegationKey, WorkflowChildBinding] | None:
+    root = _WORKFLOW_ROOT.get()
+    if root is None or parent_id is None or child.workflow_run_id is not None:
+        return None  # The workflow node's own turn is already bound by its job adapter.
+    job_id, runtime = root
+    return (
+        runtime,
+        WorkflowDelegationKey(job_id, parent_id, child.delegation_id),
+        WorkflowChildBinding(
+            child.child_agent_name,
+            child.run_id,
+            json.dumps(child.execution_identity, sort_keys=True),
+            json.dumps(child.storage_bindings, sort_keys=True),
+        ),
+    )
+
+
+async def mark_workflow_child_received(child: DelegationChild) -> None:
+    """Record the handoff if this parent admitted that exact child."""
+    if provenance := _workflow_child(child, running_child_id()):
+        runtime, key, binding = provenance
+        await runtime.mark_workflow_child_received(
+            key,
+            binding,
+            cost_unknown=child.cost_unknown or child.cost_usd is None,
+        )
+
+
+async def note_child_run_id(
     child: DelegationChild,
     run_id: str,
     runtime_paths: RuntimePaths,
@@ -338,6 +385,11 @@ def note_child_run_id(
     model_name: str,
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
+    if run_id != child.run_id and (active := running_child_run()) is not None and active.child is child:
+        parent_id = active.parent.child.delegation_id if active.parent is not None else None
+        if provenance := _workflow_child(child, parent_id):
+            runtime, key, binding = provenance
+            await runtime.note_workflow_child_attempt(key, binding, run_id)
     child.run_id = run_id
     if model_name != child.model_name:
         # A model switch during the run is what the child's follow-ups ask for next.
@@ -368,6 +420,9 @@ async def start_child_turn(
             parent_delegation_id=parent_delegation_id,
         )
         child.record_locator = locator.to_dict()
+        if provenance := _workflow_child(child, parent_delegation_id):
+            runtime, key, binding = provenance
+            await runtime.admit_workflow_child(key, binding)
 
     await run_coroutine_until_complete(create_record())
 

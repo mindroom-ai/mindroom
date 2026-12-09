@@ -32,9 +32,12 @@ __all__ = [
     "DELEGATION_STATE_KEY",
     "RESTART_INTERRUPTION_REASON",
     "RUN_SUBAGENT",
+    "SPENT_DELEGATIONS_KEY",
     "SPENT_RUNS_KEY",
     "STEER_SUBAGENT",
     "TERMINAL_CHILD_STATUSES",
+    "WORKFLOW_PROVENANCE_START_KEY",
+    "WORKFLOW_PROVENANCE_VERSION_KEY",
     "ChildResponseRunner",
     "DelegationChild",
     "DelegationExecutor",
@@ -68,6 +71,9 @@ RUN_SUBAGENT = "run_subagent"
 CONTINUE_SUBAGENT = "continue_subagent"
 # Where the job of a workflow run's agent keeps the runs that restarts cut short before its current one, in its adapter.
 SPENT_RUNS_KEY = "spent_runs"
+SPENT_DELEGATIONS_KEY = "spent_delegations"  # A cut-short workflow run ID -> its parent delegation ID.
+WORKFLOW_PROVENANCE_VERSION_KEY = "workflow_provenance_version"
+WORKFLOW_PROVENANCE_START_KEY = "workflow_provenance_start"  # Number of turns started before provenance tracking.
 # Under this key the job of a workflow run's agent keeps which toolkit owns each call its paused turn asks about, so
 # the start that resumes the turn after a restart can ask again before it builds the agent.
 APPROVAL_TOOLKITS_KEY = "approval_toolkits"

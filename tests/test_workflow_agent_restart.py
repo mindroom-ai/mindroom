@@ -16,8 +16,10 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.config.models import ToolConfigEntry
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.state import WORKFLOW_PROVENANCE_VERSION_KEY
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -132,6 +134,40 @@ async def test_running_agent_is_continued_not_restarted_and_its_node_attaches(st
         1,
     )
     assert "<interrupted_task>\nDo the long task\n</interrupted_task>" in _sent(stack)
+
+
+@pytest.mark.asyncio
+async def test_restart_keeps_each_turns_received_delegations(stack: WorkflowStack) -> None:
+    """The cut-short and successor turns of one root job settle their own distinct descendants."""
+    config = stack.context.config.agents["watcher"]
+    config.tools.append(ToolConfigEntry(name="delegate"))
+    config.delegate_to = ["watcher"]
+    stack.owner_options.update(extra_tools=("workflow", "delegate"), delegate_to=("watcher",))
+    first = stack.child_script(
+        calls(tool_call("run_subagent", "first", agent_name="watcher", task="First help."), metrics=usage(2, 1)),
+        answer("First child.", usage(13, 1)),
+        [Await(asyncio.Event().wait)],
+    )
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: len(first.requests) == 3)
+    before = delegation_child(stack.node_job("@0"))
+
+    await _restarted(
+        stack,
+        calls(tool_call("run_subagent", "second", agent_name="watcher", task="Next help."), metrics=usage(2, 1)),
+        answer("Second child.", usage(23, 1)),
+        answer("Done.", usage(3, 1)),
+    )
+    assert await stack.result("@0", "agent", _PROMPT) == "Done."
+    job = stack.node_job("@0")
+    cut, successor = agent_nodes._job_turns(job)
+    assert cut.delegation_id == before.delegation_id != successor.delegation_id
+    assert job.adapter[WORKFLOW_PROVENANCE_VERSION_KEY] == 1
+    [earlier] = await stack.jobs.received_workflow_children(job.job_id, cut.delegation_id)
+    [later] = await stack.jobs.received_workflow_children(job.job_id, successor.delegation_id)
+    assert earlier.delegation_id != later.delegation_id
+    entries = [entry for entry in stack.tree_usage_entries() if "tokens" in entry]
+    assert sorted((entry["input_tokens"], entry["tokens"]["input_tokens"]) for entry in entries) == [(2, 15), (5, 28)]
 
 
 @pytest.mark.asyncio

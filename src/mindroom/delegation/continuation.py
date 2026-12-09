@@ -27,7 +27,10 @@ from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
     CONTINUE_SUBAGENT,
+    SPENT_DELEGATIONS_KEY,
     SPENT_RUNS_KEY,
+    WORKFLOW_PROVENANCE_START_KEY,
+    WORKFLOW_PROVENANCE_VERSION_KEY,
     interrupted_by_restart,
 )
 from mindroom.delegation.workers import validate_sandbox_child
@@ -235,7 +238,16 @@ async def _record_continuation_adapter(
     """Populate ``spec.adapter`` with the state a continuation job carries across further restarts."""
     if paused:
         # The same turn goes on, so the job keeps what it had saved beside its child.
-        spec.adapter.update({key: value for key, value in job.adapter.items() if key != "child"})
+        spec.adapter.update(
+            {key: value for key, value in job.adapter.items() if key not in ("child", WORKFLOW_PROVENANCE_VERSION_KEY)},
+        )
+    if child.workflow_run_id is not None:
+        if job.adapter.get(WORKFLOW_PROVENANCE_VERSION_KEY) != 1:
+            # Resuming after upgrade cannot authenticate descendants received before tracking was installed.
+            spec.adapter[WORKFLOW_PROVENANCE_START_KEY] = len(job.adapter.get(SPENT_RUNS_KEY, ())) + 1
+        elif WORKFLOW_PROVENANCE_START_KEY in job.adapter:
+            spec.adapter[WORKFLOW_PROVENANCE_START_KEY] = job.adapter[WORKFLOW_PROVENANCE_START_KEY]
+    if paused:
         return
     spec.adapter.update({_CONTINUATIONS_KEY: continuations, _PROMPT_KEY: prompt})
     if PARENT_CHANNEL_KEY in job.adapter:
@@ -243,6 +255,10 @@ async def _record_continuation_adapter(
     if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
+        spec.adapter[SPENT_DELEGATIONS_KEY] = {
+            **job.adapter.get(SPENT_DELEGATIONS_KEY, {}),
+            child.run_id: child.delegation_id,
+        }
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
         asked = await workflow_call_prompt(child) or _CALL_PROMPT_MARK

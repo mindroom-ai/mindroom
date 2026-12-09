@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.constants import JOB_ACKNOWLEDGED_BY_KEY, LEGACY_COST_ID, WORKFLOW_RECEIPT_PREFIX
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
-from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
+from mindroom.delegation.state import (
+    TERMINAL_CHILD_STATUSES,
+    WORKFLOW_PROVENANCE_VERSION_KEY,
+    DelegationChild,
+    interrupted_by_restart,
+)
 from mindroom.event_journal.tool_jobs import job_delegation_id_from_payload
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobRecoveryBlockedError, JobSpec
@@ -128,6 +133,8 @@ def delegation_job(
     saved one.
     """
     adapter: dict[str, Any] = {"child": child_snapshot(child)}
+    if child.workflow_run_id is not None:
+        adapter[WORKFLOW_PROVENANCE_VERSION_KEY] = 1
 
     async def run() -> BackgroundOutcome:
         try:

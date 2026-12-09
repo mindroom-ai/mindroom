@@ -15,7 +15,13 @@ from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
-from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
+from mindroom.event_journal.tool_jobs import (
+    ToolJobExistsError,
+    ToolJobSnapshotUpdate,
+    WorkflowChildBinding,
+    WorkflowDelegationKey,
+    _ToolJobOwnershipLostError,
+)
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
@@ -58,6 +64,42 @@ async def test_an_accepted_id_is_never_accepted_again(journal_store: EventJourna
     await second.take_ownership()
     with pytest.raises(ToolJobExistsError):
         await second.accept("job", "{}")
+
+
+@pytest.mark.asyncio
+async def test_workflow_provenance_lives_and_dies_with_the_root(journal_store: EventJournalStore) -> None:
+    """Only its owner can change the binding; only matching handoffs become readable."""
+    jobs = journal_store.tool_jobs("first")
+    await jobs.take_ownership()
+    await jobs.accept("root", "{}")
+    key = WorkflowDelegationKey("root", "parent", "child")
+    binding = WorkflowChildBinding("writer", "run", '{"session_id":"one"}', "{}")
+    wrong = binding._replace(execution_identity_json='{"session_id":"two"}')
+    await jobs.admit_workflow_child(key, binding)
+    with pytest.raises(ValueError, match="different child binding"):
+        await jobs.admit_workflow_child(key, wrong)
+    await jobs.mark_workflow_child_received(key, wrong, cost_unknown=True)
+    assert not await jobs.received_workflow_children("root", "parent")
+    await jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
+    await jobs.admit_workflow_child(key, binding)
+    [row] = await jobs.received_workflow_children("root", "parent")
+    assert row.binding == binding
+    assert not row.cost_unknown
+
+    newer = journal_store.tool_jobs("second")
+    await newer.take_ownership()
+    for write in (
+        jobs.admit_workflow_child(key, binding),
+        jobs.note_workflow_child_attempt(key, binding, "next"),
+        jobs.mark_workflow_child_received(key, binding, cost_unknown=True),
+        jobs.delete("root"),
+    ):
+        with pytest.raises(_ToolJobOwnershipLostError):
+            await write
+    assert await newer.received_workflow_children("root", "parent") == (row,)
+    await newer.delete("root")
+    assert await newer.load_by_id("root") is None
+    assert not await newer.received_workflow_children("root", "parent")
 
 
 @pytest.mark.asyncio
@@ -227,6 +269,7 @@ def _legacy_row(job_id: str, **overrides: object) -> tuple[str, str]:
 
 
 def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
+    tx.execute("DROP TABLE workflow_delegation_provenance")
     tx.execute("DROP TABLE tool_jobs")
     tx.execute(
         "CREATE TABLE tool_jobs (job_id TEXT NOT NULL PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",

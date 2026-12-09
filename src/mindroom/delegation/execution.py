@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -33,6 +33,7 @@ from mindroom.delegation.lifecycle import (
     delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
+    mark_workflow_child_received,
     note_child_run_id,
     observe_child_event,
     original_prompt,
@@ -40,6 +41,7 @@ from mindroom.delegation.lifecycle import (
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
+    workflow_provenance_scope,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
 from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
@@ -498,7 +500,7 @@ async def _execute_child(
             budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
             if budget.stop_if_exhausted(entity=child.child_agent_name):
                 return _ChildOutcome(response, toolkit_owners)
-            note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
+            await note_child_run_id(child, uuid4().hex, runtime_paths, model_name=switched_model)
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
                 child,
@@ -996,20 +998,21 @@ def delegation_call_job(
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
-            status, text = await _run_job_child(
-                child,
-                job_id=job_id,
-                owner=owner,
-                parent_run_id=parent_run_id,
-                run_child=run_child,
-                config=config,
-                runtime_paths=runtime_paths,
-                refresh_scheduler=refresh_scheduler,
-                runtime=runtime,
-                prompt=prompt,
-                paused=resumed,
-                carried_cost=carried_cost,
-            )
+            with workflow_provenance_scope((job_id, runtime)) if child.workflow_run_id is not None else nullcontext():
+                status, text = await _run_job_child(
+                    child,
+                    job_id=job_id,
+                    owner=owner,
+                    parent_run_id=parent_run_id,
+                    run_child=run_child,
+                    config=config,
+                    runtime_paths=runtime_paths,
+                    refresh_scheduler=refresh_scheduler,
+                    runtime=runtime,
+                    prompt=prompt,
+                    paused=resumed,
+                    carried_cost=carried_cost,
+                )
         except BaseException as error:
             await after_delegation(
                 hook_state,
@@ -1401,6 +1404,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # Completed and failed children both close the parent call and its after hook.
         receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
     # The turn the parent call's answer reaches receives what the child cost.
+    await mark_workflow_child_received(child)
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     failed = child.status != "completed"
     result = resolve_result(

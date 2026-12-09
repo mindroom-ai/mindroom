@@ -147,7 +147,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
             caller_execution_identity=owner,
         )
         await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
-    note_child_run_id(child, "advanced-run", paths, model_name="advanced-model")
+    await note_child_run_id(child, "advanced-run", paths, model_name="advanced-model")
 
     descendant = replace(
         child,
@@ -262,7 +262,7 @@ async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_pat
     child = replace(_child(), model_name="budget-model", requested_model_name="requested-model")
     stale = replace(child, model_name="stale-model", requested_model_name="stale-request", status="paused")
     await reserve_child_turn(child, owner=owner, runtime_paths=paths)
-    note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
+    await note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
 
     await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
 

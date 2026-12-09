@@ -405,7 +405,7 @@ async def test_crash_after_checkpoint_preserves_mid_turn_consumption_across_rest
         assert deleg.consumed
         assert deleg.adapter[JOB_ACKNOWLEDGED_BY_KEY] == "scheduled-run"
         assert restored.retained_jobs() == ()
-        assert _job_acknowledgers(await restored.delegation_jobs(("deleg-1",))) == {"deleg-1": "scheduled-run"}
+        assert _job_acknowledgers(await restored.receipt_jobs(("deleg-1",))) == {"deleg-1": "scheduled-run"}
 
         [inline_job] = [
             job for job in (await saved_jobs(paths.storage_root)).values() if job.tool_name == "inline_tool"

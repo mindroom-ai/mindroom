@@ -78,7 +78,12 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.event_journal.store import EventJournalStore, ToolJobStore
-    from mindroom.event_journal.tool_jobs import SavedToolJob
+    from mindroom.event_journal.tool_jobs import (
+        SavedToolJob,
+        WorkflowChildBinding,
+        WorkflowDelegationKey,
+        WorkflowDelegationProvenance,
+    )
     from mindroom.tool_jobs.execution_authority import JobTool
 
 __all__ = [
@@ -926,7 +931,38 @@ class ToolJobRuntime:
         """Return whether this runtime or its journal holds a job with *job_id*."""
         return job_id in self._entries or await self._store.load_by_id(job_id) is not None
 
-    async def delegation_jobs(self, delegation_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
+    async def admit_workflow_child(self, key: WorkflowDelegationKey, binding: WorkflowChildBinding) -> None:
+        """Bind a prepared delegation to its workflow parent before it runs."""
+        await self._store.admit_workflow_child(key, binding)
+
+    async def note_workflow_child_attempt(
+        self,
+        key: WorkflowDelegationKey,
+        binding: WorkflowChildBinding,
+        run_id: str,
+    ) -> None:
+        """Advance the run ID of a bound workflow child."""
+        await self._store.note_workflow_child_attempt(key, binding, run_id)
+
+    async def mark_workflow_child_received(
+        self,
+        key: WorkflowDelegationKey,
+        binding: WorkflowChildBinding,
+        *,
+        cost_unknown: bool,
+    ) -> None:
+        """Record that this workflow parent received the result of a bound child."""
+        await self._store.mark_workflow_child_received(key, binding, cost_unknown=cost_unknown)
+
+    async def received_workflow_children(
+        self,
+        root_job_id: str,
+        parent_delegation_id: str,
+    ) -> tuple[WorkflowDelegationProvenance, ...]:
+        """Return the primary-owned read addresses of the children a workflow turn received."""
+        return await self._store.received_workflow_children(root_job_id, parent_delegation_id)
+
+    async def _delegation_jobs(self, delegation_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
         """Return hot and cold delegation jobs matching *delegation_ids*, without hydrating cold rows."""
         wanted = frozenset(delegation_ids)
         if not wanted:
@@ -950,7 +986,7 @@ class ToolJobRuntime:
     async def receipt_jobs(self, receipt_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
         """Return jobs named by a reply's delegation or workflow receipts without hydrating cold rows."""
         delegations, workflows = _partition_receipt_ids(receipt_ids)
-        jobs = list(await self.delegation_jobs(delegations))
+        jobs = list(await self._delegation_jobs(delegations))
         for job_id in workflows:
             job = self.retained_job(job_id)
             if job is None and (row := await self._store.load_by_id(job_id)) is not None:

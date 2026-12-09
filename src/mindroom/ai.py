@@ -1666,7 +1666,7 @@ async def _stream_agent_attempt_chunks(
     attempt: _AgentAttempt,
     storage: RunStorage,
     state: _StreamingAttemptState,
-    on_attempt_start: Callable[[str, str], None] | None,
+    on_attempt_start: Callable[[str, str], Awaitable[None]] | None,
     include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
 ) -> AsyncGenerator[AIStreamChunk]:
@@ -1675,7 +1675,7 @@ async def _stream_agent_attempt_chunks(
     pipeline_timing = run_context.turn.pipeline_timing
     try:
         if on_attempt_start is not None:
-            on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
+            await on_attempt_start(attempt.run_id, run_context.prepared_run.runtime_model_name)
         request_context = _attempt_request_log_context(run_context)
         with bind_llm_request_log_context(**request_context):
             if pipeline_timing is not None:

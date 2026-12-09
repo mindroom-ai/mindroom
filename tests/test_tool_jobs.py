@@ -3117,7 +3117,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
         assert (await carried_job_cost({"empty": {}}, fail_load)).receipts == {}
         fail_load.assert_not_called()
         ran = {"run-1": receipts_metadata({"cold-deleg-1": 0.42})}
-        assert (await carried_job_cost(ran, restored.delegation_jobs)).receipts == {"cold-deleg-1": 0.42}
+        assert (await carried_job_cost(ran, restored.receipt_jobs)).receipts == {"cold-deleg-1": 0.42}
 
         store_cls = type(restored._store)
         original_load = store_cls.load_by_delegation_ids
@@ -3139,7 +3139,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
 
         with monkeypatch.context() as patch:
             patch.setattr(store_cls, "load_by_delegation_ids", promote_mid_await)
-            assert [j.job_id for j in await restored.delegation_jobs(("cold-deleg-1",))] == [cold_deleg_id]
+            assert [j.job_id for j in await restored.receipt_jobs(("cold-deleg-1",))] == [cold_deleg_id]
         assert cold_deleg_id in restored._entries
 
 

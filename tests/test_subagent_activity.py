@@ -712,7 +712,7 @@ async def test_frames_carry_the_model_the_child_runs_on(tmp_path: Path, monkeypa
     child = _child()
     feed = ActivityFeed.open(child, parent_delegation_id="p0", root_caller_agent_name="lead", sink=seen)
     assert (await seen.wait_for(1)).model_name == "fast"
-    lifecycle.note_child_run_id(child, "run-2", _runtime_paths(tmp_path), model_name="smart")
+    await lifecycle.note_child_run_id(child, "run-2", _runtime_paths(tmp_path), model_name="smart")
     switched = await seen.wait_for(2)
     assert subagents_module._run_meta(switched, full=False)["model"] == {"config": "smart"}
     feed.status("paused")
@@ -1724,7 +1724,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
         **_kwargs: object,
     ) -> TurnResult:
         assert sinks.on_attempt_start is not None
-        sinks.on_attempt_start("child-run", ctx.active_model_name)
+        await sinks.on_attempt_start("child-run", ctx.active_model_name)
         call = ReportedCall("call-bash", "bash", {"command": "echo hi"})
         await lifecycle.observe_child_event(ToolStarted(call=call))
         await lifecycle.observe_child_event(ToolProgress("call-bash", "line 1\nline 2"))

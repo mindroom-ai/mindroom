@@ -11,19 +11,23 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ToolConfigEntry
 from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import child_card_id
+from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_card_id, child_execution_identity
 from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
@@ -135,6 +139,59 @@ async def _paused_run(stack: WorkflowStack) -> RunRecord | None:
     """Return the run the agent's job names, as the child's own storage holds it."""
     child = delegation_child(stack.node_job("@0"))
     return await read_child_run(child, stack.context.config, stack.context.runtime_paths)
+
+
+@pytest.mark.asyncio
+async def test_unadmitted_terminal_child_on_approval_resume_is_not_provenance(gated: WorkflowStack) -> None:
+    """Resuming a parent can see a terminal child snapshot that never started; handoff must not admit it."""
+    config, paths = gated.context.config, gated.context.runtime_paths
+    config.agents["watcher"].tools.append(ToolConfigEntry(name="delegate"))
+    config.agents["watcher"].delegate_to = ["watcher"]
+    config.tool_approval.rules.append(ApprovalRuleConfig(match="run_subagent", action="require_approval"))
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(tool_call("run_subagent", "delegate", agent_name="watcher", task="Help.")),
+        answer("Done."),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["delegate"])
+    paused = await _paused_run(gated)
+    assert paused is not None
+    assert paused.tools
+    pause_id = paused.tools[0].pause_id
+    assert pause_id is not None
+    job = gated.node_job("@0")
+    parent = delegation_child(job)
+    fake_id = uuid4().hex
+    retained = replace(
+        parent,
+        delegation_id=fake_id,
+        subagent_id=fake_id,
+        run_id=uuid4().hex,
+        workflow_run_id=None,
+        status="completed",
+        result="Retained result.",
+        parent_requirement_id=pause_id,
+        record_locator={},
+        cost_usd=0.0,
+    )
+    state = DelegationState.from_metadata(paused.metadata)
+    assert not state.children
+    state.children.append(retained)
+    storage = create_session_storage(parent.child_agent_name, config, paths, child_execution_identity(parent))
+    assert storage.patch_run_metadata(paused.session_id, paused.run_id, {DELEGATION_STATE_KEY: state.to_dict()})
+
+    await cards.decide(f"{pause_id}:delegate")
+    assert await gated.result("@0", "agent", _PROMPT) == "Done."
+    assert "Retained result." in str(model.requests[-1].messages)
+    assert not await gated.jobs.received_workflow_children(job.job_id, parent.delegation_id)
+    row = await gated.jobs.journal.backend.read(
+        lambda tx: tx.fetchone(
+            "SELECT delegation_id FROM workflow_delegation_provenance WHERE root_job_id = ?",
+            (job.job_id,),
+        ),
+    )
+    assert row is None
 
 
 async def _waiting_on_two_cards(stack: WorkflowStack, *, decided: bool) -> _Cards:

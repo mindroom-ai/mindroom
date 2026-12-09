@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from . import approval_calls
 from .schema import SQLITE_DIALECT, TOOL_JOB_METADATA_COLUMNS
@@ -23,7 +23,11 @@ __all__ = [
     "SavedToolJob",
     "ToolJobExistsError",
     "ToolJobSnapshotUpdate",
+    "WorkflowChildBinding",
+    "WorkflowDelegationKey",
+    "WorkflowDelegationProvenance",
     "accept",
+    "admit_workflow_child",
     "delete",
     "is_workflow_node_payload",
     "job_delegation_id_from_payload",
@@ -36,6 +40,9 @@ __all__ = [
     "load_listable",
     "load_payload",
     "load_startup",
+    "mark_workflow_child_received",
+    "note_workflow_child_attempt",
+    "received_workflow_children",
     "require_ownership",
     "save_many",
     "take_ownership",
@@ -101,6 +108,135 @@ class ToolJobSnapshotUpdate:
     job_json: str
     result_payload_json: str | None
     approval_end_reason: str | None
+
+
+class WorkflowDelegationKey(NamedTuple):
+    """One delegation of a specific parent turn within a workflow node job."""
+
+    root_job_id: str
+    parent_delegation_id: str
+    delegation_id: str
+
+
+class WorkflowChildBinding(NamedTuple):
+    """The minimum storage address of a child attempt, without its task or persona."""
+
+    agent_name: str
+    run_id: str
+    execution_identity_json: str
+    storage_bindings_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowDelegationProvenance:
+    """A received delegation's primary-owned read address and attempt lineage."""
+
+    delegation_id: str
+    binding: WorkflowChildBinding
+    spent_run_ids: tuple[str, ...]
+    cost_unknown: bool
+
+
+_WORKFLOW_KEY = "root_job_id = ? AND parent_delegation_id = ? AND delegation_id = ?"
+
+
+def _workflow_binding(row: Row) -> WorkflowChildBinding:
+    return WorkflowChildBinding(
+        row["child_agent_name"],
+        row["child_run_id"],
+        row["child_execution_identity_json"],
+        row["storage_bindings_json"],
+    )
+
+
+def _workflow_child(transaction: Transaction, key: WorkflowDelegationKey) -> Row | None:
+    return transaction.fetchone(f"SELECT * FROM workflow_delegation_provenance WHERE {_WORKFLOW_KEY}", key)  # noqa: S608
+
+
+def admit_workflow_child(
+    transaction: Transaction,
+    runtime_generation: str,
+    key: WorkflowDelegationKey,
+    binding: WorkflowChildBinding,
+) -> None:
+    """Admit a child once; an identical re-admission leaves the existing state untouched."""
+    require_ownership(transaction, runtime_generation)
+    if (row := _workflow_child(transaction, key)) is not None:
+        current = _workflow_binding(row)
+        spent = json.loads(row["spent_run_ids_json"])
+        if binding != current._replace(run_id=spent[0] if spent else current.run_id):
+            msg = "Workflow delegation already has a different child binding."
+            raise ValueError(msg)
+        return
+    transaction.execute(
+        """
+        INSERT INTO workflow_delegation_provenance (
+            root_job_id, parent_delegation_id, delegation_id, child_agent_name, child_run_id,
+            child_execution_identity_json, storage_bindings_json, spent_run_ids_json, received, cost_unknown
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (*key, *binding, "[]", False, False),
+    )
+
+
+def note_workflow_child_attempt(
+    transaction: Transaction,
+    runtime_generation: str,
+    key: WorkflowDelegationKey,
+    binding: WorkflowChildBinding,
+    run_id: str,
+) -> None:
+    """Advance an admitted child's current attempt without changing its storage scope."""
+    require_ownership(transaction, runtime_generation)
+    row = _workflow_child(transaction, key)
+    if row is None or row["received"] or binding != _workflow_binding(row) or run_id == binding.run_id:
+        return
+    spent = json.loads(row["spent_run_ids_json"])
+    spent.append(binding.run_id)
+    transaction.execute(
+        f"UPDATE workflow_delegation_provenance SET child_run_id = ?, spent_run_ids_json = ? WHERE {_WORKFLOW_KEY}",  # noqa: S608
+        (run_id, json.dumps(spent), *key),
+    )
+
+
+def mark_workflow_child_received(
+    transaction: Transaction,
+    runtime_generation: str,
+    key: WorkflowDelegationKey,
+    binding: WorkflowChildBinding,
+    *,
+    cost_unknown: bool,
+) -> None:
+    """Record handoff only for the exact admitted address, never from a retained answer alone."""
+    require_ownership(transaction, runtime_generation)
+    if (row := _workflow_child(transaction, key)) is not None and binding == _workflow_binding(row):
+        transaction.execute(
+            f"UPDATE workflow_delegation_provenance SET received = ?, cost_unknown = ? WHERE {_WORKFLOW_KEY}",  # noqa: S608
+            (True, cost_unknown or bool(row["cost_unknown"]), *key),
+        )
+
+
+def received_workflow_children(
+    transaction: Transaction,
+    root_job_id: str,
+    parent_delegation_id: str,
+) -> tuple[WorkflowDelegationProvenance, ...]:
+    """Read only the children whose results reached this exact workflow parent turn."""
+    rows = transaction.fetchall(
+        """
+        SELECT * FROM workflow_delegation_provenance WHERE root_job_id = ? AND parent_delegation_id = ? AND received
+        """,
+        (root_job_id, parent_delegation_id),
+    )
+    return tuple(
+        WorkflowDelegationProvenance(
+            row["delegation_id"],
+            _workflow_binding(row),
+            tuple(json.loads(row["spent_run_ids_json"])),
+            bool(row["cost_unknown"]),
+        )
+        for row in rows
+    )
 
 
 def _delegation_child(kind: object, adapter: object) -> dict[object, object] | None:
@@ -306,8 +442,9 @@ def save_many(
 
 
 def delete(transaction: Transaction, runtime_generation: str, job_id: str) -> None:
-    """Forget one job together with its payload."""
+    """Forget one job together with its payload and workflow delegation provenance."""
     require_ownership(transaction, runtime_generation)
+    transaction.execute("DELETE FROM workflow_delegation_provenance WHERE root_job_id = ?", (job_id,))
     transaction.execute("DELETE FROM tool_jobs WHERE job_id = ?", (job_id,))
 
 

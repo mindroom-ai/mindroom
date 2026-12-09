@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -19,9 +20,11 @@ from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.models import ModelPricing
 from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
-from mindroom.delegation.background import child_snapshot, delegation_child
+from mindroom.delegation.background import delegation_child
+from mindroom.delegation.cost import receipts_metadata
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import SPENT_RUNS_KEY, DelegationChild, DelegationState
+from mindroom.delegation.state import DELEGATION_STATE_KEY, WORKFLOW_PROVENANCE_VERSION_KEY, DelegationState
+from mindroom.event_journal.tool_jobs import WorkflowChildBinding, WorkflowDelegationKey
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import (
     EVENT_TURN_ENDED,
@@ -64,7 +67,7 @@ from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_endings_characterization import _ECHO_TOOL, _turn, echo_tool  # noqa: F401 - pytest fixture
 from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_workflow_nested import _nested, _report
-from tests.tool_job_helpers import job_child, wait_for_status
+from tests.tool_job_helpers import job_child
 from tests.usage_helpers import usage_rows
 from tests.workflow_helpers import tool_args, workflow_stack
 
@@ -78,6 +81,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.delegation.recovery import ChildToolEvidence
+    from mindroom.delegation.state import DelegationChild
     from mindroom.hooks.context import TurnLifecycleContext, TurnPlanContext
     from mindroom.response_sources import SourceFate
     from mindroom.run_telemetry import RunTelemetry
@@ -318,7 +322,7 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         *,
         tool_evidence: ChildToolEvidence | None = None,
     ) -> RunRecord | None:
-        if unreadable and isinstance(child, DelegationChild) and child.child_agent_name == "writer":
+        if unreadable and isinstance(child, dict):
             msg = "Child evidence could not be read"
             raise OSError(msg)
         return await read_child_run(child, config, paths, tool_evidence=tool_evidence)
@@ -486,12 +490,24 @@ async def test_workflow_known_spend_can_be_incomplete(direct: tuple[_Turn, Workf
     assert report.cost_unknown is _payload(turn)["cost_unknown"] is True
 
 
+async def _accept_root(stack: WorkflowStack) -> None:
+    async def completed() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "Done.")
+
+    await stack.jobs.start_spec(
+        "root",
+        JobSpec(tool_name="workflow", adapter={}, operation=completed),
+        owner=stack.context.execution_identity,
+        depth=0,
+    )
+
+
 @pytest.mark.parametrize("overlap", [True, False], ids=["also-spent", "prior-only"])
 async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carries_it(
     direct: tuple[_Turn, WorkflowStack],
     overlap: bool,
 ) -> None:
-    """The same attempt can appear in a retained job's spent list and the final run's prior usage."""
+    """The same attempt can appear in primary attempt lineage and the final run's prior usage."""
     _, stack = direct
     owner = stack.context.execution_identity
     config, paths = stack.context.config, stack.context.runtime_paths
@@ -509,6 +525,15 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         status=RunStatus.cancelled,
         metrics=spent_metrics,
         tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup", is_error=True)],
+        provider_calls=[
+            ProviderCall(
+                provider_attempt_id="spent-call",
+                provider="OpenAI",
+                started_at=0,
+                duration_ms=1,
+                outcome="failed",
+            ),
+        ],
     )
     final = replace(
         spent,
@@ -517,24 +542,21 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         metrics=RunMetrics(tokens=usage(7, 2).tokens),
         metadata=with_prior_usage(None, {spent.run_id: spent_metrics}),
         tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup")],
+        provider_calls=[],
     )
     for record in (spent, final):
-        storage.save_run(session, record, record_usage=False)
+        storage.save_run(session, record, record_usage=True)
 
-    async def completed() -> BackgroundOutcome:
-        return BackgroundOutcome("completed", "Done.")
-
-    spec = JobSpec(
-        tool_name=owner.agent_name,
-        kind="delegation",
-        operation=completed,
-        adapter={"child": child_snapshot(child), SPENT_RUNS_KEY: [spent.run_id] if overlap else []},
-    )
-    await stack.jobs.start_spec(child.delegation_id, spec, owner=owner, depth=1)
-    await asyncio.wait_for(wait_for_status(stack.jobs, child.delegation_id, "completed"), SETTLE_TIMEOUT_SECONDS)
+    await _accept_root(stack)
+    key = WorkflowDelegationKey("root", "parent", child.delegation_id)
+    binding = WorkflowChildBinding(owner.agent_name, final.run_id, json.dumps(child.execution_identity), "{}")
+    initial = binding._replace(run_id=spent.run_id) if overlap else binding
+    await stack.jobs.admit_workflow_child(key, initial)
+    if overlap:
+        await stack.jobs.note_workflow_child_attempt(key, initial, final.run_id)
+    await stack.jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
     parent = RunRecord(
         run_id="parent",
-        metadata={RECEIVED_DELEGATIONS_KEY: [child.delegation_id]},
         tools=[ToolExecution(tool_call_id="", tool_name="anonymous") for _ in range(2)],
     )
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
@@ -543,12 +565,16 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
         None,
         runtime,
         "workflow",
+        root_job_id="root",
+        turn_delegation_id="parent",
+        provenance_tracked=True,
         node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )
     assert entry["tokens"] == usage(18, 5).tokens.to_dict()
     assert entry["tools"] == 4
     assert entry["tool_errors"] == 1
+    assert [call["provider_attempt_id"] for call in entry["provider_calls"]] == ["spent-call"]
 
 
 async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tuple[_Turn, WorkflowStack]) -> None:
@@ -565,6 +591,9 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
         None,
         runtime,
         "workflow",
+        root_job_id="root",
+        turn_delegation_id="parent",
+        provenance_tracked=True,
         node_name="node",
         evidence={run.run_id: tools},
     )
@@ -576,7 +605,7 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
     _, stack = direct
     owner = stack.context.execution_identity
     config, paths = stack.context.config, stack.context.runtime_paths
-    refs: dict[str, DirectChildRun] = {}
+    await _accept_root(stack)
     for run_id, is_error in [("first", True), ("second", False)]:
         identity = replace(owner, session_id=run_id)
         storage = create_session_storage(owner.agent_name, config, paths, identity)
@@ -590,14 +619,17 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
             tools=[ToolExecution(tool_call_id="call_1", tool_name="lookup", is_error=is_error)],
         )
         storage.save_run(session, record, record_usage=False)
-        refs[run_id] = {
-            "run_id": run_id,
-            "execution_identity": serialize_tool_execution_identity(identity),
-            "storage_bindings": {},
-        }
+        key = WorkflowDelegationKey("root", "parent", run_id)
+        binding = WorkflowChildBinding(
+            owner.agent_name,
+            run_id,
+            json.dumps(serialize_tool_execution_identity(identity)),
+            "{}",
+        )
+        await stack.jobs.admit_workflow_child(key, binding)
+        await stack.jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
     parent = RunRecord(
         run_id="parent",
-        metadata={DIRECT_CHILD_RUNS_KEY: refs},
         tools=[ToolExecution(tool_call_id="delegate", tool_name="run_subagent")],
     )
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
@@ -606,11 +638,151 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
         None,
         runtime,
         "workflow",
+        root_job_id="root",
+        turn_delegation_id="parent",
+        provenance_tracked=True,
         node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )
     assert entry["tools"] == 3
     assert entry["tool_errors"] == 1
+
+
+async def test_consecutive_subagent_turns_and_retry_are_counted_once(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Follow-ups reuse the session, not delegation provenance; a retried attempt keeps its own evidence."""
+    turn, stack = direct
+    config = turn.bot.config
+    config.agents["general"].tools = ["workflow", "delegate"]
+    config.agents["general"].delegate_to = ["writer"]
+    config.models["default"].pricing = ModelPricing(input=1, output=2)
+    _, ended = _planner(turn)
+    followup = tool_call("continue_subagent", "next", message="Next turn.")
+
+    async def bind_handle() -> None:
+        job = stack.node_job("@0")
+        [first] = await stack.jobs.received_workflow_children(job.job_id, delegation_child(job).delegation_id)
+        followup["function"]["arguments"] = json.dumps({"subagent_id": first.delegation_id, "message": "Next turn."})
+
+    stack.child_script(
+        calls(tool_call("run_subagent", "first", agent_name="writer", task="First turn."), metrics=usage(2, 1)),
+        [Await(bind_handle), *calls(followup, metrics=usage(3, 1))],
+        answer("Done.", usage(4, 1)),
+        agent="general",
+    )
+    stack.child_script(
+        answer("", usage(5, 1)),
+        answer("First result.", usage(7, 1)),
+        answer("Second result.", usage(11, 1)),
+        agent="writer",
+    )
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
+    task = await _start(turn, stack)
+    assert await stack.result("@0", "agent", {"prompt": "Delegate twice."}) == "Done."
+    job = stack.node_job("@0")
+    children = await stack.jobs.received_workflow_children(job.job_id, delegation_child(job).delegation_id)
+    assert len(children) == 2
+    assert len({child.binding.execution_identity_json for child in children}) == 1
+    assert sorted(len(child.spent_run_ids) for child in children) == [0, 1]
+    [entry] = [entry for entry in stack.tree_usage_entries() if "provider_calls" in entry]
+    assert (entry["tokens"], entry["tools"], len(entry["provider_calls"])) == (usage(32, 6).tokens.to_dict(), 2, 6)
+    report = await _finish_and_read_run(stack, task, ended)
+    assert report.tokens == usage(32, 6).tokens
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["tracked", "legacy"])
+async def test_workflow_settlement_ignores_run_metadata_descendants(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    """Even a real job and a readable child from another parent cannot enter this parent's telemetry."""
+    turn, stack = direct
+    turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    _, ended = _planner(turn)
+    stack.child_script(
+        calls(tool_call("thread_model", "read", action="get"), metrics=usage(100, 1)),
+        answer("Other parent.", usage(200, 1)),
+        answer("Own answer.", usage(3, 1)),
+        agent="general",
+    )
+    turn.bot.config.agents["general"].tools = ["workflow", "thread_model"]
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
+    task = await _start(turn, stack)
+    assert await stack.result("@0", "agent", {"prompt": "Other parent."}) == "Other parent."
+    assert await stack.result("@1", "agent", {"prompt": "Own answer."}) == "Own answer."
+    job, other_job = stack.node_job("@1"), stack.node_job("@0")
+    own, other = delegation_child(job), delegation_child(other_job)
+    other_run = await _stored_child_run(turn, other_job)
+    assert other_run.tools
+    assert other_run.provider_calls
+    binding = WorkflowChildBinding(
+        other.child_agent_name,
+        other.run_id,
+        json.dumps(other.execution_identity),
+        json.dumps(other.storage_bindings),
+    )
+    for key in (
+        WorkflowDelegationKey(job.job_id, other.delegation_id, other.delegation_id),
+        WorkflowDelegationKey(other_job.job_id, own.delegation_id, other.delegation_id),
+    ):
+        await stack.jobs.admit_workflow_child(key, binding)
+        await stack.jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
+    if legacy:
+        key = WorkflowDelegationKey(job.job_id, own.delegation_id, other.delegation_id)
+        await stack.jobs.admit_workflow_child(key, binding)
+        await stack.jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
+
+    async def read(
+        child: DelegationChild | DirectChildRun,
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        tool_evidence: ChildToolEvidence | None = None,
+    ) -> RunRecord | None:
+        run = await read_child_run(child, config, paths, tool_evidence=tool_evidence)
+        if run is None or run.run_id != own.run_id:
+            return run
+        return replace(
+            run,
+            metadata={
+                **(run.metadata or {}),
+                DIRECT_CHILD_RUNS_KEY: {
+                    other.run_id: {
+                        "run_id": other.run_id,
+                        "execution_identity": other.execution_identity,
+                        "storage_bindings": other.storage_bindings,
+                    },
+                },
+                DELEGATION_STATE_KEY: DelegationState(children=[other]).to_dict(),
+                RECEIVED_DELEGATIONS_KEY: [other.delegation_id],
+                **receipts_metadata({other.delegation_id: 10.0}),
+            },
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_nodes, "read_child_run", read)
+        if legacy:
+            job = replace(
+                job,
+                adapter={key: value for key, value in job.adapter.items() if key != WORKFLOW_PROVENANCE_VERSION_KEY},
+            )
+        reading, nodes = stack.status(stack.run_id)
+        node = next(node for node in nodes if node.key == "@1")
+        _, [(_, _, entry)] = await agent_nodes._job_outcome(
+            job,
+            agent_nodes.AgentRuntime(stack.jobs, turn.bot.config, turn.bot.runtime_paths),
+            reading,
+            node,
+        )
+    assert (entry["tokens"], entry["tools"], entry["cost_unknown"]) == (usage(3, 1).tokens.to_dict(), 0, legacy)
+    assert len(entry["provider_calls"]) == 1
+    assert entry["provider_calls"][0]["provider_attempt_id"] not in {
+        call.provider_attempt_id for call in other_run.provider_calls
+    }
+    await _finish_and_read_run(stack, task, ended)
 
 
 @pytest.mark.usefixtures("agent_cli_api")
@@ -664,6 +836,9 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     assert DIRECT_CHILD_RUNS_KEY in record.metadata, record.metadata
     [ref] = record.metadata[DIRECT_CHILD_RUNS_KEY].values()
     assert "workflow_run_id" not in ref
+    job = stack.node_job("@0")
+    [primary] = await stack.jobs.received_workflow_children(job.job_id, delegation_child(job).delegation_id)
+    assert primary.binding.run_id == ref["run_id"]
     delegated = await read_child_run(ref, turn.bot.config, turn.bot.runtime_paths)
     assert delegated is not None
     [call] = delegated.provider_calls

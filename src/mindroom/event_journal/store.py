@@ -435,6 +435,65 @@ class ToolJobStore:
             return ()
         return await self._backend.read(partial(tool_jobs.load_by_delegation_ids, delegation_ids=delegation_ids))
 
+    async def admit_workflow_child(
+        self,
+        key: tool_jobs.WorkflowDelegationKey,
+        binding: tool_jobs.WorkflowChildBinding,
+    ) -> None:
+        """Bind a prepared delegation to its workflow parent before it runs."""
+        await self._backend.write(
+            lambda transaction: tool_jobs.admit_workflow_child(transaction, self._runtime_generation, key, binding),
+        )
+
+    async def note_workflow_child_attempt(
+        self,
+        key: tool_jobs.WorkflowDelegationKey,
+        binding: tool_jobs.WorkflowChildBinding,
+        run_id: str,
+    ) -> None:
+        """Advance the run ID of a bound workflow child."""
+        await self._backend.write(
+            lambda transaction: tool_jobs.note_workflow_child_attempt(
+                transaction,
+                self._runtime_generation,
+                key,
+                binding,
+                run_id,
+            ),
+        )
+
+    async def mark_workflow_child_received(
+        self,
+        key: tool_jobs.WorkflowDelegationKey,
+        binding: tool_jobs.WorkflowChildBinding,
+        *,
+        cost_unknown: bool,
+    ) -> None:
+        """Record that this workflow parent received the result of a bound child."""
+        await self._backend.write(
+            lambda transaction: tool_jobs.mark_workflow_child_received(
+                transaction,
+                self._runtime_generation,
+                key,
+                binding,
+                cost_unknown=cost_unknown,
+            ),
+        )
+
+    async def received_workflow_children(
+        self,
+        root_job_id: str,
+        parent_delegation_id: str,
+    ) -> tuple[tool_jobs.WorkflowDelegationProvenance, ...]:
+        """Return the primary-owned read addresses of the children a workflow turn received."""
+        return await self._backend.read(
+            partial(
+                tool_jobs.received_workflow_children,
+                root_job_id=root_job_id,
+                parent_delegation_id=parent_delegation_id,
+            ),
+        )
+
     async def accept(self, job_id: str, job_json: str) -> None:
         """Save a newly accepted job, refusing an ID that is still saved."""
         await self._backend.write(

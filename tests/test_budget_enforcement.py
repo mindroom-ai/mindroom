@@ -316,7 +316,8 @@ def test_delegated_follow_up_returns_to_the_requested_model_under_budget(tmp_pat
     assert (follow_up.model_name, follow_up.requested_model_name) == ("default", "default")
 
 
-def test_delegated_follow_up_keeps_a_model_switched_to_during_the_run(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_delegated_follow_up_keeps_a_model_switched_to_during_the_run(tmp_path: Path) -> None:
     """A model the child switched to mid-run is what its follow-ups ask for, with or without budgets."""
     config = _delegation_config()
     config.models["alternate"] = ModelConfig(provider="openai", id="gpt-6-astra")
@@ -336,7 +337,7 @@ def test_delegated_follow_up_keeps_a_model_switched_to_during_the_run(tmp_path: 
         persona=None,
     )
 
-    note_child_run_id(child, "after-switch", runtime_paths, model_name="alternate")
+    await note_child_run_id(child, "after-switch", runtime_paths, model_name="alternate")
     follow_up = prepare_child_turn(
         "leader",
         "child",

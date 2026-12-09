@@ -694,6 +694,7 @@ visibility = [
     "mindroom._headless_workflow",
     "mindroom.approval.hook_events",
     "mindroom.delegation.background",
+    "mindroom.delegation.lifecycle",
     "mindroom.delegation.recovery",
     "mindroom.tool_jobs.client_cancel",
     "mindroom.tool_jobs.publication",
@@ -14209,6 +14210,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.event_journal",
     "mindroom.ai_policy",
     "mindroom.run_telemetry",
     "mindroom.delegation.steering",

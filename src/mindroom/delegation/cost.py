@@ -40,7 +40,6 @@ __all__ = [
     "received_subagent_cost_usd",
     "receiving_subagent_cost",
     "stored_by_id",
-    "stored_direct_runs",
     "stored_receipts",
     "subagent_cost_metadata",
 ]
@@ -228,7 +227,7 @@ def received_delegation_ids(metadata: Mapping[str, Any] | None) -> set[str]:
     return set((metadata or {}).get(RECEIVED_DELEGATIONS_KEY, ()))
 
 
-def stored_direct_runs(metadata: Mapping[str, Any] | None) -> dict[str, DirectChildRun]:
+def _stored_direct_runs(metadata: Mapping[str, Any] | None) -> dict[str, DirectChildRun]:
     """Return the storage references of direct child runs."""
     return (metadata or {}).get(DIRECT_CHILD_RUNS_KEY, {})
 
@@ -264,7 +263,7 @@ def subagent_cost_metadata(*stored: Mapping[str, Any] | None) -> dict[str, Any]:
     """Merge retained and newly received cost and evidence into the run's stored metadata."""
     cost = _RECEIVING.get() or SubagentCost()
     metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts)
-    direct = {key: ref for record in stored for key, ref in stored_direct_runs(record).items()}
+    direct = {key: ref for record in stored for key, ref in _stored_direct_runs(record).items()}
     if direct := direct | cost.direct:
         metadata[DIRECT_CHILD_RUNS_KEY] = direct
     return metadata | _received_metadata(cost.received.union(*map(received_delegation_ids, stored)))
