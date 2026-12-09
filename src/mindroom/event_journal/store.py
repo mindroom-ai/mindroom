@@ -435,6 +435,14 @@ class ToolJobStore:
             return ()
         return await self._backend.read(partial(tool_jobs.load_by_delegation_ids, delegation_ids=delegation_ids))
 
+    async def workflow_child_is_pending(
+        self,
+        key: tool_jobs.WorkflowDelegationKey,
+        binding: tool_jobs.WorkflowChildBinding,
+    ) -> bool:
+        """Return whether the exact child was admitted and has not yet handed off."""
+        return await self._backend.read(partial(tool_jobs.workflow_child_is_pending, key=key, binding=binding))
+
     async def admit_workflow_child(
         self,
         key: tool_jobs.WorkflowDelegationKey,

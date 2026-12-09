@@ -931,6 +931,10 @@ class ToolJobRuntime:
         """Return whether this runtime or its journal holds a job with *job_id*."""
         return job_id in self._entries or await self._store.load_by_id(job_id) is not None
 
+    async def workflow_child_is_pending(self, key: WorkflowDelegationKey, binding: WorkflowChildBinding) -> bool:
+        """Authenticate an executing descendant under the workflow parent that admitted it."""
+        return await self._store.workflow_child_is_pending(key, binding)
+
     async def admit_workflow_child(self, key: WorkflowDelegationKey, binding: WorkflowChildBinding) -> None:
         """Bind a prepared delegation to its workflow parent before it runs."""
         await self._store.admit_workflow_child(key, binding)

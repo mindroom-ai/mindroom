@@ -186,6 +186,7 @@ class ChildRunObservation:
     # What the subagent turns whose results the child's run received cost, which its settlement adds to its own.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     budget_hard_stop: bool = False
+    workflow_key: WorkflowDelegationKey | None = None
 
     def restore_approval_spend(self, carried_cost: SubagentCost | None) -> None:
         """Charge settled descendants of this paused run, excluding receipts already deducted at restart."""
@@ -218,7 +219,7 @@ class ChildRunObservation:
 
 
 _CHILD_RUN: ContextVar[ChildRunObservation | None] = ContextVar("delegation_child_run", default=None)
-type _WorkflowRoot = tuple[str, ToolJobRuntime]
+type _WorkflowRoot = tuple[str, ToolJobRuntime, DelegationChild]
 _WORKFLOW_ROOT: ContextVar[_WorkflowRoot | None] = ContextVar("workflow_delegation_root", default=None)
 
 
@@ -348,12 +349,19 @@ async def reserve_child_turn(
 
 def _workflow_child(
     child: DelegationChild,
-    parent_id: str | None,
+    parent: ChildRunObservation | None,
 ) -> tuple[ToolJobRuntime, WorkflowDelegationKey, WorkflowChildBinding] | None:
     root = _WORKFLOW_ROOT.get()
-    if root is None or parent_id is None or child.workflow_run_id is not None:
+    if root is None or parent is None or child.workflow_run_id is not None:
         return None  # The workflow node's own turn is already bound by its job adapter.
-    job_id, runtime = root
+    job_id, runtime, root_child = root
+    if parent.child is root_child:
+        # The job runs the exact primary child object it used to build its adapter.
+        parent_id = root_child.delegation_id
+    elif parent.workflow_key is not None and parent.workflow_key.root_job_id == job_id:
+        parent_id = parent.workflow_key.delegation_id
+    else:
+        return None
     return (
         runtime,
         WorkflowDelegationKey(job_id, parent_id, child.delegation_id),
@@ -366,9 +374,21 @@ def _workflow_child(
     )
 
 
+async def _authenticated_workflow_key(
+    child: DelegationChild,
+    parent: ChildRunObservation | None,
+) -> WorkflowDelegationKey | None:
+    # An approval resume can reconstruct a child from session metadata, so being active is not proof of admission.
+    if provenance := _workflow_child(child, parent):
+        runtime, key, binding = provenance
+        if await runtime.workflow_child_is_pending(key, binding):
+            return key
+    return None
+
+
 async def mark_workflow_child_received(child: DelegationChild) -> None:
     """Record the handoff if this parent admitted that exact child."""
-    if provenance := _workflow_child(child, running_child_id()):
+    if provenance := _workflow_child(child, running_child_run()):
         runtime, key, binding = provenance
         await runtime.mark_workflow_child_received(
             key,
@@ -385,11 +405,15 @@ async def note_child_run_id(
     model_name: str,
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
-    if run_id != child.run_id and (active := running_child_run()) is not None and active.child is child:
-        parent_id = active.parent.child.delegation_id if active.parent is not None else None
-        if provenance := _workflow_child(child, parent_id):
-            runtime, key, binding = provenance
-            await runtime.note_workflow_child_attempt(key, binding, run_id)
+    if (
+        run_id != child.run_id
+        and (active := running_child_run()) is not None
+        and active.child is child
+        and (provenance := _workflow_child(child, active.parent)) is not None
+        and active.workflow_key == provenance[1]
+    ):
+        runtime, key, binding = provenance
+        await runtime.note_workflow_child_attempt(key, binding, run_id)
     child.run_id = run_id
     if model_name != child.model_name:
         # A model switch during the run is what the child's follow-ups ask for next.
@@ -408,7 +432,8 @@ async def start_child_turn(
     caller_execution_identity: ToolExecutionIdentity | None,
 ) -> None:
     """Create and bind the audit record before startup cancellation can propagate."""
-    parent_delegation_id = running_child_id()
+    parent = running_child_run()
+    parent_delegation_id = None if parent is None else parent.child.delegation_id
 
     async def create_record() -> None:
         locator = await start_child_record(
@@ -420,7 +445,7 @@ async def start_child_turn(
             parent_delegation_id=parent_delegation_id,
         )
         child.record_locator = locator.to_dict()
-        if provenance := _workflow_child(child, parent_delegation_id):
+        if provenance := _workflow_child(child, parent):
             runtime, key, binding = provenance
             await runtime.admit_workflow_child(key, binding)
 
@@ -861,6 +886,7 @@ async def child_run_context(
         subagent_cost=received,
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
+        workflow_key=await _authenticated_workflow_key(child, parent),
     )
     _open_feed(observation, context)
     budget = _register_child_budget(child, parent)

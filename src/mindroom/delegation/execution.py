@@ -998,7 +998,12 @@ def delegation_call_job(
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
-            with workflow_provenance_scope((job_id, runtime)) if child.workflow_run_id is not None else nullcontext():
+            scope = (
+                workflow_provenance_scope((job_id, runtime, child))
+                if child.workflow_run_id is not None
+                else nullcontext()
+            )
+            with scope:
                 status, text = await _run_job_child(
                     child,
                     job_id=job_id,

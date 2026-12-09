@@ -200,6 +200,61 @@ async def test_unadmitted_terminal_child_on_approval_resume_is_not_provenance(ga
     assert row is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatched", [False, True], ids=["admitted", "mismatched"])
+async def test_approval_resume_authenticates_the_parent_of_new_delegations(
+    gated: WorkflowStack,
+    mismatched: bool,
+) -> None:
+    """Only the admitted branch, not a different retained attempt claiming its ID, can record new children."""
+    config, paths = gated.context.config, gated.context.runtime_paths
+    config.agents["watcher"].tools.append(ToolConfigEntry(name="delegate"))
+    config.agents["watcher"].delegate_to = ["watcher"]
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(
+        calls(tool_call("run_subagent", "delegate", agent_name="watcher", task="Branch.")),
+        calls(tool_call("append", "c1", line="a")),
+        calls(tool_call("run_subagent", "nested", agent_name="watcher", task="Nested help.")),
+        answer("Nested result."),
+        answer("Branch done."),
+        answer("Done."),
+    )
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["c1"])
+    paused = await _paused_run(gated)
+    assert paused is not None
+    job = gated.node_job("@0")
+    parent = delegation_child(job)
+    state = DelegationState.from_metadata(paused.metadata)
+    [branch] = state.children
+    assert state.pending_child_id == branch.delegation_id
+    [pending] = state.pending_tools
+    if mismatched:
+        branch_run = await read_child_run(branch, config, paths)
+        assert branch_run is not None
+        assert branch_run.status is RunStatus.paused
+        branch_store = create_session_storage(branch.child_agent_name, config, paths, child_execution_identity(branch))
+        session = branch_store.load_session(branch.session_id)
+        assert session is not None
+        # Use another valid-looking paused attempt and an unused handle while claiming the admitted delegation ID.
+        branch.run_id = uuid4().hex
+        branch.subagent_id = uuid4().hex
+        branch_store.save_run(session, replace(branch_run, run_id=branch.run_id), record_usage=False)
+        storage = create_session_storage(parent.child_agent_name, config, paths, child_execution_identity(parent))
+        assert storage.patch_run_metadata(paused.session_id, paused.run_id, {DELEGATION_STATE_KEY: state.to_dict()})
+
+    await cards.decide(pending["tool_call_id"])
+    assert await gated.result("@0", "agent", _PROMPT) == "Done."
+    assert "Nested result." in str(model.requests[-2].messages)
+    children = await gated.jobs.journal.backend.read(
+        lambda tx: tx.fetchall(
+            "SELECT received FROM workflow_delegation_provenance WHERE root_job_id = ? AND parent_delegation_id = ?",
+            (job.job_id, branch.delegation_id),
+        ),
+    )
+    assert [bool(row["received"]) for row in children] == ([] if mismatched else [True])
+
+
 async def _waiting_on_two_cards(stack: WorkflowStack, *, decided: bool) -> _Cards:
     """Let the agent write `a` after its approval, then ask for `b` and `c` at once; with *decided*, approve `b`."""
     cards: _Cards = stack.cards  # type: ignore[attr-defined]

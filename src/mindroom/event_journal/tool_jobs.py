@@ -48,6 +48,7 @@ __all__ = [
     "take_ownership",
     "tool_job_updated_at_us",
     "upgrade_tool_jobs_metadata",
+    "workflow_child_is_pending",
 ]
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -151,6 +152,16 @@ def _workflow_binding(row: Row) -> WorkflowChildBinding:
 
 def _workflow_child(transaction: Transaction, key: WorkflowDelegationKey) -> Row | None:
     return transaction.fetchone(f"SELECT * FROM workflow_delegation_provenance WHERE {_WORKFLOW_KEY}", key)  # noqa: S608
+
+
+def workflow_child_is_pending(
+    transaction: Transaction,
+    key: WorkflowDelegationKey,
+    binding: WorkflowChildBinding,
+) -> bool:
+    """Authenticate an active child turn against its primary admission, not a retained response."""
+    row = _workflow_child(transaction, key)
+    return row is not None and not row["received"] and binding == _workflow_binding(row)
 
 
 def admit_workflow_child(

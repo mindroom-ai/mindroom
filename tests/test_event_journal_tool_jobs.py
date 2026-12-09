@@ -79,12 +79,16 @@ async def test_workflow_provenance_lives_and_dies_with_the_root(
     key = WorkflowDelegationKey("root", "parent", "child")
     binding = WorkflowChildBinding("writer", "run", '{"session_id":"one"}', "{}")
     wrong = binding._replace(execution_identity_json='{"session_id":"two"}')
+    assert not await jobs.workflow_child_is_pending(key, binding)
     await jobs.admit_workflow_child(key, binding)
+    assert await jobs.workflow_child_is_pending(key, binding)
+    assert not await jobs.workflow_child_is_pending(key, wrong)
     with pytest.raises(ValueError, match="different child binding"):
         await jobs.admit_workflow_child(key, wrong)
     await jobs.mark_workflow_child_received(key, wrong, cost_unknown=True)
     assert not await jobs.received_workflow_children("root", "parent")
     await jobs.mark_workflow_child_received(key, binding, cost_unknown=False)
+    assert not await jobs.workflow_child_is_pending(key, binding)
     await jobs.admit_workflow_child(key, binding)
     [row] = await jobs.received_workflow_children("root", "parent")
     assert row.binding == binding
