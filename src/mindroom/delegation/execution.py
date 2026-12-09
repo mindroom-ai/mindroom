@@ -1177,7 +1177,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if retained is None and budget_refusal is not None:
         return resolve_result(budget_refusal, failed=True)
     try:
-        max_cost_usd = delegation_cost_limit(args.get("max_cost_usd"))
+        max_cost_usd = delegation_cost_limit(args.get("max_cost_usd"), remaining_usd=remaining)
     except ValueError as exc:
         return resolve_result(str(exc), failed=True)
     target = await resolve_delegation_target(

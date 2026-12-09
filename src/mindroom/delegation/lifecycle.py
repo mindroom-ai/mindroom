@@ -613,14 +613,11 @@ def child_usage_hook(config: Config) -> BeforeRequestHook:
     return publish_usage
 
 
-def delegation_cost_limit(value: object, *, cap_parent: str | None = None) -> float | None:
-    """Validate an explicit child cap and clamp it to headroom under its enclosing scope."""
+def delegation_cost_limit(value: object, *, remaining_usd: float) -> float | None:
+    """Validate an explicit child cap and clamp it to the headroom used for admission."""
     limit = validate_max_cost_usd(value)
-    if limit is not None and (budget := current_run_cost_budget()) is not None:
-        remaining = budget.remaining_for_child(cap_parent)
-        if remaining > 0:
-            return min(limit, remaining)
-    return limit
+    # Admission handles exhausted budgets separately, including calls already in flight.
+    return min(limit, remaining_usd) if limit is not None and remaining_usd > 0 else limit
 
 
 def child_budget_result(child: DelegationChild, text: str, receipt: str) -> str:

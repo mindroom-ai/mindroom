@@ -10,6 +10,7 @@ import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from math import inf
 from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
@@ -333,12 +334,12 @@ def _node_delegation_arguments(
     source: dict[str, object],
     correction_cap_usd: float | None,
     *,
-    cap_parent: str | None,
+    remaining_usd: float,
 ) -> tuple[dict[str, object], float | None]:
     arguments = {_RENAMED.get(name, name): value for name, value in source.items() if name in _OPTIONS}
     try:
         raw_cap = arguments.get("max_cost_usd") if correction_cap_usd is None else correction_cap_usd
-        cap = delegation_cost_limit(raw_cap, cap_parent=cap_parent)
+        cap = delegation_cost_limit(raw_cap, remaining_usd=remaining_usd)
     except ValueError as exc:
         raise AgentNodeError(str(exc)) from exc
     return arguments, cap
@@ -358,12 +359,12 @@ def _prepare_turn_spec(
     correction: str | None,
     correction_cap_usd: float | None,
     previous: DelegationChild | None,
-    cap_parent: str | None,
+    remaining_usd: float,
 ) -> tuple[DelegationTarget, DelegationChild, JobSpec]:
     """Resolve a fresh or continued child target, authorize it under `workflow`, and build its job spec."""
     config, paths, caller = context.current_config, context.runtime_paths, run.agent_name
     source = session.request if session is not None else node.request
-    arguments, max_cost_usd = _node_delegation_arguments(source, correction_cap_usd, cap_parent=cap_parent)
+    arguments, max_cost_usd = _node_delegation_arguments(source, correction_cap_usd, remaining_usd=remaining_usd)
     if session is not None:
         arguments["task"] = prompt
     if correction is None and follow_up is not None:
@@ -597,7 +598,7 @@ async def launch_child(
             correction=correction,
             correction_cap_usd=correction_cap_usd,
             previous=previous,
-            cap_parent=cap_parent,
+            remaining_usd=inf if budget is None else budget.remaining_for_child(cap_parent),
         )
         handle = DispatchHandle(
             "job",
