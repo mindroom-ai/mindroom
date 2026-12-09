@@ -16772,11 +16772,6 @@ depends_on = ["mindroom.constants"]
 visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.knowledge_graph.store"]
 
 [[modules]]
-path = "mindroom.knowledge_graph.embedded_server"
-depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.knowledge_graph.store"]
-
-[[modules]]
 path = "mindroom.knowledge_graph.clients"
 depends_on = [
     "mindroom.llm",
@@ -16818,9 +16813,9 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.clients",
-    "mindroom.knowledge_graph.embedded_server",
     "mindroom.knowledge_graph.extraction",
     "mindroom.knowledge_graph.names",
+    "mindroom.knowledge_graph.scope",
     "mindroom.knowledge_graph.usage",
     "mindroom.tool_system.dependencies",
     "mindroom.providers.model_http_client",

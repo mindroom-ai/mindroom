@@ -64,7 +64,7 @@ def test_graph_name_is_stable_and_hides_the_scope() -> None:
     signature = ("openai", "text-embedding-3-small", "", "1536")
     name = _graph_name("private_instances/abc/pal", signature)
     assert name == _graph_name("private_instances/abc/pal", signature)
-    assert re.fullmatch(r"kg_[0-9a-f]{24}", name)
+    assert re.fullmatch(r"kg_relate_[0-9a-f]{24}", name)
     assert "pal" not in name
 
 
@@ -87,7 +87,7 @@ def test_embedder_prefixes_change_the_graph_name(tmp_path: Path) -> None:
 
 
 def test_a_new_generation_names_new_graphs(tmp_path: Path) -> None:
-    """Raising the generation starts every graph over under a new name, and the first one keeps existing graphs."""
+    """The backend cutover and later generation bumps all start new graphs with fresh ingestion progress."""
     paths = _paths(tmp_path)
     first = graph_scope("mind", _config(), paths, None).graph_name
     rebuilt = _config()
@@ -96,8 +96,8 @@ def test_a_new_generation_names_new_graphs(tmp_path: Path) -> None:
     second = graph_scope("mind", rebuilt, paths, None).graph_name
     rebuilt.knowledge_graph.generation = 2
 
-    # The name every graph had before generations existed, so upgrading does not start graphs over.
-    assert first == "kg_73840b33d9c5004c75e430fc"
+    # Relate must not inherit the FalkorDB graph's ingestion progress and silently stay empty.
+    assert first != "kg_73840b33d9c5004c75e430fc"
     assert len({first, second, graph_scope("mind", rebuilt, paths, None).graph_name}) == 3
 
 

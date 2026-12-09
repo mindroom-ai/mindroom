@@ -26,6 +26,7 @@ from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
+from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.orchestration import storage_preparation
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.orchestrator import main
@@ -545,7 +546,10 @@ async def test_fresh_split_startup_does_not_stamp_before_finalization(
 def postgres_storage_config(monkeypatch: pytest.MonkeyPatch) -> Config:
     """Exercise filesystem preparation with PostgreSQL connectivity stubbed at its boundary."""
     monkeypatch.setattr(agent_storage, "get_postgres_backend", Mock())
-    return Config(session_storage=StoreDatabaseConfig(backend="postgres"))
+    return Config(
+        agents={"code": AgentConfig(display_name="Code")},
+        session_storage=StoreDatabaseConfig(backend="postgres"),
+    )
 
 
 async def _prepare_postgres_storage(paths: RuntimePaths, config: Config) -> tuple[str, ...]:
@@ -570,22 +574,29 @@ async def test_postgres_startup_stamps_storage_without_pending_sqlite_conversion
     *,
     retained_ledger: bool,
 ) -> None:
-    """Fresh volumes and unstamped volumes with already-current files both converge."""
+    """Fresh volumes and volumes with current or retired cursors can be stamped."""
     root, sessions = tmp_path / "data", tmp_path / "sessions"
     paths = _paths(root, sessions)
+    graph_progress = root / "knowledge_graph" / "ingestion"
+    retired = graph_progress / "kg_73840b33d9c5004c75e430fc.json"
+    retired_progress = b'{"sessions":{"session":{"markers":{"conversation":[1,"run",0]}}}}'
     if retained_ledger:
         create_agent_state_storage("code", sessions / "agents" / "code")
         _write(root / "tracking" / "memory_auto_flush.json", b'{"scopes":{"agents/code":{"session":{"seq":1}}}}')
+        graph = graph_scope("code", postgres_storage_config, paths, None)
         _write(
-            root / "knowledge_graph" / "ingestion" / "code.json",
+            graph_progress / f"{graph.graph_name}.json",
             b'{"sessions":{"session":{"markers":{"conversation":[1,0]}}},"postgres_sessions":{}}',
         )
+        _write(retired, retired_progress)
     initial = check_storage_format(paths)
     blockers = await _prepare_postgres_storage(paths, postgres_storage_config)
     assert blockers == ()
     volumes = finalize_storage_format(paths, blockers=blockers, initial_statuses=initial)
     assert len(volumes) == 2
     assert all(volume.status == "current" and volume.stamp_path.is_file() for volume in volumes)
+    if retained_ledger:
+        assert retired.read_bytes() == retired_progress
 
 
 @pytest.mark.asyncio
@@ -629,8 +640,9 @@ async def test_postgres_startup_withholds_stamp_for_unconverted_sqlite_storage(
             b'{"scopes":{"agents/code":{"session":{"marker":[1,"run"]}}}}',
         )
     else:
+        graph = graph_scope("code", postgres_storage_config, paths, None)
         legacy = _write(
-            root / "knowledge_graph" / "ingestion" / "code.json",
+            root / "knowledge_graph" / "ingestion" / f"{graph.graph_name}.json",
             b'{"sessions":{"session":{"markers":{"conversation":[1,"run",0]}}}}',
         )
     before = legacy.read_bytes()

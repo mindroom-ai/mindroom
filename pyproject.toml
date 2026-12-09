@@ -303,11 +303,9 @@ knowledge_excel = [
   "xlrd>=2.0.2",
 ]
 knowledge_graph = [
-  # Our FalkorDB adapter subclasses the driver and rewrites its generated queries.
-  "graphiti-core[falkordblite]==0.32.1",
-  # C parser for FalkorDB replies; redis-py parses large ones in pure Python on the event loop otherwise.
-  "hiredis",
-  "psutil",
+  # Our RelateDB adapter subclasses the driver and rewrites its generated queries.
+  "graphiti-core[relate]==0.32.1",
+  "relate-db==1.0.1",              # The lazy loader checks direct requirements, not Graphiti's transitive pin.
 ]
 kubernetes = [
   "kubernetes>=37",

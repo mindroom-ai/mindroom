@@ -94,6 +94,13 @@ Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom 
 
 Recheck approval rules and any saved scripts that called the old functions.
 
+## Upgrading the knowledge graph store to RelateDB
+
+Upgrading from FalkorDB starts an empty RelateDB store for each scope under `knowledge_graph/relate/`.
+The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
+The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
+See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
+
 ## Upgrading to the `filesystem` toolkit
 
 The `file` and `coding` tools are now one toolkit, [`filesystem`](https://docs.mindroom.chat/tools/execution-and-coding/#filesystem), with the functions `coding` had.
