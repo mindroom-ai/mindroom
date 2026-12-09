@@ -58,7 +58,7 @@ from mindroom.desktop.provider import (
     _capture_macos_window,
 )
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from tests.desktop_helpers import APP_ID, FakeProvider, _command
+from tests.desktop_helpers import APP_ID, FakeProvider, _command, virtual_ax_clock
 from tests.test_desktop_accessibility import (
     FakeMacServices,
     FakeRunningApplication,
@@ -797,6 +797,7 @@ def ax_receipt_bridge(
         provider=provider,
         policy=policy,
         clock=lambda: 10.0,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
         escape_monitor_factory=Mock(return_value=Mock(start=Mock(return_value=False))),
         display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _: None),
     )

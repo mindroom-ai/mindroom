@@ -123,6 +123,7 @@ from tests.desktop_helpers import (
     _root_id,
     _run_shell,
     _stall_output_uploads,
+    virtual_ax_clock,
 )
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -5012,7 +5013,13 @@ async def test_live_policy_between_mac_ax_walks(
     """Stop bars additional AX walks during stabilization, including after input was already sent."""
     backend, services, _ = _fake_mac_backend()
     provider = FakeProvider()
-    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
     loop = asyncio.get_running_loop()
     walking, release = asyncio.Event(), threading.Event()
 
@@ -5549,7 +5556,6 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Wire-trimmed screenshot-backed observations use window revalidation even when the local AX tree was untruncated."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _fake_mac_backend()
     children = UserList([f"button-{index}" for index in range(120)])
     services.attributes["window-1"]["children"] = children
@@ -5607,6 +5613,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         provider=provider,
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
     )
 
     # 1. Local AX state is untruncated/stable, but bridge wire-trims it while delivering a screenshot.
@@ -6184,7 +6191,13 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
             super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     provider = _BackendBackedProvider()
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
     await _send(bridge, "screenshot", 1, app=APP_ID, observation="screenshot")
     s1 = _response(transport).result["state"]["state_id"]
 
@@ -6869,7 +6882,11 @@ async def test_wait_for_multi_poll_adds_at_most_one_retained_backend_state(
     async def fake_sleep(seconds: float) -> None:
         now[0] += seconds
 
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    # Share the deadline's clock, but let only the bridge's backoff advance it to exercise multiple polls.
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _seconds: None),
+    )
     backend, _, _ = _fake_mac_backend()
     preserved = [backend.get_app_state(APP_ID).state_id for _ in range(127)]
     assert len(backend._states) == 127
@@ -7205,7 +7222,13 @@ async def test_wait_for_preserves_no_match_receipt_when_native_ax_poll_is_refuse
     backend, services, workspace = _fake_mac_backend()
     workspace.applications[0].bundle_id = OTHER_APP_ID
     provider = FakeProvider()
-    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
 
     def interrupt_ax_poll(_count: int) -> None:
         if not revoked:
@@ -7487,7 +7510,6 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bridge threads interactive_only, query, root_ref, and include_bounds while blocking fallback on filtered states."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _fake_mac_backend()
     services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
     services.attributes["status"] = {
@@ -7541,6 +7563,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
         provider=_MacFilteredProvider(),
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
     )
 
     # 1. Initial full state omits passive bounds by default.
@@ -8087,7 +8110,6 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Filtered reads skip/preserve diff bases, delta refs work as root_ref, and include_bounds stays consistent."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _fake_mac_backend()
     services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
     services.attributes["status"] = {
@@ -8133,6 +8155,7 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
         provider=_MacInteractionProvider(),
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
     )
 
     async def read_state(seq: int, **kwargs: object) -> dict[str, object]:
@@ -9145,7 +9168,13 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
             )
 
     provider = _MacBackedProvider()
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
 
     # 1. Repeated writes, selection and typing all reuse the original ref.
     await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
@@ -9352,7 +9381,6 @@ def _mac_multi_window_batch_harness(
     list[str],
 ]:
     backend, services, _ = _fake_mac_backend()
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     window_ids = {"window-1": 101, "window-2": 202, "modal-sheet": 303}
     monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
 
@@ -9490,7 +9518,13 @@ def _mac_multi_window_batch_harness(
             )
 
     provider = _MacBatchProvider()
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
     return bridge, provider, services, on_press_effect, screenshot_fail_count, screenshot_attempts
 
 
