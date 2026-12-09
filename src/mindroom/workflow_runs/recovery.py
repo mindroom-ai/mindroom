@@ -72,13 +72,23 @@ async def recover_runs(  # noqa: C901, PLR0912
     for listed in _owners_first(await asyncio.to_thread(engine.store.list_runs, include_finished=False)):
         try:
             run = await asyncio.to_thread(engine.store.get_run, listed.run_id)
-            if run.state not in LIVE_RUN_STATES:
+            if run.state not in LIVE_RUN_STATES or (owners := await _owner_chain(engine, run)) is None:
                 continue
-            if (owners := await _owner_chain(engine, run)) is None:
-                continue
-            if owners and any(owner.state not in LIVE_RUN_STATES for owner in owners):
-                ending.append(engine.cancel_as_task(run.run_id, owner=run.owner, epoch=run.epoch, reason=RUN_ENDED))
-                stopping_owners.add(run.run_id)
+            # The closest blocker decides whether an owner's recursive stop can reach this run.
+            blocker = next(
+                (
+                    owner
+                    for owner in owners
+                    if owner.state not in LIVE_RUN_STATES
+                    or owner.run_id in stopping_owners
+                    or engine.is_stopping(owner.run_id)
+                ),
+                None,
+            )
+            if blocker is not None:
+                if blocker.state not in LIVE_RUN_STATES:
+                    ending.append(engine.cancel_as_task(run.run_id, owner=run.owner, epoch=run.epoch, reason=RUN_ENDED))
+                    stopping_owners.add(run.run_id)
                 continue
             owner_run = owners[-1] if owners else run
             reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
@@ -86,8 +96,11 @@ async def recover_runs(  # noqa: C901, PLR0912
                 reply_id, _, delivery_id = reply_owner.removeprefix("turn:").partition(":")
                 args = owner_run.agent_name, reply_id, delivery_id
                 reclaimable = await reply_open(*args) if reply_open and reply_id and delivery_id else False
-                if not reclaimable and owners:
-                    # The root stops both nested starts and inline resumes through their current owners.
+                if owners and (
+                    not reclaimable
+                    or any(owner.run_id in stopping_owners or engine.is_stopping(owner.run_id) for owner in owners)
+                ):
+                    # Leave cleanup to the owner of a closed reply or an owner that started stopping during the check.
                     continue
                 # For an open delivery, only its reply replay starts the next attempt.
                 settled = await engine.settle(run, replay=reclaimable)
@@ -103,10 +116,7 @@ async def recover_runs(  # noqa: C901, PLR0912
                     )
                     stopping_owners.add(run.run_id)
                 continue
-            if owners and (
-                (owner_run.job_id is not None and job_standing(owner_run.job_id) == "stopped")
-                or any(owner.run_id in stopping_owners or engine.is_stopping(owner.run_id) for owner in owners)
-            ):
+            if owners and owner_run.job_id is not None and job_standing(owner_run.job_id) == "stopped":
                 # Its owner will stop it; do not start an attempt before that stop lands.
                 continue
             standing = "ended" if run.job_id is None else job_standing(run.job_id)

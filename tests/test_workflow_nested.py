@@ -467,6 +467,61 @@ async def test_recovery_stops_a_surviving_child_of_a_terminal_reply_owner(
 
 
 @pytest.mark.asyncio
+async def test_recovery_stops_descendants_of_a_terminal_reply_owner_once(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live parent below a terminal reply owner stops its own child."""
+    root = stack.reserve(owner="turn:reply:delivery")
+    parent = stack.reserve(owner="nested:middle", parent_run_id=root.run_id)
+    child = stack.reserve(owner="nested:child", parent_run_id=parent.run_id)
+    set_run(stack.store, root.run_id, state=WorkflowRunState.COMPLETED)
+    stack.reserve(owner="turn:probe:delivery", created_at="2000-01-01T00:00:00Z")
+
+    release_parent, parent_finished = asyncio.Event(), asyncio.Event()
+    cancel = stack.engine.cancel
+    stops: list[tuple[str, WorkflowRunState, str]] = []
+
+    async def recorded(
+        run_id: str,
+        *,
+        state: WorkflowRunState = WorkflowRunState.CANCELLED,
+        reason: str,
+        **fence: Any,  # noqa: ANN401 - forwards to cancel
+    ) -> WorkflowRun:
+        stops.append((run_id, state, reason))
+        if run_id == child.run_id and fence.get("epoch") is not None:
+            # A direct recovery stop must leave the child live for the parent's recursive cleanup.
+            await parent_finished.wait()
+        if run_id != parent.run_id:
+            return await cancel(run_id, state=state, reason=reason, **fence)
+        await release_parent.wait()
+        try:
+            return await cancel(run_id, state=state, reason=reason, **fence)
+        finally:
+            parent_finished.set()
+
+    monkeypatch.setattr(stack.engine, "cancel", recorded)
+
+    async def reply_open(_entity: str, reply_id: str, _delivery_id: str) -> bool:
+        # Keep the parent live until recovery has visited the child and reached the older probe.
+        if reply_id == "probe":
+            release_parent.set()
+        return True
+
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            assert await stack.maintain(reply_open=reply_open) == []
+    finally:
+        release_parent.set()
+    for run in (parent, child):
+        saved = stack.store.get_run(run.run_id)
+        assert (saved.state, saved.error) == (WorkflowRunState.CANCELLED, RUN_ENDED)
+    child_stops = [stop for stop in stops if stop[0] == child.run_id]
+    assert child_stops == [(child.run_id, WorkflowRunState.CANCELLED, RUN_ENDED)]
+
+
+@pytest.mark.asyncio
 async def test_maintenance_leaves_a_nested_run_resumed_as_a_separate_job(stack: WorkflowStack) -> None:
     """A later explicit resume owns the run, regardless of its historical parent."""
     root = await stack.start(_SOURCE, owner="turn:reply:delivery")
