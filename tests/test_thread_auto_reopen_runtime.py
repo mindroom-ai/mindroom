@@ -410,7 +410,10 @@ async def test_ingestion_batch_forwards_live_cleartext_and_skips_history_replay_
     """consume_one_ingestion_batch + bot hook reopen live/recovered cleartext and skip history/replay/opaque."""
     state = _FakeRoomState()
     bot = _bot(state, ROOM, name="code")
-    bot.orchestrator.thread_auto_reopen = _coord(tmp_path, {"code": bot})
+    config = _config(tmp_path)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    orchestrator.fleet.add("code", bot)
+    bot.orchestrator = orchestrator
     keys = {
         r: state.set_tag(r) for r in ("$t-enc", "$t-sticker", "$t-approval", "$t-stream", "$t-history", "$t-opaque")
     }

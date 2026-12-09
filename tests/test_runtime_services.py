@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.automations.runner import AutomationRunner
+from mindroom.bot import AgentBot
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -124,3 +129,78 @@ async def test_orchestrator_syncs_services_in_order_and_stops_them_in_reverse(tm
 
     assert len(names) == len(set(names)) > 1
     assert calls == [*(f"sync:{name}" for name in names), *(f"stop:{name}" for name in reversed(names))]
+
+
+@pytest.mark.asyncio
+async def test_runtime_binders_publish_only_while_running_and_withdraw_before_release(tmp_path: Path) -> None:
+    """The three wired capabilities bind in order and withdraw before schedules release the bots."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    calls = Mock()
+    names = ("external_trigger", "computer", "call_transcripts")
+    with ExitStack() as patches:
+        for name in names:
+            binder = getattr(orchestrator, f"_{name}_runtime")
+            patches.enter_context(patch.object(binder, "bind_if_ready", getattr(calls, f"bind_{name}")))
+            patches.enter_context(patch.object(binder, "unbind", getattr(calls, f"unbind_{name}")))
+        release = patches.enter_context(patch.object(orchestrator.scheduled_tasks, "release", new_callable=AsyncMock))
+        calls.attach_mock(release, "release")
+
+        orchestrator._bind_trigger_runtimes()
+        assert calls.mock_calls == []
+        orchestrator.running = True
+        orchestrator._bind_trigger_runtimes()
+        await orchestrator._entities_changing({"code"})
+
+    assert calls.mock_calls == [
+        *(getattr(call, f"bind_{name}")(orchestrator.config, orchestrator.agent_bots) for name in names),
+        *(getattr(call, f"unbind_{name}")() for name in names),
+        call.release({"code"}),
+    ]
+    release.assert_awaited_once_with({"code"})
+
+
+@pytest.mark.asyncio
+async def test_joined_room_restores_each_service_in_order(tmp_path: Path) -> None:
+    """A joining bot awaits schedules, snoozes and reactive triggers in sequence."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    bot = Mock(spec=AgentBot, orchestrator=orchestrator)
+    room_id = "!room:localhost"
+    order = []
+
+    async def restore(bot_arg: AgentBot, room_arg: str, *, service: str) -> None:
+        assert bot_arg is bot
+        assert room_arg == room_id
+        order.append(service)
+
+    with ExitStack() as patches:
+        for name in ("scheduled_tasks", "thread_snooze", "reactive_triggers"):
+            patches.enter_context(
+                patch.object(getattr(orchestrator, name), "restore_room", side_effect=partial(restore, service=name)),
+            )
+        await AgentBot._restore_joined_room(bot, room_id)
+
+    assert order == ["scheduled_tasks", "thread_snooze", "reactive_triggers"]
+
+
+def test_room_observers_route_activity_and_isolate_an_auto_reopen_failure(tmp_path: Path) -> None:
+    """The two timeline boundaries are distinct, and a broken auto-reopen does not abort ingestion."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    room_id = "!room:localhost"
+    source = {"type": "m.room.message"}
+    with (
+        patch.object(
+            orchestrator.thread_auto_reopen,
+            "observe_timeline_event",
+            side_effect=RuntimeError("reopen"),
+        ) as reopen,
+        patch.object(orchestrator._thread_export_runner, "mark_room_activity") as mark,
+        capture_logs() as logs,
+    ):
+        orchestrator.room_observers.on_live_timeline_event(room_id, source)
+        reopen.assert_called_once_with(room_id, source)
+        mark.assert_not_called()
+        orchestrator.room_observers.on_admitted_room_activity(room_id)
+        mark.assert_called_once_with(room_id)
+        assert reopen.call_count == 1
+
+    assert [(log["event"], log["room_id"]) for log in logs] == [("thread_auto_reopen_observe_failed", room_id)]

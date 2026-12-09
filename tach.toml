@@ -6204,6 +6204,7 @@ depends_on = [
     "mindroom.reactive_triggers.service",
     "mindroom.matrix.health",
     "mindroom.orchestration.config_updates",
+    "mindroom.orchestration.room_observers",
     "mindroom.orchestration.config_warnings",
     "mindroom.orchestration.entity_fleet",
     "mindroom.orchestration.plugin_watch",
@@ -7916,7 +7917,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.matrix.device_identity",
 ]
-visibility = ["mindroom.bot"]
+visibility = ["mindroom.orchestration.bot_receivers"]
 
 [[modules]]
 path = "mindroom.desktop.pairing_client"
@@ -8977,7 +8978,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.bot"
 depends_on = [
-    "mindroom.matrix.http_receiver",
     "mindroom.matrix.provenance",
     "mindroom.turn_rerun",
     "mindroom.active_runs",
@@ -8985,13 +8985,11 @@ depends_on = [
     "mindroom.email_invites.receiver",
     "mindroom.agent_cli.cli_approval_waits",
     "mindroom.approval.continuation_runner",
+    "mindroom.orchestration.bot_receivers",
     "mindroom.orchestration.server_state",
     "mindroom.reply_turn.inbox",
     "mindroom.response_lifecycle",
     "mindroom.tool_jobs.client_cancel",
-    "mindroom.command_catalog_receiver",
-    "mindroom.model_catalog_receiver",
-    "mindroom.usage.limits_receiver",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.reply_scope",
     "mindroom.knowledge.utils",
@@ -9006,7 +9004,6 @@ depends_on = [
     "mindroom.conversation_state_writer",
     "mindroom.custom_tools.workflow",
     "mindroom.delivery_gateway",
-    "mindroom.desktop.pairing_receiver",
     "mindroom.edit_regenerator",
     "mindroom.event_journal",
     "mindroom.hooks.ingress",
@@ -14835,7 +14832,7 @@ depends_on = [
     "mindroom.matrix.olm_to_device",
     "mindroom.tool_system.plugins",
 ]
-visibility = ["mindroom.bot"]
+visibility = ["mindroom.orchestration.bot_receivers"]
 
 [[modules]]
 path = "mindroom.model_catalog_receiver"
@@ -16264,6 +16261,11 @@ depends_on = ["mindroom.atomic_file"]
 [[modules]]
 path = "mindroom.file_access"
 depends_on = ["mindroom.path_confinement", "mindroom.config.resolution", "mindroom.path_safety"]
+
+[[modules]]
+path = "mindroom.config.live_reload"
+depends_on = []
+visibility = ["mindroom.config.agent", "mindroom.orchestration.config_updates"]
 
 [[modules]]
 path = "mindroom.config.mid_turn"
@@ -20071,8 +20073,21 @@ depends_on = [
 # Orchestration modules.
 
 [[modules]]
+path = "mindroom.orchestration.bot_receivers"
+depends_on = [
+    "mindroom.command_catalog_receiver",
+    "mindroom.desktop.pairing_receiver",
+    "mindroom.email_invites.receiver",
+    "mindroom.matrix.http_receiver",
+    "mindroom.model_catalog_receiver",
+    "mindroom.usage.limits_receiver",
+]
+visibility = ["mindroom.bot"]
+
+[[modules]]
 path = "mindroom.orchestration.config_updates"
 depends_on = [
+    "mindroom.config.live_reload",
     "mindroom.constants",
     "mindroom.mcp.registry",
     "mindroom.access_policy",
@@ -20109,6 +20124,11 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.plugin_watch"
 depends_on = ["mindroom.tool_system.plugins", "mindroom.file_watcher", "mindroom.logging_config"]
+
+[[modules]]
+path = "mindroom.orchestration.room_observers"
+depends_on = ["mindroom.logging_config"]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.orchestration.services"
@@ -20165,6 +20185,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.agent"
 depends_on = [
+    "mindroom.config.live_reload",
     "mindroom.config.ai_policy",
     "mindroom.config.access",
     "mindroom.config.automations",

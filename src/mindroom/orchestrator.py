@@ -139,6 +139,7 @@ from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordi
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
+from .orchestration.room_observers import RoomObservers
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
     is_permanent_startup_error,
@@ -182,7 +183,7 @@ if TYPE_CHECKING:
     from .config.main import Config
     from .constants import RuntimePaths
     from .orchestration.config_updates import ConfigUpdatePlan
-    from .orchestration.services import RuntimeService
+    from .orchestration.services import RoomEventObserver, RuntimeBinder, RuntimeService
     from .workflow_runs.engine import WorkflowEngine
 
 __all__ = ["main"]
@@ -323,6 +324,7 @@ class _MultiAgentOrchestrator:
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
     thread_auto_reopen: ThreadAutoReopenCoordinator = field(init=False)
     reactive_triggers: ReactiveTriggerService = field(init=False)
+    room_observers: RoomEventObserver = field(init=False, repr=False)
     # The one journal every bot in this process borrows a store from, opened on
     # first use and closed after the last bot stops.
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
@@ -369,6 +371,7 @@ class _MultiAgentOrchestrator:
     _external_trigger_runtime: ExternalTriggerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_heartbeat: ExternalTriggerHeartbeatMonitor = field(init=False, repr=False)
     _call_transcripts_runtime: CallTranscriptsRuntimeCoordinator = field(init=False, repr=False)
+    _runtime_binders: tuple[RuntimeBinder, ...] = field(init=False, repr=False)
     _approval_transport: ApprovalMatrixTransport = field(init=False, repr=False)
     _startup_maintenance: StartupMaintenanceController = field(init=False, repr=False)
     _rooms: RoomSetup = field(init=False, repr=False)
@@ -463,6 +466,11 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
         )
+        self._runtime_binders = (
+            self._external_trigger_runtime,
+            self._computer_runtime,
+            self._call_transcripts_runtime,
+        )
         self._skill_reviews = SkillReviewRunner(self.runtime_paths, lambda agent_name: self.agent_bots.get(agent_name))
         self._automations = AutomationRunner(
             runtime_paths=self.runtime_paths,
@@ -502,6 +510,13 @@ class _MultiAgentOrchestrator:
                 response_admission_gate=self.response_admission_gate,
                 agent_reply_memberships=self.agent_reply_memberships,
             ),
+        )
+        self.room_observers = RoomObservers(
+            scheduled_tasks=self.scheduled_tasks,
+            thread_snooze=self.thread_snooze,
+            reactive_triggers=self.reactive_triggers,
+            thread_export_runner=self._thread_export_runner,
+            thread_auto_reopen=self.thread_auto_reopen,
         )
         self._memory_auto_flush = MemoryAutoFlushService(
             runtime_paths=self.runtime_paths,
@@ -916,10 +931,6 @@ class _MultiAgentOrchestrator:
         user = await prepare_owner_account(self.config, self.runtime_paths)
         return self._create_managed_bot(ROUTER_AGENT_NAME, user)
 
-    def observe_room_activity(self, room_id: str) -> None:
-        """Let thread exports know that a bot admitted a conversation event in one room."""
-        self._thread_export_runner.mark_room_activity(room_id)
-
     def _handle_session_poisoned(self, bot: AgentBot) -> None:
         """Report poisoning only for a bot still owned by the live runtime."""
         if not self.running or self.fleet.bots.get(bot.agent_name) is not bot:
@@ -929,9 +940,8 @@ class _MultiAgentOrchestrator:
 
     async def _entities_changing(self, entity_names: set[str]) -> None:
         """Withdraw capabilities bound to these entities before any of them stops."""
-        self._external_trigger_runtime.unbind()
-        self._computer_runtime.unbind()
-        self._call_transcripts_runtime.unbind()
+        for binder in self._runtime_binders:
+            binder.unbind()
         await self.scheduled_tasks.release(entity_names)
 
     async def _reconcile_removed_entities(self, entity_names: set[str]) -> set[str]:
@@ -971,9 +981,8 @@ class _MultiAgentOrchestrator:
         """Bind external-trigger, computer, and call-transcript work once their targets run, never after shutdown began."""
         if not self.running:
             return
-        self._external_trigger_runtime.bind_if_ready(self.config, self.agent_bots)
-        self._computer_runtime.bind_if_ready(self.config, self.agent_bots)
-        self._call_transcripts_runtime.bind_if_ready(self.config, self.agent_bots)
+        for binder in self._runtime_binders:
+            binder.bind_if_ready(self.config, self.agent_bots)
 
     async def _end_entity_replies(self, entity_names: set[str]) -> None:
         """End the journal replies of removed entities; no bot remains to finish them."""

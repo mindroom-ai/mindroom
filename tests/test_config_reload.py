@@ -29,6 +29,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.knowledge import KnowledgeBaseConfig
+from mindroom.config.live_reload import live_reload_fields
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
@@ -43,12 +44,7 @@ from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.orchestration.config_updates import (
-    _AGENT_LIVE_FIELDS,
-    _TEAM_LIVE_FIELDS,
-    ConfigUpdatePlan,
-    build_config_update_plan,
-)
+from mindroom.orchestration.config_updates import ConfigUpdatePlan, build_config_update_plan
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import (
     _collect_plugin_root_changes,
@@ -85,6 +81,8 @@ from tests.test_plugins import _write_import_task_plugin
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
     from collections.abc import Set as AbstractSet
+
+    from pydantic import BaseModel
 
     from mindroom.constants import RuntimePaths
     from mindroom.orchestration.entity_fleet import EntityFleet
@@ -2001,17 +1999,120 @@ def _entity_edit_plan(
     )
 
 
-def test_every_agent_and_team_field_is_classified_for_config_reload() -> None:
-    """A new entity field must be classified, so it cannot silently skip a restart its bot needs."""
-    assert set(AgentConfig.model_fields) >= _AGENT_LIVE_FIELDS
-    assert set(AgentConfig.model_fields) - _AGENT_LIVE_FIELDS == {
-        "display_name",
-        "accept_invites",
-        "private",
-        "matrix_username",
-    }
-    assert set(TeamConfig.model_fields) >= _TEAM_LIVE_FIELDS
-    assert set(TeamConfig.model_fields) - _TEAM_LIVE_FIELDS == {"display_name", "accept_invites"}
+@pytest.mark.parametrize(
+    ("model", "live", "restart"),
+    [
+        (
+            AgentConfig,
+            {
+                "access",
+                "allow_ai_tags",
+                "allow_self_config",
+                "automations",
+                "cheap_model",
+                "cold_cache",
+                "compaction",
+                "contacts",
+                "context_files",
+                "created_agents_per_owner",
+                "credential_managers",
+                "dedicated_subagent_workers",
+                "default_subagent_model",
+                "delegate_to",
+                "file_access",
+                "include_default_tools",
+                "instructions",
+                "knowledge_bases",
+                "knowledge_graph",
+                "knowledge_graph_edits",
+                "listen",
+                "markdown",
+                "max_model_calls_per_turn",
+                "max_tool_calls_from_history",
+                "max_tool_calls_per_turn",
+                "mcp_gateway_shared_credentials",
+                "memory_backend",
+                "memory_search",
+                "mid_turn",
+                "minimal_instructions",
+                "model",
+                "named_workers",
+                "num_history_messages",
+                "num_history_runs",
+                "participation",
+                "role",
+                "room_activity",
+                "room_thread_modes",
+                "rooms",
+                "show_reasoning",
+                "show_tool_calls",
+                "skill_learning",
+                "skills",
+                "tailnet_ssh",
+                "terminals",
+                "thread_exports",
+                "thread_mode",
+                "timezone",
+                "tools",
+                "worker_scope",
+                "worker_tools",
+            },
+            {"accept_invites", "display_name", "matrix_username", "private"},
+        ),
+        (
+            TeamConfig,
+            {
+                "access",
+                "agents",
+                "compaction",
+                "max_model_calls_per_turn",
+                "max_tool_calls_from_history",
+                "max_tool_calls_per_turn",
+                "mode",
+                "model",
+                "num_history_messages",
+                "num_history_runs",
+                "role",
+                "rooms",
+            },
+            {"accept_invites", "display_name"},
+        ),
+    ],
+)
+def test_entity_reload_field_parity(model: type[BaseModel], live: set[str], restart: set[str]) -> None:
+    """The marker preserves every previous live and restart field for agents and teams."""
+    assert live_reload_fields(model) == live
+    assert model.model_fields.keys() - live_reload_fields(model) == restart
+
+
+def test_reload_plan_restarts_for_an_unmarked_field(tmp_path: Path) -> None:
+    """A newly added field without metadata requires a restart even on a running bot."""
+
+    class ExtendedAgentConfig(AgentConfig):
+        new_field: bool = False
+
+    current = validate_config_with_runtime(
+        {
+            "agents": {"code": ExtendedAgentConfig(display_name="Code")},
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+        },
+        test_runtime_paths(tmp_path),
+    )
+    bot = MagicMock(running=True)
+    live_config = current.model_copy(
+        update={"agents": {"code": current.agents["code"].model_copy(update={"role": "New"})}},
+    )
+    restart_config = current.model_copy(
+        update={"agents": {"code": current.agents["code"].model_copy(update={"new_field": True})}},
+    )
+
+    live = build_config_update_plan(current_config=current, new_config=live_config, bots={"code": bot})
+    restart = build_config_update_plan(current_config=current, new_config=restart_config, bots={"code": bot})
+
+    assert live.live_updated == {"code"}
+    assert not live.restart
+    assert restart.restart == {"code"}
+    assert not restart.live_updated
 
 
 def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:

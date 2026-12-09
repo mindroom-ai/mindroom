@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
@@ -891,9 +892,8 @@ def test_thread_tag_state_event_parses_as_unknown_event() -> None:
 async def test_decrypted_thread_tag_event_is_ignored() -> None:
     """Only clear state events count: a decrypted look-alike or a non-state event is not a snooze."""
     bot = MagicMock()
-    bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
+    observe = bot.orchestrator.room_observers.on_thread_tag_state = AsyncMock()
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")
-    observe = bot.orchestrator.thread_snooze.observe_state_event
 
     await AgentBot._on_room_state_event(bot, room, _tag_event(_snooze_source(), decrypted=True))
     timeline_source = {key: value for key, value in _snooze_source().items() if key != "state_key"}
@@ -902,34 +902,33 @@ async def test_decrypted_thread_tag_event_is_ignored() -> None:
     observe.assert_not_called()
 
     await AgentBot._on_room_state_event(bot, room, _tag_event(_snooze_source()))
-    observe.assert_called_once_with(ROOM, _snooze_source())
+    observe.assert_awaited_once_with(ROOM, _snooze_source())
 
 
 @pytest.mark.asyncio
-async def test_thread_tag_callback_never_raises_into_nio() -> None:
-    """A failure while indexing a live tag event is logged, never raised into nio's callback loop."""
-    bot = MagicMock()
-    bot.orchestrator.reactive_triggers.observe_state_event = AsyncMock()
-    bot.orchestrator.thread_snooze.observe_state_event.side_effect = RuntimeError("boom")
-
+async def test_thread_tag_callback_isolates_observer_failures(tmp_path: Path) -> None:
+    """A broken observer does not block the next one or let an error escape into nio."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    bot = MagicMock(orchestrator=orchestrator)
+    source = _snooze_source()
     room = nio.MatrixRoom(ROOM, "@mindroom_router:localhost")
-    await AgentBot._on_room_state_event(bot, room, _tag_event(_snooze_source()))
+    with (
+        patch.object(orchestrator.thread_snooze, "observe_state_event", side_effect=RuntimeError("snooze")) as snooze,
+        patch.object(
+            orchestrator.reactive_triggers,
+            "observe_state_event",
+            side_effect=RuntimeError("reactive"),
+        ) as reactive,
+        capture_logs() as logs,
+    ):
+        await AgentBot._on_room_state_event(bot, room, _tag_event(source))
 
-    bot.logger.exception.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_joining_a_room_restores_its_schedules_and_snoozes() -> None:
-    """A room a bot joins hands both its scheduled tasks and its snoozes to the runtime."""
-    bot = MagicMock()
-    bot.orchestrator.scheduled_tasks.restore_room = AsyncMock()
-    bot.orchestrator.thread_snooze.restore_room = AsyncMock()
-    bot.orchestrator.reactive_triggers.restore_room = AsyncMock()
-
-    await AgentBot._restore_joined_room(bot, ROOM)
-
-    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM)
-    bot.orchestrator.thread_snooze.restore_room.assert_awaited_once_with(bot, ROOM)
+    snooze.assert_called_once_with(ROOM, source)
+    reactive.assert_awaited_once_with(ROOM, source)
+    assert [(log["event"], log["room_id"]) for log in logs] == [
+        ("thread_snooze_observe_failed", ROOM),
+        ("reactive_triggers_observe_failed", ROOM),
+    ]
 
 
 def test_orchestrator_runs_the_coordinator_as_a_service(tmp_path: Path) -> None:

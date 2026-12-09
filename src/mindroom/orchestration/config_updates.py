@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.access_policy import resolve_responder_access
 from mindroom.agent_reply_membership import agent_reply_membership_policy_changed
+from mindroom.config.live_reload import live_reload_fields
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.logging_config import get_logger
@@ -54,87 +55,6 @@ _ENTITY_CONSTRUCTION_PROMPTS = frozenset(
         "SKILLS_TOOL_USAGE_PROMPT",
         "TEMPORARY_SECRETS_PROMPT",
         "WORKSPACE_SKILL_AUTHORING_PROMPT",
-    },
-)
-
-
-# AgentConfig fields running bots read from the live config where they use them, so an
-# edit reaches them without a restart; rooms reconcile memberships in place. Any other
-# field restarts the agent: display_name is set as its Matrix profile name at login,
-# accept_invites decides which invited rooms the bot loads when it is built, private
-# sets the storage and session identity of requester-private state, and matrix_username
-# is checked against the stored account before the restart, so a change fails the reload.
-# A tool edit still restarts the agent when it changes _agent_startup_tools().
-_AGENT_LIVE_FIELDS = frozenset(
-    {
-        "access",
-        "allow_ai_tags",
-        "allow_self_config",
-        "automations",
-        "cheap_model",
-        "cold_cache",
-        "compaction",
-        "contacts",
-        "context_files",
-        "created_agents_per_owner",
-        "credential_managers",
-        "dedicated_subagent_workers",
-        "default_subagent_model",
-        "delegate_to",
-        "named_workers",
-        "file_access",
-        "include_default_tools",
-        "instructions",
-        "knowledge_bases",
-        "knowledge_graph",
-        "knowledge_graph_edits",
-        "listen",
-        "markdown",
-        "max_tool_calls_from_history",
-        "max_tool_calls_per_turn",
-        "max_model_calls_per_turn",
-        "mcp_gateway_shared_credentials",
-        "memory_backend",
-        "memory_search",
-        "mid_turn",
-        "minimal_instructions",
-        "model",
-        "num_history_messages",
-        "num_history_runs",
-        "participation",
-        "role",
-        "room_activity",
-        "room_thread_modes",
-        "rooms",
-        "show_reasoning",
-        "show_tool_calls",
-        "skill_learning",
-        "skills",
-        "tailnet_ssh",
-        "terminals",
-        "thread_exports",
-        "thread_mode",
-        "timezone",
-        "tools",
-        "worker_scope",
-        "worker_tools",
-    },
-)
-# TeamConfig fields read live; display_name and accept_invites restart a team as they do an agent.
-_TEAM_LIVE_FIELDS = frozenset(
-    {
-        "access",
-        "agents",
-        "compaction",
-        "max_tool_calls_from_history",
-        "max_tool_calls_per_turn",
-        "max_model_calls_per_turn",
-        "mode",
-        "model",
-        "num_history_messages",
-        "num_history_runs",
-        "role",
-        "rooms",
     },
 )
 
@@ -210,7 +130,6 @@ def _changed_entry_fields(old_entry: BaseModel, new_entry: BaseModel) -> set[str
 def _restart_fields(
     old_entry: BaseModel,
     new_entry: BaseModel,
-    live_fields: frozenset[str],
     bot: AgentBot | None,
 ) -> set[str]:
     """Return the changed entry fields that restart an entity's bot.
@@ -220,7 +139,7 @@ def _restart_fields(
     changed_fields = _changed_entry_fields(old_entry, new_entry)
     if changed_fields and bot is not None and not bot.running:
         return changed_fields
-    return changed_fields - live_fields
+    return changed_fields - live_reload_fields(type(new_entry))
 
 
 def _agent_startup_tools(config: Config, agent_name: str) -> tuple[bool, frozenset[str]]:
@@ -294,7 +213,7 @@ def _get_changed_agents(
     for agent_name in config.agents.keys() & new_config.agents.keys():
         old_agent = config.agents[agent_name]
         new_agent = new_config.agents[agent_name]
-        restart_fields = _restart_fields(old_agent, new_agent, _AGENT_LIVE_FIELDS, agent_bots.get(agent_name))
+        restart_fields = _restart_fields(old_agent, new_agent, agent_bots.get(agent_name))
         if _agent_startup_tools(config, agent_name) != _agent_startup_tools(new_config, agent_name):
             restart_fields.add("tools")
         if restart_fields:
@@ -316,7 +235,6 @@ def _get_changed_teams(
         if _restart_fields(
             config.teams[team_name],
             new_config.teams[team_name],
-            _TEAM_LIVE_FIELDS,
             agent_bots.get(team_name),
         )
     }
@@ -324,15 +242,12 @@ def _get_changed_teams(
 
 def _entities_with_live_changes(config: Config, new_config: Config) -> set[str]:
     """Return agents and teams whose live-read fields changed."""
-    sections = (
-        (config.agents, new_config.agents, _AGENT_LIVE_FIELDS),
-        (config.teams, new_config.teams, _TEAM_LIVE_FIELDS),
-    )
+    sections = ((config.agents, new_config.agents), (config.teams, new_config.teams))
     return {
         name
-        for old_entries, new_entries, live_fields in sections
+        for old_entries, new_entries in sections
         for name in old_entries.keys() & new_entries.keys()
-        if _changed_entry_fields(old_entries[name], new_entries[name]) & live_fields
+        if _changed_entry_fields(old_entries[name], new_entries[name]) & live_reload_fields(type(new_entries[name]))
     }
 
 
