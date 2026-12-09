@@ -134,6 +134,7 @@ __all__ = [
     "original_prompt",
     "prepare_child_turn",
     "price_child",
+    "reauthorize_child",
     "reload_stopped_child_result",
     "report_child_approval_wait",
     "reserve_child_turn",
@@ -340,12 +341,13 @@ def note_child_run_id(
 ) -> None:
     """Publish the exact attempt and the model it runs on before it can execute tools."""
     child.run_id = run_id
+    model_changed = model_name != child.model_name
     if requested_model_name is not None:
         child.requested_model_name = requested_model_name
-    if model_name != child.model_name:
+    elif model_changed:
         # A model switch during the run is what the child's follow-ups ask for next.
-        if requested_model_name is None:
-            child.requested_model_name = model_name
+        child.requested_model_name = model_name
+    if model_changed:
         child.model_name = model_name
         _publish(child.delegation_id, lambda feed: feed.model(model_name))
     update_subagent_turn_sync(child, runtime_paths)
@@ -950,6 +952,28 @@ def delegation_grant(child: DelegationChild) -> _DelegationGrant:
     return "workflow" if child.workflow_run_id is not None else "delegate"
 
 
+def reauthorize_child(
+    child: DelegationChild,
+    task: str,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> Config | str:
+    """Recheck a started child's saved model and caller's grant against live policy."""
+    return authorize_delegation(
+        child.caller_agent_name,
+        child.child_agent_name,
+        task,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+        depth=child.depth - 1,
+        saved_model=child.requested_model_name,
+        grant=delegation_grant(child),
+    )
+
+
 def reload_stopped_child_result(child: DelegationChild, response: RunRecord) -> str | None:
     """Return what a child hands its caller when a config reload stopped its run ``response``, else None.
 
@@ -1061,7 +1085,7 @@ def live_delegation_config(config: Config) -> Config:
 def _model_refusal(
     model: str | None,
     *,
-    saved_model: str | None = None,
+    saved_model: str | None,
     allowed: list[str] | None,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -1160,12 +1184,11 @@ def authorize_delegation(  # noqa: PLR0911
 
     if depth >= MAX_DELEGATION_DEPTH:
         return "Cannot delegate: the maximum delegation depth was reached."
-    caller = active_config.agents.get(caller_name)
     location = execution_identity if execution_identity is not None else runtime_context
     refusal = _model_refusal(
         model,
         saved_model=saved_model,
-        allowed=caller.allowed_subagent_models if caller is not None else None,
+        allowed=active_config.agents[caller_name].allowed_subagent_models,
         config=active_config,
         runtime_paths=runtime_paths,
         scope=ModelScope(

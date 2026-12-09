@@ -32,7 +32,7 @@ from mindroom.agent_policy import (
     unsupported_team_agent_message,
 )
 from mindroom.config.access import OwnerPlaceholderUserIds, RoomDefaultsConfig
-from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig, validate_subagent_model_allowlist
+from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig  # noqa: TC001
 from mindroom.config.ai_policy import AIPolicyConfig  # noqa: TC001 - Pydantic needs the runtime model
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -1679,30 +1679,28 @@ class Config(BaseModel):
                 for name, template in self.personal_agents.items()
             ),
         ):
-            if (model := agent.default_subagent_model) is not None and model not in self.models:
-                raise ValueError(self._unknown_model_message(f"{base}.default_subagent_model", model))
-            if (allowed := agent.allowed_subagent_models) is not None:
-                self._validate_subagent_model_allowlist(name, base, agent, allowed)
-
-    def _validate_subagent_model_allowlist(self, name: str, base: str, agent: AgentConfig, allowed: list[str]) -> None:
-        field = f"{base}.allowed_subagent_models"
-        validate_subagent_model_allowlist(allowed, field_name=field)
-        for entry in allowed:
-            if entry not in self.models.keys():  # noqa: SIM118 - ModelTable.__contains__ accepts name@level
-                raise ValueError(self._unknown_model_message(field, entry))
-        default = f"{base}.default_subagent_model"
-        if (model := agent.default_subagent_model) is not None:
-            if split_model_reference(model)[0] not in allowed:
-                msg = f"{default} ({model!r}) is not in {field} ({allowed!r})"
-                raise ValueError(msg)
-        elif agent.model in self.models and (alias := split_model_reference(agent.model)[0]) not in allowed:
-            defaults = [entry.name for entry in self.defaults.tools] if agent.include_default_tools else []
-            if name in agent.delegate_to or "workflow" in self.expand_tool_names([*defaults, *agent.tool_names]):
-                msg = (
-                    f"{base}.model ({agent.model!r}) is not in {field} ({allowed!r}); "
-                    f"set {default} to an allowed model or include {alias!r}"
-                )
-                raise ValueError(msg)
+            default_model = agent.default_subagent_model
+            default = f"{base}.default_subagent_model"
+            if default_model is not None and default_model not in self.models:
+                raise ValueError(self._unknown_model_message(default, default_model))
+            if (allowed := agent.allowed_subagent_models) is None:
+                continue
+            field = f"{base}.allowed_subagent_models"
+            for entry in allowed:
+                if entry not in self.models:
+                    raise ValueError(self._unknown_model_message(field, entry))
+            if default_model is not None:
+                if split_model_reference(default_model)[0] not in allowed:
+                    msg = f"{default} ({default_model!r}) is not in {field} ({allowed!r})"
+                    raise ValueError(msg)
+            elif agent.model in self.models and (alias := split_model_reference(agent.model)[0]) not in allowed:
+                defaults = self.defaults.tool_names if agent.include_default_tools else []
+                if name in agent.delegate_to or "workflow" in self.expand_tool_names([*defaults, *agent.tool_names]):
+                    msg = (
+                        f"{base}.model ({agent.model!r}) is not in {field} ({allowed!r}); "
+                        f"set {default} to an allowed model or include {alias!r}"
+                    )
+                    raise ValueError(msg)
 
     @model_validator(mode="after")
     def validate_agent_helper_models(self) -> Config:

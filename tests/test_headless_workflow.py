@@ -2264,12 +2264,8 @@ def main(args):
 """
     result = await run_workflow(config, agent="coder", storage=tmp_path, source=source)
     assert result.state == WorkflowRunState.COMPLETED, result.error
-    assert isinstance(result.result, list)
-    self_copy, named, explicit_denial, inherited_denial, first, follow_up = result.result
-    assert (self_copy, named, first, follow_up) == ("Self", "Named", "First", "Follow-up")
-    assert explicit_denial == inherited_denial
-    assert "model is not allowed. Allowed models: fast." in str(inherited_denial)
-    assert "default" not in str(inherited_denial)
+    refusal = "Cannot delegate: model is not allowed. Allowed models: fast."
+    assert result.result == ["Self", "Named", refusal, refusal, "First", "Follow-up"]
     assert len(model.requests) == 4
 
 

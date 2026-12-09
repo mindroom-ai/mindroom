@@ -62,21 +62,7 @@ __all__ = [
     "RoomConfig",
     "RoomReplyMode",
     "TeamConfig",
-    "validate_subagent_model_allowlist",
 ]
-
-
-def validate_subagent_model_allowlist(models: list[str], *, field_name: str) -> list[str]:
-    """Require a nonempty list of distinct, unqualified model aliases."""
-    if not models:
-        msg = f"{field_name} must not be empty; omit or set to null to allow all configured models"
-        raise ValueError(msg)
-    for entry in models:
-        if split_model_reference(entry)[1] is not None:
-            msg = f"{field_name}: {entry!r} must be a configured model alias without '@<level>'"
-            raise ValueError(msg)
-    return validate_unique_entries(models, field_name=field_name)
-
 
 _PrivateWorkerScope = Literal["user", "user_agent"]
 # `auto` lets the best-fitting or a room's only responder answer a message that mentions no one; `mentions` does not.
@@ -597,9 +583,16 @@ class AgentConfig(BaseModel):
     @field_validator("allowed_subagent_models")
     @classmethod
     def _validate_allowed_subagent_models(cls, models: list[str] | None) -> list[str] | None:
-        return (
-            None if models is None else validate_subagent_model_allowlist(models, field_name="allowed_subagent_models")
-        )
+        if models is None:
+            return None
+        if not models:
+            msg = "allowed_subagent_models must not be empty; omit or set to null to allow all configured models"
+            raise ValueError(msg)
+        for entry in models:
+            if split_model_reference(entry)[1] is not None:
+                msg = f"allowed_subagent_models: {entry!r} must be a configured model alias without '@<level>'"
+                raise ValueError(msg)
+        return validate_unique_entries(models, field_name="allowed_subagent_models")
 
     @field_validator("knowledge_bases")
     @classmethod

@@ -80,14 +80,13 @@ class ThreadModelTools(Toolkit):
         )
 
     @staticmethod
-    def _child_allowed_models(context: ToolRuntimeContext) -> list[str] | None:
+    def _child_allowed_models(context: ToolRuntimeContext) -> frozenset[str] | None:
         if (observation := running_child_run()) is None:
             return None
         caller_name = observation.child.caller_agent_name
-        caller = context.current_config.agents.get(caller_name)
-        if caller is None:
-            caller = context.config.agents.get(caller_name)
-        return caller.allowed_subagent_models if caller is not None else None
+        caller = context.current_config.agents.get(caller_name) or context.config.agents.get(caller_name)
+        allowed = caller.allowed_subagent_models if caller is not None else None
+        return None if allowed is None else frozenset(allowed)
 
     async def thread_model(  # noqa: PLR0911
         self,
@@ -185,16 +184,16 @@ class ThreadModelTools(Toolkit):
         current = context.current_config
         switchable = context.config.models.keys() & current.models.keys()
         allowed = self._child_allowed_models(context)
-        allowed_set = set(allowed) if allowed is not None else None
-        if allowed_set is not None:
-            switchable &= allowed_set
-        refusal = _switch_refusal(model_name, context.config.models, current.models, allowed_set, switchable)
+        if allowed is not None:
+            switchable &= allowed
+        available = sorted(switchable)
+        refusal = _switch_refusal(model_name, context.config.models, current.models, allowed, available)
         if refusal is not None:
             return self._payload(
                 "error",
                 action="switch",
                 message=refusal,
-                available_models=sorted(switchable),
+                available_models=available,
             )
         entity_names = self._addressable_entities(context)
         try:
@@ -294,13 +293,13 @@ def _switch_refusal(
     model_name: str,
     original: Mapping[str, ModelConfig],
     current: Mapping[str, ModelConfig],
-    allowed: set[str] | None,
-    switchable: set[str],
+    allowed: frozenset[str] | None,
+    available: list[str],
 ) -> str | None:
     if allowed is None:
         message = f"Unknown model '{model_name}'."
     else:
-        choices = ", ".join(sorted(switchable))
+        choices = ", ".join(available)
         message = (
             f"Model is not allowed. Allowed models: {choices}."
             if choices

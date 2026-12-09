@@ -31,13 +31,13 @@ from mindroom.delegation.lifecycle import (
     child_run_context,
     child_tool_runtime_context,
     delegation_cost_limit,
-    delegation_grant,
     finish_child_turn,
     live_delegation_config,
     note_child_run_id,
     observe_child_event,
     original_prompt,
     prepare_child_turn,
+    reauthorize_child,
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
@@ -908,16 +908,12 @@ async def _run_job_child(  # noqa: C901
                 )
                 # Approval does not override a delegation grant or model policy changed since the child paused.
                 live_config = live_delegation_config(config)
-                authorized = authorize_delegation(
-                    child.caller_agent_name,
-                    child.child_agent_name,
+                authorized = reauthorize_child(
+                    child,
                     child.task,
                     config=live_config,
                     runtime_paths=runtime_paths,
                     execution_identity=owner,
-                    depth=child.depth - 1,
-                    saved_model=child.requested_model_name,
-                    grant=delegation_grant(child),
                 )
                 if isinstance(authorized, str):
                     await audit_unread_steering()

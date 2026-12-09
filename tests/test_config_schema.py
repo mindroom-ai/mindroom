@@ -121,9 +121,8 @@ def test_default_subagent_model_references_a_model_without_requiring_delegation(
     assert authored.default_subagent_model == "small@high"
     assert authored.allowed_subagent_models == ["small"]
     assert not authored.delegate_to
-    assert worker_config_data({"agents": {"writer": agent}})["agents"] == {
-        "writer": {"display_name": "Writer", "tools": ["workflow"]},
-    }
+    if not personal:
+        assert worker_config_data(group)["agents"] == {"writer": {"display_name": "Writer", "tools": ["workflow"]}}
     with pytest.raises(ValidationError, match=r"default_subagent_model: 'small@high'"):
         Config.model_validate({"models": {"default": models["default"]}, **group})
     agent["allowed_subagent_models"] = ["default"]

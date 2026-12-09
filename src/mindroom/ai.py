@@ -36,11 +36,10 @@ from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS, GOAL_START_INVOCA
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
 from mindroom.delegation.lifecycle import (
-    authorize_delegation,
     child_tool_runtime_context,
-    delegation_grant,
     note_child_run_id,
     observe_child_event,
+    reauthorize_child,
     reload_stopped_child_result,
     running_child_run,
 )
@@ -1376,16 +1375,12 @@ async def run_delegated_child_response(
     A detached caller can supply ``correlation_id`` and ``tool_function_filter`` explicitly; neither grants authority.
     """
     identity = child_execution_identity(child)
-    authorized_config = authorize_delegation(
-        child.caller_agent_name,
-        child.child_agent_name,
+    authorized_config = reauthorize_child(
+        child,
         prompt,
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=replace(identity, agent_name=child.caller_agent_name),
-        depth=child.depth - 1,
-        saved_model=child.requested_model_name,
-        grant=delegation_grant(child),
     )
     if isinstance(authorized_config, str):
         return authorized_config

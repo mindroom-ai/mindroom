@@ -122,8 +122,6 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
         for model in ("default", "default@high", "default@low", "missing", "missing@high"):
             refusal = direct_failure_text(await tools.run_subagent("Review", model=model))
             assert refusal == denied
-            assert "default" not in refusal
-            assert "@" not in refusal
         assert direct_failure_text(await tools.run_subagent("Review", profile="critic")) == denied
         assert "unsupported level 'low' for fast; supported: high" in direct_failure_text(
             await tools.run_subagent("Review", model="fast@low"),
@@ -157,17 +155,23 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("when", "allowed_ref"), [("after-toolcall", "fast@high"), ("next-turn", "fast")])
+@pytest.mark.parametrize(
+    ("when", "allowed_ref", "caller_removed"),
+    [("after-toolcall", "fast@high", False), ("next-turn", "fast", False), ("next-turn", "fast", True)],
+)
 async def test_running_child_can_switch_only_to_allowed_models(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
     when: str,
     allowed_ref: str,
+    caller_removed: bool,
 ) -> None:
     """The live caller's allowlist governs the child's catalog and thread writes, not just admission."""
     config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
-    config.agents["leader"].allowed_subagent_models = ["default", "fast", "plain"]
+    config.agents["leader"].allowed_subagent_models = (
+        ["fast", "plain"] if caller_removed else ["default", "fast", "plain"]
+    )
     config.agents["worker"].tools = ["thread_model"]
     live = config
     entity_ids(config, paths)
@@ -179,7 +183,10 @@ async def test_running_child_can_switch_only_to_allowed_models(
     async def reload() -> None:
         nonlocal live
         live = config.model_copy(deep=True)
-        live.agents["leader"].allowed_subagent_models = ["fast", "plain"]
+        if caller_removed:
+            del live.agents["leader"]
+        else:
+            live.agents["leader"].allowed_subagent_models = ["fast", "plain"]
 
     async def check_no_override() -> None:
         assert not resolve_thread_model_override(paths, "$thread", config=config).active

@@ -329,23 +329,19 @@ class TurnContinuationRunState:
             owner_run=owner_run,
         )
 
-    def advance(
-        self,
-        *,
-        continuation_prompt: str,
-        active_model_name: str | None,
-        requested_model_name: str | None = None,
-    ) -> TurnContinuationRunState:
+    def advance(self, next_attempt: AttemptContinuation) -> TurnContinuationRunState:
         """Return a fresh same-turn attempt with a new prompt and the model it should use."""
         return replace(
             self._next_attempt(),
-            active_prompt=continuation_prompt,
+            active_prompt=next_attempt.prompt,
             active_model_prompt=self.continuation_model_prompt_tail or None,
             active_current_timestamp_ms=None,
             active_current_prompt_is_structured=False,
             active_current_event_id=None,
-            active_model_name=active_model_name or self.active_model_name,
-            requested_model_name=requested_model_name if active_model_name is not None else self.requested_model_name,
+            active_model_name=next_attempt.model_name or self.active_model_name,
+            requested_model_name=(
+                next_attempt.requested_model_name if next_attempt.model_name is not None else self.requested_model_name
+            ),
         )
 
     def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
@@ -514,7 +510,7 @@ class TurnSinks:
     on_failed: Callable[[HandledAttempt], None] | None = None
     # Receives each attempt's run id and configured model name before the attempt starts.
     on_attempt_start: Callable[[str, str], None] | None = None
-    # Receives a switched model's requested alias, if known, immediately before on_attempt_start.
+    # Receives the model a switch for the current response asked for, immediately before on_attempt_start.
     on_requested_model: Callable[[str], None] | None = None
     # Receives each attempt's resolved configured model name before streaming starts.
     on_model_resolved: Callable[[str], None] | None = None
@@ -1312,11 +1308,7 @@ def _settle_completed_attempt(
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
-            continuation=continuation.advance(
-                continuation_prompt=next_attempt.prompt,
-                active_model_name=next_attempt.model_name,
-                requested_model_name=next_attempt.requested_model_name,
-            ),
+            continuation=continuation.advance(next_attempt),
         )
     if followup.limit_message is not None:
         if not resolution.has_visible_content:
