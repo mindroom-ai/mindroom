@@ -170,11 +170,14 @@ def test_bun_external_source_fails_closed(tmp_path: Path, capsys: pytest.Capture
         ("BSL-1.0", True),
         ("BSD-2-Clause-Views", True),
         ("MPL-2.0", True),
+        ("MPL-2.0-no-copyleft-exception", True),
         ("EPL-2.0", True),
         ("CECILL-C", True),
         ("CC0-1.0", True),
         ("LicenseRef-scancode-adobe-dng-spec-patent", True),
         ("GPL-2.0+", False),
+        ("GPL-3.0-with-GCC-exception", False),
+        ("eCos-2.0", False),
         ("LGPL-2.1+", True),
         ("AGPL-3.0", False),
         ("CAL-1.0", False),
@@ -211,7 +214,6 @@ def test_license_categories(license_id: str, allowed: bool) -> None:
         ("DocumentRef-vendor:LicenseRef-custom OR GPL-3.0-only", False),
         ("GPL-3.0-only OR (MIT AND LicenseRef-custom)", False),
         ("GPL-3.0-only OR Commercial OR LicenseRef-scancode-nvidia-sdk-12.8", False),
-        ("MIT OR Elastic License 2.0", True),
     ],
 )
 def test_license_choices(expression: str, allowed: bool) -> None:
@@ -226,12 +228,15 @@ def test_license_choices(expression: str, allowed: bool) -> None:
         ("LGPL-3.0-only WITH LGPL-3.0-linking-exception", True),
         ("LGPL-2.1-only WITH OCaml-LGPL-linking-exception AND MIT", True),
         ("GPL-3.0-or-later WITH GCC-exception-3.1", False),
+        ("MIT OR (GPL-3.0-or-later WITH GCC-exception-3.1)", True),
         ("MIT WITH Commons-Clause", False),
+        ("GPL-3.0-only OR (MIT WITH Commons-Clause)", False),
         ("MIT WITH LicenseRef-scancode-commons-clause", False),
         ("MIT WITH LicenseRef-scancode-ecma-no-patent", False),
         ("MIT WITH Custom-Restriction", False),
-        ("MIT WITH Apache-2.0", False),
-        ("LLVM-exception WITH GCC-exception-3.1", False),
+        ("MIT WITH Unknown-Exception", False),
+        ("MIT OR (MIT WITH Custom-Exception)", True),
+        ("MIT OR (GPL-3.0-only WITH Unknown-Exception)", True),
         ("LLVM-exception", False),
     ],
 )
@@ -256,6 +261,13 @@ def test_license_exceptions(expression: str, allowed: bool) -> None:
         "MIT OR (GPL-2.0-only) Apache-2.0",
         "MIT WITH",
         "MIT WITH OR",
+        "MIT WITH Apache-2.0",
+        "MIT OR (MIT WITH Apache-2.0)",
+        "Apache-2.0 WITH MPL-2.0-no-copyleft-exception",
+        "MIT OR (Apache-2.0 WITH MPL-2.0-no-copyleft-exception)",
+        "MIT OR (MIT WITH eCos-2.0)",
+        "LLVM-exception WITH GCC-exception-3.1",
+        "MIT OR (LLVM-exception+ WITH GCC-exception-3.1)",
         "MIT OR (Apache-2.0 WITH LLVM-exception+)",
         "(MIT OR GPL-2.0-only) WITH LLVM-exception",
         "MIT OR LicenseRef-",
@@ -268,6 +280,7 @@ def test_license_exceptions(expression: str, allowed: bool) -> None:
 )
 def test_malformed_spdx_fails_closed(expression: str) -> None:
     """Invalid syntax anywhere prevents an otherwise allowed choice from passing."""
+    assert checker._expression(expression) is None
     assert not checker.license_allowed(expression)
 
 
@@ -311,6 +324,10 @@ def test_unversioned_legacy_denied(name: str) -> None:
         ({"license": "UNKNOWN", "classifiers": ["License :: OSI Approved :: MIT License"]}, True),
         ({"license": "UNKNOWN"}, False),
         ({"license_expression": "N/A", "classifiers": ["License :: OSI Approved :: MIT License"]}, False),
+        ({"license": "PSF License"}, True),
+        ({"license": "PSFL v2"}, True),
+        ({"license": "Python Software Foundation License Version 2"}, True),
+        ({"license": "MIT OR Elastic License 2.0"}, True),
         ({"license": "BSD 3-Clause OR Apache-2.0"}, True),
         ({"license": "MIT OR GPL-2.0-only", "classifiers": ["License :: OSI Approved :: MIT License"]}, True),
         (
@@ -381,6 +398,13 @@ def test_unversioned_legacy_denied(name: str) -> None:
 def test_pypi_metadata(info: dict[str, object], allowed: bool) -> None:
     """Prefer SPDX and use specific legacy declarations rather than mentions in prose."""
     assert checker.license_allowed(checker._pypi_license(info)) is allowed
+
+
+def test_pypi_spdx_preserves_authoritative_expression() -> None:
+    """A well-formed SPDX declaration does not go through the prose normalizer."""
+    expression = "(Apache-2.0 WITH LLVM-exception)\n OR MIT"
+    assert checker._pypi_license({"license_expression": expression}) == expression
+    assert checker.license_allowed(expression)
 
 
 @pytest.mark.parametrize(
@@ -472,8 +496,7 @@ def test_cli_warm_cache_reextracts_raw_metadata(
     _lock(repo, "saas-platform/platform-backend/uv.lock", _uv("example-lib") + _uv("mine", 'editable = "../.."'))
     for path in ("frontend/bun.lock", "saas-platform/platform-frontend/bun.lock"):
         _lock(repo, path, '{"packages":{"pkg":["pkg@1.2.3"]}}')
-    cache = tmp_path / "nested/cache.json"
-    checker._write_cache(cache, {"pypi:inactive@1.0": {"license": "MIT"}})
+    cache = _lock(tmp_path, "nested/cache.json", '{"schema":3,"entries":{"pypi:inactive@1.0":{"license":"MIT"}}}')
     requested = []
 
     def fetch(package: checker.Package) -> dict[str, object]:
