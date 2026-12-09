@@ -436,6 +436,10 @@ def _deliver_gh(
     if gh_event == "pull_request":
         pr = {"number": 5, "title": "Fix", "head": {"ref": "f", "sha": "sha1"}, "base": {"ref": "main"}}
         payload |= {"action": "synchronize", "pull_request": pr}
+    elif gh_event == "issue_comment":
+        payload |= {"issue": {"number": 5, "pull_request": {}}, "comment": {"id": 1}}
+    elif gh_event == "check_run":
+        payload["check_run"] = _chk(1, "tests", "success")
     if action is not None:
         payload["action"] = action
     body = json.dumps(payload).encode("utf-8")

@@ -494,13 +494,16 @@ def _extract_allowed_github_repo(
     return canonical_repo
 
 
-_REQUIRED_GITHUB_OBJECT_KEYS: dict[str, str] = {
-    "pull_request": "pull_request",
-    "pull_request_review": "review",
-    "issues": "issue",
-    "release": "release",
-    "check_suite": "check_suite",
-    "workflow_run": "workflow_run",
+_REQUIRED_GITHUB_OBJECT_KEYS: dict[str, tuple[str, ...]] = {
+    "pull_request": ("pull_request",),
+    "pull_request_review": ("review",),
+    "pull_request_review_comment": ("pull_request", "comment"),
+    "issues": ("issue",),
+    "issue_comment": ("issue", "comment"),
+    "release": ("release",),
+    "check_run": ("check_run",),
+    "check_suite": ("check_suite",),
+    "workflow_run": ("workflow_run",),
 }
 
 
@@ -509,10 +512,10 @@ def _normalize_github_payload(
     repo: str,
     payload: Mapping[str, Any],
 ) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
-    required_key = _REQUIRED_GITHUB_OBJECT_KEYS.get(gh_event)
-    if required_key is not None and not isinstance(payload.get(required_key), dict):
-        msg = f"Missing or invalid {required_key!r} object for GitHub {gh_event!r} webhook"
-        raise ExternalSourceBadRequestError(msg)
+    for key in _REQUIRED_GITHUB_OBJECT_KEYS.get(gh_event, ()):
+        if not isinstance(payload.get(key), dict):
+            msg = f"Missing or invalid {key!r} object for GitHub {gh_event!r} webhook"
+            raise ExternalSourceBadRequestError(msg)
     action = _optional_str(payload.get("action"))
     normalizer = _GITHUB_EVENT_NORMALIZERS.get(gh_event)
     if normalizer is not None:
@@ -579,6 +582,31 @@ def _normalize_pull_request_review(
     return kind, data, title, summary
 
 
+def _normalize_pull_request_review_comment(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    pr = _mapping(payload.get("pull_request"))
+    comment = _mapping(payload.get("comment"))
+    kind = f"pull_request_review_comment.{action}" if action else "pull_request_review_comment"
+    data = _clean_data(
+        {
+            "repo": repo,
+            "number": _optional_int(pr.get("number")),
+            "action": action,
+            "author": _mapping(comment.get("user")).get("login"),
+            "comment_id": _optional_int(comment.get("id")),
+            "review_id": _optional_int(comment.get("pull_request_review_id")),
+            "path": comment.get("path"),
+            "url": comment.get("html_url") or pr.get("html_url"),
+        },
+    )
+    title = _clip_text(pr.get("title"), _MAX_TITLE_CHARS)
+    summary = _clip_text(comment.get("body"), _MAX_SUMMARY_CHARS)
+    return kind, data, title, summary
+
+
 def _normalize_issues(
     repo: str,
     action: str | None,
@@ -597,6 +625,30 @@ def _normalize_issues(
     )
     title = _clip_text(issue.get("title"), _MAX_TITLE_CHARS)
     summary = _clip_text(issue.get("body"), _MAX_SUMMARY_CHARS)
+    return kind, data, title, summary
+
+
+def _normalize_issue_comment(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    issue = _mapping(payload.get("issue"))
+    comment = _mapping(payload.get("comment"))
+    kind = f"issue_comment.{action}" if action else "issue_comment"
+    data = _clean_data(
+        {
+            "repo": repo,
+            "number": _optional_int(issue.get("number")),
+            "action": action,
+            "author": _mapping(comment.get("user")).get("login"),
+            "comment_id": _optional_int(comment.get("id")),
+            "is_pull_request": isinstance(issue.get("pull_request"), Mapping),
+            "url": comment.get("html_url") or issue.get("html_url"),
+        },
+    )
+    title = _clip_text(issue.get("title"), _MAX_TITLE_CHARS)
+    summary = _clip_text(comment.get("body"), _MAX_SUMMARY_CHARS)
     return kind, data, title, summary
 
 
@@ -619,6 +671,50 @@ def _normalize_release(
     )
     title = _clip_text(rel.get("name") or rel.get("tag_name"), _MAX_TITLE_CHARS)
     summary = _clip_text(rel.get("body"), _MAX_SUMMARY_CHARS)
+    return kind, data, title, summary
+
+
+def _first_pull_request_number(pull_requests: object) -> int | None:
+    if not isinstance(pull_requests, list):
+        return None
+    for pull_request in pull_requests:
+        number = _optional_int(_mapping(pull_request).get("number"))
+        if number is not None:
+            return number
+    return None
+
+
+def _normalize_check_run(
+    repo: str,
+    action: str | None,
+    payload: Mapping[str, Any],
+) -> tuple[str, dict[str, str | int | bool], str | None, str | None]:
+    cr = _mapping(payload.get("check_run"))
+    kind = f"check_run.{action}" if action else "check_run"
+    check_suite = _mapping(cr.get("check_suite"))
+    data = _clean_data(
+        {
+            "repo": repo,
+            "id": _optional_int(cr.get("id")),
+            "action": action,
+            "status": cr.get("status"),
+            "conclusion": cr.get("conclusion"),
+            "branch": check_suite.get("head_branch"),
+            "sha": cr.get("head_sha"),
+            "check_suite_id": _optional_int(check_suite.get("id")),
+            "number": _first_pull_request_number(cr.get("pull_requests")),
+            "url": cr.get("html_url") or cr.get("url"),
+        },
+    )
+    output = _mapping(cr.get("output"))
+    # Check names can include expression values such as PR titles, so they stay untrusted text.
+    check_name = _optional_str(cr.get("name"))
+    output_title = _optional_str(output.get("title"))
+    title = _clip_text(check_name or output_title, _MAX_TITLE_CHARS)
+    summary = _clip_text(
+        output.get("summary") or (output_title if check_name else None),
+        _MAX_SUMMARY_CHARS,
+    )
     return kind, data, title, summary
 
 
@@ -705,6 +801,10 @@ def _optional_str(value: object) -> str | None:
     return stripped or None
 
 
+def _optional_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _clip_text(value: object, max_chars: int) -> str | None:
     if not isinstance(value, str) or not value:
         return None
@@ -721,8 +821,11 @@ _GITHUB_EVENT_NORMALIZERS: dict[
 ] = {
     "pull_request": _normalize_pull_request,
     "pull_request_review": _normalize_pull_request_review,
+    "pull_request_review_comment": _normalize_pull_request_review_comment,
     "issues": _normalize_issues,
+    "issue_comment": _normalize_issue_comment,
     "release": _normalize_release,
+    "check_run": _normalize_check_run,
     "check_suite": _normalize_check_suite,
     "workflow_run": _normalize_workflow_run,
     "push": _normalize_push,
