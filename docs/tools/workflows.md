@@ -104,7 +104,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   The tool queues the message inline in memory for the child's next model request; queued messages do not survive restarts.
   Steering cannot retract an in-flight tool call or answer an open `ask_user` prompt.
   If the child is `awaiting_approval`, the message waits for the next model request and does not resolve the approval; use `workflow_write(action="cancel", run_id=...)` to stop the run.
-  Undelivered messages are audited on orderly settlement or shutdown; the workflow run log records only the node ID and sequence number, not the message text.
+  Undelivered messages are audited on a best-effort basis on orderly settlement or shutdown; the workflow run log records only the node ID and sequence number, not the message text.
 - `action="cancel"` stops the run's script and ends the run `cancelled`; its finished calls stay saved.
   Cancelling the run's job, for example with `!cancel_job`, does the same.
   A call of a run, its script's or one of its agents', cannot cancel that run or a run it is inside: it is refused with `A call of a run cannot cancel that run or one it is inside. Return from main() or raise to end the script.`

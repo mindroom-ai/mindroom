@@ -10,13 +10,14 @@ from dataclasses import replace
 from functools import partial
 from threading import Event
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation import steering
+from mindroom.delegation import continuation, execution, steering
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import load_subagent
@@ -25,6 +26,7 @@ from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.errors import ContextWindowExceeded
 from mindroom.redaction import REDACTED
+from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
 from mindroom.tool_system.runtime_context import detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.workflow_runs import agent_nodes, peer_delivery
@@ -451,11 +453,22 @@ async def test_steering_sequence_and_limit_survive_approval_recovery(
     await gated.submit("@0", "agent", _PROMPT)
     await asyncio.wait_for(cards.posted.wait(), 10)
     before = gated.node_job("@0")
+    if stop == "graceful":
+        save_adapter = gated.jobs.save_adapter
+
+        async def fail_first_steering_save(job_id: str, **changes: object) -> None:
+            if steering.WORKFLOW_STEERING_SEQ_KEY in changes:
+                monkeypatch.setattr(gated.jobs, "save_adapter", save_adapter)
+                raise OSError
+            await save_adapter(job_id, **changes)
+
+        monkeypatch.setattr(gated.jobs, "save_adapter", fail_first_steering_save)
     assert (await _steer(gated, message="Before restart"))["seq"] == 1
 
     await (gated.restart() if stop == "graceful" else gated.kill())
     prior = [False] if stop == "graceful" else []
     assert _audited_deliveries(gated) == prior
+    assert gated.node_job("@0").adapter.get(steering.WORKFLOW_STEERING_SEQ_KEY) == (None if stop == "graceful" else 1)
     cards.journal = gated.jobs.journal
     cards.posted.clear()
     model = gated.child_script(answer("done"))
@@ -477,6 +490,32 @@ async def test_steering_sequence_and_limit_survive_approval_recovery(
         assert await gated.result("@0", "agent", _PROMPT) == "done"
         assert _notes(model.requests[0]) == ["[PARENT STEERING UPDATE from watcher]\nAfter restart"]
     assert _audited_deliveries(gated) == [*prior, not cancel]
+
+
+@pytest.mark.asyncio
+async def test_approval_resume_survives_audit_error(gated: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unreadable sequence disables steering, not approval recovery."""
+    cards = gated.cards  # type: ignore[attr-defined]
+    gated.child_script(calls(tool_call("append", "c1", line="a")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await asyncio.wait_for(cards.posted.wait(), 10)
+    await gated.restart()
+    cards.journal = gated.jobs.journal
+    cards.posted.clear()
+    gated.child_script(answer("done"))
+    monkeypatch.setattr(execution, "last_audited_steering_seq", AsyncMock(side_effect=OSError("Audit unavailable")))
+    await gated.continue_agents()
+    assert await gated.recover() == [gated.run_id]
+    await gated.until(lambda: cards.posted.is_set() or gated.node_job("@0").status == "failed")
+    job = gated.node_job("@0")
+    assert cards.posted.is_set(), job.result
+    with pytest.raises(WorkflowRunStoreError, match="not live; nothing was queued"):
+        await _steer(gated)
+    find_direct = partial(steering.find_owned_steering_channel, owner=job.owner, caller_depth=job.depth - 1)
+    assert find_direct(gated.context.runtime_paths.storage_root, delegation_child(job).subagent_id) is None
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+    assert await gated.result("@0", "agent", _PROMPT) == "done"
+    assert gated.counting_tool.lines == ["a"]
 
 
 @pytest.mark.asyncio
@@ -627,3 +666,24 @@ async def test_unread_steering_does_not_survive_retry_or_restart(
     first, revised = model.requests
     assert not _notes(first)
     assert _notes(revised) == ["[PARENT STEERING UPDATE from watcher]\nFresh update"]
+
+
+@pytest.mark.asyncio
+async def test_stop_during_bind_cancels_recovered_turn(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even a successful bind cannot start a child once the run is stopping."""
+    model = stack.child_script(_held(asyncio.Event()))
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: bool(model.requests))
+    job = stack.node_job("@0")
+    loop, state = asyncio.get_running_loop(), stack.engine._state(stack.run_id)
+
+    def bind(*_args: object, **_kwargs: object) -> bool:
+        loop.call_soon_threadsafe(monkeypatch.setattr, state, "stopping", True)
+        return True
+
+    monkeypatch.setattr(stack.store, "bind_recovered_child_turn", bind)
+    operation = AsyncMock(return_value=BackgroundOutcome("completed"))
+    spec = JobSpec(tool_name=job.tool_name, adapter={}, operation=operation)
+    recovered = continuation._bind_recovered_turn(spec, stack.engine, job, delegation_child(job))
+    assert await recovered.operation() == BackgroundOutcome("cancelled", "The workflow run is stopping.")
+    operation.assert_not_awaited()

@@ -798,9 +798,17 @@ async def _resumed_steering_seq(
     job: BackgroundJob | None,
     config: Config,
     runtime_paths: RuntimePaths,
-) -> int:
+) -> int | None:
     # Include notes audited before an interrupted or failed adapter save, as well as receipts from before a crash.
-    audited = await last_audited_steering_seq(child, config=config, runtime_paths=runtime_paths)
+    try:
+        audited = await last_audited_steering_seq(child, config=config, runtime_paths=runtime_paths)
+    except OSError:
+        logger.warning(
+            "Could not read steering sequence for resumed workflow child; resuming without steering",
+            delegation_id=child.delegation_id,
+            exc_info=True,
+        )
+        return None
     saved = job.adapter.get(WORKFLOW_STEERING_SEQ_KEY) if job is not None else None
     return max(audited, saved) if type(saved) is int else audited
 
@@ -875,19 +883,17 @@ async def _run_job_child(  # noqa: C901
             # Publish only after reserving the turn, so a competing follow-up cannot replace its mailbox.
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
             branch = child.workflow_branch
-            if child.workflow_run_id is None or branch is not None:
-                workflow = (
-                    None
-                    if branch is None
-                    else WorkflowSteeringTurn(
-                        job_id=job_id,
-                        branch=branch,
-                        delegation_id=child.delegation_id,
-                        last_seq=0
-                        if paused is None
-                        else await _resumed_steering_seq(child, runtime.retained_job(job_id), config, runtime_paths),
-                    )
-                )
+            last_seq = (
+                await _resumed_steering_seq(child, runtime.retained_job(job_id), config, runtime_paths)
+                if branch is not None and paused is not None
+                else 0
+            )
+            workflow = (
+                WorkflowSteeringTurn(job_id=job_id, branch=branch, delegation_id=child.delegation_id, last_seq=last_seq)
+                if branch is not None and last_seq is not None
+                else None
+            )
+            if child.workflow_run_id is None or workflow is not None:
                 steering = stack.enter_context(
                     steering_channel(
                         storage_root=runtime_paths.storage_root,

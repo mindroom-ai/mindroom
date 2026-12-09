@@ -207,6 +207,8 @@ def _bind_recovered_turn(
                 "cancelled" if engine.is_stopping(branch[0]) else "interrupted",
                 "The workflow no longer owns the recovered child turn.",
             )
+        if engine.is_stopping(branch[0]):
+            return BackgroundOutcome("cancelled", "The workflow run is stopping.")
         return await spec.operation()
 
     return replace(spec, operation=operation)
