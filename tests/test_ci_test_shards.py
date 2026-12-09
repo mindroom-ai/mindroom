@@ -75,9 +75,18 @@ def _row(
     }
 
 
-def _map(path: Path, sha: str, files: dict, *, schema: int = 2) -> None:
+def _map(path: Path, sha: str, files: dict, *, schema: int = 3, static_analysis: dict | None = None) -> None:
     with gzip.open(path, "wt", encoding="utf-8") as out:
-        json.dump({"schema_version": schema, "sha": sha, "python_version": "3.13", "files": files}, out)
+        json.dump(
+            {
+                "schema_version": schema,
+                "sha": sha,
+                "python_version": "3.13",
+                "files": files,
+                "static_analysis": static_analysis if static_analysis is not None else {},
+            },
+            out,
+        )
 
 
 def _plan(root: Path, output: Path, event: str, *flags: str, force_label: str = "false") -> dict[str, str]:
@@ -479,6 +488,11 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
     unrelated = _plan(repo, output, "pull_request", *flags)
     assert unrelated["mode"] == "full"
     assert "ancestry" in unrelated["reason"]
+    # A map for the merge commit itself is newer than its first parent (the PR base).
+    _map(tia_map, _git(repo, "rev-parse", "HEAD"), files)
+    newer_than_base = _plan(repo, output, "pull_request", *flags)
+    assert newer_than_base["mode"] == "full"
+    assert "ancestry" in newer_than_base["reason"]
     tia_map.write_bytes(b"not gzip")
     assert "invalid" in _plan(repo, output, "pull_request", *flags)["reason"]
 
@@ -503,21 +517,126 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
     assert "Global invalidator" in _plan(repo, output, "push", *flags, "--before", parent)["reason"]
 
 
-@pytest.mark.parametrize("source", ["def invalid(:\n", "return\n"], ids=["parse-error", "compile-error"])
-def test_malformed_python_fixture_falls_back_to_full_plan(tmp_path: Path, source: str) -> None:
+def test_cache_restore_keys_follow_first_parent_history(tmp_path: Path) -> None:
+    """Run the workflow step against real history, including a detached PR merge checkout."""
+    repo = _init_repo(tmp_path)
+    main = [_commit(repo, {"main.txt": str(i)}) for i in range(18)]
+    _git(repo, "switch", "-qc", "side", main[-3])
+    side = _commit(repo, {"side.txt": "side"})
+    _merge_into_main(repo, side)
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-qc", "pr", base)
+    pr = _commit(repo, {"pr.txt": "pr"})
+    _merge_into_main(repo, pr)
+    merge = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, {"main.txt": "newer than PR"})
+    step = next(
+        step
+        for step in yaml.safe_load((ROOT / ".github/workflows/pytest.yml").read_text())["jobs"]["plan"]["steps"]
+        if step.get("id") == "tia_keys"
+    )
+    output = tmp_path / "github-output"
+    for event, checkout, key_base, ancestors in (
+        ("pull_request", merge, base, main[::-1]),
+        ("pull_request", pr, pr, [base, *main[::-1]]),
+        ("push", merge, merge, [base, *main[::-1]]),
+    ):
+        output.unlink(missing_ok=True)
+        _git(repo, "switch", "-q", "--detach", checkout)
+        subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+            cwd=repo,
+            check=True,
+            timeout=10,
+            env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
+        )
+        assert output.read_text().splitlines() == [
+            f"key=tia-map-v3-{key_base}",
+            "restore_keys<<EOF",
+            *(f"tia-map-v3-{sha}" for sha in ancestors[:15]),
+            "EOF",
+        ]
+
+
+def test_no_renames_diff_reports_changed_paths_without_copy_sources(tmp_path: Path) -> None:
+    """A move includes both ends, while a copy does not change the original path."""
+    repo = _init_repo(tmp_path)
+    base = _commit(
+        repo,
+        {"move-from": "move me\n", "copy-from": "copy me\n", "removed": "remove me\n", "edit": "old\n"},
+    )
+    moved, copied = "move\tto", "copy\nto"
+    _git(repo, "mv", "move-from", moved)
+    (repo / "removed").unlink()
+    head = _commit(repo, {copied: "copy me\n", "edit": "new\n", "new": "unrelated\n"})
+    detected = _git(repo, "diff", "--name-status", "-M", "-C", "--find-copies-harder", "-z", base, head)
+    assert {"R100", "C100"} <= set(detected.split("\0"))
+    assert pytest_plan._changed(repo, base, head) == {"move-from", moved, copied, "removed", "edit", "new"}
+
+
+@pytest.mark.parametrize(
+    ("miss", "source"),
+    [("added", "def invalid(:\n"), ("dirty", "return\n"), ("symlink", "return\n")],
+)
+def test_malformed_python_fixture_falls_back_to_full_plan(tmp_path: Path, miss: str, source: str) -> None:
     """An invalid Python fixture must not prevent the plan from handing control to pytest."""
     repo = _init_repo(tmp_path)
     test = "tests/test_fixture.py"
-    base = _commit(repo, {test: "def test_ok(): pass\n"})
-    _git(repo, "switch", "-qc", "pr")
     invalid = "tests/fixtures/invalid_plugin.py"
-    _merge_into_main(repo, _commit(repo, {invalid: source}))
+    initial = {test: "def test_ok(): pass\n"}
+    if miss != "added":
+        initial[invalid] = "VALUE = 1\n"
+    base = _commit(repo, initial)
+    cache = pytest_plan.build_static_analysis(repo)
+    _git(repo, "switch", "-qc", "pr")
+    if miss == "symlink":
+        outside = tmp_path / "external.py"
+        outside.write_text(source)
+        (repo / invalid).unlink()
+        (repo / invalid).symlink_to(outside)
+    changes = {invalid: source} if miss == "added" else {test: "def test_ok(): assert True\n"}
+    _merge_into_main(repo, _commit(repo, changes))
+    if miss == "dirty":
+        _write(repo, invalid, source)
+    elif miss == "symlink":
+        # Even an otherwise matching cache identity must never stand in for the symlink target.
+        cache[invalid]["blob"] = _git(repo, "rev-parse", f"HEAD:{invalid}")
     tia_map = tmp_path / "tia.json.gz"
-    _map(tia_map, base, {test: _row()})
+    _map(tia_map, base, {test: _row()}, static_analysis=cache)
     outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
     assert outputs["mode"] == "full"
     assert outputs["reason"] == f"Cannot parse Python file {invalid!r}"
     assert _selected(outputs) == [test]
+
+
+def test_static_cache_resolves_against_a_new_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clean, unchanged importers need no compilation when their targets become real modules."""
+    repo = _init_repo(tmp_path)
+    target, caller = "src/pkg/added.py", "src/pkg/caller.py"
+    literal, direct, unrelated = (f"tests/test_{name}.py" for name in ("literal", "direct", "other"))
+    _commit(
+        repo,
+        {
+            caller: "from pkg import added\nDEFAULT = added.option()\n",
+            direct: "from pkg import added\ndef test_option(): assert added.option() == 1\n",
+            literal: 'def test_option(): return "pkg." + "ab"[0] + "d" * 2 + "ed"\n',
+            unrelated: "def test_ok(): pass\n",
+        },
+    )
+    cache = pytest_plan.build_static_analysis(repo)
+    _commit(repo, {target: "def option(): return 1\n"})
+    fresh = pytest_plan._importers(repo, {target})
+    parse = pytest_plan._parse_python
+
+    def parse_only_new(source: bytes, path: str) -> tuple:
+        assert path == target
+        return parse(source, path)
+
+    monkeypatch.setattr(pytest_plan, "_parse_python", parse_only_new)
+    runtime, _, top_callers = warm = pytest_plan._importers(repo, {target}, cache)
+    assert warm == fresh
+    assert runtime[target] == {caller, direct, literal}
+    assert top_callers[target] == {caller}
 
 
 def test_tia_shard_upload_supports_workflow_reruns() -> None:
@@ -577,6 +696,10 @@ def test_314_runs_for_selected_or_missing_guarded_tests(tmp_path: Path, case: st
         ("saas-platform/platform-backend/uv.lock", "tests/test_ci_workflow_permissions.py"),
         (".github/workflows/dashboard-tests.yml", "tests/test_ci_workflow_permissions.py"),
         ("skills/mindroom-docs/references/llms.txt", "tests/test_skills.py"),
+        ("vulture_whitelist.py", "tests/test_vulture_whitelist.py"),
+        ("src/mindroom/tools_metadata.json", "tests/test_model_defaults.py"),
+        ("src/mindroom/desktop/browser_extension/manifest.json", "tests/test_desktop_extension_cdp_relay.py"),
+        ("tests/fixtures/agno_parity/summary.json", "tests/test_compaction_summary_golden.py"),
         ("tests/fixtures/unclassified.json", None),
         ("skills/unclassified/SKILL.md", None),
     ],
@@ -645,12 +768,24 @@ def test_plan_rejects_file_lists_that_are_too_large_for_the_shard_environment(
 
 @pytest.mark.parametrize(
     ("schema", "malformed"),
-    [(1, {}), (2, {"opened": [7]}), (2, {"dirs": "src"}), (2, {"spawns_subprocess": 1})],
+    [(2, {}), (3, {"opened": [7]}), (3, {"dirs": "src"}), (3, {"spawns_subprocess": 1})],
 )
 def test_tia_map_rejects_old_or_malformed_audit_schema(tmp_path: Path, schema: int, malformed: dict) -> None:
     """An old or partial audit map must not silently disable the new dependency tracking."""
     path = tmp_path / "map.json.gz"
     _map(path, "a" * 40, {"tests/test_a.py": _row() | malformed}, schema=schema)
+    assert not pytest_plan._read_map(path)
+
+
+@pytest.mark.parametrize("invalid", [{"blob": "bad"}, {"imports": [["pkg", "pkg", "pkg", 1]]}, {"attr_reads": [[]]}])
+def test_tia_map_rejects_malformed_static_analysis(tmp_path: Path, invalid: dict) -> None:
+    """Invalid facts cannot silently substitute for live analysis."""
+    repo = _init_repo(tmp_path)
+    test = "tests/test_ok.py"
+    sha = _commit(repo, {test: "def test_ok(): pass\n"})
+    cache = pytest_plan.build_static_analysis(repo)
+    path = tmp_path / "map.json.gz"
+    _map(path, sha, {test: _row()}, static_analysis={test: cache[test] | invalid})
     assert not pytest_plan._read_map(path)
 
 
@@ -700,6 +835,133 @@ def _probe_serial(root: Path, *args: str) -> dict:
         timeout=20,
     )
     return json.loads((output / "master.json").read_text())
+
+
+def test_root_conftest_cached_fixture_owners_include_dynamic_requests(tmp_path: Path) -> None:
+    """A cached fixture need not execute again to carry the dependencies of its helper."""
+    fixture, target = "tests/conftest.py", "src/pkg/target.py"
+    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            fixture: """
+            import pytest
+
+            def _value():
+                from pkg.target import LIMIT
+                return LIMIT
+
+            @pytest.fixture(scope="session", name="limit")
+            def _cached_value():
+                return _value()
+        """,
+            target: "LIMIT = 5\n",
+            first: "def test_limit(limit): assert limit == 5\n",
+            second: 'def test_limit(request): assert request.getfixturevalue("limit") == 5\n',
+            other: "def test_ok(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, first, second, other)
+    assert {target, f"{fixture}::_value", f"{fixture}::_cached_value"} <= set(report[first]["executed"])
+    assert report[second]["executed"] == [f"{fixture}::_cached_value"]
+    assert report[other]["executed"] == []
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
+
+
+@pytest.mark.parametrize(
+    ("expression", "scope"),
+    [
+        ('sys.modules.get("pkg.target")', "passive"),
+        ('"pkg.target" in sys.modules', "passive"),
+        ('sys.modules["pkg.target"]', "passive"),
+        ('watch.when_loaded(stack, "pkg.target", callback)', "passive"),
+        ('when_loaded("pkg.target", callback)', "passive"),
+        ('patch_when_loaded("pkg.target", callback)', "passive"),
+        ('_isolate_loaded_module_state(patch, "pkg.target", attr, factory)', "passive"),
+        ('sys.modules.get("pkg." + "target")', "fixture"),
+        ('sys.modules.get("pkg.target", importlib.import_module("pkg.target"))', "fixture"),
+        ('monkeypatch.setattr("pkg.target.VALUE", 2)', "fixture"),
+        ("from pkg import target", "fixture"),
+        ("import pkg.target", "module"),
+    ],
+)
+def test_root_conftest_static_dependencies_are_scoped(tmp_path: Path, expression: str, scope: str) -> None:
+    """Only already-loaded literal checks are exempt, and module-scope imports are fail-closed."""
+    target, conftest = "src/pkg/target.py", "tests/conftest.py"
+    importer, fixture_user, other = (f"tests/test_{name}.py" for name in ("importer", "fixture", "other"))
+    _write(tmp_path, conftest, expression if scope == "module" else f"async def fixture():\n    {expression}\n")
+    _write(tmp_path, target, "VALUE = 1\n")
+    _write(tmp_path, importer, "import pkg.target\ndef test_ok(): pass\n")
+    files = {importer: _row(), fixture_user: _row(f"{conftest}::fixture"), other: _row()}
+    expected = {"module": set(files), "fixture": {importer, fixture_user}, "passive": {importer}}
+    assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == expected[scope]
+
+
+def test_root_conftest_qualified_global_reads_follow_reexports(tmp_path: Path) -> None:
+    """Scoping fixture bodies must not hide their reads on module-level imports."""
+    target = "src/pkg/target.py"
+    _write_sources(
+        tmp_path,
+        {
+            target: "VALUE = 1\n",
+            "src/pkg/settings.py": "from .target import VALUE\n",
+            "tests/conftest.py": "from pkg import settings\ndef fixture(): return settings.VALUE\n",
+        },
+    )
+    tests = {"tests/test_first.py", "tests/test_second.py"}
+    assert pytest_plan._python_tests(tmp_path, {target}, tests, {})[target] == tests
+
+
+def test_ignore_harness_spawns_is_reentrant_and_thread_local(tmp_path: Path) -> None:
+    """Only contained spawns are suppressed, without dropping execution, open, or directory edges."""
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\n",
+            "src/harness.py": "def setup(): return 1\n",
+            "src/input.txt": "input",
+            "tests/test_harness.py": """
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            import pytest
+            from scripts.testing.pytest_probe import ignore_harness_spawns
+
+            def spawn():
+                subprocess.run([sys.executable, "-c", "pass"], check=True)
+
+            def test_harness():
+                with ignore_harness_spawns():
+                    with pytest.raises(ValueError), ignore_harness_spawns():
+                        spawn()
+                        raise ValueError
+                    spawn()
+                    from src.harness import setup
+                    assert setup() == 1
+                    Path("src/input.txt").read_text()
+                    list(Path("src").iterdir())
+        """,
+            "tests/test_thread.py": """
+            from concurrent.futures import ThreadPoolExecutor
+            from test_harness import ignore_harness_spawns, spawn
+
+            def test_thread():
+                with ignore_harness_spawns(), ThreadPoolExecutor() as pool:
+                    pool.submit(spawn).result()
+        """,
+            "tests/test_after.py": "from test_harness import spawn\ndef test_after(): spawn()\n",
+        },
+    )
+    report = _probe_serial(tmp_path, "tests/test_harness.py", "tests/test_thread.py", "tests/test_after.py")
+    harness = report["tests/test_harness.py"]
+    assert not harness["spawns_subprocess"]
+    assert "src/harness.py" in harness["executed"]
+    assert "src/input.txt" in harness["opened"]
+    assert "src" in harness["dirs"]
+    assert report["tests/test_thread.py"]["spawns_subprocess"]
+    assert report["tests/test_after.py"]["spawns_subprocess"]
 
 
 @pytest.mark.parametrize(
@@ -884,8 +1146,6 @@ def test_cached_initializer_calls_select_both_calling_test_files(tmp_path: Path)
 
 def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path: Path) -> None:
     """The same Python edit reaches runtime, subprocess, and collection-only dependencies."""
-    reports = tmp_path / "reports"
-    output = tmp_path / "map.json.gz"
     subprocess.run(
         [
             sys.executable,
@@ -903,21 +1163,20 @@ def test_real_probe_captures_scanners_and_both_kinds_of_shim_consumers(tmp_path:
             "tests/test_provider_limits.py::test_claude_code_fake_cli_isolation_rejection_and_timeout",
         ],
         cwd=ROOT,
-        env={**os.environ, "PYTEST_ADDOPTS": "", "MINDROOM_TIA_OUT": str(reports / "tia-shard-1")},
+        env={**os.environ, "PYTEST_ADDOPTS": "", "MINDROOM_TIA_OUT": str(tmp_path)},
         check=True,
         timeout=60,
     )
-    subprocess.run(_merge_command(ROOT, reports, output, 1), cwd=ROOT, check=True, timeout=15)
-    files = pytest_plan._read_map(output)["files"]
+    files = json.loads((tmp_path / "master.json").read_text())
     arch = "tests/test_config_architecture_boundaries.py"
     defaults = "tests/test_model_defaults.py"
     agents = "tests/test_agents_md.py"
     shim = "src/mindroom/script_runs/shim.py"
     workflow = "tests/test_workflow_local_integration.py"
     providers = "tests/test_provider_limits.py"
-    assert files[arch]["dirs"] == ["src/mindroom"]
-    assert files[defaults]["dirs"] == ["scripts", "src/mindroom"]
-    assert files[agents]["opened"] == ["AGENTS.md"]
+    assert "src/mindroom" in files[arch]["dirs"]
+    assert {"scripts", "src/mindroom"} <= set(files[defaults]["dirs"])
+    assert "AGENTS.md" in files[agents]["opened"]
     assert shim in files["tests/test_shell_supervisor.py"]["executed"]
     for spawner in (providers, workflow):
         assert files[spawner]["spawns_subprocess"] is True
@@ -1243,7 +1502,9 @@ def _write_probe_suite(tmp_path: Path) -> None:
 
 def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path: Path) -> None:
     """Run A/B/A on each worker; a code location disabled in B must fire again on the revisit to A."""
+    _git(tmp_path, "init", "-qb", "main")
     _write_probe_suite(tmp_path)
+    _commit(tmp_path, {})
     shard = tmp_path / "reports/tia-shard-1"
     pytest_args = [sys.executable, "-m", "pytest", "-p", "xdist.plugin", "-p", "scripts.testing.pytest_probe", "-q"]
     subprocess.run(
@@ -1277,9 +1538,10 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
     )
     assert {report.name for report in second_shard.iterdir()} == {"master.json"}
     subprocess.run(merge, cwd=ROOT, check=True, timeout=15)
-    with gzip.open(output, "rt", encoding="utf-8") as stream:
-        data = json.load(stream)
-    assert data == {"schema_version": 2, "sha": "a" * 40, "python_version": "3.13", "files": data["files"]}
+    data = pytest_plan._read_map(output)
+    assert data["schema_version"] == 3
+    assert data["sha"] == "a" * 40
+    assert data["static_analysis"][a]["blob"] == _git(tmp_path, "rev-parse", f"HEAD:{a}")
     merged = data["files"][a]
     assert merged["executed"] == workers[0][a]["executed"]
     assert merged["dirs"] == ["src"]

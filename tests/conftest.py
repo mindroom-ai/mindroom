@@ -548,25 +548,8 @@ def _isolate_desktop_home(monkeypatch: pytest.MonkeyPatch, request: pytest.Fixtu
 
     Only ``test_desktop_*`` files get an isolated HOME; name new tests that start a hub accordingly.
     """
-    name = request.node.path.name
-    if not name.startswith("test_desktop_"):
-        return
-    if name == "test_desktop_extension_cdp_relay.py":
-        if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
-            # Resolve Playwright's default cache before HOME is isolated.
-            if sys.platform == "darwin":
-                cache = Path.home() / "Library" / "Caches"
-            elif os.name == "nt":
-                cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-            else:
-                cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-            monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str((cache / "ms-playwright").absolute()))
-        if "MINDROOM_TEST_BROWSER_EXECUTABLE" not in os.environ:
-            from tests.desktop_extension_sim import find_chromium_binary  # noqa: PLC0415 - optional Playwright
-
-            if browser := find_chromium_binary():
-                monkeypatch.setenv("MINDROOM_TEST_BROWSER_EXECUTABLE", browser)
-    monkeypatch.setenv("HOME", str(request.getfixturevalue("tmp_path")))
+    if request.node.path.name.startswith("test_desktop_"):
+        monkeypatch.setenv("HOME", str(request.getfixturevalue("tmp_path")))
 
 
 @pytest.fixture(autouse=True)

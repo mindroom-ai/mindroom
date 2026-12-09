@@ -323,15 +323,36 @@ def test_workflow_steps_name_only_test_files_that_exist() -> None:
     assert [(name, str(test.relative_to(ROOT))) for name, test in named if not test.is_file()] == []
 
 
-def test_pytest_plans_with_the_suite_python_version() -> None:
-    """Static analysis must parse the same Python syntax used by the 3.13 suite."""
-    steps = _load_workflow("pytest.yml")["jobs"]["plan"]["steps"]
-    run_plan = next(
-        index for index, step in enumerate(steps) if "scripts/testing/pytest_plan.py" in step.get("run", "")
-    )
-    [setup] = [step for step in steps[:run_plan] if step.get("uses", "").startswith("actions/setup-python@")]
+@pytest.mark.parametrize(
+    ("job", "command"),
+    [
+        ("plan", "scripts/testing/pytest_plan.py"),
+        ("save-tia-map", "scripts.testing.pytest_probe merge"),
+    ],
+)
+def test_pytest_static_analysis_uses_the_suite_python_version(job: str, command: str) -> None:
+    """Live and cached static analysis must both run with the suite's Python syntax and constant folding."""
+    steps = _load_workflow("pytest.yml")["jobs"][job]["steps"]
+    run_analysis = next(index for index, step in enumerate(steps) if command in step.get("run", ""))
+    [setup] = [step for step in steps[:run_analysis] if step.get("uses", "").startswith("actions/setup-python@")]
     assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
     assert setup["with"]["python-version"] == "3.13"
+
+
+def test_pytest_restores_only_base_cache_keys_after_blobless_checkout() -> None:
+    """The plan restores computed ancestor keys from the same namespace as saved maps."""
+    jobs = _load_workflow("pytest.yml")["jobs"]
+    plan = jobs["plan"]["steps"]
+    checkout = next(step for step in plan if step.get("uses") == "actions/checkout@v5")
+    keys = next(step for step in plan if step.get("id") == "tia_keys")
+    restore = next(step for step in plan if step.get("uses") == "actions/cache/restore@v5")
+    save = next(step for step in jobs["save-tia-map"]["steps"] if step.get("uses") == "actions/cache/save@v5")
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0, "filter": "blob:none"}
+    assert plan.index(checkout) < plan.index(keys) < plan.index(restore)
+    assert restore["with"]["key"] == "${{ steps.tia_keys.outputs.key }}"
+    assert restore["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.restore_keys }}"
+    assert save["with"]["key"] == "tia-map-v3-${{ github.sha }}"
+    assert restore["with"]["path"] == save["with"]["path"]
 
 
 def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:

@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import gzip
 import json
 import os
 import sys
+import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import cache
+from inspect import unwrap
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
+
+from scripts.testing.pytest_plan import _CONFTEST, _MODULE, _SCHEMA_VERSION, _conftest_owner, build_static_analysis
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -46,6 +52,18 @@ def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
 
 _ACTIVE_PROBE: _Probe | None = None
 _AUDIT_INSTALLED = False
+_HARNESS_SPAWNS = threading.local()
+
+
+@contextmanager
+def ignore_harness_spawns() -> Iterator[None]:
+    """Exclude known harness spawns on this thread without silencing other dependency edges."""
+    depth = getattr(_HARNESS_SPAWNS, "depth", 0)
+    _HARNESS_SPAWNS.depth = depth + 1
+    try:
+        yield
+    finally:
+        _HARNESS_SPAWNS.depth = depth
 
 
 def _dispatch_audit(event: str, args: tuple) -> None:
@@ -53,7 +71,8 @@ def _dispatch_audit(event: str, args: tuple) -> None:
         return
     # A warm worker daemon can dispatch child work without another spawn.
     if event in _SPAWN_EVENTS or (event == "socket.connect" and len(args) > 1 and isinstance(args[1], (str, bytes))):
-        row["spawns_subprocess"] = True  # Never inspect the spawn details.
+        if not getattr(_HARNESS_SPAWNS, "depth", 0):
+            row["spawns_subprocess"] = True  # Never inspect the spawn details.
     elif event == "open" or event in _DIRECTORY_EVENTS:
         raw = "." if event == "os.scandir" and args[0] is None else args[0]
         if not isinstance(raw, (str, bytes, os.PathLike)):
@@ -81,12 +100,25 @@ def _claim_tool() -> int:
     raise RuntimeError(msg)
 
 
+def _conftest_lines(root: Path) -> dict[int, str]:
+    path = root / _CONFTEST
+    if not path.is_file():
+        return {}
+    owners = {}
+    for node in ast.parse(path.read_bytes(), filename=_CONFTEST).body:
+        key = f"{_CONFTEST}::{_conftest_owner(node)}"
+        first = min((d.lineno for d in getattr(node, "decorator_list", ())), default=node.lineno)
+        owners.update(dict.fromkeys(range(first, (node.end_lineno or node.lineno) + 1), key))
+    return owners
+
+
 class _Probe:
     def __init__(self, root: Path, output: Path) -> None:
         self.root, self.output = root, output
         self.files: dict[str, _Entry] = defaultdict(_entry)
         self.current = ""
         self.active: _Entry | None = None
+        self.conftest_lines = _conftest_lines(root)
         self.prefix = f"{root}/"
         prefix = self.prefix
         self.relative = cache(lambda filename: filename.removeprefix(prefix))
@@ -111,8 +143,20 @@ class _Probe:
             return None  # multiprocessing spawn bypasses the subprocess audit events.
         path = self.relative(code.co_filename)
         if path != self.current and path.startswith(("src/", "tests/")) and path.endswith(".py"):
-            row["executed"].add(path)
+            row["executed"].add(self._conftest_key(code) if path == _CONFTEST else path)
         return sys.monitoring.DISABLE
+
+    def _conftest_key(self, code: CodeType) -> str:
+        if code.co_name == _MODULE:
+            return f"{_CONFTEST}::{_MODULE}"
+        return self.conftest_lines.get(code.co_firstlineno, f"{_CONFTEST}::{_MODULE}")
+
+    def _record_fixtures(self, item: pytest.Item) -> None:
+        if (row := self.active) is not None:
+            for fd in getattr(getattr(item, "_request", None), "_fixture_defs", {}).values():
+                code = getattr(unwrap(fd.func), "__code__", None)
+                if code is not None and self.relative(code.co_filename) == _CONFTEST:
+                    row["executed"].add(self._conftest_key(code))
 
     def _activate(self, path: str) -> None:
         if not self.current and self.tool is not None and not sys.monitoring.get_events(self.tool):
@@ -166,6 +210,14 @@ def pytest_configure(config: pytest.Config) -> None:
 
     class Probe(_Probe):
         @hookimpl(hookwrapper=True)
+        def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
+            self._record_fixtures(item)
+            try:
+                yield
+            finally:
+                self._record_fixtures(item)
+
+        @hookimpl(hookwrapper=True)
         def pytest_make_collect_report(self, collector: Collector) -> Iterator[None]:
             module = collector.getparent(Module)
             prev_active, prev_current = self.active, self.current
@@ -214,10 +266,11 @@ def _merge(args: argparse.Namespace) -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(args.output, "wt", encoding="utf-8") as stream:
         data = {
-            "schema_version": 2,
+            "schema_version": _SCHEMA_VERSION,
             "sha": args.sha,
             "python_version": args.python_version,
             "files": _serializable(files),
+            "static_analysis": build_static_analysis(args.repo_root),
         }
         json.dump(data, stream, separators=(",", ":"))
 
