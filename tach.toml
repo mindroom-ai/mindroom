@@ -1249,6 +1249,7 @@ depends_on = [
 path = "mindroom.session_storage.agent_storage"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.constants",
     "mindroom.database_runtime",
     "mindroom.history.types",
     "mindroom.runtime_resolution",
@@ -1276,6 +1277,7 @@ visibility = [
     "mindroom.matrix_rtc.call_tools",
     "mindroom.memory.auto_flush",
     "mindroom.delegation.execution",
+    "mindroom.delegation.storage",
     "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.reviewer",
     "mindroom.skill_learning.runner",
@@ -5591,7 +5593,7 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
 expose = ["connect_read_only_by_name"]
-visibility = ["mindroom.session_storage.legacy_agno3_conversion"]
+visibility = ["mindroom.session_storage.agent_storage", "mindroom.session_storage.legacy_agno3_conversion"]
 
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
@@ -11804,6 +11806,7 @@ expose = [
     "prepare_configured_conversation_storage",
     "prepare_conversation_database",
     "probe_agent_postgres_storage",
+    "probe_agent_storage",
     "session_database_settings",
     "state_store_key",
 ]
@@ -13756,7 +13759,12 @@ depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing"]
 
 [[modules]]
 path = "mindroom.delegation.storage"
-depends_on = ["mindroom.config.agent", "mindroom.history.session_context", "mindroom.history.types"]
+depends_on = [
+    "mindroom.config.agent",
+    "mindroom.history.session_context",
+    "mindroom.history.types",
+    "mindroom.session_storage.agent_storage",
+]
 visibility = [
     "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",

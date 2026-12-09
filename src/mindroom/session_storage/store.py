@@ -140,8 +140,13 @@ def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create
     return _verify_database_path(connection, path, expected)
 
 
-def connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
-    """Open an existing database without following links at the database or its sessions directory."""
+def connect_read_only_by_name(
+    path: Path,
+    *,
+    timeout: float = BUSY_TIMEOUT_SECONDS,
+    rollback_only: bool = False,
+) -> sqlite3.Connection | None:
+    """Open an existing database by name; require rollback journaling when no sidecars may be created."""
     expected = _expected_database_path(path)
     try:
         mode = path.stat(follow_symlinks=False).st_mode
@@ -159,7 +164,16 @@ def connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECON
         except FileNotFoundError:
             return None
         raise
-    return _verify_database_path(connection, path, expected)
+    try:
+        if rollback_only:
+            # mode=ro alone can create WAL sidecars. WAL access in exclusive mode requires a write lock, which a
+            # read-only file cannot take. Set it before the first database access, including path verification.
+            connection.execute("PRAGMA locking_mode = EXCLUSIVE")
+            connection.execute("PRAGMA temp_store = MEMORY")
+        return _verify_database_path(connection, path, expected)
+    except BaseException:
+        connection.close()
+        raise
 
 
 def _expected_database_path(path: Path) -> str:
@@ -205,6 +219,7 @@ class ConversationStore:
 
     path: Path
     read_only: bool = field(default=False, kw_only=True)
+    sqlite_rollback_only: bool = field(default=False, kw_only=True, repr=False)
     activity_scope: SessionActivityScope | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
@@ -273,7 +288,11 @@ class ConversationStore:
             if write:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
-            connection = connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+            connection = connect_read_only_by_name(
+                self.path,
+                timeout=_PREPARED_READ_TIMEOUT_SECONDS,
+                rollback_only=self.sqlite_rollback_only,
+            )
             if connection is None:
                 raise FileNotFoundError(self.path)
         with closing(connection), begun(connection, write=write):

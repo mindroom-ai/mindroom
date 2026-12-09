@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
 
+from mindroom.config.agent import AgentPrivateConfig
+from mindroom.config.database import StoreDatabaseConfig
 from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
     child_run_context,
@@ -30,7 +34,10 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.redaction import redact_sensitive_text
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
+from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.approval_continuation_helpers import answered_calls
@@ -40,6 +47,98 @@ from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.database import ResolvedStoreDatabase
+
+
+@pytest.mark.asyncio
+async def test_read_private_children_in_one_sessions_directory(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
+    """Read each frozen private agent's run even when both named databases share a sessions directory."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    volume = tmp_path / "session-volume"
+    shared_state = volume / "shared"
+    shared_state.mkdir(parents=True)
+    paths = replace(paths, process_env={**paths.process_env, SESSION_STORAGE_PATH_ENV: str(volume)})
+    if conversation_database.database_url is not None:
+        paths = replace(
+            paths,
+            process_env={**paths.process_env, "TEST_DATABASE_URL": conversation_database.database_url},
+        )
+        config.session_storage = StoreDatabaseConfig(
+            backend="postgres",
+            database_url_env="TEST_DATABASE_URL",
+            postgres_schema=conversation_database.postgres_schema,
+        )
+    children = []
+    for agent, spec in config.agents.items():
+        spec.private = AgentPrivateConfig(per="user")
+        child = replace(_child(), child_agent_name=agent)
+        identity = _identity(agent, child.session_id)
+        child.execution_identity = serialize_tool_execution_identity(identity)
+        child.storage_bindings = freeze_delegation_storage(config, (agent,))
+        resolved = resolve_agent_storage(agent, config, paths, identity)
+        assert await read_child_run(child, config, paths) is None
+        assert not resolved.state_root.exists()
+        resolved.session_state_root.parent.mkdir(parents=True, exist_ok=True)
+        resolved.session_state_root.symlink_to(shared_state, target_is_directory=True)
+        store = create_session_storage(agent, config, paths, identity)
+        assert store.path.parent == shared_state.resolve() / "sessions"
+        store.save_run(
+            new_scope_session(session_id=child.session_id, scope=child_scope(child)),
+            RunRecord(run_id=child.run_id, session_id=child.session_id, user_id=identity.requester_id, content=agent),
+            record_usage=False,
+        )
+        children.append(child)
+
+    for child in children:
+        run = await read_child_run(child, config, paths)
+        assert run is not None
+        assert run.content == child.child_agent_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", ["empty", "older", "missing-meta", "corrupt", "wal"])
+async def test_read_child_does_not_prepare_an_unusable_database(tmp_path: Path, layout: str) -> None:
+    """An unusable file stays byte-for-byte unchanged and gets no journal or other sibling files."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    path = create_session_storage("child", config, paths, _identity("child", child.session_id)).path
+    if layout in ("empty", "corrupt"):
+        path.write_bytes(b"" if layout == "empty" else b"Not a database")
+    else:
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            if layout == "older":
+                connection.execute("UPDATE child_sessions_log_meta SET version = ?", (LOG_VERSION - 1,))
+            elif layout == "missing-meta":
+                connection.execute("DELETE FROM child_sessions_log_meta")
+            else:
+                assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    before = path.read_bytes()
+
+    if layout in ("corrupt", "wal"):
+        with pytest.raises(sqlite3.DatabaseError):
+            await read_child_run(child, config, paths)
+    else:
+        assert await read_child_run(child, config, paths) is None
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["database", "sessions", "state"])
+async def test_read_child_refuses_linked_storage(tmp_path: Path, entry: str) -> None:
+    """A read cannot follow a link at the database, sessions directory, or shared agent root."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    path = agent_session_database_path("child", config, paths, _identity("child", child.session_id))
+    link = {"database": path, "sessions": path.parent, "state": path.parent.parent}[entry]
+    link.parent.mkdir(parents=True)
+    link.symlink_to(tmp_path / "missing", target_is_directory=entry != "database")
+
+    with pytest.raises(ValueError, match="link"):
+        await read_child_run(child, config, paths)
+    assert not (tmp_path / "missing").exists()
 
 
 @pytest.mark.asyncio

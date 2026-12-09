@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.config.agent import AgentConfig
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
+from mindroom.session_storage.agent_storage import probe_agent_storage
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["delegation_storage_config", "freeze_delegation_storage", "open_child_storage"]
+__all__ = ["delegation_storage_config", "freeze_delegation_storage", "open_child_storage", "probe_child_storage"]
 
 
 def freeze_delegation_storage(config: Config, agent_names: Iterable[str]) -> dict[str, dict[str, object]]:
@@ -46,3 +47,12 @@ def open_child_storage(config: Config, paths: RuntimePaths, identity: ToolExecut
         runtime_paths=paths,
         execution_identity=identity,
     )
+
+
+def probe_child_storage(
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+) -> ConversationStore | None:
+    """Locate a child's existing session storage without materializing its scope."""
+    return probe_agent_storage(identity.agent_name, config, paths, identity)

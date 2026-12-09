@@ -280,6 +280,8 @@ def resolve_agent_storage(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    *,
+    reject_shared_state_links: bool = False,
 ) -> ResolvedAgentStorage:
     """Resolve canonical state roots without creating or reconciling workspace content."""
     resolved_execution = resolve_agent_execution(
@@ -299,10 +301,14 @@ def resolve_agent_storage(
             agent_name=agent_name,
         )
     else:
-        state_root = resolve_agent_state_storage_path(
+        state_path = resolve_agent_state_storage_path(
             agent_name=agent_name,
             base_storage_path=runtime_paths.storage_root,
-        ).resolve()
+        )
+        state_root = state_path.resolve()
+        if reject_shared_state_links and state_root != state_path:
+            msg = f"Shared state root must not be reached through a link: {state_path}"
+            raise ValueError(msg)
     return ResolvedAgentStorage(
         execution=resolved_execution,
         state_root=state_root,
