@@ -20,6 +20,7 @@ from mindroom.approval.tool_approval import (
     toolkit_approval_alias,
 )
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
+from mindroom.cancellation import request_task_cancel
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.script_runs.faults import hold
@@ -34,6 +35,7 @@ from mindroom.script_runs.models import (
     utc_timestamp,
 )
 from mindroom.script_runs.policy import resolve_current_script_tool
+from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
     ScriptCallNotFoundError,
@@ -58,7 +60,13 @@ from mindroom.tool_system.invocation import (
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.tool_calls import sanitize_failure_text
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions, turn_restrictions_refusal
+from mindroom.tool_system.tool_function import (
+    ToolGate,
+    ToolOutcome,
+    check_turn_restrictions,
+    read_service,
+    turn_restrictions_refusal,
+)
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
@@ -467,9 +475,16 @@ class ScriptToolBroker:
         while any(key[0] == run_id for key in self._preparing):
             self._preparation_changed.clear()
             await self._preparation_changed.wait()
+        try:
+            run = await asyncio.to_thread(self.store.get_run, run_id)
+        except ScriptRunNotFoundError:
+            run = None
+        handoff = (
+            run is not None and run.run_kind == "workflow" and run.cancellation_reason in WORKFLOW_AUTO_RESUME_REASONS
+        )
         active = [task for key, task in self._tasks.items() if key[0] == run_id and not task.done()]
         for task in active:
-            task.cancel()
+            request_task_cancel(task, process_shutdown=handoff)
         if active:
             await asyncio.gather(*active, return_exceptions=True)
         pending = await asyncio.to_thread(self.store.pending_calls, run_id)
@@ -481,12 +496,7 @@ class ScriptToolBroker:
                 state=ScriptCallState.INDETERMINATE,
                 error=_INDETERMINATE_ERROR,
             )
-        is_script_check = False
-        try:
-            is_script_check = (await asyncio.to_thread(self.store.get_run, run_id)).run_kind == "script_check"
-        except ScriptRunNotFoundError:
-            is_script_check = False
-        if not is_script_check:
+        if run is None or run.run_kind != "script_check":
             await self.runtime_resolver.settle_run_approvals(
                 run_id,
                 reason="Background script ownership was cancelled.",
@@ -663,7 +673,7 @@ class ScriptToolBroker:
         finally:
             for task in tasks:
                 if not task.done():
-                    task.cancel()
+                    request_task_cancel(task, process_shutdown=True)
             cleanup = asyncio.create_task(self._settle_detached_runs(run_ids), name="script-detached-call-cleanup")
             self._cleanups.retain(cleanup)
         await asyncio.wait({cleanup}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
@@ -718,6 +728,8 @@ class ScriptToolBroker:
                 call,
                 correlation_id,
             )
+            # The broker runs calls inline, and authored approval can happen before run_tool_call.
+            read_service(prepared.function, request.arguments, allow=False)
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
                 # A failed connect raises before the call starts; the close finishes before its receipt is published.
                 async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):

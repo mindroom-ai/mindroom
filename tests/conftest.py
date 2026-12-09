@@ -15,7 +15,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import zlib
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -26,12 +25,12 @@ from collections.abc import (
     MutableMapping,
 )
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import httpcore
 import httpcore2
@@ -52,22 +51,33 @@ if TYPE_CHECKING:
     from aioresponses import aioresponses
     from openai import AsyncOpenAI, OpenAI
     from pluggy import Result
-    from rich.console import Console
     from xdist.workermanage import WorkerController
 
     from mindroom.authorization import _ReplyAuthorizationDecision
-    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-    from mindroom.event_journal.store import EventJournalStore
-    from mindroom.session_storage.store import ConversationStore
-    from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
-    from tests.team_turn_helpers import ProbeToolkit
+
+
+# Runtime-importing fixtures run only for their consumers, so TIA can record the plugin per test file.
+pytest_plugins = (
+    "tests.pytest_fixtures.cli",
+    "tests.pytest_fixtures.database",
+    "tests.pytest_fixtures.plugins",
+    "tests.pytest_fixtures.storage",
+    "tests.pytest_fixtures.tls",
+    "tests.pytest_fixtures.turns",
+    "tests.pytest_fixtures.workers",
+)
 
 
 # Shared by the xdist controller and workers before pytest-shm switches to per-process directories.
 _HOST_TEMP_ROOT = Path(tempfile.gettempdir())
 _HOST_TEMP_ROOT_WORKER_KEY = "mindroom_host_temp_root"
 _STRUCTLOG_CONFIGURE = structlog.configure
+
+
+def _loaded_module_for_isolation(name: str) -> "ModuleType | None":
+    """Return an already-imported module solely for test isolation/cleanup, not as a static TIA dependency."""
+    return sys.modules.get(name)
 
 
 def _configure_quiet_structlog() -> None:
@@ -200,7 +210,7 @@ def pytest_configure_node(node: "WorkerController") -> None:
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
     """Release the shared Postgres server once every xdist worker has finished."""
-    if (postgres := sys.modules.get("tests.support.postgres")) is not None:
+    if (postgres := _loaded_module_for_isolation("tests.support.postgres")) is not None:
         postgres.finish_postgres_session(session)
 
 
@@ -212,151 +222,15 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     yield from postgres.postgres_journal_server(worker_id, testrun_uid)
 
 
-def _parity_database(request: pytest.FixtureRequest, *, prefix: str) -> "ResolvedStoreDatabase":
-    from mindroom.config.database import ResolvedStoreDatabase  # noqa: PLC0415
-
-    if request.param == "sqlite":
-        return ResolvedStoreDatabase(backend="sqlite")
-
-    from tests.support.postgres import postgres_schema_target  # noqa: PLC0415
-
-    return postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix=prefix).store_database()
-
-
-@pytest.fixture(params=("sqlite", "postgres"))
-def conversation_database(request: pytest.FixtureRequest) -> "ResolvedStoreDatabase":
-    """Use SQLite or a separate PostgreSQL schema per conversation parity case."""
-    return _parity_database(request, prefix="session")
-
-
-@pytest.fixture(params=("sqlite", "postgres"))
-def workflow_database(request: pytest.FixtureRequest) -> "ResolvedStoreDatabase":
-    """Use SQLite or a separate PostgreSQL schema per workflow parity case."""
-    return _parity_database(request, prefix="workflow")
-
-
-@pytest_asyncio.fixture(params=("sqlite", "postgres"), ids=("sqlite", "postgres"))
-async def journal_database(
-    request: pytest.FixtureRequest,
-    tmp_path: Path,
-) -> AsyncGenerator[Callable[[], "EventJournalStore"]]:
-    """Return an opener onto one empty database, per supported backend.
-
-    Parametrized rather than duplicated so a rule can only be proven for one
-    backend by also proving it for the other.
-
-    An opener rather than a store, because a store is one process's connections
-    and not the database itself. Whether two bots sharing a database can step on
-    each other is a question only a second store over the same database can ask,
-    and every store this hands out is closed when the test ends.
-    """
-    from mindroom.event_journal.store import EventJournalStore  # noqa: PLC0415
-
-    backend = str(request.param)
-    if backend == "sqlite":
-        database_path = tmp_path / "event_journal.db"
-
-        def connect() -> EventJournalStore:
-            return EventJournalStore.open_sqlite(database_path)
-    else:
-        from tests.support import postgres  # noqa: PLC0415
-
-        scoped_url = postgres.postgres_journal_schema_url(request.getfixturevalue("postgres_journal_url"))
-
-        def connect() -> EventJournalStore:
-            return EventJournalStore.open_postgres(scoped_url)
-
-    opened: list[EventJournalStore] = []
-
-    def opener() -> EventJournalStore:
-        store = connect()
-        opened.append(store)
-        return store
-
-    try:
-        yield opener
-    finally:
-        for store in opened:
-            await store.close()
-
-
-@pytest.fixture
-def journal_store(journal_database: Callable[[], "EventJournalStore"]) -> "EventJournalStore":
-    """Return one open event-journal store per supported backend.
-
-    Opening is synchronous and closing belongs to ``journal_database``, so this
-    is a plain fixture. The store is still parametrized over both backends,
-    because that comes from the fixture it asks for.
-    """
-    return journal_database()
-
-
-@pytest.fixture
-def thread_summary_baselines(monkeypatch: pytest.MonkeyPatch) -> "_ThreadSummaryBaselines":
-    """Give the test its own process-wide thread-summary baselines and locks."""
-    from tests.support import turn_inputs  # noqa: PLC0415
-
-    return turn_inputs.fresh_thread_summary_baselines(monkeypatch)
-
-
-def _cli_consoles() -> tuple["Console", ...]:
-    from mindroom.cli import config, desktop, service  # noqa: PLC0415
-
-    return (
-        config.console,
-        config._err_console,
-        desktop._console,
-        desktop._error_console,
-        service._console,
-        service._err_console,
-    )
-
-
-@pytest.fixture
-def wide_cli_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Render the CLI's consoles at a width no output line with a temporary path reaches.
-
-    `normalize_console_output` rejoins a line wrapped at a space without that space, so a temporary path in the middle
-    of a line breaks the assertion at some path lengths. The CLI builds its consoles at import, which fixes a `COLUMNS`
-    exported when pytest starts, and with `FORCE_COLOR` set the root conftest's dumb terminal makes Rich use 80 columns.
-    Rich takes a pinned width and height before either.
-    """
-    for console in _cli_consoles():
-        monkeypatch.setattr(console, "_width", 1000)
-        monkeypatch.setattr(console, "_height", 25)
-
-
-@pytest.fixture
-def narrow_markup_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Return a folder whose path Rich would read as markup and that passes 80 columns, with the CLI at 80 columns.
-
-    On a console that reads the path as markup, `[work]` disappears and `[/x]` raises `MarkupError`.
-    """
-    directory = tmp_path / "[work]" / "[" / "x]" / ("a-folder-name-that-pushes-the-path-past-eighty-columns-" * 2)
-    directory.mkdir(parents=True)
-    for console in _cli_consoles():
-        monkeypatch.setattr(console, "_width", 80)
-    return directory
-
-
-@pytest.fixture
-def restored_builtin_tools() -> Iterator[None]:
-    """Restore the built-in tools the test registers or replaces when it ends."""
-    from tests.support import plugins as plugin_support  # noqa: PLC0415
-
-    with plugin_support.preserved_builtin_tools():
-        yield
-
-
 @pytest.fixture(autouse=True)
 def _restore_published_plugins() -> Iterator[None]:
     """Restore the published plugin generation and the installed plugin modules a test loads or publishes.
 
     The probe modules a test's plugins read go too.
     """
-    plugins = sys.modules.get("mindroom.tool_system.plugins")
-    plugin_imports = sys.modules.get("mindroom.tool_system.plugin_imports")
-    registry = sys.modules.get("mindroom.tool_system.registry")
+    plugins = _loaded_module_for_isolation("mindroom.tool_system.plugins")
+    plugin_imports = _loaded_module_for_isolation("mindroom.tool_system.plugin_imports")
+    registry = _loaded_module_for_isolation("mindroom.tool_system.registry")
     published = plugins._PUBLISHED if plugins is not None else None
     root_packages = dict(plugins._ROOT_PACKAGES) if plugins is not None else {}
     module_cache = dict(plugin_imports.MODULE_IMPORT_CACHE) if plugin_imports is not None else {}
@@ -368,24 +242,25 @@ def _restore_published_plugins() -> Iterator[None]:
     )
     imported = set(sys.modules)
     yield
-    if (plugins := sys.modules.get("mindroom.tool_system.plugins")) is not None:
+    if (plugins := _loaded_module_for_isolation("mindroom.tool_system.plugins")) is not None:
         # The modules the test's package plugins loaded under their package names go too.
         test_packages = tuple(set(plugins._ROOT_PACKAGES) - root_packages.keys())
-        for name in set(plugins._modules_named(test_packages)) - imported:
-            del sys.modules[name]
+        if test_packages:
+            for name in set(plugins._modules_named(test_packages)) - imported:
+                del sys.modules[name]
         plugins._PUBLISHED = published if published is not None else plugins.PluginGeneration()
         plugins._PROCESS_STATE.clear()
         plugins._ROOT_PACKAGES.clear()
         plugins._ROOT_PACKAGES.update(root_packages)
-    if (plugin_imports := sys.modules.get("mindroom.tool_system.plugin_imports")) is not None:
+    if (plugin_imports := _loaded_module_for_isolation("mindroom.tool_system.plugin_imports")) is not None:
         plugin_imports.MODULE_IMPORT_CACHE.clear()
         plugin_imports.MODULE_IMPORT_CACHE.update(module_cache)
         plugin_imports.PLUGIN_CACHE.clear()
         plugin_imports.PLUGIN_CACHE.update(manifest_cache)
     prefixes: tuple[str, ...] = ()
-    if (registry := sys.modules.get("mindroom.tool_system.registry")) is not None:
+    if (registry := _loaded_module_for_isolation("mindroom.tool_system.registry")) is not None:
         prefixes = (registry.PLUGIN_MODULE_PREFIX, registry.CANDIDATE_PLUGIN_MODULE_PREFIX)
-    if (plugin_support := sys.modules.get("tests.support.plugins")) is not None:
+    if (plugin_support := _loaded_module_for_isolation("tests.support.plugins")) is not None:
         prefixes += (plugin_support._TEST_PROBE_PREFIX,)
     if prefixes:
         for name in tuple(sys.modules):
@@ -418,14 +293,6 @@ def build_private_template_dir(tmp_path: Path) -> Callable[..., Path]:
         return template_dir
 
     return _build
-
-
-@pytest.fixture
-def test_ca_pem() -> str:
-    """Return a valid test CA certificate in PEM format."""
-    from tests import test_helpers  # noqa: PLC0415
-
-    return test_helpers.make_test_ca_pem()
 
 
 _AIORESPONSES_PATCHED = False
@@ -471,7 +338,7 @@ async def aioresponse(aioresponse_factory: type["aioresponses"]) -> AsyncGenerat
 
 def _flush_queued_stderr_records() -> None:
     """Write the records `setup_logging` still holds for stderr, whose writer thread would add them later."""
-    if sys.modules.get("mindroom.logging_config") is None:
+    if _loaded_module_for_isolation("mindroom.logging_config") is None:
         return
     for handler in logging.getLogger().handlers:
         # The log file's handler is left alone, so a test can stall it while reading stderr.
@@ -522,7 +389,7 @@ def _isolate_structlog_configuration(
     structlog_config = structlog.get_config()
     _configure_quiet_structlog()
     # A headless run turns on library logging for the whole process, which would hide every later test's logs.
-    if (logging_config := sys.modules.get("mindroom.logging_config")) is not None:
+    if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
         logging_config._library_logging = False
     if request.node.path.name != "test_logging_config.py":
         monkeypatch.setattr(structlog, "configure", _configure_uncached_structlog)
@@ -538,7 +405,7 @@ def _isolate_structlog_configuration(
     root_logger.handlers[:] = root_handlers
     root_logger.setLevel(root_level)
     _STRUCTLOG_CONFIGURE(**structlog_config)
-    if (logging_config := sys.modules.get("mindroom.logging_config")) is not None:
+    if (logging_config := _loaded_module_for_isolation("mindroom.logging_config")) is not None:
         logging_config._library_logging = False
 
 
@@ -548,25 +415,8 @@ def _isolate_desktop_home(monkeypatch: pytest.MonkeyPatch, request: pytest.Fixtu
 
     Only ``test_desktop_*`` files get an isolated HOME; name new tests that start a hub accordingly.
     """
-    name = request.node.path.name
-    if not name.startswith("test_desktop_"):
-        return
-    if name == "test_desktop_extension_cdp_relay.py":
-        if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
-            # Resolve Playwright's default cache before HOME is isolated.
-            if sys.platform == "darwin":
-                cache = Path.home() / "Library" / "Caches"
-            elif os.name == "nt":
-                cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-            else:
-                cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-            monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str((cache / "ms-playwright").absolute()))
-        if "MINDROOM_TEST_BROWSER_EXECUTABLE" not in os.environ:
-            from tests.desktop_extension_sim import find_chromium_binary  # noqa: PLC0415 - optional Playwright
-
-            if browser := find_chromium_binary():
-                monkeypatch.setenv("MINDROOM_TEST_BROWSER_EXECUTABLE", browser)
-    monkeypatch.setenv("HOME", str(request.getfixturevalue("tmp_path")))
+    if request.node.path.name.startswith("test_desktop_"):
+        monkeypatch.setenv("HOME", str(request.getfixturevalue("tmp_path")))
 
 
 @pytest.fixture(autouse=True)
@@ -615,19 +465,34 @@ def _reset_livekit_service_discovery(monkeypatch: pytest.MonkeyPatch) -> Generat
 def _withdraw_embedded_runtime_from_the_shared_api_app() -> Generator[None]:
     """Withdraw a runtime a test lent the shared dashboard app, so each test binds the runtime it needs."""
     yield
-    api_main = sys.modules.get("mindroom.api.main")
-    if api_main is not None:
+    api_main = _loaded_module_for_isolation("mindroom.api.main")
+    if api_main is None:
+        return
+    state = api_main.app.state
+    embedded_state = getattr(state, "mindroom_app_state", None)
+    if (
+        getattr(state, "workflow_engine", None) is not None
+        or getattr(state, "script_tool_broker", None) is not None
+        or (
+            embedded_state is not None
+            and (
+                embedded_state.embedded is not None
+                or embedded_state.agent_cli_registry is not None
+                or embedded_state.agent_cli_gateway
+            )
+        )
+    ):
         api_main.unbind_embedded_runtime(api_main.app)
 
 
 @pytest.fixture(autouse=True)
 def _clear_shared_tls_context() -> Generator[None]:
     """Build the shared TLS context anew in each test, so a test that patches CA loading sees its patch."""
-    if (tls_trust := sys.modules.get("mindroom.tls_trust")) is not None:
+    if (tls_trust := _loaded_module_for_isolation("mindroom.tls_trust")) is not None:
         tls_trust._shared_context.cache_clear()
         tls_trust._cached_httpx_context.cache_clear()
     yield
-    if (tls_trust := sys.modules.get("mindroom.tls_trust")) is not None:
+    if (tls_trust := _loaded_module_for_isolation("mindroom.tls_trust")) is not None:
         tls_trust._shared_context.cache_clear()
         tls_trust._cached_httpx_context.cache_clear()
 
@@ -678,7 +543,7 @@ def _restore_gc_thresholds() -> Generator[None]:
 def _reopen_primary_worker_manager() -> Generator[None]:
     """Reopen the process-wide primary worker manager after a test runs a real shutdown."""
     yield
-    if (runtime := sys.modules.get("mindroom.workers.runtime")) is not None and not (
+    if (runtime := _loaded_module_for_isolation("mindroom.workers.runtime")) is not None and not (
         runtime._PRIMARY_WORKER_MANAGER_ACCEPTING_BUILDS
     ):
         runtime.reset_primary_worker_manager()
@@ -716,22 +581,6 @@ def _refuse_model_connection(request: httpx2.Request) -> NoReturn:
 
 async def _offline_stock_avatar(url: str) -> bytes:
     _refuse_connection(httpx.Request("GET", url))
-
-
-@pytest.fixture
-def current_static_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Answer the static sandbox runner's health probe as a runner of this release, for tests that fake no runner."""
-    from mindroom.workers.backends import static_runner  # noqa: PLC0415
-    from mindroom.workers.compatibility import worker_health_payload  # noqa: PLC0415
-
-    def current(runner_root: str) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json=asdict(worker_health_payload(mindroom_version="test")),
-            request=httpx.Request("GET", f"{runner_root}/healthz"),
-        )
-
-    monkeypatch.setattr(static_runner, "_read_runner_health", current)
 
 
 def _offline_sync_client(original: Callable[["OpenAIEmbedder"], "OpenAI"]) -> Callable[["OpenAIEmbedder"], "OpenAI"]:
@@ -946,34 +795,6 @@ def _fail_tests_that_reach_the_network(_refused_dials: list[_RefusedDial]) -> Ge
         pytest.fail(failure, pytrace=False)
 
 
-def ci_shard_from_env() -> tuple[int, int] | None:
-    """Read ``MINDROOM_TEST_SHARD="<index>/<total>"`` (1-based index, e.g. ``2/3``); unset runs every test file."""
-    value = os.environ.get("MINDROOM_TEST_SHARD", "").strip()
-    if not value:
-        return None
-    match = re.fullmatch(r"(\d+)/(\d+)", value)
-    if match is None or not 1 <= int(match[1]) <= int(match[2]):
-        msg = f"MINDROOM_TEST_SHARD must be '<index>/<total>' with 1 <= index <= total, got {value!r}"
-        raise pytest.UsageError(msg)
-    return int(match[1]), int(match[2])
-
-
-def ci_shard_of_test_file(relative_path: str, total: int) -> int:
-    """Return the 1-based CI shard of a test file, keyed by its repo-relative POSIX path so it never moves."""
-    return zlib.crc32(relative_path.encode()) % total + 1
-
-
-def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    """Skip test files that belong to another CI shard before pytest imports them."""
-    shard = ci_shard_from_env()
-    if shard is None or not collection_path.name.startswith("test_") or collection_path.suffix != ".py":
-        return None
-    if not collection_path.is_relative_to(config.rootpath):
-        return None
-    relative_path = collection_path.relative_to(config.rootpath).as_posix()
-    return True if ci_shard_of_test_file(relative_path, shard[1]) != shard[0] else None
-
-
 def _configure_import_watch(config: pytest.Config) -> None:
     watch = _ImportWatch()
     config.stash[_IMPORT_WATCH] = watch
@@ -1037,12 +858,11 @@ def pytest_configure(config: pytest.Config) -> None:
     Git also ignores the developer's global and system config, so commits in test repositories never sign or run
     template hooks.
     """
-    ci_shard_from_env()  # Reject a malformed MINDROOM_TEST_SHARD before collection starts.
     host_temp_root = getattr(config, "workerinput", {}).get(_HOST_TEMP_ROOT_WORKER_KEY)
     if host_temp_root is not None:
         global _HOST_TEMP_ROOT
         _HOST_TEMP_ROOT = Path(host_temp_root)
-        if (postgres := sys.modules.get("tests.support.postgres")) is not None:
+        if (postgres := _loaded_module_for_isolation("tests.support.postgres")) is not None:
             postgres._OWNER_PIPE_ROOT = _HOST_TEMP_ROOT
     gcloud_config = tempfile.mkdtemp(prefix="mindroom-test-gcloud-")
     config.add_cleanup(lambda: shutil.rmtree(gcloud_config, ignore_errors=True))
@@ -1075,9 +895,9 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, "Result[bool]"
             interrupted = outcome.exception is not None
     finally:
         try:
-            if (subagents := sys.modules.get("mindroom.live_frames.subagents")) is not None:
+            if (subagents := _loaded_module_for_isolation("mindroom.live_frames.subagents")) is not None:
                 subagents._RELAY_OFF_UNTIL.clear()
-            if (connectivity := sys.modules.get("mindroom.providers.pipeline.connectivity")) is not None:
+            if (connectivity := _loaded_module_for_isolation("mindroom.providers.pipeline.connectivity")) is not None:
                 connectivity._homeserver_probes.clear()
         finally:
             if interrupted:
@@ -1237,12 +1057,12 @@ def _never_freeze_the_test_heap(monkeypatch: pytest.MonkeyPatch) -> None:
 def _reset_runtime_paths() -> Generator[None]:
     """Restore process env and bound test runtime mappings after each test."""
     original_env = os.environ.copy()
-    helpers = sys.modules.get("tests.runtime_fixture_helpers")
+    helpers = _loaded_module_for_isolation("tests.runtime_fixture_helpers")
     original_bound_configs = dict(helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID) if helpers is not None else {}
     yield
     os.environ.clear()
     os.environ.update(original_env)
-    if (helpers := sys.modules.get("tests.runtime_fixture_helpers")) is not None:
+    if (helpers := _loaded_module_for_isolation("tests.runtime_fixture_helpers")) is not None:
         helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID.clear()
         helpers._TEST_RUNTIME_PATHS_BY_CONFIG_ID.update(original_bound_configs)
 
@@ -1272,20 +1092,47 @@ def _reset_model_media_capabilities(monkeypatch: pytest.MonkeyPatch) -> Generato
 @pytest.fixture(autouse=True)
 def _reset_oversized_nonterminal_streaming_edit_rate_limit() -> Generator[None]:
     """Keep the process-global oversized streaming-edit cadence isolated per test, even when one fails."""
-    if (module := sys.modules.get("mindroom.matrix.large_messages")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.matrix.large_messages")) is not None:
         module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
     yield
-    if (module := sys.modules.get("mindroom.matrix.large_messages")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.matrix.large_messages")) is not None:
         module._oversized_nonterminal_streaming_edit_next_allowed_at.clear()
+
+
+def _clear_matrix_tool_rate_limits() -> None:
+    """Clear the sliding windows of already-imported Matrix tools."""
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_api")) is not None:
+        with module.MatrixApiTools._rate_limit_lock:
+            module.MatrixApiTools._recent_write_units.clear()
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_message")) is not None:
+        with module.MatrixMessageTools._rate_limit_lock:
+            module.MatrixMessageTools._recent_actions.clear()
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_room")) is not None:
+        with module.MatrixRoomTools._rate_limit_lock:
+            module.MatrixRoomTools._recent_actions.clear()
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_user_writes")) is not None:
+        with module._RATE_LIMIT_LOCK:
+            module._RECENT_WRITES.clear()
+    if (module := _loaded_module_for_isolation("mindroom.custom_tools.matrix_voice_message")) is not None:
+        with module.MatrixVoiceMessageTools._rate_limit_lock:
+            module.MatrixVoiceMessageTools._recent_actions.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_matrix_tool_rate_limits() -> Generator[None]:
+    """Keep the worker's Matrix tool rate limits isolated per test."""
+    _clear_matrix_tool_rate_limits()
+    yield
+    _clear_matrix_tool_rate_limits()
 
 
 @pytest.fixture(autouse=True)
 def _reset_turn_claims() -> Generator[None]:
     """Give every test an empty claim registry: it is process-global, shared by every turn store of an agent."""
-    if (module := sys.modules.get("mindroom.turn_store")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.turn_store")) is not None:
         module._CLAIM_REGISTRIES.clear()
     yield
-    if (module := sys.modules.get("mindroom.turn_store")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.turn_store")) is not None:
         module._CLAIM_REGISTRIES.clear()
 
 
@@ -1302,64 +1149,26 @@ def _reset_approval_manager_runtime() -> Generator[None]:
     message callback nothing is watching, which surfaces as an unrelated test
     hanging until its timeout rather than as a failure here.
     """
-    if (module := sys.modules.get("mindroom.approval.manager")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.approval.manager")) is not None:
         module._MANAGER = None
     yield
-    if (module := sys.modules.get("mindroom.approval.manager")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.approval.manager")) is not None:
         module._MANAGER = None
 
 
 @pytest.fixture(autouse=True)
 def _reset_voice_transcript_locks() -> Generator[None]:
     """Keep the per-voice-message transcript locks, and their loop bindings, per test."""
-    if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.voice.visible_voice_echo")) is not None:
         module._posting.clear()
     yield
-    if (module := sys.modules.get("mindroom.voice.visible_voice_echo")) is not None:
+    if (module := _loaded_module_for_isolation("mindroom.voice.visible_voice_echo")) is not None:
         module._posting.clear()
 
 
 @pytest.fixture
 def enforce_turn_authorization() -> None:
     """Keep final TurnPolicy authorization active for tests that exercise it."""
-
-
-@pytest.fixture
-def commands_aimed_at_bot_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Aim every command at the bot under test, whatever its entity.
-
-    Whom a command is aimed at is `TurnPolicy.aims_command_at_me`'s own test; these tests are about what running one does.
-    """
-    from mindroom.turn_policy import TurnPolicy  # noqa: PLC0415
-
-    monkeypatch.setattr(TurnPolicy, "aims_command_at_me", AsyncMock(return_value=True))
-
-
-@pytest.fixture
-def squad_probe() -> Iterator[type["ProbeToolkit"]]:
-    """Register the probe toolkit the team suites' ``squad`` members offer, with cleared records, for the test."""
-    from tests.team_turn_helpers import registered_probe  # noqa: PLC0415 - team test helpers are only needed here
-
-    with registered_probe() as toolkit:
-        yield toolkit
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> "ConversationStore":
-    """Open the conversation database ``code`` under ``tmp_path`` as production opens one, with every table."""
-    from mindroom.history.types import HistoryScope  # noqa: PLC0415
-    from mindroom.session_storage.agent_storage import create_state_storage  # noqa: PLC0415
-
-    return create_state_storage("code", tmp_path, HistoryScope(kind="agent", scope_id="code"))
-
-
-@pytest.fixture
-def team_store(tmp_path: Path) -> "ConversationStore":
-    """Open team ``crew``'s conversation database, named ``code`` as ``store``'s is, so tests query the same tables."""
-    from mindroom.history.types import HistoryScope  # noqa: PLC0415
-    from mindroom.session_storage.agent_storage import create_state_storage  # noqa: PLC0415
-
-    return create_state_storage("code", tmp_path / "team", HistoryScope(kind="team", scope_id="crew"))
 
 
 @pytest.fixture

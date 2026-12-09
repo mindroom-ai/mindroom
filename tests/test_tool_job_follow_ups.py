@@ -93,6 +93,7 @@ from tests.support.turn_mocks import install_model_providers, make_turn_context,
 from tests.tool_job_helpers import (
     awaiting_approval,
     completed_delegation_job,
+    intercept_job_saves,
     job_context,
     job_coordinator,
     job_owner,
@@ -232,6 +233,49 @@ async def test_jobs_ending_together_share_one_follow_up(tmp_path: Path) -> None:
         jobs = [job for job in runtime.retained_jobs() if job.job_id in {"job_a", "job_b"}]
         assert follow_up_id == _follow_up_event_id(key, jobs, 1)
         assert _follow_up_streak(follow_up_id) == 1
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_services_never_enter_follow_up_or_held_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Neither clean exit nor crash recovery queues services, even those started at the follow-up limit."""
+    runtime = await tool_job_runtime(tmp_path)
+    key = _key(job_owner())
+
+    def lose_outcome(job: dict[str, object], _payload: object) -> None:
+        if restart and job["status"] == "completed":
+            msg = "process died before saving outcome"
+            raise OSError(msg)
+
+    with monkeypatch.context() as patch_save:
+        intercept_job_saves(patch_save, before=lose_outcome)
+        for streak in (0, _FOLLOW_UP_LIMIT):
+            await _ended(
+                runtime,
+                f"service-{streak}",
+                BackgroundOutcome("completed", "server exited"),
+                source_event_id=_follow_up_event_id(key, [], streak),
+                adapter={"service": True},
+            )
+    if restart:
+        await runtime.close_journal()
+        runtime = await tool_job_runtime(tmp_path)
+        await runtime.recover()
+    try:
+        status = "interrupted" if restart else "completed"
+        assert [(job.status, job.is_service) for job in runtime.retained_jobs()] == [(status, True)] * 2
+        assert runtime.follow_up_candidate_revisions() == {}
+        bot = _admitting_bot()
+        with patch(_SEND, AsyncMock()) as send:
+            await job_coordinator(tmp_path, runtime, bot)._admit_follow_ups(runtime)
+            bot.admit_job_follow_up.assert_not_awaited()
+            send.assert_not_awaited()
     finally:
         await runtime.shutdown()
 

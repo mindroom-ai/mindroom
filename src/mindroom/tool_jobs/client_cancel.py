@@ -150,7 +150,9 @@ def jobs_listing(jobs: list[BackgroundJob]) -> str:
     if not jobs:
         return "No background jobs are running here."
     lines = [
-        f"- {describe_job(job, short=True)} {_LIVE_STATUS_TEXT[job.status]}, by {job.owner.recipient}" for job in jobs
+        f"- {describe_job(job, short=True)} {_LIVE_STATUS_TEXT[job.status]}"
+        f"{' [service]' if job.is_service else ''}, by {job.owner.recipient}"
+        for job in jobs
     ]
     stop = "Stop one with `/cancel_job <id>`, or all of them with `/cancel_job all`."
     return "Background jobs running here:\n" + "\n".join(lines) + "\n\n" + stop

@@ -18,7 +18,7 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
 
 MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
 New migrations converge local formats before their runtime owners start, even when those features are disabled.
-Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/*.json`, `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
+Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/kg_relate_*.json` (leaving previous-backend cursor files untouched), `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
 When multiple configured agents share a workspace, startup leaves history-dependent legacy cursors untouched and logs them as unresolved rather than guessing which agent's conversation database they track.
 Startup can still remove stale cursor metadata that does not depend on conversation history.
 Corrupt or unresolvable state is not replaced with a guess.

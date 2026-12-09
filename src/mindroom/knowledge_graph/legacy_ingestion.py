@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history.session_runs import matrix_turns, start_seq
-from mindroom.knowledge_graph.scope import graph_scope_for_instance
+from mindroom.knowledge_graph.scope import GRAPH_NAME_PREFIX, graph_scope_for_instance
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import agent_instances
 from mindroom.session_storage.agent_storage import agent_session_database_path
@@ -126,7 +126,9 @@ def _legacy_graphs(
         if not all(stat.S_ISDIR(path.lstat().st_mode) for path in (directory.parent, directory)):
             return
         # Path.glob suppresses scan errors, making unreadable directories look empty.
-        paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
+        paths = sorted(
+            path for path in directory.iterdir() if path.name.startswith(GRAPH_NAME_PREFIX) and path.suffix == ".json"
+        )
     except (FileNotFoundError, NotADirectoryError):
         return
     except OSError as exc:

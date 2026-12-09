@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
@@ -136,6 +137,8 @@ async def reserve_workflow(
     job_id: str | None = None,
     outer: tuple[str, str, int] | None = None,
     source: bytes | None = None,
+    *,
+    standalone: bool = False,
 ) -> WorkflowRun:
     """Reserve a checked start, or return the intent already saved for this origin.
 
@@ -157,15 +160,19 @@ async def reserve_workflow(
     ):
         msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
         raise WorkflowRunStoreError(msg)
-    budget, remaining = budget_for_child_admission(
-        context.config,
-        parent_workflow_id=outer[0] if outer is not None else None,
-    )
-    if budget is not None:
-        if remaining <= 0:
-            raise WorkflowRunStoreError(budget.child_refusal())
-        if outer is None:
-            max_cost = remaining if max_cost is None else min(max_cost, remaining)
+    if standalone:
+        # The host ledger governs this root directly; its spend and headroom aren't durable workflow usage.
+        budget = current_run_cost_budget()
+    else:
+        budget, remaining = budget_for_child_admission(
+            context.config,
+            parent_workflow_id=outer[0] if outer is not None else None,
+        )
+        if budget is not None:
+            if remaining <= 0:
+                raise WorkflowRunStoreError(budget.child_refusal())
+            if outer is None:
+                max_cost = remaining if max_cost is None else min(max_cost, remaining)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     raw_desc = arguments.get("description")
@@ -215,7 +222,7 @@ async def reserve_workflow(
     run, created = await run_blocking_or_compensate(reserve, take_back)
     if outer is not None and created:
         await engine.nest(run)
-    engine.bind_run_budget(run, budget, prior_spend_usd=0.0)
+    engine.bind_run_budget(run, budget, prior_spend_usd=0.0, standalone=standalone)
     return run
 
 

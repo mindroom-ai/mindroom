@@ -2252,10 +2252,10 @@ def test_config_load_rejects_a_retired_add_instructions_setting(tmp_path: Path) 
 @pytest.mark.parametrize(
     ("tool_name", "field_name"),
     [
-        ("openbb", "openbb_pat"),
         ("sql", "db_url"),
         ("custom_api", "headers"),
         ("daytona", "sandbox_env_vars"),
+        ("boxd", "machine_env_vars"),
         ("baidusearch", "headers"),
     ],
 )

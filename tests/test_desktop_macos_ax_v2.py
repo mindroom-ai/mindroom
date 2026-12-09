@@ -54,11 +54,11 @@ from mindroom.desktop.protocol import (
 )
 from mindroom.desktop.provider import (
     DesktopProviderError,
-    PyAutoGuiDesktopProvider,
+    LocalDesktopProvider,
     _capture_macos_window,
 )
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from tests.desktop_helpers import APP_ID, FakeProvider, _command
+from tests.desktop_helpers import APP_ID, FakeProvider, _command, virtual_ax_clock
 from tests.test_desktop_accessibility import (
     FakeMacServices,
     FakeRunningApplication,
@@ -781,9 +781,8 @@ def ax_receipt_bridge(
     """Run bridge actions against fake AX and inert OS guards."""
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(screenshot=Mock()))
     backend, services, _ = _batched_backend()
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     controller = PinnedMatrixDevice("@controller:example.org", "CTRL", "ed25519key")
     command = _command()
     policy = DesktopBridgePolicy(
@@ -798,6 +797,7 @@ def ax_receipt_bridge(
         provider=provider,
         policy=policy,
         clock=lambda: 10.0,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
         escape_monitor_factory=Mock(return_value=Mock(start=Mock(return_value=False))),
         display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _: None),
     )
@@ -839,7 +839,7 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
     post = Mock()
     if interrupt_at in {"activation", "move"}:
         monkeypatch.setattr(sys, "platform", "darwin")
-        monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
+        monkeypatch.setattr(LocalDesktopProvider, "_mapped_display", Mock())
         monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", Mock(return_value=(42, 88, state.window)))
         monkeypatch.setattr(macos_input, "_quartz", Mock())
         monkeypatch.setattr(macos_input, "_post_pid_mouse", post)
@@ -853,7 +853,7 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
     else:
         post.side_effect = pytest.fail.Exception("Esc should prevent pointer dispatch")
         pointer_method = "_scroll_input" if action == "scroll_element" else "_click_point"
-        monkeypatch.setattr(PyAutoGuiDesktopProvider, pointer_method, post)
+        monkeypatch.setattr(LocalDesktopProvider, pointer_method, post)
 
     def scroll_to_visible() -> None:
         row["position"] = SimpleNamespace(x=100, y=500)
@@ -914,7 +914,7 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     services.action_hooks["button", "AXScrollToVisible"] = scroll_to_visible
     pointer = Mock(side_effect=pytest.fail.Exception("Unusable bounds must prevent pointer dispatch"))
     pointer_method = "_click_point" if action == "click_element" else "_scroll_input"
-    monkeypatch.setattr(PyAutoGuiDesktopProvider, pointer_method, pointer)
+    monkeypatch.setattr(LocalDesktopProvider, pointer_method, pointer)
     parameters: dict[str, object] = {"app": APP_ID, "state_id": state.state_id}
     scroll_args = {"element_index": 1, "direction": "down", "pages": 1}
     if action == "batch":
@@ -1269,9 +1269,9 @@ async def test_escape_stops_batch_scroll_before_wheel_dispatch(
     )
     services.actions["button"] = UserList(["AXScrollDownByPage"])
     state = backend.get_app_state(APP_ID)
-    monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
+    monkeypatch.setattr(LocalDesktopProvider, "_mapped_display", Mock())
     wheel = Mock()
-    monkeypatch.setattr(PyAutoGuiDesktopProvider, "_scroll_input", wheel)
+    monkeypatch.setattr(LocalDesktopProvider, "_scroll_input", wheel)
     with pytest.raises(UserInterruptedError) as exc:
         await execute_batch_step(
             bridge.provider,
@@ -2001,16 +2001,9 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
 def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PyAutoGuiDesktopProvider.screenshot() skips Pillow when ImageIO succeeds and falls back cleanly otherwise."""
+    """LocalDesktopProvider.screenshot() skips Pillow when ImageIO succeeds and falls back cleanly otherwise."""
     monkeypatch.setattr(sys, "platform", "darwin")
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1920, height=1080),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=Mock(),
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    monkeypatch.setattr("mindroom.desktop.macos_input.screen_size", lambda: (1920, 1080))
 
     region = DesktopRect(100, 50, 800, 600)
     state = AccessibilityState("s1", APP_ID, "Editor", region, (), False)
@@ -2023,7 +2016,7 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
             allow_xpc_panel=False,
         ),
     )
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({APP_ID}),
         max_screenshot_width=1000,
         jpeg_quality=80,
@@ -2095,10 +2088,9 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(macos_input, "type_text_background", type_chunks)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     expected_outcome = "may be partial" if sent_chunks else "No input for this action was sent"
     with pytest.raises(AccessibilityBlockingSheetError, match=f"blocking sheet.*{expected_outcome}") as exc:
         provider.type_text(
@@ -2153,9 +2145,8 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
         services.windows, services.window = ["window-1"], None
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kwargs: pytest.fail("No clipboard access"))
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     services.apply_value_updates = applies_change
 
@@ -2197,10 +2188,9 @@ def test_plain_paste_falls_back_only_for_unsupported_ax_write(monkeypatch: pytes
     clipboard_paste = Mock()
     monkeypatch.setattr(services, "AXUIElementSetAttributeValue", native_write)
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(macos_paste, "paste_with_clipboard", clipboard_paste)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     if ax_error == -25204:  # kAXErrorCannotComplete
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
@@ -2241,9 +2231,8 @@ def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypa
     monkeypatch.setattr(services, "AXUIElementIsAttributeSettable", record_settable)
     monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", copy_attribute_with_escape)
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kwargs: pytest.fail("No clipboard access"))
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     with pytest.raises(UserInterruptedError) as error:
         provider.paste(
@@ -2281,7 +2270,6 @@ def inactive_editor(
     )
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     saved = {"public.utf8-plain-text": b"original clipboard"}
@@ -2294,7 +2282,7 @@ def inactive_editor(
 
 def _paste_into_inactive_editor(backend: _MacAccessibilityBackend) -> None:
     state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     provider.paste(destination=InputDestination(APP_ID, state.state_id), text="**body**", fmt="md", element_index=1)
 
 
@@ -2352,7 +2340,7 @@ def test_inactive_editor_markdown_paste_and_undo(
         editor["value"] = "body\na"  # The editor's native typing transaction precedes Undo.
         services.action_hooks[("undo", "AXPress")] = lambda: editor.update(value="body\n")
         state = backend.get_app_state(APP_ID)
-        provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+        provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
         provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "z"], element_index=1)
         assert editor["value"] == "body\n"
         assert services.performed_actions == [("paste", "AXPress"), ("undo", "AXPress")]
@@ -2392,7 +2380,7 @@ def test_markdown_paste_polls_the_original_editor(
         services.attributes["other-editor"] = {"role": "AXTextArea", "value": "other text"}
         services.action_hooks[("paste", "AXPress")] = lambda: setattr(services, "focused_element", "other-editor")
     state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     destination = InputDestination(APP_ID, state.state_id)
     if first_read == "different-editor":
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
@@ -2421,7 +2409,7 @@ def test_markdown_paste_verification_obeys_live_observation_access(
     backend, services, _, _ = inactive_editor
     allowed_app_ids = frozenset({"com.example.Previous"})
     backend._allowed_app_ids = allowed_app_ids
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=allowed_app_ids, accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=allowed_app_ids, accessibility_backend=backend)
     blocked = False
     value_reads = 0
     copy_attribute = services.AXUIElementCopyAttributeValue
@@ -2488,7 +2476,7 @@ def test_markdown_paste_reports_escape_during_verification_as_input_sent(
     monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_with_escape)
     services.action_hooks[("paste", "AXPress")] = lambda: services.attributes["button"].update(value="body\n")
     state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     with pytest.raises(UserInterruptedError) as raised:
         provider.paste(
             destination=InputDestination(APP_ID, state.state_id),
@@ -2534,7 +2522,7 @@ def test_markdown_paste_respects_verification_deadline(
 
     monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_editor)
     state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     with (
         nullcontext()
         if editor_value
@@ -2558,7 +2546,7 @@ def test_plain_text_paste_without_native_insertion_explains_disabled_menu(
     backend, services, _, pb = inactive_editor
     services.attributes["paste"]["enabled"] = False
     state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     with pytest.raises(
         AccessibilityError,
@@ -2580,7 +2568,7 @@ def test_disabled_undo_in_frontmost_app_suggests_observation_first(
     services.attributes["undo"]["enabled"] = False
     previous = workspace.frontmostApplication()
     state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     with pytest.raises(
         AccessibilityError,
@@ -2635,7 +2623,7 @@ def test_clipboard_copy_during_menu_paste(
 
 
 @pytest.fixture
-def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str]:
+def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[LocalDesktopProvider, _BatchedMacServices, str]:
     """Expose a pinned XPC filename field and a second editable field in the same routed window."""
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
@@ -2678,7 +2666,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     _install_fake_pasteboard(monkeypatch, _FakePasteboard([]))
 
-    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider = object.__new__(LocalDesktopProvider)
     provider._accessibility = backend
     provider._allowed_app_ids = frozenset({APP_ID})
     return provider, services, state.state_id
@@ -2688,7 +2676,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
 @pytest.mark.parametrize("delivery", ["clipboard", "no-edit", "native"])
 def test_xpc_paste_verifies_only_the_recipient_editor(
     monkeypatch: pytest.MonkeyPatch,
-    xpc_paste_editor: tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str],
+    xpc_paste_editor: tuple[LocalDesktopProvider, _BatchedMacServices, str],
     delivery: str,
 ) -> None:
     """A changed host editor is not evidence that the routed XPC paste reached its filename field."""
@@ -2721,7 +2709,7 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
 )
 def test_xpc_paste_does_not_retarget_to_another_field(
     monkeypatch: pytest.MonkeyPatch,
-    xpc_paste_editor: tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str],
+    xpc_paste_editor: tuple[LocalDesktopProvider, _BatchedMacServices, str],
     paste_clock: _PasteClock,
     drift: str,
 ) -> None:
@@ -2793,10 +2781,9 @@ def test_cmd_a_uses_native_selection_without_an_enabled_menu_binding(
     services.focused_element = "button"
     state = backend.get_app_state(APP_ID)
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
     monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("Select All should use AX"))
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     if range_settable:
         provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "a"])
@@ -2814,9 +2801,8 @@ def test_cmd_a_uses_native_selection_without_an_enabled_menu_binding(
 def test_clipboard_paste_rejects_invalid_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bad formats and control characters never reach Accessibility or the clipboard."""
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     backend, _, _ = _batched_backend()
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     with pytest.raises(DesktopProviderError, match="control characters"):
         provider.paste(destination=InputDestination(APP_ID, "s1"), text="bad\x00char", fmt="text")
     with pytest.raises(DesktopProviderError, match="format"):

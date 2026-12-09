@@ -29,9 +29,14 @@ from mindroom.event_sources import (
     EventSource,
     EventSourceAccessDenial,
     EventSourceContext,
+    EventSourceDeliveryReceipt,
+    EventSourceDeliveryReceipts,
+    EventSourceDeliveryState,
     EventSourceDescriptor,
     EventSourceEmitter,
+    EventSourceFiringStatus,
     EventSourceInactiveError,
+    EventSourceReceiptReadError,
     ValidatedSubscription,
 )
 from mindroom.file_access import resolve_agent_file, write_agent_file
@@ -131,7 +136,14 @@ from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.discovery import OAuthDiscoveryConfig, oauth_runtime_bootstrapper
 from mindroom.oauth.google import google_cloud_oauth_provider
-from mindroom.oauth.providers import OAuthConnectionRequired, OAuthConsentGroup, OAuthProvider, OAuthProviderError
+from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
+    OAuthConnectionRequired,
+    OAuthConsentGroup,
+    OAuthProvider,
+    OAuthProviderError,
+)
 from mindroom.oauth.service import build_oauth_connect_instruction, oauth_connect_url
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
 from mindroom.plugin_context import PluginContext, current_plugin_context
@@ -255,9 +267,14 @@ __all__ = [
     "EventSource",
     "EventSourceAccessDenial",
     "EventSourceContext",
+    "EventSourceDeliveryReceipt",
+    "EventSourceDeliveryReceipts",
+    "EventSourceDeliveryState",
     "EventSourceDescriptor",
     "EventSourceEmitter",
+    "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceReceiptReadError",
     "File",
     "FinalResponseDraft",
     "FinalResponseTransformContext",
@@ -278,6 +295,8 @@ __all__ = [
     "ModelProvider",
     "ModelScope",
     "ModelSelectionSource",
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthDiscoveryConfig",

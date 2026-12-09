@@ -3256,7 +3256,7 @@ def test_worker_projection_allowlists_reference_live_fields(model: type[BaseMode
 def test_worker_config_data_error_for_a_malformed_tool_entry_omits_its_values() -> None:
     """A tool entry the worker projection cannot read fails without repeating the credential written into it."""
     with pytest.raises(ValueError, match="Tool entries must be") as exc_info:
-        worker_config_data({"agents": {"code": {"tools": [{"openbb": {}, "extra": "inline-secret-value"}]}}})
+        worker_config_data({"agents": {"code": {"tools": [{"yfinance": {}, "extra": "inline-secret-value"}]}}})
 
     assert "inline-secret-value" not in str(exc_info.value)
 

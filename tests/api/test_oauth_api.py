@@ -58,6 +58,8 @@ from mindroom.oauth.credential_binding import oauth_credential_binding, oauth_cr
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError, oauth_credentials_satisfy_identity_policy
 from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
 from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
     OAuthCallbackRefusedError,
     OAuthClaimValidationError,
     OAuthClientConfig,
@@ -3774,6 +3776,8 @@ def test_unreadable_oauth_status_can_be_reset_and_reconnected(
     assert unreadable_status.status_code == 200
     assert unreadable_status.json()["connected"] is False
     assert unreadable_status.json()["reset_required"] is True
+    assert unreadable_status.json()["issue"] is None
+    assert unreadable_status.json()["issue_detail"] is None
     assert disconnect_response.status_code == 200
     assert reset_status.status_code == 200
     assert reset_status.json()["reset_required"] is False
@@ -6582,7 +6586,8 @@ def test_status_reports_shared_oauth_client_config_service(tmp_path: Path) -> No
     assert status_response.json()["client_config_redirect_uri_supported"] is False
 
 
-def test_google_status_reports_connected_with_service_account(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unreadable_grant", [False, True])
+def test_google_status_reports_connected_with_service_account(tmp_path: Path, *, unreadable_grant: bool) -> None:
     runtime_paths = _runtime_paths(
         tmp_path,
         {
@@ -6592,6 +6597,10 @@ def test_google_status_reports_connected_with_service_account(tmp_path: Path) ->
     )
     api_app = _make_test_app(runtime_paths, _config_payload(worker_scope="user_agent"))
     provider = google_oauth_provider("google_drive")
+    if unreadable_grant:
+        _publish_stored_oauth_credentials(provider, runtime_paths, {"token": "saved-access-token"})
+        context = _oauth_credential_context(provider, runtime_paths)
+        corrupt_oauth_credential_payload(oauth_credential_store._oauth_credential_database_path(context), b"unreadable")
 
     with TestClient(api_app, base_url="http://localhost:8765") as client:
         login_with_api_key(client)
@@ -6604,6 +6613,15 @@ def test_google_status_reports_connected_with_service_account(tmp_path: Path) ->
     assert status_response.json()["client_config_redirect_uri_supported"] is True
     assert status_response.json()["has_service_account_config"] is True
     assert status_response.json()["connected"] is True
+    assert status_response.json()["reset_required"] is unreadable_grant
+    result = oauth_api.OAuthStatusResponse.model_validate(status_response.json())
+    for can_manage in (True, False):
+        view = oauth_api.personal_connection_view(result, can_manage=can_manage)
+        assert view.connected is (not can_manage)
+        assert view.can_connect is False
+        assert view.reset_required is unreadable_grant
+        assert view.issue is None
+        assert view.account_label is None
 
 
 def test_google_status_and_connect_on_unpaired_install_without_client(tmp_path: Path) -> None:
@@ -6738,13 +6756,15 @@ def test_google_docs_status_reports_capabilities_with_service_account(tmp_path: 
     assert status_response.json()["connected"] is True
 
 
-def test_status_hides_runtime_bootstrapped_client_from_remote_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize("saved_grant", [False, True])
+def test_status_hides_runtime_bootstrapped_client_from_remote_request(tmp_path: Path, *, saved_grant: bool) -> None:
     runtime_paths = _runtime_paths(
         tmp_path,
         {constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org"},
     )
     api_app = _make_test_app(runtime_paths, _config_payload())
-    provider = google_oauth_provider("google_drive")
+    verifier = AsyncMock(return_value=OAuthAccessVerificationResult("destination_mismatch"))
+    provider = replace(google_oauth_provider("google_drive"), access_verifier=verifier)
     get_runtime_credentials_manager(runtime_paths).save_credentials(
         "google_oauth_client",
         {
@@ -6753,15 +6773,38 @@ def test_status_hides_runtime_bootstrapped_client_from_remote_request(tmp_path: 
             RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
         },
     )
+    if saved_grant:
+        _publish_stored_oauth_credentials(
+            provider,
+            runtime_paths,
+            {
+                "client_id": "provisioned-client-id",
+                "token": "saved-access-token",
+                "expires_at": time.time() + 3600,
+                "scopes": list(provider.scopes),
+                "_source": "oauth",
+                "_oauth_provider": provider.id,
+            },
+        )
 
-    with TestClient(api_app, base_url="https://mindroom.example.test") as client:
+    with (
+        patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}),
+        TestClient(api_app, base_url="https://mindroom.example.test") as client,
+    ):
         login_with_api_key(client)
-        status_response = client.get(f"/api/oauth/{provider.id}/status")
+        status_response = client.get(f"/api/oauth/{provider.id}/status?agent_name=general")
 
     assert status_response.status_code == 200
     assert status_response.json()["has_client_config"] is False
     assert status_response.json()["has_custom_client_config"] is False
     assert status_response.json()["connected"] is False
+    if saved_grant:
+        assert status_response.json()["has_saved_grant"] is True
+        assert status_response.json()["issue"] == "destination_mismatch"
+        verifier.assert_awaited_once_with(OAuthAccessVerificationContext("saved-access-token"))
+    else:
+        assert status_response.json()["issue"] is None
+        verifier.assert_not_awaited()
 
 
 def test_status_rejects_expired_access_token_without_refresh(tmp_path: Path) -> None:
@@ -6873,7 +6916,7 @@ def test_status_refreshes_expired_access_token_with_refresh_token(
     assert stored_credentials["expires_at"] == 1300.0
 
 
-def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_token(
+def test_status_reports_transient_refresh_failure_without_deleting_credentials(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6927,7 +6970,6 @@ def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_tok
 
     monkeypatch.setattr("authlib.integrations.httpx_client.AsyncOAuth2Client", FakeOAuth2Client)
     monkeypatch.setattr("mindroom.oauth.providers.time.time", lambda: 1000.0)
-    monkeypatch.setattr("mindroom.oauth.credential_lifecycle.time.time", lambda: 1000.0)
 
     with patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}):
         with TestClient(api_app) as client:
@@ -6935,7 +6977,11 @@ def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_tok
             status_response = client.get(f"/api/oauth/{provider.id}/status?agent_name=general")
 
     assert status_response.status_code == 200
-    assert status_response.json()["connected"] is True
+    assert status_response.json()["connected"] is False
+    assert status_response.json()["issue"] == "temporarily_unavailable"
+    assert status_response.json()["reset_required"] is False
+    assert status_response.json()["has_saved_grant"] is True
+    assert "transient refresh failure" not in status_response.text
     assert seen["refresh"] is True
     stored_credentials = _stored_oauth_credentials(provider, runtime_paths)
     assert stored_credentials is not None
@@ -6943,9 +6989,12 @@ def test_status_keeps_connected_when_proactive_refresh_fails_for_still_valid_tok
     assert stored_credentials["expires_at"] == 1030.0
 
 
+@pytest.mark.parametrize("endpoint_changed", [False, True])
 def test_status_disconnects_after_terminal_refresh_rejection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    endpoint_changed: bool,
 ) -> None:
     runtime_paths = _runtime_paths(
         tmp_path,
@@ -6956,17 +7005,20 @@ def test_status_disconnects_after_terminal_refresh_rejection(
         },
     )
     api_app = _make_test_app(runtime_paths, _config_payload(worker_scope="user_agent"))
+    verifier = AsyncMock(side_effect=AssertionError("Rejected credentials must not be verified"))
     provider = _fake_provider(
         provider_id="google_drive",
         credential_service="google_drive_oauth",
         tool_config_service="google_drive",
     )
+    provider = replace(provider, access_verifier=verifier)
     _publish_stored_oauth_credentials(
         provider,
         runtime_paths,
         {
             "token": "expired-access-token",
             "refresh_token": "revoked-refresh-token",
+            "token_uri": "https://prior.example.test/token" if endpoint_changed else provider.token_url,
             "client_id": "client-id",
             "expires_at": 900.0,
             "scopes": list(provider.scopes),
@@ -6989,6 +7041,7 @@ def test_status_disconnects_after_terminal_refresh_rejection(
             return None
 
         async def refresh_token(self, url: str, **_kwargs: object) -> dict[str, Any]:
+            assert not endpoint_changed  # The old binding must not be sent to any endpoint.
             request = httpx2.Request("POST", url)
             response = httpx2.Response(
                 400,
@@ -7000,7 +7053,6 @@ def test_status_disconnects_after_terminal_refresh_rejection(
 
     monkeypatch.setattr("authlib.integrations.httpx_client.AsyncOAuth2Client", FakeOAuth2Client)
     monkeypatch.setattr("mindroom.oauth.providers.time.time", lambda: 1000.0)
-    monkeypatch.setattr("mindroom.oauth.credential_lifecycle.time.time", lambda: 1000.0)
 
     with patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}):
         with TestClient(api_app) as client:
@@ -7009,7 +7061,11 @@ def test_status_disconnects_after_terminal_refresh_rejection(
 
     assert status_response.status_code == 200
     assert status_response.json()["connected"] is False
+    assert status_response.json()["issue"] == "reauth_required"
+    assert status_response.json()["reset_required"] is False
+    assert status_response.json()["has_saved_grant"] is False
     assert _stored_oauth_credentials(provider, runtime_paths) is None
+    verifier.assert_not_awaited()
 
 
 def test_status_does_not_refresh_credentials_missing_required_scopes(

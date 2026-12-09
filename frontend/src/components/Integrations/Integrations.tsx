@@ -216,6 +216,10 @@ const manualOAuthFallbackLabel = (integration: Integration) => {
   );
 };
 
+const hasTemporaryStatusError = (integration: Integration) =>
+  Boolean(integration.status_error) ||
+  integration.oauth_issue === "temporarily_unavailable";
+
 const IntegrationCard = ({
   integration,
   action,
@@ -225,11 +229,13 @@ const IntegrationCard = ({
 }) => {
   const isConnected = integration.status === "connected";
   const usesGoogleUserData = integration.id.startsWith("google_");
-  const statusLabel = integration.status_error
+  const statusLabel = hasTemporaryStatusError(integration)
     ? "Status error"
-    : integration.status === "not_connected"
-      ? "Needs setup"
-      : "Available";
+    : integration.oauth_issue
+      ? "Needs attention"
+      : integration.status === "not_connected"
+        ? "Needs setup"
+        : "Available";
 
   return (
     <Card className="h-full">
@@ -385,7 +391,8 @@ export function Integrations() {
 
   const loadIntegrations = async (forceRefresh = false) => {
     const scopeKey = currentScopeKey;
-    if (!isCurrentScope(scopeKey)) {
+    // A live status check can consume a one-time reauth notice. Wait for this scope's tools.
+    if (!isCurrentScope(scopeKey) || (toolsLoading && !forceRefresh)) {
       return;
     }
 
@@ -432,6 +439,10 @@ export function Integrations() {
           }),
       );
 
+      const loadedProviderById = new Map(
+        loadedIntegrations.map((integration) => [integration.id, integration]),
+      );
+
       // Tool cards for every tool no provider card stands for
       const backendIntegrations = backendTools
         .filter(
@@ -446,15 +457,24 @@ export function Integrations() {
         )
         .map((tool): Integration => {
           const mapped = mapToolToIntegration(tool);
+          const authProvider = tool.auth_provider
+            ? loadedProviderById.get(tool.auth_provider)
+            : undefined;
           return {
             ...mapped,
             icon: getIconForTool(tool.icon, tool.icon_color),
-            // Tools with auth_provider show as connected if their status is 'available'
+            // Live provider status takes precedence unless the tool has its own fallback.
             status:
-              tool.auth_provider && tool.status === "available"
-                ? "connected"
-                : mapped.status,
+              authProvider &&
+              authProvider.status !== "connected" &&
+              !hasConfiguredOAuthFallback(tool)
+                ? "not_connected"
+                : tool.auth_provider && tool.status === "available"
+                  ? "connected"
+                  : mapped.status,
             auth_provider: tool.auth_provider ?? undefined,
+            manual_auth_configured: tool.manual_auth_configured,
+            environment_auth_configured: tool.environment_auth_configured,
             config_service: tool.name,
           };
         });
@@ -487,7 +507,7 @@ export function Integrations() {
   const reloadIntegrations = useEffectEvent(loadIntegrations);
   useEffect(() => {
     reloadIntegrations();
-  }, [backendTools, currentScopeKey]);
+  }, [backendTools, currentScopeKey, toolsLoading]);
   useEffect(() => subscribeOAuthConnected(() => void reloadIntegrations()), []);
 
   // OAuth cards connect for the selected agent's scope; other credentials stay shared-only.
@@ -498,9 +518,15 @@ export function Integrations() {
       hasConfigFields(integration)) &&
     !integration.oauth_provider_id;
 
+  // Private scopes can only write the provider's declared tool settings service.
+  const canEditToolSettings = (integration: Integration) =>
+    !disablesDashboardCredentialManagement ||
+    (integration.config_service ?? integration.id) ===
+      integration.oauth_tool_config_service;
+
   const openToolConfigDialog = (integration: Integration) => {
     const configFields = integration.config_fields;
-    if (!configFields?.length) {
+    if (!configFields?.length || !canEditToolSettings(integration)) {
       return false;
     }
     setConfigDialog({
@@ -508,7 +534,8 @@ export function Integrations() {
       displayName: integration.name,
       description: integration.description,
       configFields,
-      isEditing: integration.status === "connected",
+      isEditing:
+        integration.status === "connected" || integration.oauth_has_saved_grant,
       docsUrl: integration.docs_url || null,
       helperText: integration.helper_text || null,
     });
@@ -603,13 +630,19 @@ export function Integrations() {
       }
 
       if (provider.connect) {
+        if (hasTemporaryStatusError(integration)) {
+          await loadIntegrations();
+          return;
+        }
         connectRef.current?.abort();
         const controller = new AbortController();
         connectRef.current = controller;
         setLoading(true);
         try {
           await provider.connect(scope, controller.signal, {
-            reauthorize: integration.status === "connected",
+            reauthorize:
+              integration.status === "connected" ||
+              integration.oauth_has_saved_grant === true,
           });
           if (!controller.signal.aborted) await loadIntegrations();
         } catch (error) {
@@ -702,6 +735,22 @@ export function Integrations() {
       ? integrationsState.integrations
       : NO_INTEGRATIONS;
 
+  const temporaryStatusControls = (
+    <>
+      <Button disabled variant="outline" size="sm">
+        Status unavailable
+      </Button>
+      <Button
+        onClick={() => void loadIntegrations()}
+        disabled={loading}
+        variant="outline"
+        size="sm"
+      >
+        Retry status
+      </Button>
+    </>
+  );
+
   const getActionButton = (integration: Integration) => {
     if (blocksScopedDashboardCredentials(integration)) {
       return (
@@ -746,8 +795,11 @@ export function Integrations() {
     const manualFallbackAvailable = hasManualOAuthFallback(integration);
     const manualFallbackLabel = manualOAuthFallbackLabel(integration);
     const manualFallbackActionLabel = manualFallbackLabel.toLocaleLowerCase();
+    const canEditSettings = canEditToolSettings(integration);
     const manualFallbackButton =
-      manualFallbackAvailable && !hasConfiguredOAuthFallback(integration) ? (
+      canEditSettings &&
+      manualFallbackAvailable &&
+      !hasConfiguredOAuthFallback(integration) ? (
         <Button
           onClick={() => openToolConfigDialog(integration)}
           disabled={loading}
@@ -758,43 +810,55 @@ export function Integrations() {
           Use {manualFallbackActionLabel}
         </Button>
       ) : null;
+    const toolSettingsButton =
+      integration.setup_type === "oauth" &&
+      integration.status !== "connected" &&
+      canEditSettings &&
+      hasConfigFields(integration) &&
+      !manualFallbackButton ? (
+        <Button
+          onClick={() => openToolConfigDialog(integration)}
+          disabled={loading}
+          variant="outline"
+          size="sm"
+        >
+          <Settings className="h-4 w-4 mr-1" />
+          Edit tool settings
+        </Button>
+      ) : null;
+    const disconnectedSettingsButton =
+      manualFallbackButton ?? toolSettingsButton;
+    const manualFallbackConfigured =
+      integration.manual_auth_configured === true;
     const configuredFallbackControls =
-      manualFallbackAvailable &&
-      integration.environment_auth_configured === true &&
-      integration.manual_auth_configured !== true ? (
+      manualFallbackAvailable && hasConfiguredOAuthFallback(integration) ? (
         <>
           <SuccessBadge icon={Key}>
-            Environment {manualFallbackLabel}
+            {!manualFallbackConfigured && "Environment "}
+            {manualFallbackLabel}
           </SuccessBadge>
-          <Button
-            onClick={() => openToolConfigDialog(integration)}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Configure
-          </Button>
-        </>
-      ) : manualFallbackAvailable &&
-        integration.manual_auth_configured === true ? (
-        <>
-          <SuccessBadge icon={Key}>{manualFallbackLabel}</SuccessBadge>
-          <Button
-            onClick={() => openToolConfigDialog(integration)}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Edit {manualFallbackActionLabel}
-          </Button>
-          <Button
-            onClick={() => handleStoredCredentialDelete(integration)}
-            disabled={loading}
-            variant="destructive"
-            size="sm"
-          >
-            Remove {manualFallbackActionLabel}
-          </Button>
+          {canEditSettings && (
+            <Button
+              onClick={() => openToolConfigDialog(integration)}
+              disabled={loading}
+              variant="outline"
+              size="sm"
+            >
+              {manualFallbackConfigured
+                ? `Edit ${manualFallbackActionLabel}`
+                : "Configure"}
+            </Button>
+          )}
+          {canEditSettings && manualFallbackConfigured && (
+            <Button
+              onClick={() => handleStoredCredentialDelete(integration)}
+              disabled={loading}
+              variant="destructive"
+              size="sm"
+            >
+              Remove {manualFallbackActionLabel}
+            </Button>
+          )}
         </>
       ) : null;
 
@@ -802,7 +866,9 @@ export function Integrations() {
       integration.setup_type === "special"
         ? "Setup"
         : integration.setup_type === "oauth"
-          ? "Connect"
+          ? integration.oauth_issue
+            ? "Reconnect"
+            : "Connect"
           : "Configure";
     const icon =
       integration.setup_type === "special" ? (
@@ -821,7 +887,7 @@ export function Integrations() {
       >
         {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : icon}
         {manualFallbackAvailable
-          ? `Connect with ${integration.name}`
+          ? `${buttonText} with ${integration.name}`
           : buttonText}
       </Button>
     );
@@ -831,33 +897,39 @@ export function Integrations() {
       const authProvider = integrations.find(
         (i) => i.id === integration.auth_provider,
       );
-      if (
-        integration.status !== "connected" &&
-        authProvider?.status !== "connected"
-      ) {
+      const providerConnected =
+        hasConfiguredOAuthFallback(integration) ||
+        (authProvider
+          ? authProvider.status === "connected"
+          : integration.status === "connected");
+      if (!providerConnected) {
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline" className="text-muted-foreground">
               Requires {authProvider?.name || integration.auth_provider}
             </Badge>
-            <Button
-              onClick={() => {
-                if (authProvider) {
-                  handleIntegrationAction(authProvider);
-                } else {
-                  toast({
-                    title: `Connect ${integration.auth_provider} first`,
-                    description: `Please connect to ${integration.auth_provider} to use this tool.`,
-                  });
-                }
-              }}
-              disabled={loading}
-              variant="outline"
-              size="sm"
-            >
-              <ExternalLink className="h-4 w-4 mr-1" />
-              Setup
-            </Button>
+            {authProvider && hasTemporaryStatusError(authProvider) ? (
+              temporaryStatusControls
+            ) : (
+              <Button
+                onClick={() => {
+                  if (authProvider) {
+                    handleIntegrationAction(authProvider);
+                  } else {
+                    toast({
+                      title: `Connect ${integration.auth_provider} first`,
+                      description: `Please connect to ${integration.auth_provider} to use this tool.`,
+                    });
+                  }
+                }}
+                disabled={loading}
+                variant="outline"
+                size="sm"
+              >
+                <ExternalLink className="h-4 w-4 mr-1" />
+                Setup
+              </Button>
+            )}
           </div>
         );
       }
@@ -906,7 +978,7 @@ export function Integrations() {
       integration.oauth_reset_required === true
     ) {
       return (
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <Button
             onClick={disconnectProvider}
             disabled={loading || !disconnectProvider}
@@ -917,7 +989,7 @@ export function Integrations() {
             Reset connection
           </Button>
           {oauthClientConfigButton}
-          {configuredFallbackControls ?? manualFallbackButton}
+          {configuredFallbackControls ?? disconnectedSettingsButton}
         </div>
       );
     }
@@ -931,32 +1003,38 @@ export function Integrations() {
       );
     }
 
-    if (integration.setup_type === "oauth" && integration.status_error) {
+    if (
+      integration.setup_type === "oauth" &&
+      (integration.status_error || integration.oauth_issue)
+    ) {
       return (
-        <div className="flex gap-2 items-center">
-          <Button disabled variant="outline" size="sm">
-            Status unavailable
-          </Button>
+        <div className="flex flex-wrap gap-2 items-center">
+          {toolSettingsButton}
+          {hasTemporaryStatusError(integration)
+            ? temporaryStatusControls
+            : actionButton}
           {oauthClientConfigButton}
           {manualFallbackButton}
-          <Button
-            onClick={() => void loadIntegrations()}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Retry status
-          </Button>
+          {integration.oauth_has_saved_grant && disconnectProvider && (
+            <Button
+              onClick={disconnectProvider}
+              disabled={loading}
+              variant="destructive"
+              size="sm"
+            >
+              Disconnect
+            </Button>
+          )}
         </div>
       );
     }
 
     if (integration.status !== "connected" && canConfigureOAuthClient) {
       return (
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           {actionButton}
           {oauthClientConfigButton}
-          {manualFallbackButton}
+          {disconnectedSettingsButton}
         </div>
       );
     }
@@ -967,7 +1045,7 @@ export function Integrations() {
       integration.oauth_service_account_configured !== true
     ) {
       return (
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <Button
             onClick={() => handleIntegrationAction(integration)}
             disabled={loading || !integration.oauth_client_config_service}
@@ -976,7 +1054,7 @@ export function Integrations() {
           >
             Configure client
           </Button>
-          {manualFallbackButton}
+          {disconnectedSettingsButton}
         </div>
       );
     }
@@ -1002,14 +1080,16 @@ export function Integrations() {
     if (integration.status === "connected") {
       return (
         <div className="flex gap-2">
-          <Button
-            onClick={() => handleIntegrationAction(integration)}
-            disabled={loading}
-            variant="outline"
-            size="sm"
-          >
-            Edit
-          </Button>
+          {(!hasConfigFields(integration) || canEditSettings) && (
+            <Button
+              onClick={() => handleIntegrationAction(integration)}
+              disabled={loading}
+              variant="outline"
+              size="sm"
+            >
+              Edit
+            </Button>
+          )}
           {oauthClientConfigButton}
           <Button
             onClick={
@@ -1026,10 +1106,10 @@ export function Integrations() {
       );
     }
 
-    return manualFallbackButton ? (
-      <div className="flex gap-2 items-center">
+    return disconnectedSettingsButton ? (
+      <div className="flex flex-wrap gap-2 items-center">
         {actionButton}
-        {manualFallbackButton}
+        {disconnectedSettingsButton}
       </div>
     ) : (
       actionButton

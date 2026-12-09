@@ -30,7 +30,7 @@ from mindroom.delegation.state import (
     child_scope,
     interrupted_by_restart,
 )
-from mindroom.delegation.storage import delegation_storage_config, open_child_storage
+from mindroom.delegation.storage import delegation_storage_config, open_child_storage, probe_child_storage
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_recovered_run, recover_interrupted_run
 from mindroom.history.session_context import create_scope_session_storage
@@ -157,7 +157,9 @@ async def read_child_run(
     if session_id is None:
         msg = "Delegation execution identity has no session"
         raise RuntimeError(msg)
-    storage = partial(open_child_storage, delegation_storage_config(config, bindings), paths, identity)
+    store = await asyncio.to_thread(probe_child_storage, delegation_storage_config(config, bindings), paths, identity)
+    if store is None:
+        return None
 
     def read(storage: ConversationStore) -> RunRecord | None:
         # Each turn owns its exact run even after later follow-ups reuse the session.
@@ -169,7 +171,11 @@ async def read_child_run(
             raise RuntimeError(msg)
         return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
 
-    return await run_session_storage_operation(storage, read, session_id=session_id)
+    try:
+        return await run_session_storage_operation(lambda: store, read, session_id=session_id)
+    except FileNotFoundError:
+        # SQLite may disappear after the probe, including while this read waits for its lane.
+        return None
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:

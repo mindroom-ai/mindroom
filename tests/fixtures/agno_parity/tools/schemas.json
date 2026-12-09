@@ -856,6 +856,127 @@
       }
     ]
   },
+  "boxd": {
+    "instructions": "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. Execute code on it and report the actual output.",
+    "guidance": "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. Execute code on it and report the actual output.",
+    "functions": [
+      {
+        "name": "boxd_run",
+        "description": "Run code or a shell command on the boxd machine.\nFor either action, `cwd` applies only to this call and is relative to `/home/boxd` unless absolute.\nThe default is `/home/boxd`.\n\nActions:\n- `code`: execute `code` in the configured language (default Python).\n- `shell`: execute bash `command`.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "code",
+                "shell"
+              ]
+            },
+            "code": {
+              "type": "string"
+            },
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "boxd_inspect",
+        "description": "Read-only inspection of files and directories on the boxd machine.\nActions:\n- `read_file`: read contents of `path` (relative to `/home/boxd` or absolute).\n- `list_files`: list entries in `path` (defaults to `/home/boxd`).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "read_file",
+                "list_files"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "boxd_files",
+        "description": "Create/overwrite files or delete files/directories on the boxd machine.\nRelative paths are resolved against `/home/boxd`.\n\nActions:\n- `create_file`: write `content` to `path` (creating parent directories as needed).\n- `delete_file`: remove file or directory at `path`.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "create_file",
+                "delete_file"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "path"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "brandfetch": {
     "instructions": null,
     "guidance": null,
@@ -3560,12 +3681,12 @@
     ]
   },
   "daytona": {
-    "instructions": "You have a Daytona remote sandbox that keeps its working directory across calls in this reply. Execute code in the sandbox and report the actual output.",
-    "guidance": "You have a Daytona remote sandbox that keeps its working directory across calls in this reply. Execute code in the sandbox and report the actual output.",
+    "instructions": "You have a Daytona remote sandbox. Execute code in the sandbox and report the actual output.",
+    "guidance": "You have a Daytona remote sandbox. Execute code in the sandbox and report the actual output.",
     "functions": [
       {
         "name": "daytona_run",
-        "description": "Run code or a shell command in the remote Daytona sandbox.\nActions:\n- `code`: execute `code` in the configured sandbox language (default Python).\n- `shell`: execute bash `command` in the sandbox's current working directory (standalone `cd <dir>` updates cwd).",
+        "description": "Run code or a shell command in the remote Daytona sandbox.\nActions:\n- `code`: execute `code` in the configured sandbox language (default Python).\n- `shell`: execute a shell `command` with an optional per-call `cwd` (absolute or relative to `/home/daytona`,\n  which is also the default).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3580,6 +3701,9 @@
               "type": "string"
             },
             "command": {
+              "type": "string"
+            },
+            "cwd": {
               "type": "string"
             },
             "mindroom_output_path": {
@@ -3603,7 +3727,7 @@
       },
       {
         "name": "daytona_inspect",
-        "description": "Read-only inspection of files and directories in the Daytona sandbox.\nActions:\n- `read_file`: read contents of `path` (relative to working directory or absolute).\n- `list_files`: list entries in `path` (defaults to current working directory).",
+        "description": "Read-only inspection of files and directories in the Daytona sandbox.\nActions:\n- `read_file`: read contents of `path` (relative to `/home/daytona` or absolute).\n- `list_files`: list entries in `path` (defaults to `/home/daytona`).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3638,7 +3762,7 @@
       },
       {
         "name": "daytona_files",
-        "description": "Create/overwrite files, delete files/directories, or change working directory in the Daytona sandbox.\nActions:\n- `create_file`: write `content` to `path` (creating parent directories as needed).\n- `delete_file`: remove file or directory at `path`.\n- `change_directory`: switch per-reply working directory to `path`.",
+        "description": "Create/overwrite files or delete files/directories in the Daytona sandbox.\nRelative paths are resolved against `/home/daytona`.\n\nActions:\n- `create_file`: write `content` to `path` (creating parent directories as needed).\n- `delete_file`: remove file or directory at `path`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3646,8 +3770,7 @@
               "type": "string",
               "enum": [
                 "create_file",
-                "delete_file",
-                "change_directory"
+                "delete_file"
               ]
             },
             "path": {
@@ -10202,46 +10325,6 @@
           },
           "required": [
             "text_input"
-          ]
-        },
-        "strict": false,
-        "gate": null,
-        "stop_after_tool_call": false
-      }
-    ]
-  },
-  "openbb": {
-    "instructions": null,
-    "guidance": null,
-    "functions": [
-      {
-        "name": "openbb_get",
-        "description": "Fetch equity data from the configured OpenBB provider.\nActions:\n- `stock_price`: quotes for `symbol` (comma-separated allowed, e.g. `AAPL,MSFT`).",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string",
-              "enum": [
-                "stock_price"
-              ]
-            },
-            "symbol": {
-              "type": "string"
-            },
-            "mindroom_output_path": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "action"
           ]
         },
         "strict": false,

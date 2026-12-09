@@ -323,6 +323,13 @@ def resolve_fresh_target(
     if refusal is not None:
         return refusal
     assert not isinstance(request, str)
+    model = request.model
+    if (
+        model is None
+        and child_name == caller_name
+        and (caller := live_delegation_config(config).agents.get(caller_name))
+    ):
+        model = caller.default_subagent_model
     return DelegationTarget(
         child_name,
         task,
@@ -330,7 +337,7 @@ def resolve_fresh_target(
         title=display_title(title),
         agent_mode=request.agent_mode,
         persona=request.persona,
-        model=request.model,
+        model=model,
         dedicated_worker=dedicated_worker,
         resource_profile=resource_profile,
         sandbox=sandbox,

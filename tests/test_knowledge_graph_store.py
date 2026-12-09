@@ -1,15 +1,15 @@
-"""The Graphiti store over embedded FalkorDB Lite: one graph per scope, facts with validity and sources."""
+"""The Graphiti store over embedded RelateDB: one graph per scope, facts with validity and sources."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
-import shutil
-import signal
 import subprocess
 import sys
 import threading
+from collections.abc import Mapping
+from concurrent.futures import Future
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,38 +17,54 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-from falkordb.asyncio.graph import AsyncGraph
+from graphiti_core import Graphiti
+from graphiti_core.driver.relate import RelateStore, Vector
+from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
+from graphiti_core.driver.relate._session._store import StoreState
 from graphiti_core.edges import EntityEdge
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
+from graphiti_core.prompts.dedupe_nodes import NodeResolutions
+from graphiti_core.prompts.extract_edges import ExtractedEdges
+from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
-from redis.asyncio import Redis
+from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
+from graphiti_core.utils.maintenance import edge_operations
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.knowledge_graph import embedded_server
 from mindroom.knowledge_graph import store as store_module
-from mindroom.knowledge_graph.clients import MindRoomLLMClient
+from mindroom.knowledge_graph.async_support import run_on_loop
+from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, MindRoomRelateDriver
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import KnownEntity
-from mindroom.knowledge_graph.scope import GraphScope
-from mindroom.knowledge_graph.store import EpisodeInput, GraphitiStore, _EntityRef, _FactSource, _MergedEntities
+from mindroom.knowledge_graph.scope import GraphScope, graph_scope
+from mindroom.knowledge_graph.store import (
+    EpisodeInput,
+    GraphitiStore,
+    StaleGraphScopeError,
+    _EntityRef,
+    _FactSource,
+    _MergedEntities,
+)
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
+    from contextlib import AbstractAsyncContextManager
 
-    from falkordb.query_result import QueryResult
-    from graphiti_core.driver.driver import GraphDriver
+    from graphiti_core.driver.driver import GraphDriver, GraphDriverSession
+    from graphiti_core.driver.relate import QueryResult, RelateTransaction
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
 
-    from mindroom.knowledge_graph.embedded_server import EmbeddedServer
-
 ALPHA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
 BETA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "b" * 24)
+GAMMA = replace(ALPHA, graph_name="kg_" + "c" * 24)
 JAN = datetime(2026, 1, 5, tzinfo=UTC)
 MAR = datetime(2026, 3, 9, tzinfo=UTC)
 
@@ -86,6 +102,21 @@ async def store(tmp_path: Path) -> AsyncIterator[GraphitiStore]:
             await graph_store.close()
 
 
+async def _opened_client(store: GraphitiStore, scope: GraphScope) -> Graphiti:
+    """Get a client for patching or inspecting; perform queries only under a pool lease."""
+
+    async def client(graphiti: Graphiti) -> Graphiti:
+        return graphiti
+
+    return await store._run_scoped(scope, client)
+
+
+def _native(graphiti: Graphiti) -> RelateStore:
+    native = graphiti.driver._store
+    assert isinstance(native, RelateStore)
+    return native
+
+
 async def _seed_fact(
     graph_store: GraphitiStore,
     scope: GraphScope,
@@ -102,9 +133,8 @@ async def _seed_fact(
     """
 
     # Graphiti's objects belong to the store's graph loop, so the seeding runs there.
-    async def seed() -> str:
-        graphiti = await graph_store._graphiti_client()
-        driver = graphiti.driver.clone(database=scope.graph_name)
+    async def seed(graphiti: Graphiti) -> str:
+        driver = graphiti.driver
         embedder = graphiti.embedder
         episodes = [
             EpisodicNode(
@@ -139,7 +169,7 @@ async def _seed_fact(
         await edge.save(driver)
         return edge.uuid
 
-    return await graph_store._run(seed())
+    return await graph_store._run_scoped(scope, seed)
 
 
 @pytest.mark.asyncio
@@ -171,13 +201,14 @@ async def test_search_facts_returns_validity_and_sources(store: GraphitiStore) -
 @pytest.mark.parametrize(
     "query",
     [
-        "who leads Project Atlas _ now",
-        "\x1b[31mwho leads Project Atlas\x1b[0m",
-        "who leads \x07 Project \x7f Atlas",
+        "Project _ Atlas",
+        "Project At\x1b[31mlas\x1b[0m",
+        "Project\x07\x7fAtlas",
+        "Project \x1b]8;;https://example.test\x1b\\Atlas\x1b]8;;\x1b\\",
     ],
 )
-async def test_search_survives_text_redisearch_cannot_parse(store: GraphitiStore, query: str) -> None:
-    """A lone underscore or a control character, as in a tool's colored output, reaches no fulltext query."""
+async def test_search_survives_control_characters_and_underscores(store: GraphitiStore, query: str) -> None:
+    """Search still finds the fact after stripping formatting and punctuation-only words."""
     await _seed_fact(
         store,
         ALPHA,
@@ -186,9 +217,188 @@ async def test_search_survives_text_redisearch_cannot_parse(store: GraphitiStore
         valid_at=JAN,
     )
 
-    facts = await store.search_facts(ALPHA, query, limit=5)
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
+        facts = await store.search_facts(ALPHA, query, limit=5)
 
+    embed.assert_awaited_once_with(["Project Atlas"], purpose="query")
     assert [fact.fact for fact in facts] == ["Alice leads Project Atlas"]
+
+
+@pytest.mark.timeout(2)
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("he\x1b[31ml\x9dtitle\x07l\x90data\x9co\x1b[0m", "hello"),
+        ("\x9d" * 50_000 + " hello", "hello"),
+        ("\x90" * 50_000 + " world", "world"),
+    ],
+    ids=["valid-escapes", "unterminated-osc", "unterminated-dcs"],
+)
+def test_search_query_cleans_ansi_quickly(query: str, expected: str) -> None:
+    """Strip valid escapes and keep the words after long runs of unterminated controls."""
+    assert store_module._search_query(query) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["", "   \n", "_ ! : \x07", "\x1b[31m...\x1b[0m"])
+async def test_search_ignores_queries_without_words(store: GraphitiStore, query: str) -> None:
+    """Punctuation does not trigger a match-all BM25 query or an embedding request."""
+    await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)
+    with patch.object(Graphiti, "search_", side_effect=AssertionError("must not search without words")):
+        assert await store.search_facts(ALPHA, query, limit=5) == []
+        assert await store.entity(ALPHA, query) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["openai", "OpenAI"])
+async def test_fact_search_finds_a_bm25_hit_without_vector_similarity(store: GraphitiStore, query: str) -> None:
+    """Mixed-case lexical matches must not depend on vector similarity or change the embedding input."""
+    alice = await _seed_entity(store, ALPHA, "Alice")
+    company = await _seed_entity(store, ALPHA, "OpenAI")
+    fact_id = await _seed_edge(store, ALPHA, alice, company, "Alice works for OpenAI")
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]) as embed:
+        hits = await store.search_facts(ALPHA, query, limit=5)
+    embed.assert_awaited_once_with([query], purpose="query")
+    assert [fact.uuid for fact in hits] == [fact_id]
+
+
+@pytest.mark.asyncio
+async def test_entity_search_finds_a_mixed_case_bm25_hit(store: GraphitiStore) -> None:
+    """A fuzzy lookup can find a mixed-case name solely by its text."""
+    entity_id = await _seed_entity(store, ALPHA, "OpenAI Research")
+    with patch.object(_HashEmbedder, "aembed", return_value=[[-1.0] * 32]):
+        entity = await store.entity(ALPHA, "OpenAI")
+    assert entity is not None
+    assert entity.uuid == entity_id
+
+
+@pytest.mark.asyncio
+async def test_episode_batches_missing_embeddings_before_the_write(store: GraphitiStore) -> None:
+    """Only missing vectors are batched, and all vectors are ready before Relate takes the write lease."""
+    group_id = ALPHA.graph_name
+    vectors = [[float(index)] * 32 for index in range(1, 7)]
+    nodes = [EntityNode(name=name, group_id=group_id) for name in ("Project\nAtlas", "Alice", "Project\nOrion")]
+    nodes[1].name_embedding = vectors[1]
+    edges = [
+        EntityEdge(
+            name="RELATES_TO",
+            fact=fact,
+            group_id=group_id,
+            source_node_uuid=nodes[1].uuid,
+            target_node_uuid=nodes[index].uuid,
+            created_at=JAN,
+        )
+        for index, fact in ((0, "Alice leads\nAtlas"), (0, "Alice joined Atlas"), (2, "Alice reviews\nOrion"))
+    ]
+    edges[1].fact_embedding = vectors[4]
+    episode = EpisodicNode(
+        name="episode",
+        group_id=group_id,
+        source=EpisodeType.text,
+        source_description="conversation",
+        content="",
+        valid_at=JAN,
+    )
+
+    async def write(graphiti: Graphiti) -> None:
+        native = _native(graphiti)
+        transaction = native.transaction
+
+        def checked_transaction() -> AbstractAsyncContextManager[RelateTransaction]:
+            assert [node.name_embedding for node in nodes] == vectors[:3]
+            assert [edge.fact_embedding for edge in edges] == vectors[3:]
+            return transaction()
+
+        with (
+            patch.object(native, "transaction", side_effect=checked_transaction) as begin,
+            patch.object(graphiti.embedder, "create", side_effect=AssertionError("unexpected single embedding")),
+            patch.object(graphiti.embedder, "create_batch", return_value=[vectors[i] for i in (0, 2, 3, 5)]) as batch,
+        ):
+            await graphiti._process_episode_data(episode, nodes, edges, JAN, group_id)
+
+        batch.assert_awaited_once_with(["Project Atlas", "Project Orion", "Alice leads Atlas", "Alice reviews Orion"])
+        begin.assert_called_once_with()
+
+    await store._run_scoped(ALPHA, write)
+
+
+@pytest.mark.asyncio
+async def test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups(store: GraphitiStore) -> None:
+    """An exact lookup still works while an invalidating episode waits for a missing embedding."""
+    scope = graph_scope("mind", store._config_provider(), store._runtime_paths, None)
+    old_fact, new_fact = "Alice runs OpenAI", "Bob now leads OpenAI"
+    alice = await _seed_entity(store, scope, "Alice")
+    company = await _seed_entity(store, scope, "OpenAI")
+    fact_id = await _seed_edge(store, scope, alice, company, old_fact, source_description="conversation: a")
+    embed = _HashEmbedder.aembed
+    embed_edges = edge_operations.create_entity_edge_embeddings
+    runtime_loop = asyncio.get_running_loop()
+    embedding_started = asyncio.Event()
+    resume_embedding = asyncio.Event()
+
+    async def pause_embedding() -> None:
+        embedding_started.set()
+        await resume_embedding.wait()
+
+    async def embed_dissimilar(self: _HashEmbedder, texts: list[str], *, purpose: str) -> list[list[float]]:
+        if texts == [new_fact]:
+            return [[-1.0] * 32]
+        if texts == [old_fact]:
+            await run_on_loop(runtime_loop, pause_embedding())
+        return await embed(self, texts, purpose=purpose)
+
+    async def leave_old_embedding_missing(embedder: MindRoomEmbedder, edges: list[EntityEdge]) -> None:
+        # Make Graphiti's bulk-save fallback handle the embedding omitted by the search projection.
+        await embed_edges(embedder, [edge for edge in edges if edge.uuid != fact_id])
+
+    responses: dict[type[BaseModel], dict] = {
+        ExtractedEntities: {
+            "extracted_entities": [
+                {"name": name, "entity_type_id": list(ENTITY_TYPES).index(kind) + 1}
+                for name, kind in (("Bob", "Person"), ("OpenAI", "Organization"))
+            ],
+        },
+        ExtractedEdges: {
+            "edges": [
+                {
+                    "source_entity_name": "Bob",
+                    "target_entity_name": "OpenAI",
+                    "relation_type": "LEADS",
+                    "fact": new_fact,
+                    "valid_at": MAR.isoformat(),
+                },
+            ],
+        },
+        EdgeDuplicate: {"duplicate_facts": [], "contradicted_facts": [0]},
+        NodeResolutions: {"entity_resolutions": []},
+        SummarizedEntities: {"summaries": []},
+    }
+
+    async def extract(self: MindRoomLLMClient, messages: list[Message], response_model: type[BaseModel] | None) -> dict:
+        del self
+        assert response_model is not None
+        if response_model is EdgeDuplicate:
+            assert any(old_fact in message.content for message in messages)
+        return responses[response_model]
+
+    episode = EpisodeInput("conversation", "successor", new_fact, "conversation: a", MAR, ())
+    with (
+        patch.object(_HashEmbedder, "aembed", embed_dissimilar),
+        patch.object(MindRoomLLMClient, "_extract", extract),
+        patch.object(edge_operations, "create_entity_edge_embeddings", leave_old_embedding_missing),
+    ):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(store.add_episode(scope, episode, UsageTarget("mind", "!r:$t", None)))
+            await asyncio.wait_for(embedding_started.wait(), timeout=10)
+            entity = await asyncio.wait_for(store.entity(scope, alice), timeout=5)
+            assert entity is not None
+            assert [(fact.uuid, fact.invalid_at) for fact in entity.facts] == [(fact_id, None)]
+            resume_embedding.set()
+
+    async def read(graphiti: Graphiti) -> EntityEdge:
+        return await EntityEdge.get_by_uuid(graphiti.driver, fact_id)
+
+    assert (await store._run_scoped(scope, read)).invalid_at == MAR
 
 
 @pytest.mark.asyncio
@@ -245,9 +455,8 @@ async def _seed_entity(
     Return the entity's uuid.
     """
 
-    async def seed() -> str:
-        graphiti = await graph_store._graphiti_client()
-        driver = graphiti.driver.clone(database=scope.graph_name)
+    async def seed(graphiti: Graphiti) -> str:
+        driver = graphiti.driver
         node = EntityNode(name=name, group_id=scope.graph_name, summary=summary)
         if created_at is not None:
             node.created_at = created_at
@@ -274,22 +483,21 @@ async def _seed_entity(
             await edge.save(driver)
         return node.uuid
 
-    return await graph_store._run(seed())
+    return await graph_store._run_scoped(scope, seed)
 
 
 async def _search_ranking(graph_store: GraphitiStore, scope: GraphScope, query: str) -> list[str]:
     """The names Graphiti's hybrid search ranks for ``query``, best first, as a lookup without an exact name sees them."""
 
-    async def search() -> list[str]:
-        graphiti = await graph_store._graphiti_client()
+    async def search(graphiti: Graphiti) -> list[str]:
         results = await graphiti.search_(
             query,
             config=NODE_HYBRID_SEARCH_RRF.model_copy(update={"limit": 5}),
-            group_ids=[scope.graph_name],
+            group_ids=None,
         )
         return [node.name for node in results.nodes]
 
-    return await graph_store._run(search())
+    return await graph_store._run_scoped(scope, search)
 
 
 @pytest.mark.asyncio
@@ -417,9 +625,8 @@ async def _seed_edge(
 ) -> str:
     """Store a fact between two stored entities, supported by one episode when ``source_description`` is given."""
 
-    async def seed() -> str:
-        graphiti = await graph_store._graphiti_client()
-        driver = graphiti.driver.clone(database=scope.graph_name)
+    async def seed(graphiti: Graphiti) -> str:
+        driver = graphiti.driver
         episodes = []
         if source_description is not None:
             episode = EpisodicNode(
@@ -446,15 +653,14 @@ async def _seed_edge(
         await edge.save(driver)
         return edge.uuid
 
-    return await graph_store._run(seed())
+    return await graph_store._run_scoped(scope, seed)
 
 
 async def _graph_contents(graph_store: GraphitiStore, scope: GraphScope) -> tuple[set[str], set[tuple[str, str, str]]]:
     """Return a graph's entity names and its facts as (source, fact, target), checking every fact kept its embedding."""
 
-    async def read() -> tuple[set[str], set[tuple[str, str, str]]]:
-        graphiti = await graph_store._graphiti_client()
-        driver = graphiti.driver.clone(database=scope.graph_name)
+    async def read(graphiti: Graphiti) -> tuple[set[str], set[tuple[str, str, str]]]:
+        driver = graphiti.driver
         nodes, _, _ = await driver.execute_query("MATCH (n:Entity) RETURN n.name AS name")
         edges, _, _ = await driver.execute_query(
             "MATCH (s:Entity)-[e:RELATES_TO]->(t:Entity) "
@@ -463,7 +669,7 @@ async def _graph_contents(graph_store: GraphitiStore, scope: GraphScope) -> tupl
         assert all(edge["embedded"] for edge in edges)
         return {node["name"] for node in nodes}, {(edge["source"], edge["fact"], edge["target"]) for edge in edges}
 
-    return await graph_store._run(read())
+    return await graph_store._run_scoped(scope, read)
 
 
 @pytest.mark.asyncio
@@ -638,10 +844,12 @@ async def test_an_entity_summary_can_be_rewritten(store: GraphitiStore) -> None:
 
 
 def _holds_embedding(value: object) -> bool:
-    """Whether a FalkorDB reply value is, or contains, one of the test embedder's 32-number vectors."""
-    if isinstance(value, dict):
+    """Whether a Relate reply contains a vector or a numerical list of the test embedder's dimension."""
+    if isinstance(value, Vector):
+        return True
+    if isinstance(value, Mapping):
         return any(_holds_embedding(item) for item in value.values())
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         if len(value) == 32 and all(isinstance(item, float) for item in value):
             return True
         return any(_holds_embedding(item) for item in value)
@@ -649,19 +857,71 @@ def _holds_embedding(value: object) -> bool:
 
 
 @pytest.mark.asyncio
+async def test_edge_fulltext_search_uses_index_hits_directly() -> None:
+    """Return matching entity facts without scanning for each indexed edge or reading its vector."""
+    driver = await MindRoomRelateDriver.open()
+    try:
+        await driver.build_indices_and_constraints()
+        await driver.execute_query(
+            """
+            CREATE (n:Entity:Project {uuid: 'source'}), (m:Entity:Project {uuid: 'target'}),
+                   (other:Entity), (external:Project),
+                   (n)-[:RELATES_TO {uuid: 'hit', name: 'LEADS'}]->(m),
+                   (n)-[:RELATES_TO {uuid: 'wrong-name', name: 'KNOWS'}]->(m),
+                   (n)-[:RELATES_TO {uuid: 'invalid', name: 'LEADS', invalid_at: $invalid_at}]->(m),
+                   (n)-[:RELATES_TO {uuid: 'wrong-label', name: 'LEADS'}]->(other),
+                   (n)-[:RELATES_TO {uuid: 'non-entity', name: 'LEADS'}]->(external)
+            """,
+            invalid_at=MAR,
+        )
+        await driver.execute_query(
+            "MATCH ()-[e:RELATES_TO]->() "
+            "SET e.fact = 'OpenAI project', e.group_id = 'test', e.episodes = [], "
+            "e.created_at = $created_at, e.fact_embedding = $embedding",
+            created_at=JAN,
+            embedding=[1.0] * 32,
+        )
+        filters = SearchFilters(
+            node_labels=["Project"],
+            edge_types=["LEADS"],
+            invalid_at=[[DateFilter(comparison_operator=ComparisonOperator.is_null)]],
+        )
+        execute = RelateStore.execute
+
+        async def check_query(
+            graph: RelateStore,
+            cypher: str,
+            parameters: Mapping[str, object] | None = None,
+        ) -> QueryResult:
+            assert "MATCH (n:Entity)-[e:RELATES_TO {uuid:" not in cypher
+            result = await execute(graph, cypher, parameters)
+            assert not _holds_embedding(result.rows)
+            return result
+
+        with patch.object(RelateStore, "execute", check_query):
+            hits = await driver.search_ops.edge_fulltext_search(driver, "OpenAI", filters, group_ids=["unused"])
+
+        assert [(edge.uuid, edge.source_node_uuid, edge.target_node_uuid) for edge in hits] == [
+            ("hit", "source", "target"),
+        ]
+    finally:
+        await driver.close()
+
+
+@pytest.mark.asyncio
 async def test_lookups_do_not_read_embeddings_back(store: GraphitiStore) -> None:
     """Graphiti drops the embeddings its searches read, and parsing them stalled the event loop for every search."""
     await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)
     rows: list[bool] = []
-    query = AsyncGraph.query
+    query = RelateStore.execute
 
-    async def recording_query(graph: AsyncGraph, *args: object, **kwargs: object) -> QueryResult:
+    async def recording_query(graph: RelateStore, *args: object, **kwargs: object) -> QueryResult:
         result = await query(graph, *args, **kwargs)
-        # Checked on arrival, because Graphiti pops the embeddings out of these rows in place.
-        rows.extend(_holds_embedding(row) for row in result.result_set)
+        # Check the actual materialized driver input, before Graphiti can discard attributes.
+        rows.extend(_holds_embedding(row) for row in result.rows)
         return result
 
-    with patch.object(AsyncGraph, "query", recording_query):
+    with patch.object(RelateStore, "execute", recording_query):
         facts = await store.search_facts(ALPHA, "who leads Project Atlas", limit=5)
         # An exact name loads the entity by its uuid; any other text goes through Graphiti's node search.
         exact = await store.entity(ALPHA, "Alice")
@@ -685,9 +945,9 @@ async def test_graph_work_does_not_hold_the_event_loop(store: GraphitiStore) -> 
     querying = threading.Event()
     released = threading.Event()
     ran_on: list[threading.Thread] = []
-    query = AsyncGraph.query
+    query = RelateStore.execute
 
-    async def waiting_query(graph: AsyncGraph, *args: object, **kwargs: object) -> QueryResult:
+    async def waiting_query(graph: RelateStore, *args: object, **kwargs: object) -> QueryResult:
         ran_on.append(threading.current_thread())
         querying.set()
         assert released.wait(timeout=10), "the caller's loop never ran while Graphiti queried"
@@ -698,7 +958,7 @@ async def test_graph_work_does_not_hold_the_event_loop(store: GraphitiStore) -> 
         assert await asyncio.to_thread(querying.wait, 10)
         released.set()
 
-    with patch.object(AsyncGraph, "query", waiting_query):
+    with patch.object(RelateStore, "execute", waiting_query):
         facts, _ = await asyncio.gather(store.search_facts(ALPHA, "who leads Project Atlas", limit=5), release())
 
     assert [fact.fact for fact in facts] == ["Alice leads Project Atlas"]
@@ -712,20 +972,16 @@ async def test_a_cancelled_lookup_still_lets_the_store_close(store: GraphitiStor
     await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)
     started = threading.Event()
     cancelled = threading.Event()
-    query = AsyncGraph.query
 
-    async def slow_query(graph: AsyncGraph, cypher: str, *args: object, **kwargs: object) -> QueryResult:
-        # The driver also builds its indexes in background tasks; only the lookup's own queries hang.
-        if not cypher.lstrip().startswith("CREATE"):
-            started.set()
-            try:
-                await asyncio.sleep(30)
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-        return await query(graph, cypher, *args, **kwargs)
+    async def slow_query(*_args: object, **_kwargs: object) -> QueryResult:
+        started.set()
+        try:
+            return await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
-    with patch.object(AsyncGraph, "query", slow_query):
+    with patch.object(RelateStore, "execute", slow_query):
         lookup = asyncio.create_task(store.search_facts(ALPHA, "Alice", limit=5))
         assert await asyncio.to_thread(started.wait, 10)
         lookup.cancel()
@@ -743,16 +999,12 @@ async def test_closing_the_store_fails_a_lookup_it_interrupts(store: GraphitiSto
     """A lookup cut short by closing the store fails like an outage, which the tool reports as unavailable."""
     await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)
     started = threading.Event()
-    query = AsyncGraph.query
 
-    async def slow_query(graph: AsyncGraph, cypher: str, *args: object, **kwargs: object) -> QueryResult:
-        # The driver also builds its indexes in background tasks; only the lookup's own queries hang.
-        if not cypher.lstrip().startswith("CREATE"):
-            started.set()
-            await asyncio.sleep(30)
-        return await query(graph, cypher, *args, **kwargs)
+    async def slow_query(*_args: object, **_kwargs: object) -> QueryResult:
+        started.set()
+        return await asyncio.Future()
 
-    with patch.object(AsyncGraph, "query", slow_query):
+    with patch.object(RelateStore, "execute", slow_query):
         lookup = asyncio.create_task(store.search_facts(ALPHA, "Alice", limit=5))
         assert await asyncio.to_thread(started.wait, 10)
         await store.close()
@@ -765,7 +1017,7 @@ async def test_extraction_goes_to_the_owners_loop_whoever_calls_first(store: Gra
     """Extraction runs on the loop that created the store, even when a short-lived loop makes the first call."""
     await asyncio.to_thread(asyncio.run, store.search_facts(ALPHA, "anything", limit=1))
 
-    graphiti = await store._run(store._graphiti_client())
+    graphiti = await _opened_client(store, ALPHA)
 
     assert graphiti.llm_client._runtime_loop is asyncio.get_running_loop()
 
@@ -810,14 +1062,18 @@ def test_graph_operations_install_graphiti_before_importing_it() -> None:
     script = """
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from mindroom.config.main import Config
 from mindroom.knowledge_graph.store import GraphitiStore
 
 class ClientReached(Exception):
     pass
 
-async def client(self):
+@asynccontextmanager
+async def client(self, scope):
+    assert "graphiti_core" not in sys.modules
     raise ClientReached
+    yield
 
 GraphitiStore._graphiti_client = client
 store = GraphitiStore(Config, None, None)
@@ -834,41 +1090,35 @@ assert "graphiti_core" not in sys.modules, "Graphiti was imported before its cli
 
 
 @pytest.mark.asyncio
-async def test_a_crashed_database_server_is_started_again(store: GraphitiStore) -> None:
-    """A database server that died is replaced on the next lookup instead of failing until MindRoom restarts."""
-    await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)
-    server = store._embedded_server
-    assert server is not None
-    # A kill can lose the last second of writes, which is documented and not what this test checks.
-    # WAITAOF waits only for this connection's own writes; the append-only file is written in order, so one write
-    # here that reaches disk means the seeded fact did too.
-    client = Redis(unix_socket_path=server.socket_path)
-    try:
-        await client.set("fsync-barrier", "1")
-        assert await client.execute_command("WAITAOF", 1, 0, 30000) == [1, 0]
-    finally:
-        await client.aclose()
-    server.process.kill()
-    await store._run(server.process.wait())
+async def test_lazy_loading_rejects_an_incompatible_relate_version(
+    store: GraphitiStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Importable packages must still satisfy the extra's pin before we open a graph."""
+    dist_info = tmp_path / "site" / "relate_db-1.6.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: relate-db\nVersion: 1.6.0\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(dist_info.parent))
+    store._runtime_paths = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
 
-    facts = await store.search_facts(ALPHA, "Alice Project Atlas", limit=5)
-
-    assert [fact.fact for fact in facts] == ["Alice leads Project Atlas"]
+    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.0\.1\)"):
+        await store.delete_fact(ALPHA, "missing")
 
 
 @pytest.mark.asyncio
-async def test_startup_failures_back_off_until_the_database_recovers(store: GraphitiStore) -> None:
+async def test_dependency_startup_failures_back_off_until_recovery(store: GraphitiStore) -> None:
     """Even calls across multiple graph scopes share the same capped cooldown."""
     now = 100.0
-    error = "Bad file format reading the append only file"
+    error = "dependency installation failed"
     with patch.object(store_module, "monotonic", side_effect=lambda: now):
-        with patch.object(embedded_server, "start_embedded_server", side_effect=RuntimeError(error)) as start:
+        with patch.object(store_module, "ensure_tool_deps", side_effect=RuntimeError(error)) as start:
             for attempts, delay in enumerate((5, 10, 20, 40, 80, 160, 300, 300), start=1):
                 with pytest.raises(RuntimeError, match=rf"^{error}$"):
                     await store.delete_fact(ALPHA, "missing")
                 with pytest.raises(RuntimeError, match=f"retry in {delay}s: {error}"):
                     await store.delete_fact(BETA, "missing")
-                assert start.await_count == attempts
+                assert start.call_count == attempts
                 now += delay
 
         assert await store.delete_fact(ALPHA, "missing") is None
@@ -881,89 +1131,215 @@ async def test_startup_backoff_resets_on_close_or_config_change(store: GraphitiS
     """The same store makes a new attempt immediately and starts the backoff again at five seconds."""
     with (
         patch.object(store_module, "monotonic", return_value=100.0),
-        patch.object(embedded_server, "start_embedded_server", AsyncMock(side_effect=RuntimeError("bad AOF"))) as start,
+        patch.object(store_module, "ensure_tool_deps", side_effect=RuntimeError("dependency install failed")) as start,
     ):
-        with pytest.raises(RuntimeError, match=r"^bad AOF$"):
+        with pytest.raises(RuntimeError, match=r"^dependency install failed$"):
             await store.delete_fact(ALPHA, "missing")
         if reset_by == "close":
             await store.close()
         else:
             store._config_provider().memory.embedder.config.dimensions = 256
-        with pytest.raises(RuntimeError, match=r"^bad AOF$"):
+        with pytest.raises(RuntimeError, match=r"^dependency install failed$"):
             await store.delete_fact(ALPHA, "missing")
-        with pytest.raises(RuntimeError, match="retry in 5s: bad AOF"):
+        with pytest.raises(RuntimeError, match="retry in 5s: dependency install failed"):
             await store.delete_fact(ALPHA, "missing")
-        assert start.await_count == 2
+        assert start.call_count == 2
 
 
 @pytest.mark.asyncio
-async def test_close_cancels_startup_and_stops_the_loading_database(store: GraphitiStore) -> None:
-    """Closing cannot wait minutes on the startup lock or leave a spawned server behind."""
-    started = threading.Event()
-    servers: list[EmbeddedServer] = []
+async def test_pool_evicts_idle_lru_handles_but_not_borrowed_ones(store: GraphitiStore, tmp_path: Path) -> None:
+    """A full, busy pool waits; releasing one borrower evicts only that idle store and leaves data on disk."""
+    with patch.object(store_module, "_MAX_OPEN_GRAPHS", 2):
+        alpha_id = await _seed_entity(store, ALPHA, "Alice")
+        alpha = await _opened_client(store, ALPHA)
+        beta = await _opened_client(store, BETA)
+        assert await _opened_client(store, ALPHA) is alpha  # Beta is now the LRU.
+        gamma = await _opened_client(store, GAMMA)
+    assert _native(beta).state is StoreState.CLOSED
+    assert _native(alpha).state is StoreState.OPEN
+    assert Path(_native(alpha).database) == tmp_path / "knowledge_graph" / "relate" / ALPHA.graph_name
+    assert Path(_native(alpha).database).is_dir()
 
-    async def wait(server: EmbeddedServer, _log_path: Path, *, has_persisted_data: bool, log_offset: int) -> None:
-        del has_persisted_data, log_offset
-        servers.append(server)
+    async def contend() -> Graphiti:
+        async with asyncio.TaskGroup() as tasks, store._graphiti_client(ALPHA) as held:
+            async with store._graphiti_client(ALPHA) as another_borrower:
+                assert another_borrower is held
+            async with store._graphiti_client(GAMMA):
+                waiting = tasks.create_task(_opened_client(store, BETA))
+                await asyncio.sleep(0)  # Let the request reach the full pool.
+                assert not waiting.done()
+                assert _native(gamma).state is StoreState.OPEN
+            # Alpha is older but still borrowed, so the waiter must evict Gamma.
+            reopened_beta = await waiting
+            assert _native(gamma).state is StoreState.CLOSED
+            assert (await EntityNode.get_by_uuid(held.driver, alpha_id)).name == "Alice"
+        return reopened_beta
+
+    with patch.object(store_module, "_MAX_OPEN_GRAPHS", 2):
+        reopened_beta = await asyncio.wait_for(store._run(contend()), timeout=15)
+    assert reopened_beta is not beta
+    await store.close()
+    assert _native(alpha).state is _native(reopened_beta).state is StoreState.CLOSED
+    assert await store.entity(ALPHA, alpha_id) is not None  # A new handle finds the persisted entity.
+
+
+@pytest.mark.asyncio
+async def test_embedder_reload_replaces_idle_handles_while_busy_handles_drain(store: GraphitiStore) -> None:
+    """Idle scopes reopen immediately; a borrowed scope keeps its old embedder until release."""
+    alpha = await _opened_client(store, ALPHA)
+    beta = await _opened_client(store, BETA)
+    assert alpha.embedder is beta.embedder
+    config = store._config_provider().model_copy(deep=True)
+    config.memory.embedder.config.dimensions = 256
+
+    async def reload() -> None:
+        async with asyncio.TaskGroup() as tasks:
+            async with store._graphiti_client(ALPHA) as held:
+                store._config_provider = lambda: config
+                fresh_beta = await tasks.create_task(_opened_client(store, BETA))
+                assert fresh_beta.embedder is not held.embedder
+                assert _native(beta).state is StoreState.CLOSED
+                waiting = tasks.create_task(_opened_client(store, ALPHA))
+                await asyncio.sleep(0)
+                assert not waiting.done()
+                assert _native(alpha).state is StoreState.OPEN
+                assert await held.embedder.create(["Alice"])
+                assert (await held.driver.execute_query("RETURN 1 AS ok"))[0] == [{"ok": 1}]
+            assert _native(alpha).state is StoreState.CLOSED
+        assert waiting.result().embedder is fresh_beta.embedder
+
+    await asyncio.wait_for(store._run(reload()), timeout=15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "compatible",
+    [pytest.param(False, id="same-dimension-model"), pytest.param(True, id="policy")],
+)
+async def test_a_scope_queued_at_the_pool_lock_checks_the_live_embedder(store: GraphitiStore, compatible: bool) -> None:
+    """A queued scope cannot open with incompatible vectors, but can use a refreshed compatible client."""
+    config = store._config_provider()
+    config.memory.embedder.config.dimensions = 32
+    config.memory.embedder.tags = ["local"]
+    scope = graph_scope("mind", config, store._runtime_paths, None)
+    original = await _opened_client(store, BETA)
+    updated = config.model_copy(deep=True)
+    if compatible:
+        updated.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": ["local"]})
+    else:
+        updated.memory.embedder.config.model = "text-embedding-3-large"
+
+    async def borrow_after_reload() -> Graphiti:
+        lock = store._lock
+        assert lock is not None
+        async with lock:
+            pending = asyncio.create_task(_opened_client(store, scope))
+            await asyncio.sleep(0)  # Same loop: the borrower runs until it waits on the pool lock.
+            assert not pending.done()
+            store._config_provider = lambda: updated
+        return await pending
+
+    if compatible:
+        refreshed = await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
+        assert refreshed.embedder is not original.embedder
+        assert _native(original).state is StoreState.CLOSED
+    else:
+        with pytest.raises(StaleGraphScopeError, match=scope.graph_name):
+            await asyncio.wait_for(store._run(borrow_after_reload()), timeout=15)
+        assert _native(original).state is StoreState.OPEN
+        assert not Path(_native(original).database).with_name(scope.graph_name).exists()
+
+
+@pytest.mark.asyncio
+async def test_indeterminate_commit_disposes_the_handle(store: GraphitiStore) -> None:
+    """The bulk-write transaction must release its lease on commit failure, without retrying the write."""
+    entity_id = await _seed_entity(store, ALPHA, "Alice")
+    old = await _opened_client(store, ALPHA)
+    native = _native(old)
+
+    async def write(graphiti: Graphiti) -> None:
+        async def statement(tx: GraphDriverSession) -> None:
+            await tx.run("CREATE (:Entity {name: 'indeterminate'})")
+
+        async with graphiti.driver.session() as session:
+            await session.execute_write(statement)
+
+    with (
+        patch.object(native, "_commit_native", side_effect=OSError("simulated disk failure")) as commit,
+        pytest.raises(TransactionOutcomeIndeterminateError) as raised,
+    ):
+        await asyncio.wait_for(store._run_scoped(ALPHA, write), timeout=10)
+    assert isinstance(raised.value.__cause__, OSError)
+    commit.assert_called_once()
+    assert native.state is StoreState.CLOSED
+    assert _native(await _opened_client(store, ALPHA)) is not native
+    entity = await store.entity(ALPHA, entity_id)
+    assert entity is not None
+    assert entity.name == "Alice"
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_commit_disposes_the_handle(store: GraphitiStore) -> None:
+    """A commit cancelled before reaching RelateDB must not leave its write on a reusable handle."""
+
+    async def cancel_then_write() -> None:
+        async with store._graphiti_client(ALPHA) as graphiti:
+            driver = graphiti.driver
+            assert isinstance(driver, MindRoomRelateDriver)
+            native = _native(graphiti)
+            executor = native._worker._executor
+            submit = executor.submit
+            queued_commit: Future[object] = Future()
+
+            def submit_with_queued_commit(function: Callable[..., object], *args: object) -> Future[object]:
+                if function != native._commit_native:
+                    return submit(function, *args)
+                # Leave the commit pending so the owner worker cancels it before it runs.
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+                return queued_commit
+
+            with (
+                patch.object(executor, "submit", submit_with_queued_commit),
+                pytest.raises(asyncio.CancelledError) as raised,
+            ):
+                async with native.transaction() as tx:
+                    await tx.execute("CREATE (:Entity {name: 'cancelled'})")
+            assert raised.value.__cause__ is None
+            assert queued_commit.cancelled()
+            assert native._gate.owner is None
+            assert driver.failed
+
+        assert native.state is StoreState.CLOSED
+        async with store._graphiti_client(ALPHA) as fresh:
+            assert _native(fresh) is not native
+            await fresh.driver.execute_query("CREATE (:Entity {name: 'kept'})")
+            records, _, _ = await fresh.driver.execute_query("MATCH (n:Entity) RETURN n.name AS name")
+            assert records == [{"name": "kept"}]
+
+    await asyncio.wait_for(store._run(cancel_then_write()), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_close_during_index_build_disposes_the_opening_handle(store: GraphitiStore) -> None:
+    """Cancelling startup must dispose of the store that opened before the index build completed."""
+    native: list[RelateStore] = []
+    started = threading.Event()
+
+    async def wait_for_indexes(graphiti: Graphiti) -> None:
+        native.append(_native(graphiti))
         started.set()
         await asyncio.Future()
 
-    with patch.object(embedded_server, "_wait_until_ready", wait):
-        lookup = asyncio.create_task(store.delete_fact(ALPHA, "missing"))
+    with patch.object(Graphiti, "build_indices_and_constraints", wait_for_indexes):
+        lookup = asyncio.create_task(store.entity(ALPHA, "Alice"))
         assert await asyncio.to_thread(started.wait, 10)
         await asyncio.wait_for(store.close(), timeout=15)
         with pytest.raises(RuntimeError, match="cancelled on the other event loop"):
             await lookup
-
-    (server,) = servers
-    assert server.process.returncode is not None
-    assert not Path(server.socket_path).parent.exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("rebuild", [False, True], ids=["readiness-failure", "config-rebuild"])
-async def test_close_during_server_stop_still_kills_and_reaps_it(store: GraphitiStore, rebuild: bool) -> None:
-    """Cancellation during the graceful stop cannot skip the SIGKILL fallback or lose the child."""
-    stopping = threading.Event()
-    servers: list[EmbeddedServer] = []
-
-    if rebuild:
-        await store.delete_fact(ALPHA, "missing")
-        assert store._embedded_server is not None
-        servers.append(store._embedded_server)
-        store._config_provider().memory.embedder.config.dimensions = 256
-
-    async def fail_ready(server: EmbeddedServer, _log_path: Path, **_kwargs: object) -> None:
-        servers.append(server)
-        msg = "readiness failed"
-        raise RuntimeError(msg)
-
-    def ignore_terminate(_process: asyncio.subprocess.Process) -> None:
-        stopping.set()
-
-    try:
-        with (
-            patch.object(embedded_server, "_wait_until_ready", fail_ready),
-            patch.object(embedded_server, "_STOP_TIMEOUT_SECONDS", 1.0),
-            patch.object(asyncio.subprocess.Process, "terminate", ignore_terminate),
-        ):
-            lookup = asyncio.create_task(store.delete_fact(ALPHA, "missing"))
-            assert await asyncio.to_thread(stopping.wait, 10)
-            if rebuild:
-                assert store._embedded_server is servers[0]
-            await asyncio.wait_for(store.close(), timeout=15)
-            with pytest.raises(RuntimeError, match="cancelled on the other event loop"):
-                await lookup
-
-        (server,) = servers
-        assert server.process.returncode == -signal.SIGKILL
-        assert not Path(server.socket_path).parent.exists()
-    finally:
-        for server in servers:
-            if server.process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    server.process.kill()
-                shutil.rmtree(Path(server.socket_path).parent, ignore_errors=True)
+    assert native[0].state is StoreState.CLOSED
 
 
 @pytest.mark.asyncio
@@ -990,7 +1366,7 @@ async def test_episode_embeddings_recheck_the_agents_live_allowlist(store: Graph
     config.memory.embedder.tags = ["local"]
     live = config
     store._config_provider = lambda: live
-    graphiti = await store._run(store._graphiti_client())
+    graphiti = await _opened_client(store, ALPHA)
     revoked = config.model_copy(deep=True)
     revoked.agents["mind"].allow_ai_tags = []
 
@@ -1017,7 +1393,7 @@ async def test_extraction_sends_only_the_episode_itself(store: GraphitiStore) ->
     built-in ones, the configured ones, and the names of the agents and people the episode knows.
     """
     store._config_provider().knowledge_graph.extraction_instructions = "Focus on lab equipment."
-    graphiti = await store._run(store._graphiti_client())
+    graphiti = await _opened_client(store, ALPHA)
     known = (KnownEntity("alice", "person", ("@alice:x",)),)
     episode = EpisodeInput("conversation", "conversation", "alice: hi", "conversation: room !r", JAN, known)
 
@@ -1062,13 +1438,19 @@ async def test_episodes_of_two_graphs_extracted_at_once_stay_apart(store: Graphi
             timeout=30,
         )
 
-    async def episode_names(scope: GraphScope) -> list[str]:
-        graphiti = await store._graphiti_client()
-        records, _, _ = await graphiti.driver.clone(database=scope.graph_name).execute_query(
-            "MATCH (e:Episodic) RETURN e.name AS name",
-        )
-        return sorted(record["name"] for record in records)
+    async def episode_names(graphiti: Graphiti) -> dict[str, str]:
+        records, _, _ = await graphiti.driver.execute_query("MATCH (e:Episodic) RETURN e.uuid AS uuid, e.name AS name")
+        return {record["uuid"]: record["name"] for record in records}
 
-    assert await store._run(episode_names(ALPHA)) == ["alpha"]
-    assert await store._run(episode_names(BETA)) == ["beta"]
+    alpha = await store._run_scoped(ALPHA, episode_names)
+    beta = await store._run_scoped(BETA, episode_names)
+    assert list(alpha.values()) == ["alpha"]
+    assert list(beta.values()) == ["beta"]
+
+    async def episodes_by_uuid(graphiti: Graphiti) -> set[tuple[str, str]]:
+        nodes = await EpisodicNode.get_by_uuids(graphiti.driver, [*alpha, *beta])
+        return {(node.name, node.group_id) for node in nodes}
+
+    assert await store._run_scoped(ALPHA, episodes_by_uuid) == {("alpha", ALPHA.graph_name)}
+    assert await store._run_scoped(BETA, episodes_by_uuid) == {("beta", BETA.graph_name)}
     assert charged == {"alpha": {"!r:$alpha"}, "beta": {"!r:$beta"}}

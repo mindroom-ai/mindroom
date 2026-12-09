@@ -219,6 +219,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.61 adds the optional `access_verifier` argument to `OAuthProvider`, along with `OAuthAccessVerificationContext` and `OAuthAccessVerificationResult`.
+Plugin API 1.60 adds [EventSource delivery receipt lookup](#delivery-receipts).
 Plugin API 1.59 adds [`query_room_state_events` and `RoomStateEvent`](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages) and the optional [`requester_id` on hook sends](https://docs.mindroom.chat/hooks/#sending-messages).
 A breaking change, one that removes or changes anything a plugin uses, bumps the major version.
 Anything a major bump removes or changes is first deprecated for at least 30 days, announced in this section with the date from which it may go.
@@ -939,6 +941,11 @@ provider = OAuthProvider(
 ```
 
 A provider whose authorization server offers no registration endpoint but accepts client ID metadata documents also gets a client under the conditions in [OAuth Client Registration](https://docs.mindroom.chat/mcp/#oauth-client-registration), which include a public client, dynamic registration left enabled, and an HTTPS `MINDROOM_PUBLIC_URL` on a public DNS hostname; a plugin that relies on this states `"mindroom_plugin_api": "1.29"` in its manifest.
+
+An `access_verifier` is an async function that takes an `OAuthAccessVerificationContext` and returns an `OAuthAccessVerificationResult`, both available from `mindroom.plugin_api`.
+Use `context.access_token` to check the configured destination, and return `ok`, `reauth_required`, `destination_mismatch`, or `temporarily_unavailable`.
+Set a timeout on the check and use fixed, user-facing text in `detail`; never include provider responses or account or destination identifiers.
+MindRoom rejects a new grant on a deterministic failure, including for the affected member of Connect all, and stores it when verification is temporarily unavailable. A live status check reports the issue without undoing a token refresh.
 
 OAuth-backed tools set `setup_type=SetupType.OAUTH` and `auth_provider="<provider_id>"`.
 When credentials are missing, return an instruction with a browser-openable connect link so the user can connect and retry the request.
@@ -1698,6 +1705,22 @@ Key contracts:
 - **Namespace:** A plugin's `source_id` must match `^[A-Za-z0-9_-]{1,64}$` and equal the plugin's `name` or start with `<name>_` or `<name>-`. Collisions with built-in sources, YAML `triggers.event_sources`, or other plugins raise `ValueError`.
 - **Reload safety:** Registrations are token-fenced. During hot reload, the new lifespan atomically replaces the plugin's registration; when the old lifespan exits, its teardown leaves the replacement intact, and any call to the old `EventSourceEmitter.emit(...)` fails closed with `EventSourceInactiveError`.
 - **Access control & hooks on `EventSource`:** Override `describe_for_user(ctx) -> EventSourceDescriptor | None` to restrict which users can discover or subscribe to your source (returning `None` hides the source; otherwise any user with the `triggers` tool can subscribe). Always authenticate incoming webhook requests in your route before calling `event_source_emitter(...).emit(...)`. You can also override `validate_subscription(ctx, *, kind, match, existing_binding=None) -> ValidatedSubscription`, `matches_rule(rule, event, *, audience=None, has_thread_binding=False) -> bool`, `dry_run_audience(rule)`, `check_delivery_access(ctx, *, rule, event=None) -> EventSourceAccessDenial | None`, and `check_history_access(ctx, *, rule, event=None)` for per-user discovery, OAuth or room-privacy checks, ephemeral audience filtering, and private history gating. `EventSourceDescriptor.private_room_only` controls core listing visibility for non-owners, while plugins must enforce room and user access inside `validate_subscription`, `check_delivery_access` (returning `EventSourceAccessDenial`), and `check_history_access`. Returning `EventSourceAccessDenial(reason=..., retry=True)` retries the firing later, whereas `retry=False` (the default) skips it permanently.
+
+### Delivery receipts
+
+`await emitter.delivery_receipts(owner_user_id=..., event_id=..., dedupe_key=..., trigger_id=..., room_id=...)` reconciles an emitted event against the retained firings for one owner and the emitter's source; `emit` itself returns only the number enqueued.
+Provide `event_id`, `dedupe_key`, or both (both must match when supplied); optional `trigger_id` and `room_id` narrow the results.
+When a custom dedupe key coalesces later events, looking up that key returns the originally enqueued event ID.
+In an HTTP route, use `await event_source_delivery_receipts(request, user, source_id, ...)` from `mindroom.plugin_http` with the `ClientUser` returned by `require_client_user` or another authenticated dependency, not an owner ID supplied by the caller.
+The HTTP helper answers 400 if neither `event_id` nor `dedupe_key` is supplied or if any supplied filter is blank or not a string.
+
+`EventSourceDeliveryReceipts` reports `outcome="found"` with all matches, or `"unknown"` with no receipts; `"unknown"` is not proof that delivery failed or never happened.
+Each `EventSourceDeliveryReceipt` contains the trigger, room, source event and dedupe IDs, timestamps, and firing status, but no event payload or trigger settings.
+Its state is `pending` (queued or claimed), `delivered` (with a Matrix event ID), or `not_delivered`.
+A `not_delivered` receipt means MindRoom reached a terminal firing status (`triaged_no`, `failed`, or `skipped`) without recording a Matrix delivery, but the homeserver may still have accepted the send if its acknowledgment was lost before retries ran out or the rule expired.
+Finished firings are eligible for pruning 30 days after their last update (`retention_seconds`); disabling or expiring a trigger does not erase its receipts, but deleting it does.
+The lookup remains available while reactive delivery is disabled and does not recheck live delivery or payload access.
+An inactive emitter raises `EventSourceInactiveError`, and an unavailable ledger raises `EventSourceReceiptReadError`; the HTTP helper answers 503 for either rather than reporting `"unknown"`.
 
 ## Worker services
 

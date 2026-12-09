@@ -32,6 +32,7 @@ from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthConsentGroup,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
     oauth_consent_group_provider,
@@ -186,7 +187,8 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
         GOOGLE_EXTRA_AUTH_PARAMS if include_granted_scopes else GOOGLE_NARROW_EXTRA_AUTH_PARAMS
     )
     assert provider.pkce_code_challenge_method == "S256"
-    assert provider.runtime_bootstrapper is _google_runtime_bootstrapper
+    assert isinstance(provider.runtime_bootstrapper, OAuthRuntimeBootstrapper)
+    assert provider.runtime_bootstrapper.resolve is _google_runtime_bootstrapper
     assert provider.token_parser is _google_token_parser
 
 

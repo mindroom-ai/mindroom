@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -180,6 +181,40 @@ def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatc
             "workdir": "src",
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", [True, "true"])
+async def test_workflow_shell_refuses_service_without_reserving_a_worker(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    service: object,
+) -> None:
+    """Reject an impossible service call before it persists the named worker's settings."""
+    with _k8s_shell_harness(stack, monkeypatch) as (_backend, requests, _workspace):
+        with pytest.raises(NodeFailed) as error:
+            await stack.result(
+                "@0",
+                "tool",
+                _shell_call("true", service=service, worker="box", resource_profile="small"),
+            )
+        assert _persisted_lock(stack.store, stack.run_id, "box") is None
+        assert not requests
+        message = "requires a managed top-level" if service is True else "service must be a boolean"
+        assert message in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_workflow_shell_without_worker_options_refuses_service_before_quota(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow shell request for a service must not enter the quota queue or dispatch."""
+    enter = AsyncMock(side_effect=AssertionError("Invalid service call entered quota"))
+    monkeypatch.setattr(stack.engine, "enter", enter)
+    with pytest.raises(NodeFailed, match="requires a managed top-level"):
+        await stack.result("@0", "tool", _shell_call("true", service=True))
+    enter.assert_not_awaited()
 
 
 @pytest.mark.asyncio

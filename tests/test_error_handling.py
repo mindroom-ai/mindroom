@@ -3,13 +3,20 @@
 import json
 from pathlib import Path
 
+import anthropic
+import httpx
+import httpx2
+import openai
 import pytest
+from google.genai import errors as genai_errors
+from ollama import ResponseError
 from structlog.testing import capture_logs
 
 from mindroom import constants
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.error_handling import (
     _MAX_ERROR_DETAIL_CHARS,
+    _MAX_ERROR_SUMMARY_CHARS,
     _ReplyErrorInfo,
     describe_reply_error,
     empty_response_error_info,
@@ -24,6 +31,7 @@ from mindroom.llm.errors import (
     MISSING_API_KEY,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
@@ -37,7 +45,11 @@ from mindroom.llm.errors import (
     RateLimited,
 )
 from mindroom.llm.usage import MessageMetrics
+from mindroom.providers.anthropic import messages as anthropic_messages
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error
+from mindroom.providers.gemini import adapter as gemini_adapter
+from mindroom.providers.ollama import errors as ollama_errors
+from mindroom.providers.openai.errors import provider_error
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 
@@ -323,50 +335,359 @@ def test_minimal_subagent_failure_suggests_a_standard_subagent() -> None:
     )
 
 
+def _assert_quota_reply(
+    error: ProviderError,
+    *,
+    expected_detail: str | None,
+    forbidden: tuple[str, ...] = (),
+) -> _ReplyErrorInfo:
+    info = describe_reply_error(error)
+    wire = info.to_wire()
+    assert (info.kind, info.retryable, info.action) == ("quota_exhausted", False, None)
+    assert error.retryable is False
+    assert info.code == wire["code"] == error.code == QUOTA_EXHAUSTED
+    assert info.detail == wire.get("detail") == expected_detail
+    assert ("detail" in wire) == (expected_detail is not None)
+    provider = info.provider or "The model provider"
+    summary = (
+        f"{provider} rejected this request because the account's quota or credits are exhausted. "
+        "Add credit, renew the plan, or raise the spending limit, then try again."
+    ) + (f" Details: {expected_detail}" if expected_detail else "")
+    assert info.summary == (
+        summary if len(summary) <= _MAX_ERROR_SUMMARY_CHARS else summary[: _MAX_ERROR_SUMMARY_CHARS - 1].rstrip() + "…"
+    )
+    assert info.plain_text == wire["fallback"] == f"💳 Account quota reached — {info.summary}"
+    surfaces = (info.plain_text, info.summary, json.dumps(wire))
+    for fragment in forbidden:
+        assert all(fragment not in text for text in surfaces), fragment
+    return info
+
+
+_CREDITS_URL = "https://openrouter.ai/settings/credits"
+_KEYS_URL = "https://openrouter.ai/settings/keys"
+_KEY_LIMIT = "Key limit exceeded (monthly limit)."
+_MANAGE_KEY = f"{_KEY_LIMIT} Manage API key:"
+
+
 @pytest.mark.parametrize(
-    ("status_code", "code", "message"),
+    ("status_code", "code", "message", "reason"),
     [
-        pytest.param(
-            402,
-            None,
-            "Insufficient credits. Add more using https://openrouter.ai/settings/credits",
-            id="openrouter-402",
+        (402, None, f"Insufficient credits. Add more using {_CREDITS_URL}", "Insufficient credits. Add more using"),
+        (403, None, f"{_KEY_LIMIT} Manage it using {_KEYS_URL}", f"{_KEY_LIMIT} Manage it using"),
+        *(
+            (403, None, f"{_MANAGE_KEY} {quote}{_KEYS_URL}{quote}", f"{_MANAGE_KEY} {quote * 2}".rstrip())
+            for quote in ("", '"', "`")
         ),
-        pytest.param(
-            403,
-            None,
-            "Key limit exceeded (monthly limit). Manage it using https://openrouter.ai/settings/keys",
-            id="openrouter-key-limit",
+        (402, None, f"Refill your credits: {_CREDITS_URL.upper()}", "Refill your credits:"),
+        (402, None, f"[Manage billing]({_CREDITS_URL}) and retry", "Manage billing and retry"),
+        (402, None, _CREDITS_URL, None),
+        (402, None, "", None),
+        *(
+            (status_code, code, message, message)
+            for status_code, code, message in [
+                (402, None, "Insufficient Balance"),
+                (429, "1113", "Insufficient balance or no resource package. Please recharge."),
+                (429, "1309", "Your GLM Coding Plan package has expired."),
+                (429, "1314", "Your enterprise package has expired."),
+            ]
         ),
-        pytest.param(402, None, "Insufficient Balance", id="deepseek"),
-        pytest.param(429, "1113", "Insufficient balance or no resource package. Please recharge.", id="zai"),
-        pytest.param(429, "1309", "Your GLM Coding Plan package has expired.", id="zai-plan-expired"),
-        pytest.param(429, "1314", "Your enterprise package has expired.", id="zai-package-expired"),
     ],
 )
-def test_a_used_up_ai_budget_says_so_without_the_providers_billing_text(
+def test_a_used_up_ai_budget_says_so_without_the_providers_billing_links(
     status_code: int,
     code: str | None,
     message: str,
+    reason: str | None,
 ) -> None:
-    """A provider refusing for lack of credit gets one plain reply, not its own text and billing links."""
+    """Quota guidance preserves the provider's reason without including its billing links."""
     error = classify_provider_error(message, provider="openrouter", status_code=status_code, code=code)
-    info = describe_reply_error(error)
-    reply = info.plain_text
-    assert reply == (
-        "💳 Account quota reached — "
-        "OpenRouter rejected this request because the account's quota or credits are exhausted. "
-        "Add credit, renew the plan, or raise the spending limit, then try again."
-    )
-    assert "openrouter.ai" not in reply
-    assert "openrouter.ai" not in str(info.to_wire())
-    assert info.detail is None
-    assert "detail" not in info.to_wire()
-    assert info.kind == "quota_exhausted"
-    assert info.code == QUOTA_EXHAUSTED
+    info = _assert_quota_reply(error, expected_detail=reason, forbidden=("openrouter.ai",))
     assert info.provider == "OpenRouter"
-    assert info.retryable is False
-    assert info.action is None
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_type", "message", "code"),
+    [
+        pytest.param(
+            400,
+            "invalid_request_error",
+            "Your credit balance is too low to access the Anthropic API. Please add credits.",
+            None,
+            id="credit-balance",
+        ),
+        pytest.param(
+            429,
+            "rate_limit_error",
+            "You have reached your API usage limits: your organization has crossed its monthly API usage threshold.",
+            "enforced_spend_limit_reached",
+            id="spend-cap",
+        ),
+    ],
+)
+def test_anthropic_quota_replies_use_the_message_not_the_sdk_envelope(
+    status_code: int,
+    error_type: str,
+    message: str,
+    code: str | None,
+) -> None:
+    """Show Anthropic's quota message and symbolic code without its SDK wrapper or request ID."""
+    fields: dict[str, object] = {"type": error_type, "message": message}
+    if code is not None:
+        fields["details"] = {"error_code": code}
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    body = {"type": "error", "error": fields, "request_id": "req_test"}
+    response = httpx.Response(status_code, request=request, json=body)
+    with anthropic.Anthropic(api_key="x") as client:
+        sdk_error = client._make_status_error_from_response(response)
+    error = anthropic_messages._provider_error(sdk_error, provider="Anthropic")
+    assert error.status_code == status_code
+    assert error.provider_code == code
+    assert error.explicit_rejection is True
+    expected_detail = f"{code}: {message}" if code else message
+    _assert_quota_reply(error, expected_detail=expected_detail, forbidden=("Error code:", "{'type'", "req_test"))
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "ollama", "openai"])
+def test_proxy_quota_replies_keep_detail_without_sdk_wrappers(provider: str) -> None:
+    """Keep only the public message and code from a budget refusal after SDK normalization."""
+    body = {
+        "detail": {"message": "Agent budget has been exceeded.", "code": "proxy_budget_exceeded"},
+        "diagnostics": {"upstream": "internal-host"},
+    }
+    if provider == "anthropic":
+        request = httpx.Request("POST", "https://proxy.test/v1/messages")
+        with anthropic.Anthropic(api_key="x") as client:
+            sdk_error = client._make_status_error_from_response(httpx.Response(400, request=request, json=body))
+        error = anthropic_messages._provider_error(sdk_error, provider=provider)
+    elif provider == "gemini":
+        with pytest.raises(genai_errors.APIError) as raised:
+            genai_errors.APIError.raise_for_response(httpx.Response(400, json=body))
+        error = gemini_adapter._provider_error(raised.value, provider=provider)
+    elif provider == "ollama":
+        error = ollama_errors.provider_error(ResponseError(json.dumps(body), status_code=400), provider=provider)
+    else:
+        request = httpx2.Request("POST", "https://proxy.test/v1/chat/completions")
+        response = httpx2.Response(400, request=request, headers={"Retry-After": "7"})
+        sdk_error = openai.APIStatusError(f"Error code: 400 - {body}", response=response, body=body)
+        error = provider_error(sdk_error, provider=provider)
+        assert error.retry_after_seconds == 7
+    assert error is not None
+    assert error.status_code == 400
+    assert error.explicit_rejection is True
+    _assert_quota_reply(
+        error,
+        expected_detail="proxy_budget_exceeded: Agent budget has been exceeded.",
+        forbidden=("diagnostics", "internal-host", "400 None.", "(status code: 400)", "Error code: 400"),
+    )
+
+
+@pytest.mark.parametrize("from_response", [False, True], ids=["raw-details", "http-response"])
+def test_gemini_proxy_quota_replies_keep_plain_text(from_response: bool) -> None:
+    """Gemini carries plain text in its message or in its details, not just in its exception text."""
+    message = "Agent budget has been exceeded."
+    if from_response:
+        with pytest.raises(genai_errors.APIError) as raised:
+            genai_errors.APIError.raise_for_response(httpx.Response(400, text=message))
+        sdk_error = raised.value
+    else:
+        sdk_error = genai_errors.APIError(400, message)
+    error = gemini_adapter._provider_error(sdk_error, provider="gemini")
+    assert error.explicit_rejection is True
+    info = _assert_quota_reply(error, expected_detail=message)
+    assert "400" not in info.plain_text
+
+
+_DAILY_CAP = "Budget exceeded. Agent X hit its $3 daily limit; see"
+_CODE_IN_MESSAGE = "PROXY_BUDGET_EXCEEDED: agent budget ($3.5) is spent"
+_PROXY_CODE = "proxy_budget_exceeded"
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "expected_detail"),
+    [
+        (_PROXY_CODE, _CODE_IN_MESSAGE, _CODE_IN_MESSAGE),
+        (_PROXY_CODE, "No remaining spend for this agent", f"{_PROXY_CODE}: No remaining spend for this agent"),
+        ("budget_exceeded", f"{_DAILY_CAP} https://billing.example/manage.", f"budget_exceeded: {_DAILY_CAP}"),
+    ],
+)
+def test_proxy_http_400_budget_replies_preserve_the_reason(code: str, message: str, expected_detail: str) -> None:
+    """A quota refusal retains the budget scope and limit without disclosing a billing link."""
+    error = classify_provider_error(message, provider="Proxy", status_code=400, code=code)
+    assert error.provider_code == code
+    assert str(error) == message
+    info = _assert_quota_reply(error, expected_detail=expected_detail, forbidden=("billing.example",))
+    assert info.to_wire()["status_code"] == 400
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param({"reason": "internal-value"}, id="object"),
+        pytest.param(["internal-value"], id="array"),
+        pytest.param(True, id="boolean"),
+        pytest.param(json.dumps({"API key": "sk-testsecret12345678901234567890"}), id="json-with-key"),
+        pytest.param(json.dumps({"reason": "internal"}), id="json-with-reason"),
+        pytest.param(json.dumps(["internal-value"]), id="json-array"),
+        pytest.param("internal billing refusal", id="prose"),
+    ],
+)
+def test_openai_quota_replies_ignore_invalid_or_non_symbolic_codes(code: object) -> None:
+    """The classifier keeps string codes, but only symbolic codes can become a display prefix."""
+    request = httpx2.Request("POST", "https://proxy.test/v1/chat/completions")
+    response = httpx2.Response(400, request=request, json={"error": {"message": "Budget exceeded", "code": code}})
+    with openai.OpenAI(api_key="x") as client:
+        sdk_error = client._make_status_error_from_response(response)
+    assert isinstance(sdk_error, openai.BadRequestError)
+    error = provider_error(sdk_error, provider="Proxy")
+    assert error.provider_code == (code if isinstance(code, str) else None)
+    _assert_quota_reply(error, expected_detail="Budget exceeded", forbidden=("internal", "API key"))
+
+
+@pytest.mark.parametrize("status_code", [400, 402])
+@pytest.mark.parametrize(
+    ("upstream_message", "expected_detail"),
+    [
+        pytest.param({"reason": "Budget exceeded", "secret": "internal-value"}, None, id="unrecognized"),
+        pytest.param(
+            {"detail": {"message": "Budget exceeded", "code": "proxy_budget_exceeded"}},
+            "proxy_budget_exceeded: Budget exceeded",
+            id="recognized",
+        ),
+        pytest.param(
+            {"message": "Agent budget has been exceeded: nightly agent cap is $3.", "code": "proxy_budget_exceeded"},
+            "proxy_budget_exceeded: Agent budget has been exceeded: nightly agent cap is $3.",
+            id="top-level-message-and-code",
+        ),
+    ],
+)
+def test_openrouter_quota_replies_extract_only_supported_fields_from_wrapped_json(
+    status_code: int,
+    upstream_message: dict[str, object],
+    expected_detail: str | None,
+) -> None:
+    """Classify the OpenRouter wrapper as usual, but do not publish the upstream JSON envelope."""
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    body = {
+        "message": "Provider returned error",
+        "code": status_code,
+        "metadata": {"raw": json.dumps({"message": json.dumps(upstream_message)})},
+    }
+    response = httpx2.Response(status_code, request=request, json={"error": body})
+    with openai.OpenAI(api_key="x") as client:
+        sdk_error = client._make_status_error_from_response(response)
+    error = provider_error(sdk_error, provider="OpenRouter")
+    assert error.provider_code == str(status_code)
+    _assert_quota_reply(
+        error,
+        expected_detail=expected_detail,
+        forbidden=("Provider returned error", "reason", "secret", "internal-value"),
+    )
+
+
+_LONG_LINK_LABEL = " " * _MAX_ERROR_SUMMARY_CHARS
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_detail"),
+    [
+        pytest.param(
+            {"detail": 'Budget exceeded for API key "sk-testsecret12345678901234567890".'},
+            'Budget exceeded for API key "[redacted]".',
+            id="string-detail",
+        ),
+        ({"detail": {"message": "Budget exceeded", "note": "internal-value"}}, "Budget exceeded"),
+        pytest.param(
+            {"error": {"detail": {"message": "Budget exceeded", "code": "proxy_budget_exceeded"}}},
+            "proxy_budget_exceeded: Budget exceeded",
+            id="sdk-unwrapped-structured-code",
+        ),
+        ({"detail": {"message": "Budget exceeded", "code": {"note": "internal-value"}}}, "Budget exceeded"),
+        pytest.param(
+            {"detail": {"message": "Request blocked by the proxy", "reason": "Budget exceeded (internal-value)"}},
+            "Request blocked by the proxy",
+            id="classify-from-private-sibling",
+        ),
+        pytest.param({"reason": "Budget exceeded", "custom": "internal-value"}, None, id="unrecognized-envelope"),
+        pytest.param([{"reason": "Budget exceeded (internal-value)"}], None, id="json-array"),
+        pytest.param({"detail": ["Budget exceeded (internal-value)"]}, None, id="detail-non-string"),
+        pytest.param({"detail": '{"reason": "Budget exceeded (internal-value)"}'}, None, id="detail-json-string"),
+        (
+            {"detail": {"message": '["Budget exceeded", "internal-value"]', "code": "budget_exceeded"}},
+            "budget_exceeded",
+        ),
+        ({"reason": "Spending has stopped", "code": _PROXY_CODE, "note": "internal-value"}, _PROXY_CODE),
+        pytest.param("{Budget exceeded}", "{Budget exceeded}", id="malformed-json"),
+        pytest.param("[proxy budget exceeded]", "[proxy budget exceeded]", id="bracketed-prose"),
+        (f"[{_LONG_LINK_LABEL}]({_CREDITS_URL})Budget exceeded", f"{_LONG_LINK_LABEL}Budget exceeded"),
+        pytest.param("[" * 4096 + '"Budget exceeded (internal-value)"' + "]" * 4096, None, id="too-deep-to-decode"),
+        pytest.param('["Budget exceeded (internal-value)",' + "9" * 5000 + "]", None, id="integer-too-large-to-decode"),
+    ],
+)
+def test_proxy_http_400_sdk_quota_replies_only_show_safe_diagnostics(
+    body: dict[str, object] | list[dict[str, str]] | str,
+    expected_detail: str | None,
+) -> None:
+    """Classify raw envelopes but only publish a parsed quota message, safe code, or plain prose."""
+    request = httpx2.Request("POST", "https://proxy.test/v1/chat/completions")
+    response = httpx2.Response(400, request=request, text=body if isinstance(body, str) else json.dumps(body))
+    with openai.OpenAI(api_key="x") as client:
+        sdk_error = client._make_status_error_from_response(response)
+    error = provider_error(sdk_error, provider="Proxy")
+    forbidden = ("internal-value", "sk-testsecret", "Error code:", "custom", "openrouter.ai")
+    _assert_quota_reply(error, expected_detail=expected_detail, forbidden=forbidden)
+
+
+def test_openai_stream_quota_reply_uses_body_without_a_message() -> None:
+    """A streamed 402 chunk can carry its quota reason in detail, not in the SDK message."""
+    sdk_error = openai.APIError(
+        "An error occurred during streaming",
+        httpx2.Request("POST", "https://proxy.test/v1/chat/completions"),
+        body={"code": 402, "detail": {"message": "Budget exhausted", "code": "proxy_budget_exceeded"}},
+    )
+    error = provider_error(sdk_error, provider="Proxy")
+    assert error.provider_code == "402"
+    expected_detail = "proxy_budget_exceeded: Budget exhausted"
+    _assert_quota_reply(error, expected_detail=expected_detail, forbidden=("during streaming",))
+
+
+@pytest.mark.parametrize(
+    ("message", "secret", "expected_detail"),
+    [
+        (
+            "Budget exhausted. Incorrect API key provided: sk-testsecret12345678901234567890",
+            "sk-testsecret12345678901234567890",
+            "Budget exhausted. Incorrect API key provided: [redacted]",
+        ),
+        ("Budget exhausted. Manage at https://user:secret@billing.example/a", "secret", "Budget exhausted. Manage at"),
+    ],
+)
+def test_proxy_http_400_budget_replies_redact_message_and_code(message: str, secret: str, expected_detail: str) -> None:
+    """Neither field can leak a credential into the quota summary or wire payload."""
+    code_credential = "tok_test_code0123456789_budget_exceeded"
+    error = classify_provider_error(message, provider="Proxy", status_code=400, code=f"Bearer {code_credential}")
+    _assert_quota_reply(
+        error,
+        expected_detail=expected_detail,
+        forbidden=(secret, code_credential, "***redacted***", "billing.example"),
+    )
+
+
+def test_oversized_quota_replies_keep_bounded_summary_and_detail() -> None:
+    """Truncate the summary as one string and preserve more of the redacted reason in detail."""
+    credential = "sk-test-detail0123456789"
+    message = (
+        "Agent budget is spent. Manage billing at https://openrouter.ai/settings/credits. "
+        + "x" * _MAX_ERROR_SUMMARY_CHARS
+        + f" {credential} "
+        + "quota diagnostics " * _MAX_ERROR_DETAIL_CHARS
+    )
+    error = classify_provider_error(message, provider="Proxy", status_code=400, code="proxy_budget_exceeded")
+    info = describe_reply_error(error)
+    assert info.detail is not None
+    assert len(info.summary) < len(info.detail) <= _MAX_ERROR_DETAIL_CHARS
+    assert info.detail.startswith("proxy_budget_exceeded: Agent budget is spent. ")
+    assert "[redacted] quota diagnostics" in info.detail
+    _assert_quota_reply(error, expected_detail=info.detail, forbidden=("openrouter.ai", credential))
 
 
 @pytest.mark.parametrize(
@@ -412,6 +733,22 @@ def test_stream_stalled_formats_duration_and_model_label(error_text: str, expect
         "fallback": f"⚠️ Neon stopped responding — {expected_summary}",
     }
     assert info.plain_text == f"⚠️ Neon stopped responding — {expected_summary}"
+
+
+def test_repeating_stream_explains_why_the_reply_stopped_and_offers_continue() -> None:
+    """The repetition code keeps the wire kind stable while explaining why the stream ended."""
+    error = ProviderUnavailable("period 1, 16384 chars streamed", provider="OpenRouter", code=STREAM_DEGENERATE)
+    info = describe_reply_error(error, model_label="Neon")
+
+    assert info.title == "Neon got stuck repeating itself"
+    assert info.summary == "MindRoom stopped the reply because the model kept repeating the same output."
+    wire = info.to_wire()
+    assert (wire["kind"], wire["code"], wire["retryable"], wire["action"]) == (
+        "provider_unavailable",
+        STREAM_DEGENERATE,
+        True,
+        "continue",
+    )
 
 
 def test_describe_reply_error_covers_every_kind_and_omits_empty_wire_fields() -> None:

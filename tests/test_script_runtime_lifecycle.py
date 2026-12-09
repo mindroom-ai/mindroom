@@ -91,6 +91,7 @@ from mindroom.turn_restrictions import (
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._lifecycle import WorkerLocks
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
+from mindroom.workflow_runs.models import WorkflowRunState
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.support.approvals import initialize_approval_store_for_test
@@ -4090,7 +4091,7 @@ async def test_stalled_workflow_maintenance_never_skips_script_pruning(tmp_path:
         await asyncio.Event().wait()
 
     # An engine with one unfinished run, whose look at that run's ended attempt never returns.
-    run = SimpleNamespace(run_id="wf-1", job_id=None, owner=None, attempt=1)
+    run = SimpleNamespace(run_id="wf-1", job_id=None, owner=None, attempt=1, state=WorkflowRunState.RUNNING)
     runs = SimpleNamespace(is_postgres=False, list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
     engine = SimpleNamespace(settle=stall, store=runs, started_at="")
     workflows = WorkflowRuntimeLifecycle(engine=engine, script_runtime=runtime)  # type: ignore[arg-type]

@@ -40,7 +40,7 @@ from mindroom.knowledge_graph.episodes import (
 from mindroom.knowledge_graph.legacy_ingestion import migrate_ingestion_progress, released_ingestion_markers
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scopes
-from mindroom.knowledge_graph.store import record_knowledge_graph_failure
+from mindroom.knowledge_graph.store import StaleGraphScopeError, record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -405,8 +405,8 @@ class KnowledgeGraphIngestionWorker:
     ) -> bool | None:
         """Ingest a bounded number of one conversation's new episodes and return whether none failed or was dropped.
 
-        Return None when nothing was added because its agent cannot say yet what was redacted, the check failed, or the
-        first episode failed and waits for its retry, which leaves the conversation for a later pass.
+        Return None when nothing was added because a reload superseded the pass, redactions could not be checked,
+        or the first episode failed and waits for its retry.
         """
         settings = config.knowledge_graph.ingest
         try:
@@ -416,7 +416,7 @@ class KnowledgeGraphIngestionWorker:
             self._hold_failure(scope, "Knowledge graph ingestion could not check a conversation for redactions", exc)
             _back_off(sessions.setdefault(session.session_id, _new_session_state()), now)
             await self._persist(scope.graph_name, state)
-            return None
+            kept = None
         if kept is None:
             return None
         entry = _progress(
@@ -446,9 +446,7 @@ class KnowledgeGraphIngestionWorker:
                 names=names,
                 display_names=display_names,
             )
-            for rendered in episodes:
-                if rendered.progress <= marker:
-                    continue
+            for rendered in (episode for episode in episodes if episode.progress > marker):
                 if self.config_provider() is not config:
                     return clean if added else None
                 usage = UsageTarget(
@@ -457,8 +455,11 @@ class KnowledgeGraphIngestionWorker:
                     scope.execution_identity,
                     rendered.requester_id,
                 )
-                with agent_ai_policy_scope(config, scope.agent_name):
-                    outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                try:
+                    with agent_ai_policy_scope(config, scope.agent_name):
+                        outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                except StaleGraphScopeError:
+                    return clean if added else None
                 if outcome is None:
                     return False if added else None
                 clean = clean and outcome
@@ -487,6 +488,8 @@ class KnowledgeGraphIngestionWorker:
         try:
             await self.store.add_episode(scope, rendered.episode, usage)
             dropped = False
+        except StaleGraphScopeError:
+            raise
         except Exception as exc:
             if entry["failing_piece"] != piece:
                 # The counts belong to one episode, so another kind's successes never reset them.

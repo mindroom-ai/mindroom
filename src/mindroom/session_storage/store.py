@@ -86,6 +86,7 @@ if TYPE_CHECKING:
 # How long an operation waits for another connection's write lock on the database, its conversion included.
 BUSY_TIMEOUT_SECONDS = 30.0
 _PREPARED_READ_TIMEOUT_SECONDS = 1.0
+_SQLITE_HEADER_BYTES = 100  # https://sqlite.org/fileformat.html#the_database_header
 _NON_VISIBLE = frozenset(NON_VISIBLE_RUN_STATUS_VALUES)
 _RUN_ID_CONFLICT = "Run ID already belongs to another session in this conversation store"
 # The run-row columns a run's stored dict fills: ``RunColumns``' fields, in their order.
@@ -140,16 +141,27 @@ def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create
     return _verify_database_path(connection, path, expected)
 
 
-def connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
-    """Open an existing database without following links at the database or its sessions directory."""
+def connect_read_only_by_name(
+    path: Path,
+    *,
+    timeout: float = BUSY_TIMEOUT_SECONDS,
+    rollback_only: bool = False,
+) -> sqlite3.Connection | None:
+    """Open an existing database by name; require rollback journaling when no sidecars may be created."""
     expected = _expected_database_path(path)
     try:
-        mode = path.stat(follow_symlinks=False).st_mode
+        file_stat = path.stat(follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(file_stat.st_mode):
         msg = f"Refusing to open non-regular conversation database: {path}"
         raise ValueError(msg)
+    if rollback_only and file_stat.st_size < _SQLITE_HEADER_BYTES:
+        # SQLite can treat a one-byte file as empty and unlink its WAL on the first schema read.
+        if file_stat.st_size == 0:
+            return None
+        msg = "file is not a database"
+        raise sqlite3.DatabaseError(msg)
     uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
@@ -159,7 +171,16 @@ def connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECON
         except FileNotFoundError:
             return None
         raise
-    return _verify_database_path(connection, path, expected)
+    try:
+        if rollback_only:
+            # mode=ro alone can create WAL sidecars. WAL access in exclusive mode requires a write lock, which a
+            # read-only file cannot take. Set it before the first database access, including path verification.
+            connection.execute("PRAGMA locking_mode = EXCLUSIVE")
+            connection.execute("PRAGMA temp_store = MEMORY")
+        return _verify_database_path(connection, path, expected)
+    except BaseException:
+        connection.close()
+        raise
 
 
 def _expected_database_path(path: Path) -> str:
@@ -205,6 +226,8 @@ class ConversationStore:
 
     path: Path
     read_only: bool = field(default=False, kw_only=True)
+    read_timeout: float = field(default=_PREPARED_READ_TIMEOUT_SECONDS, kw_only=True, repr=False)
+    sqlite_rollback_only: bool = field(default=False, kw_only=True, repr=False)
     activity_scope: SessionActivityScope | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
@@ -273,7 +296,11 @@ class ConversationStore:
             if write:
                 msg = "Cannot write through a read-only conversation store"
                 raise ValueError(msg)
-            connection = connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+            connection = connect_read_only_by_name(
+                self.path,
+                timeout=self.read_timeout,
+                rollback_only=self.sqlite_rollback_only,
+            )
             if connection is None:
                 raise FileNotFoundError(self.path)
         with closing(connection), begun(connection, write=write):
@@ -301,7 +328,11 @@ class ConversationStore:
             with self.transaction(write=False) as connection:
                 yield connection
             return
-        sqlite = connect_read_only_by_name(self.path)
+        sqlite = connect_read_only_by_name(
+            self.path,
+            timeout=self.read_timeout if self.read_only else BUSY_TIMEOUT_SECONDS,
+            rollback_only=self.sqlite_rollback_only,
+        )
         if sqlite is None:
             yield None
             return

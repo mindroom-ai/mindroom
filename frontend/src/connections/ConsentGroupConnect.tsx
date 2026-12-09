@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FaGoogle, FaMicrosoft } from "react-icons/fa";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { hasExistingConnection } from "./ConnectionServiceRows";
 import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
 import { errorText, requestConnection } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
@@ -43,9 +44,9 @@ function connectableGroups(
       !service.consent_group ||
       !service.can_manage ||
       !status ||
-      status.connected ||
       !status.can_connect ||
-      status.reset_required
+      status.reset_required ||
+      hasExistingConnection(status)
     )
       continue;
     const entry = groups.get(service.consent_group.key) ?? {
