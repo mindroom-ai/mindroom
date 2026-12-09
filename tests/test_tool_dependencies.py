@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +14,6 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from importlib import metadata as importlib_metadata
-from importlib import util as importlib_util
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -45,6 +43,7 @@ from mindroom.tool_system.dependencies import (
 from mindroom.tool_system.google_workspaces import GoogleWorkspaceConfig, register_google_workspace_tools
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_registry, plugin_module_registrations
+from scripts.testing.tool_auto_install_smoke import _available_tool_extras
 from tests.support.plugins import register_test_tool
 
 _BUILTINS = builtin_tool_registry()
@@ -70,60 +69,12 @@ def _base_dependency_names() -> set[str]:
     return {canonicalize_name(Requirement(dependency).name) for dependency in pyproject["project"]["dependencies"]}
 
 
-_OPENBB_FIRST_CALL = textwrap.dedent(
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from openbb_core.app.model.obbject import OBBject
-    from openbb_core.provider.abstract.data import Data
-
-    from mindroom.tools.openbb import openbb_tools
-
-    # Agents are built off the event loop, in a worker thread.
-    with ThreadPoolExecutor(1) as pool:
-        toolkit = pool.submit(lambda: openbb_tools()()).result()
-    assert hasattr(toolkit.obb, "equity"), "OpenBB command package was not built"
-    # The toolkit converts every result to polars, which needs pyarrow for text columns.
-    quotes = OBBject(results=[Data(symbol="AAPL", name="Apple"), Data(symbol="MSFT", name="Microsoft")])
-    print(quotes.to_polars().shape)
-    """,
-)
-
-
-def test_openbb_tool_builds_on_first_use_in_concurrent_processes(tmp_path: Path) -> None:
-    """Processes that load the OpenBB tool together from worker threads on a fresh install all reach its commands."""
-    installed = importlib_util.find_spec("openbb")
-    if installed is None or installed.origin is None:
-        pytest.skip("openbb extra is not installed")
-    # A copy of only the package's entry module is an OpenBB install that has never been built.
-    fresh_package = tmp_path / "openbb"
-    fresh_package.mkdir()
-    shutil.copy(installed.origin, fresh_package / "__init__.py")
-    env = {key: value for key, value in os.environ.items() if key != "OPENBB_AUTO_BUILD"}
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tmp_path), env.get("PYTHONPATH")]))
-    # Processes sharing one install can have different temporary directories, as worker tool subprocesses do.
-    processes: list[subprocess.Popen[str]] = []
-    try:
-        for index in range(2):
-            temp_dir = tmp_path / f"tmp-{index}"
-            temp_dir.mkdir()
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _OPENBB_FIRST_CALL],
-                    env={**env, "TMPDIR": str(temp_dir)},
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                ),
-            )
-        outputs = [process.communicate(timeout=300)[0] for process in processes]
-    finally:
-        for process in processes:
-            process.kill()
-            process.wait()
-
-    assert [process.returncode for process in processes] == [0, 0], outputs
-    assert all(output.rstrip().endswith("(2, 2)") for output in outputs), outputs
+def test_extra_install_smoke_only_selects_registered_tools() -> None:
+    """Packaging extras without toolkits must not enter the toolkit install matrix."""
+    selected = _available_tool_extras()
+    assert "yfinance" in selected
+    unexpected = selected - _BUILTINS.entries.keys()
+    assert not unexpected
 
 
 def test_tool_extras_in_sync_with_pyproject() -> None:

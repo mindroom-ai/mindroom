@@ -30,7 +30,7 @@ __all__ = ["FramedWebsocketDenials", "mount_plugin_routes", "published_plugins"]
 _MOUNT_PATH = "/api/plugins"
 # Uvicorn's websockets-sansio transport frames a websocket's denial response with its own of these and appends the
 # app's, and clients reject the duplicates as malformed HTTP. Remove once uvicorn 0.52.1 or later, which stops
-# duplicating them, can be locked; openbb-core 1.6 caps it below 0.41.
+# duplicating them, can be locked.
 _DENIAL_FRAMING_HEADERS = frozenset({b"content-length", b"content-type"})
 
 
