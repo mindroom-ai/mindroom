@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fastapi import FastAPI
-    from fastapi.routing import APIRoute
+    from fastapi.routing import RouteContext
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.tool_system.plugins import ConfigPlugins, PluginRoutesApp
@@ -49,7 +49,7 @@ class _PluginRoutesApp:
     on every request rather than mounted once.
     """
 
-    def __init__(self, app: FastAPI, http_route_filter: Callable[[APIRoute], bool] | None) -> None:
+    def __init__(self, app: FastAPI, http_route_filter: Callable[[RouteContext], bool] | None) -> None:
         self._app = app
         self._http_route_filter = http_route_filter
         # Replacements get a new key. The cache does not keep retired plugin apps alive.
@@ -130,7 +130,7 @@ async def _list_plugins(request: Request) -> dict[str, object]:
     }
 
 
-def mount_plugin_routes(app: FastAPI, *, http_route_filter: Callable[[APIRoute], bool] | None = None) -> None:
+def mount_plugin_routes(app: FastAPI, *, http_route_filter: Callable[[RouteContext], bool] | None = None) -> None:
     """Serve the plugin list and live plugin routes before any catch-all, optionally admitting only selected HTTP routes."""
     app.add_api_route(_MOUNT_PATH, _list_plugins, methods=["GET"])
     app.mount(_MOUNT_PATH, _PluginRoutesApp(app, http_route_filter))

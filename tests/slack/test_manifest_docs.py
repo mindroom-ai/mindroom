@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from fastapi.routing import iter_route_contexts
 
 from mindroom.api.slack_events import router
 from mindroom.slack.oauth import _SLACK_USER_SCOPES, slack_oauth_provider
@@ -37,7 +38,7 @@ def test_manifest_requests_the_user_scopes_the_provider_asks_for() -> None:
 def test_manifest_points_slack_at_the_routes_mindroom_serves() -> None:
     """The redirect and events URLs are the OAuth callback and the public events route."""
     manifest = _manifest()
-    event_paths = {route.path for route in router.routes}
+    event_paths = {route.path for route in iter_route_contexts(router.routes)}
 
     assert manifest["oauth_config"]["redirect_urls"] == [f"{_ORIGIN}{slack_oauth_provider().default_redirect_path}"]
     assert manifest["settings"]["event_subscriptions"]["request_url"].removeprefix(_ORIGIN) in event_paths
