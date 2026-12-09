@@ -1211,13 +1211,9 @@ async def reconcile(  # noqa: C901
             await _cancel_wait(engine, run, node, epoch)
         return not stop
     if node.handle is None or node.handle.kind == "run":
-        # Still queued for a place when its attempt or its run ended: it started nothing. Or the group of a run
-        # inside this one, which does not outlive it and is reached only as it ends: the end of that run
-        # settles the group, or this does.
+        # A queued call started nothing. A group only displays a child; `_stop_agents` stops runs by current owner.
         end = WorkflowNodeState.CANCELLED if stop else WorkflowNodeState.FAILED
         error = {"kind": "cancelled", "message": RUN_ENDED} if stop else INTERRUPTED
-        if node.handle is not None:
-            await engine.cancel(node.handle.ref, reason=RUN_ENDED)
         await engine.settle_node(node, epoch, state=end, error=error)
         return False
     if node.handle.kind != "job":
