@@ -664,7 +664,12 @@ def configured_kubernetes_worker_storage_subpath_prefix(runtime_paths: RuntimePa
     return kubernetes_worker_storage_subpath_prefix(runtime_paths.env_value(_KUBERNETES_SCRATCH_PREFIX_ENV))
 
 
-def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
+def resolve_session_state_root(
+    state_root: Path,
+    runtime_paths: RuntimePaths,
+    *,
+    mounts: list[LinuxMount] | None = None,
+) -> Path:
     """Map primary state into optional dedicated session storage using its unchanged logical scope."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
     if configured_root is None:
@@ -683,7 +688,8 @@ def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) ->
     session_storage_root = _storage_volume_path(configured_path)
     canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
     _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
-    mounts = linux_mounts() if sys.platform == "linux" else []
+    if mounts is None:
+        mounts = linux_mounts() if sys.platform == "linux" else []
     _reject_worker_session_alias(session_storage_root, storage_root, canonical_mounts, mounts)
     if state_root in {runtime_paths.storage_root, storage_root}:
         return session_storage_root

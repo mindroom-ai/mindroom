@@ -34,7 +34,7 @@ from mindroom.constants import resolve_session_state_root, tracking_dir
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, linux_mountpoints
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, LinuxMount, linux_mounts
 from mindroom.private_storage.legacy_private_storage_aliases import historical_private_instance_worker_key
 from mindroom.private_storage.private_instance_identity_store import (
     PRIVATE_INSTANCE_RECORD_FILENAME,
@@ -46,6 +46,7 @@ from mindroom.private_storage.private_instance_identity_store import (
     private_instance_record_path,
     reconstruct_private_instance_worker_key,
 )
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.worker_routing import private_instance_scope_root_path
 
 if TYPE_CHECKING:
@@ -88,8 +89,8 @@ def _directory(path: Path) -> os.stat_result | None:
     return info
 
 
-def _roots(runtime_paths: RuntimePaths) -> tuple[Path, Path]:
-    sessions = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
+def _roots(runtime_paths: RuntimePaths, mounts: list[LinuxMount] | None) -> tuple[Path, Path]:
+    sessions = resolve_session_state_root(runtime_paths.storage_root, runtime_paths, mounts=mounts)
     roots = runtime_paths.storage_root.absolute(), sessions.absolute()
     for root in set(roots):
         for parent in (*reversed(root.parents), root):
@@ -371,12 +372,12 @@ def _check_tree(scope: Path) -> None:
                 _reject("nested mounts cannot be renamed safely")
 
 
-def _check_mounts(roots: tuple[Path, Path], pending: list[_Intent]) -> None:
+def _check_mounts(roots: tuple[Path, Path], pending: list[_Intent], mounts: list[LinuxMount] | None) -> None:
     """Validate each rename on its own device and reject mounts at either name."""
     locations = tuple(path for root in set(roots) for intent in pending for path in _locations(root, intent))
     if sys.platform == "linux":
-        for mountpoint in linux_mountpoints():
-            if any(mountpoint == scope.parent or mountpoint.is_relative_to(scope) for scope in locations):
+        for mount in linux_mounts() if mounts is None else mounts:
+            if any(mount.mountpoint == scope.parent or mount.mountpoint.is_relative_to(scope) for scope in locations):
                 _reject("nested mounts cannot be renamed safely")
     for intent in pending:
         for root, inode in ((roots[0], intent.primary_inode), (roots[1], intent.session_inode)):
@@ -458,7 +459,13 @@ def _migrate(runtime_paths: RuntimePaths) -> None:
 
 
 def _migrate_pending(runtime_paths: RuntimePaths) -> None:
-    roots = _roots(runtime_paths)
+    # Separate session volumes need mount information during discovery; use that same snapshot for the rename checks.
+    mounts = (
+        linux_mounts()
+        if sys.platform == "linux" and runtime_paths.env_value(SESSION_STORAGE_PATH_ENV) is not None
+        else None
+    )
+    roots = _roots(runtime_paths, mounts)
     if not _discover(roots):
         return
     with ExitStack() as locks:
@@ -467,15 +474,15 @@ def _migrate_pending(runtime_paths: RuntimePaths) -> None:
             if lock.is_symlink() or (lock.exists() and not lock.is_file()):
                 _reject("volume lock must be a regular file")
             locks.enter_context(advisory_file_lock(lock))
-        pending = _discover(_roots(runtime_paths))
+        pending = _discover(_roots(runtime_paths, mounts))
         if not pending:
             return
         # Keep Docker and Kubernetes dependencies off primary module import paths.
         from mindroom.workers.storage_preflight import check_workers_absent_for_storage_upgrade  # noqa: PLC0415
 
         check_workers_absent_for_storage_upgrade(runtime_paths, timeout_seconds=120.0)
-        pending = _discover(_roots(runtime_paths))
-        _check_mounts(roots, pending)
+        pending = _discover(_roots(runtime_paths, mounts))
+        _check_mounts(roots, pending, mounts)
         for intent in pending:
             _apply(roots, intent)
 

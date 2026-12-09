@@ -178,8 +178,11 @@ def _linked_agents_directory(storage_root: Path) -> Path:
         target = (storage_root / namespace).resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         _reject(namespace, f"invalid linked agents directory: {exc}")
-    if target.is_relative_to(storage_root) or storage_root.is_relative_to(target):
-        _reject(namespace, "linked agents directory overlaps the primary storage root")
+    protected = (storage_root / name for name in ("agents", "agent_state", "private_instances", "tracking"))
+    if storage_root.is_relative_to(target) or any(
+        target.is_relative_to(path) or path.is_relative_to(target) for path in protected
+    ):
+        _reject(namespace, "linked agents directory overlaps protected primary storage")
     return target  # The no-follow directory open also rejects non-directory targets.
 
 

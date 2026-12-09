@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import sys
 from dataclasses import replace
 from types import MappingProxyType
@@ -255,7 +256,17 @@ def test_bridge_refuses_unverified_namespace_symlinks(tmp_path: Path, relative: 
 
 @pytest.mark.parametrize(
     "target_kind",
-    ["missing", "file", "primary", "primary-parent", "primary-state", "linked-agent", "linked-sessions"],
+    [
+        "missing",
+        "file",
+        "primary",
+        "primary-parent",
+        "primary-state",
+        "tracking",
+        "private",
+        "linked-agent",
+        "linked-sessions",
+    ],
 )
 def test_bridge_refuses_unsafe_linked_agents_namespace(tmp_path: Path, target_kind: str) -> None:
     """A link must name a disjoint directory, and only the operator can redirect the namespace itself."""
@@ -275,6 +286,9 @@ def test_bridge_refuses_unsafe_linked_agents_namespace(tmp_path: Path, target_ki
     elif target_kind == "primary-state":
         target = root / "agent_state"
         target.mkdir()
+    elif target_kind in {"tracking", "private"}:
+        target = root / ("tracking/staging" if target_kind == "tracking" else "private_instances")
+        target.mkdir(parents=True)
     (root / "agents").symlink_to(target, target_is_directory=True)
 
     with pytest.raises(StorageFormatError, match="Agent state v2 migration blocked"):
@@ -547,16 +561,31 @@ def test_primary_workspace_resolution_refuses_every_link_component(tmp_path: Pat
         assert not list(target.iterdir())
 
 
+def test_new_private_workspace_scope_is_owner_only_under_default_umask(tmp_path: Path) -> None:
+    """Creating the workspace before recording its owner must not expose the requester scope."""
+    paths, config = _setup(tmp_path)
+    previous_umask = os.umask(0o022)
+    try:
+        runtime = resolve_agent_runtime("private", config, paths, _identity(paths), create=True)
+    finally:
+        os.umask(previous_umask)
+    scope = paths.storage_root / runtime.scope_path.parent
+    assert runtime.workspace.root.is_relative_to(scope)
+    assert stat.S_IMODE(scope.stat().st_mode) == 0o700
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_history", [False, True], ids=["workspace-only", "v1-history"])
+@pytest.mark.parametrize("inside_storage", [False, True], ids=["external-volume", "same-volume"])
 async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_separate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     has_history: bool,
+    inside_storage: bool,
 ) -> None:
     """The v2 upgrade keeps linked workspaces in place and reopens history at its relocated path."""
     paths, config = _setup(tmp_path)
-    target = tmp_path / "agents-volume"
+    target = (paths.storage_root if inside_storage else tmp_path) / "workspace-volume"
     note = _write(target / "shared/workspace/notes.txt", b"workspace")
     _write(paths.storage_root / "tracking/storage_format.json", b'{"format_version": 1}')
     link = paths.storage_root / "agents"
@@ -576,7 +605,7 @@ async def test_operator_linked_agents_keeps_workspaces_and_primary_sessions_sepa
         assert store.path == legacy_database
         assert legacy_database.is_file()
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [target])
+    monkeypatch.setattr(agent_state_migration, "linux_mountpoints", lambda: [] if inside_storage else [target])
 
     assert not await prepare_runtime_storage(paths)
     assert agent_state_migration.agent_state_migration_complete(paths.storage_root)

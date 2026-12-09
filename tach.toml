@@ -13031,6 +13031,7 @@ path = "mindroom.private_storage.legacy_private_storage"
 depends_on = [
     "mindroom.constants",
     "mindroom.path_confinement",
+    "mindroom.runtime_env_policy",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.tool_system.worker_routing",

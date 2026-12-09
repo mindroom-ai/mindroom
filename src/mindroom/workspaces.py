@@ -374,12 +374,19 @@ def _template_unavailable_in_sandbox_runner(template_dir: Path, runtime_paths: R
     return runs_in_sandbox_runner(runtime_paths) and not template_dir.expanduser().is_dir()
 
 
-def confined_directory_path(root: Path, relative: Path, *, field_name: str, create: bool = False) -> Path:
+def confined_directory_path(
+    root: Path,
+    relative: Path,
+    *,
+    field_name: str,
+    create: bool = False,
+    mode: int = 0o777,
+) -> Path:
     """Check (or create) a directory below an already canonical root without following descendant links."""
     if create:
         root.mkdir(parents=True, exist_ok=True)
     try:
-        with open_directory_within_root(root, relative, create=create):
+        with open_directory_within_root(root, relative, create=create, mode=mode):
             pass
     except FileNotFoundError:
         if create:
@@ -443,7 +450,13 @@ def resolve_agent_workspace_from_scope(
         msg = f"Private agent '{agent_name}' requires an active execution identity to resolve requester-local state"
         raise ValueError(msg)
 
-    root = confined_directory_path(storage_root, relative_parent / root_path, field_name="private.root", create=create)
+    root = confined_directory_path(
+        storage_root,
+        relative_parent / root_path,
+        field_name="private.root",
+        create=create,
+        mode=0o700,
+    )
     if create and template_dir is not None and not _template_unavailable_in_sandbox_runner(template_dir, runtime_paths):
         _copy_workspace_template(root, template_dir=template_dir)
 
