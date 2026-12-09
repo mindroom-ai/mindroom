@@ -163,7 +163,6 @@ depends_on = [
     "mindroom.file_locks",
 ]
 visibility = [
-    "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage_aliases",
     "mindroom.private_storage.alias_paths",
     "mindroom.private_storage.legacy_private_storage",
@@ -13380,7 +13379,6 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
 ]
 visibility = [
-    "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.private_storage.alias_paths",
     "mindroom.usage.stats_storage",
