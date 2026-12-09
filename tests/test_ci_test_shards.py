@@ -70,6 +70,7 @@ def _row(
         "opened": list(opened),
         "dirs": list(dirs),
         "spawns_subprocess": spawns_subprocess,
+        "skipped": False,
         "duration_s": seconds,
         "test_count": 1,
     }
@@ -518,7 +519,7 @@ def test_stale_map_covers_both_intervals_and_pushes_are_full_or_skip(tmp_path: P
 
 
 def test_cache_restore_keys_follow_first_parent_history(tmp_path: Path) -> None:
-    """Run the workflow step against real history, including a detached PR merge checkout."""
+    """Both restore attempts stay within the cache action's 10-key limit and preserve ancestry order."""
     repo = _init_repo(tmp_path)
     main = [_commit(repo, {"main.txt": str(i)}) for i in range(18)]
     _git(repo, "switch", "-qc", "side", main[-3])
@@ -540,6 +541,9 @@ def test_cache_restore_keys_follow_first_parent_history(tmp_path: Path) -> None:
         ("pull_request", merge, base, main[::-1]),
         ("pull_request", pr, pr, [base, *main[::-1]]),
         ("push", merge, merge, [base, *main[::-1]]),
+        ("push", main[0], main[0], []),
+        ("push", main[9], main[9], main[:9][::-1]),
+        ("push", main[10], main[10], main[:10][::-1]),
     ):
         output.unlink(missing_ok=True)
         _git(repo, "switch", "-q", "--detach", checkout)
@@ -550,12 +554,23 @@ def test_cache_restore_keys_follow_first_parent_history(tmp_path: Path) -> None:
             timeout=10,
             env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
         )
-        assert output.read_text().splitlines() == [
+        primary = [
             f"key=tia-map-v3-{key_base}",
             "restore_keys<<EOF",
-            *(f"tia-map-v3-{sha}" for sha in ancestors[:15]),
+            *(f"tia-map-v3-{sha}" for sha in ancestors[:9]),
             "EOF",
         ]
+        fallback = (
+            [
+                f"fallback_key=tia-map-v3-{ancestors[9]}",
+                "fallback_restore_keys<<EOF",
+                *(f"tia-map-v3-{sha}" for sha in ancestors[10:15]),
+                "EOF",
+            ]
+            if len(ancestors) > 9
+            else []
+        )
+        assert output.read_text().splitlines() == primary + fallback
 
 
 def test_no_renames_diff_reports_changed_paths_without_copy_sources(tmp_path: Path) -> None:
@@ -768,7 +783,7 @@ def test_plan_rejects_file_lists_that_are_too_large_for_the_shard_environment(
 
 @pytest.mark.parametrize(
     ("schema", "malformed"),
-    [(2, {}), (3, {"opened": [7]}), (3, {"dirs": "src"}), (3, {"spawns_subprocess": 1})],
+    [(2, {}), (3, {"opened": [7]}), (3, {"dirs": "src"}), (3, {"spawns_subprocess": 1}), (3, {"skipped": 0})],
 )
 def test_tia_map_rejects_old_or_malformed_audit_schema(tmp_path: Path, schema: int, malformed: dict) -> None:
     """An old or partial audit map must not silently disable the new dependency tracking."""
@@ -906,6 +921,45 @@ def test_root_conftest_cached_fixture_replays_its_own_dynamic_requests(tmp_path:
     assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
 
 
+@pytest.mark.parametrize("dynamic", [False, True], ids=["setup", "call"])
+def test_cached_fixture_skips_do_not_hide_consumers(tmp_path: Path, dynamic: bool) -> None:
+    """Pytest can cache a skip without recording a fixture definition on later consumers."""
+    first, second, other = (f"tests/test_{name}.py" for name in ("first", "second", "other"))
+    target = "src/pkg/availability.py"
+    consumer = (
+        'def test_available(request): assert request.getfixturevalue("available")\n'
+        if dynamic
+        else "def test_available(available): assert available\n"
+    )
+    _write_sources(
+        tmp_path,
+        {
+            "pytest.ini": "[pytest]\npythonpath = src\n",
+            "tests/conftest.py": """
+            import pytest
+
+            @pytest.fixture(scope="session")
+            def available():
+                from pkg.availability import ENABLED
+                if not ENABLED:
+                    pytest.skip("unavailable")
+                return ENABLED
+            """,
+            target: "ENABLED = False\n",
+            first: consumer,
+            second: consumer + "\ndef test_always_runs(): pass\n",
+            other: "def test_ok(): pass\n",
+        },
+    )
+    report = _probe_serial(tmp_path, first, second, other)
+    _write(tmp_path, target, "ENABLED = True\n")
+    assert pytest_plan._select(tmp_path, {target}, set(report), report)[0] == {first, second}
+    assert report[first]["skipped"]
+    assert report[second]["skipped"]
+    updated = _probe_serial(tmp_path, first, second)
+    assert not any(row["skipped"] for row in updated.values())
+
+
 @pytest.mark.parametrize(
     ("expression", "scope"),
     [
@@ -971,6 +1025,27 @@ def test_root_conftest_eager_definition_dependencies_are_module_scoped(tmp_path:
     reverse = {f"{conftest}::Example": {used}, f"{conftest}::helper": {used}}
     matched = pytest_plan._python_tests(tmp_path, eager | deferred, {used, other}, reverse)
     assert matched == ({path: {used, other} for path in eager} | {path: {used} for path in deferred})
+
+
+def test_root_conftest_worker_hook_dependencies_select_non_fixture_users(tmp_path: Path) -> None:
+    """Dependencies of controller hooks are not limited to tests using the same worker helper."""
+    target = "tests/support/postgres.py"
+    _write_sources(
+        tmp_path,
+        {
+            target: "def configure_postgres_worker(node): pass\n",
+            "tests/conftest.py": """
+            def pytest_configure_node(node):
+                _configure_worker(node)
+
+            def _configure_worker(node):
+                from tests.support.postgres import configure_postgres_worker
+                configure_postgres_worker(node)
+            """,
+        },
+    )
+    files = {"tests/test_uses_postgres.py": _row(target), "tests/test_other.py": _row()}
+    assert pytest_plan._select(tmp_path, {target}, set(files), files)[0] == set(files)
 
 
 def test_root_conftest_qualified_global_reads_follow_reexports(tmp_path: Path) -> None:
@@ -1647,3 +1722,5 @@ def test_probe_records_phases_and_revisits_in_real_workers_then_merges(tmp_path:
     assert merged["duration_s"] > 0
     assert merged["test_count"] == 4
     assert data["files"][skipped]["test_count"] == 0
+    assert data["files"][skipped]["skipped"]
+    assert not merged["skipped"]

@@ -133,6 +133,7 @@ def _read_map(path: Path) -> dict:
             and all(
                 all(_strings(row[key]) for key in ("executed", "opened", "dirs"))
                 and isinstance(row["spawns_subprocess"], bool)
+                and isinstance(row["skipped"], bool)
                 and math.isfinite(row["duration_s"])
                 and row["duration_s"] >= 0
                 and isinstance(row["test_count"], int)
@@ -560,7 +561,11 @@ def _conftest_facts(source: bytes) -> Iterator[tuple[str, _StaticFacts]]:
     global_imports: tuple[_Import, ...] = ()
     for owner in references:
         # Cached fixtures can call private helpers without hitting PY_START in every consumer.
-        reachable, pending = {owner}, [owner]
+        reachable = {owner}
+        if owner == _MODULE:
+            # Root conftest hooks can run before item attribution, including on the xdist controller.
+            reachable.update(name for name in references if name.startswith("pytest_"))
+        pending = list(reachable)
         while pending:
             new = references[pending.pop()] - reachable
             reachable.update(new)
@@ -781,7 +786,8 @@ def _select(
                 return tests, f"No tracked test consumers for Python file {path!r}"
             selected.update(consumers)
         # A child process can load runnable test modules as well as source and helpers.
-        selected.update(test for test in mapped if files[test]["spawns_subprocess"])
+        # A cached skip can also hide fixture dependencies from the probe, in setup or the test body.
+        selected.update(test for test in mapped if files[test]["spawns_subprocess"] or files[test]["skipped"])
     return selected, "TIA dependency edges and audited path rules" if selected else "No affected test files"
 
 

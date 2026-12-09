@@ -32,25 +32,40 @@ jobs:
           filter: blob:none
       - name: Compute ancestor-only TIA cache keys
         id: tia_keys
+        shell: bash
         run: |
           base=$(git rev-parse --verify HEAD)
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             base=$(git rev-parse --verify HEAD^1)
           fi
+          candidates=$(git rev-list --first-parent -n 16 "$base" | sed 's/^/tia-map-v3-/')
+          keys=()
+          while IFS= read -r key; do keys+=("$key"); done <<< "$candidates"
           {
-            printf 'key=tia-map-v3-%s\nrestore_keys<<EOF\n' "$base"
-            git rev-list --first-parent --skip=1 -n 15 "$base" | sed 's/^/tia-map-v3-/'
-            printf 'EOF\n'
+            # The cache action accepts at most 10 keys, including the primary key.
+            printf 'key=%s\n' "${keys[0]}"
+            printf '%s\n' 'restore_keys<<EOF' "${keys[@]:1:9}" EOF
+            if ((${#keys[@]} > 10)); then
+              printf 'fallback_key=%s\n' "${keys[10]}"
+              printf '%s\n' 'fallback_restore_keys<<EOF' "${keys[@]:11}" EOF
+            fi
           } >> "$GITHUB_OUTPUT"
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - uses: actions/cache/restore@v5
+        id: tia_cache
         with:
           path: .mindroom-ci/tia-map.json.gz
           key: ${{ steps.tia_keys.outputs.key }}
           restore-keys: ${{ steps.tia_keys.outputs.restore_keys }}
+      - uses: actions/cache/restore@v5
+        if: steps.tia_keys.outputs.fallback_key != '' && steps.tia_cache.outputs.cache-matched-key == ''
+        with:
+          path: .mindroom-ci/tia-map.json.gz
+          key: ${{ steps.tia_keys.outputs.fallback_key }}
+          restore-keys: ${{ steps.tia_keys.outputs.fallback_restore_keys }}
       - name: Select affected tests and pack shards
         id: plan
         env:

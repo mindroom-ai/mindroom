@@ -345,14 +345,20 @@ def test_pytest_restores_only_base_cache_keys_after_blobless_checkout() -> None:
     plan = jobs["plan"]["steps"]
     checkout = next(step for step in plan if step.get("uses") == "actions/checkout@v5")
     keys = next(step for step in plan if step.get("id") == "tia_keys")
-    restore = next(step for step in plan if step.get("uses") == "actions/cache/restore@v5")
+    restore, fallback = [step for step in plan if step.get("uses") == "actions/cache/restore@v5"]
     save = next(step for step in jobs["save-tia-map"]["steps"] if step.get("uses") == "actions/cache/save@v5")
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0, "filter": "blob:none"}
-    assert plan.index(checkout) < plan.index(keys) < plan.index(restore)
+    assert plan.index(checkout) < plan.index(keys) < plan.index(restore) < plan.index(fallback)
     assert restore["with"]["key"] == "${{ steps.tia_keys.outputs.key }}"
     assert restore["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.restore_keys }}"
+    assert (
+        fallback["if"]
+        == f"steps.tia_keys.outputs.fallback_key != '' && steps.{restore['id']}.outputs.cache-matched-key == ''"
+    )
+    assert fallback["with"]["key"] == "${{ steps.tia_keys.outputs.fallback_key }}"
+    assert fallback["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.fallback_restore_keys }}"
     assert save["with"]["key"] == "tia-map-v3-${{ github.sha }}"
-    assert restore["with"]["path"] == save["with"]["path"]
+    assert restore["with"]["path"] == fallback["with"]["path"] == save["with"]["path"]
 
 
 def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:

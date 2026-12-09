@@ -35,12 +35,21 @@ class _Entry(TypedDict):
     opened: set[str]
     dirs: set[str]
     spawns_subprocess: bool
+    skipped: bool
     duration_s: float
     test_count: int
 
 
 def _entry() -> _Entry:
-    return _Entry(executed=set(), opened=set(), dirs=set(), spawns_subprocess=False, duration_s=0.0, test_count=0)
+    return _Entry(
+        executed=set(),
+        opened=set(),
+        dirs=set(),
+        spawns_subprocess=False,
+        skipped=False,
+        duration_s=0.0,
+        test_count=0,
+    )
 
 
 def _serializable(files: dict[str, _Entry]) -> dict[str, dict]:
@@ -212,6 +221,10 @@ class _Probe:
         row["duration_s"] += max(0.0, call.stop - call.start)
         row["test_count"] += call.when == "call"
 
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped:
+            self.files[report.nodeid.split("::", 1)[0]]["skipped"] = True
+
     def close(self) -> None:
         self.active = None
         global _ACTIVE_PROBE
@@ -296,6 +309,7 @@ def _merge(args: argparse.Namespace) -> None:
                 for field in ("executed", "opened", "dirs"):
                     merged[field].update(row[field])
                 merged["spawns_subprocess"] |= row["spawns_subprocess"]
+                merged["skipped"] |= row["skipped"]
                 merged["duration_s"] += row["duration_s"]
                 merged["test_count"] += row["test_count"]
                 found = True
