@@ -78,7 +78,7 @@ def _receipt_current(receipt: Path) -> bool:
 
 def _read_session(path: Path) -> _Session:
     payload = _read_json_object(path)
-    parse_tool_execution_identity_payload(payload.get("owner"), error_prefix="Subagent owner")
+    owner = parse_tool_execution_identity_payload(payload.get("owner"), error_prefix="Subagent owner")
     parent_run_id = payload.get("parent_run_id")
     if parent_run_id is not None and (not isinstance(parent_run_id, str) or not parent_run_id):
         msg = "Invalid subagent parent run ID"
@@ -93,6 +93,9 @@ def _read_session(path: Path) -> _Session:
     if not isinstance(child.status, str) or not isinstance(child.parent_requirement_id, str):
         msg = "Invalid subagent status or parent requirement ID"
         raise TypeError(msg)
+    if child.parent_requirement_id and not owner.session_id:
+        msg = "Subagent owner.session_id must be a non-empty string"
+        raise ValueError(msg)
     return _Session(path, payload, child, subagent_owner(child_execution_identity(child)))
 
 

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, patch, sentinel
 from uuid import uuid4
 
 import pytest
@@ -1318,8 +1318,11 @@ async def test_a_legacy_pause_with_unhashable_status_withholds_the_receipt(tmp_p
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        pytest.param("owner", None, id="missing-owner"),
+        pytest.param("owner", sentinel.missing, id="missing-owner"),
         pytest.param("owner", {"channel": "matrix", "agent_name": "leader", "session_id": 123}, id="malformed-owner"),
+        pytest.param("owner.session_id", sentinel.missing, id="missing-owner-session-id"),
+        pytest.param("owner.session_id", None, id="null-owner-session-id"),
+        pytest.param("owner.session_id", "", id="empty-owner-session-id"),
         pytest.param("parent_run_id", "", id="empty-parent-run-id"),
         pytest.param("parent_run_id", 123, id="non-string-parent-run-id"),
     ],
@@ -1330,18 +1333,20 @@ async def test_invalid_legacy_handle_withholds_the_receipt_and_stamp(tmp_path: P
     config = _config(paths)
     path = await _legacy_audit_wait(config, paths, _leader_identity(), "unrelated-run")
     payload = json.loads(path.read_text())
-    if value is None:
-        del payload[field]
+    section, _, key = field.rpartition(".")
+    target = payload[section] if section else payload
+    if value is sentinel.missing:
+        del target[key]
     else:
-        payload[field] = value
-    before = json.dumps(payload)
-    path.write_text(before)
+        target[key] = value
+    before = json.dumps(payload).encode()
+    path.write_bytes(before)
 
     blockers: list[str] = []
     async with _open_journal(tmp_path / "journal.db") as store:
         await backfill_legacy_subagent_parent_runs(store, config, paths, blockers=blockers)
 
-    assert path.read_text() == before
+    assert path.read_bytes() == before
     assert blockers == ["subagent_parent_runs: could not verify every legacy binding"]
     assert not (tracking_dir(paths) / "subagent_parent_runs_backfilled.json").exists()
     [volume] = finalize_storage_format(paths, blockers=blockers)
