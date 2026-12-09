@@ -38,7 +38,7 @@ from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
-from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
 from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -503,6 +503,10 @@ async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api
         models={"default": {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}},
         authorization={"aliases": {_ALICE: [alias]}},
     )
+    write_codex_auth(
+        shared_codex_home(api.paths.storage_root),
+        {"auth_mode": "chatgpt", "tokens": {"access_token": "stored-shared-access", "refresh_token": "saved"}},
+    )
     assert (await api.request("GET", alias)).json()["enabled"] is False
     api.build.side_effect = _REAL_BUILD_MODEL_PROVIDER
     missing = await api.request("POST", alias)
@@ -518,6 +522,17 @@ async def test_personal_codex_uses_only_the_canonical_requesters_login(api: _Api
     assert (await api.request("GET", _BOB)).json()["enabled"] is False
     assert (await api.request("POST", alias)).status_code == 200
     assert api.build.call_args.kwargs["execution_identity"].requester_id == _ALICE
+
+
+async def test_composer_shared_codex_readiness_uses_dashboard_credentials(api: _Api) -> None:
+    """Both users see shared readiness, but only a usable saved login enables composer."""
+    api.publish(models={"default": {"provider": "codex", "id": "gpt-6.2-sol"}})
+    home = shared_codex_home(api.paths.storage_root)
+    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": "expired", "refresh_token": "saved"}})
+    for user in (_ALICE, _BOB):
+        assert (await api.request("GET", user)).json()["enabled"] is True
+    (home / "auth.json").write_bytes(b"unreadable")
+    assert (await api.request("GET")).json()["enabled"] is False
 
 
 @pytest.mark.parametrize("budget_ready", [False, True])

@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.tool_system.declarations import FunctionDisableRule
+
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
@@ -19,6 +21,7 @@ __all__ = [
     "JIRA_PROJECT_KEY_PATTERN",
     "AtlassianSpaces",
     "UnconfinableQueryError",
+    "atlassian_disabled_function_rules",
     "space_limit_sentence",
 ]
 
@@ -28,6 +31,19 @@ _KEY_PATTERNS = {"jira": JIRA_PROJECT_KEY_PATTERN, "confluence": CONFLUENCE_SPAC
 _QUERY_FIELDS = {"jira": "project", "confluence": "space"}
 _EXAMPLE_KEYS = {"jira": "ENG", "confluence": "DOCS"}
 _ORDER_BY_PATTERN = re.compile(r"order\s+by\b", re.IGNORECASE)
+
+
+def atlassian_disabled_function_rules(*, prefix: str = "") -> tuple[FunctionDisableRule, ...]:
+    """Declare the functions omitted by an empty space list or read-only mode."""
+    return (
+        FunctionDisableRule("write", (f"{prefix}jira_write", f"{prefix}confluence_write")),
+        FunctionDisableRule("jira_spaces", (f"{prefix}jira_read", f"{prefix}jira_write"), when="empty_list"),
+        FunctionDisableRule(
+            "confluence_spaces",
+            (f"{prefix}confluence_read", f"{prefix}confluence_write"),
+            when="empty_list",
+        ),
+    )
 
 
 def _space_keys(product: AtlassianProduct, value: object) -> tuple[str, ...] | None:

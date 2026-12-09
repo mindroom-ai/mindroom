@@ -8,10 +8,12 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ModelAccounts } from "./ModelAccounts";
+import { setSignedInUser } from "./request";
 import type {
   ModelAccount,
   ModelAccountChallenge,
   ModelAccountsResponse,
+  SharedModelAccount,
 } from "./types";
 
 const path = "/api/connections/model-accounts";
@@ -40,14 +42,16 @@ const pending = (expiresIn = 900): ModelAccountChallenge => ({
   status: "pending",
   error: null,
 });
-const json = (value: ModelAccountsResponse | ModelAccountChallenge) =>
-  new Response(JSON.stringify(value));
+const json = <A extends ModelAccount>(
+  value: ModelAccountsResponse<A> | ModelAccountChallenge,
+) => new Response(JSON.stringify(value));
 const requests = () =>
   vi.mocked(fetch).mock.calls.filter(([url]) => url === path);
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => act(async () => fireEvent.click(button(name)));
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
-const show = () => act(async () => render(<ModelAccounts />));
+const show = (shared = false) =>
+  act(async () => render(<ModelAccounts shared={shared} />));
 
 let account: ModelAccount | null;
 let read: () => Response | Promise<Response>;
@@ -93,6 +97,7 @@ afterEach(() => {
   window.location.hash = "";
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  setSignedInUser(null);
 });
 
 it("renders nothing when there are no user-scoped model accounts", async () => {
@@ -369,4 +374,104 @@ it("stops on a polling error and lets the user retry the status request", async 
   await click("Retry status");
   expect(screen.getByText("Connected · pro")).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+const dashboardPath = "/api/model-accounts";
+const dashboardHost: SharedModelAccount = {
+  ...disconnected,
+  models: [],
+  active_source: "host",
+  host_fallback_connected: true,
+  host_fallback_plan_type: "plus",
+};
+
+it("lets an administrator override host fallback before any models are configured, with cancellable dashboard polls", async () => {
+  setSignedInUser("@visitor:example.org");
+  vi.mocked(fetch)
+    .mockResolvedValueOnce(json({ accounts: [dashboardHost] }))
+    .mockResolvedValueOnce(json(pending()))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  await show(true);
+  expect(
+    screen.getByRole("heading", { name: "Shared Model Connections" }),
+  ).toBeVisible();
+  expect(screen.getByText(/consume the active ChatGPT account/)).toBeVisible();
+  expect(screen.getByText("Using host CLI login · plus")).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Disconnect" }),
+  ).not.toBeInTheDocument();
+  await click("Connect Codex");
+  expect(screen.getByText(code)).toBeVisible();
+  await advance(2500);
+  expect(fetch).toHaveBeenNthCalledWith(
+    2,
+    `${dashboardPath}/codex/connect`,
+    expect.objectContaining({
+      credentials: "same-origin",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
+  const [path, options] = vi.mocked(fetch).mock.calls[2];
+  expect(path).toBe(dashboardPath);
+  expect(options?.signal?.aborted).toBe(false);
+  cleanup();
+  expect(options?.signal?.aborted).toBe(true);
+});
+
+it.each([true, false])(
+  "explains dashboard-managed credentials and safely disconnects (usable: %s)",
+  async (usable) => {
+    const saved: SharedModelAccount = {
+      ...dashboardHost,
+      models: ["sol"],
+      active_source: "dashboard",
+      has_credentials: true,
+      connected: usable,
+      plan_type: usable ? "pro" : null,
+    };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(json({ accounts: [saved] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      // The badge should update optimistically, even before the status read returns.
+      .mockImplementationOnce(() => new Promise(() => {}));
+    await show(true);
+    expect(screen.getByText("Models: sol")).toBeVisible();
+    expect(
+      screen.getByText(
+        usable
+          ? "Connected (Dashboard-managed) · pro"
+          : "Stored dashboard login needs attention",
+      ),
+    ).toBeVisible();
+    if (!usable) expect(screen.getByText(/blocks host fallback/)).toBeVisible();
+    expect(button("Reconnect")).toBeEnabled();
+    await click("Disconnect");
+    const dialog = screen.getByRole("dialog", { name: /Disconnect Codex/ });
+    expect(dialog).toHaveTextContent(
+      "Host CLI files (CODEX_HOME or ~/.codex) are never modified.",
+    );
+    expect(dialog).toHaveTextContent(
+      "If a host CLI login exists, it will become active again.",
+    );
+    await act(async () =>
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Disconnect" }),
+      ),
+    );
+    expect(fetch).toHaveBeenCalledWith(
+      `${dashboardPath}/codex/disconnect`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(screen.getByText("Using host CLI login · plus")).toBeVisible();
+  },
+);
+
+it("uses an administrator-specific 403 message and keeps status retry available", async () => {
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await show(true);
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Administrator access required.",
+  );
+  expect(button("Retry status")).toBeEnabled();
 });

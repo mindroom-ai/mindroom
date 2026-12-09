@@ -1,0 +1,189 @@
+"""Exercise the kind image preparation script without building real images."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[1]
+_DOCKERFILES = {
+    "platform-frontend": "saas-platform/Dockerfile.platform-frontend",
+    "platform-backend": "saas-platform/Dockerfile.platform-backend",
+    "mindroom": "local/instances/deploy/Dockerfile.mindroom",
+    "mindroom-minimal": "local/instances/deploy/Dockerfile.mindroom-minimal",
+}
+_IMAGES = {name: f"ghcr.io/mindroom-ai/{name}:latest" for name in (*_DOCKERFILES, "mindroom-tuwunel")}
+_FAKE_TOOL = """
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+state = Path(os.environ["SMOKE_TEST_STATE"])
+mode = os.environ["SMOKE_TEST_MODE"]
+args = sys.argv[1:]
+with (state / "calls.jsonl").open("a") as calls:
+    print(json.dumps(args), file=calls)
+
+
+def model_plugin():
+    # Model a CLI that waits for its plugin to stop rather than handling TERM itself.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if child := os.fork():
+        _, status = os.waitpid(child, 0)
+        sys.exit(os.waitstatus_to_exitcode(status))
+
+
+def mark_on_term(name):
+    def stop(*_):
+        (state / f"{name}.stopped").touch()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
+def wait_for_cleanup():
+    signal.alarm(5)  # Don't leave a fake job behind if cleanup regresses.
+    signal.pause()
+
+
+def cancel_archive(stage):
+    if mode == f"cancel-{stage}":
+        script_pid = os.getppid()
+        model_plugin()
+        mark_on_term(stage)
+        os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
+        wait_for_cleanup()
+
+
+if args[0] == "version":
+    print("linux/arm64")
+elif args[:2] == ["image", "save"]:
+    Path(args[args.index("--output") + 1]).touch()
+    cancel_archive("save")
+elif args[:2] == ["load", "image-archive"]:
+    assert Path(args[2]).is_file()
+    cancel_archive("load")
+else:
+    image = args[args.index("-t") + 1] if "-t" in args else args[-1]
+    name = image.rsplit("/", 1)[-1].split(":")[0]
+    print(f"start {name}", flush=True)
+
+    if mode == "cancel-build" and name == "platform-frontend":
+        model_plugin()
+    mark_on_term(name)
+    (state / f"{name}.started").touch()
+    # A barrier, not a timing threshold: no job can finish until all five have started.
+    deadline = time.monotonic() + 5
+    while len(list(state.glob("*.started"))) < 5:
+        if time.monotonic() > deadline:
+            sys.exit("image jobs did not start in parallel")
+        time.sleep(0.01)
+    if mode == "cancel-build":
+        if name == "mindroom-tuwunel":
+            os.kill(os.getppid(), int(os.environ["SMOKE_TEST_SIGNAL"]))
+        wait_for_cleanup()
+    print(f"end {name}", file=sys.stderr)
+    if mode == "failure" and name == "platform-backend":
+        print("synthetic build failure", file=sys.stderr)
+        sys.exit(17)
+"""
+
+
+@pytest.mark.parametrize(
+    ("mode", "cancel_signal"),
+    [
+        ("build", None),
+        ("buildx", None),
+        ("pull", None),
+        ("failure", None),
+        ("cancel-build", signal.SIGTERM),
+        ("cancel-save", signal.SIGTERM),
+        ("cancel-load", signal.SIGINT),
+        ("cancel-load", signal.SIGHUP),
+    ],
+)
+def test_build_load_images(
+    mode: str,
+    cancel_signal: signal.Signals | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Start each image job together, then import one archive only on success."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    for name in ("docker", "kind"):
+        command = tmp_path / name
+        command.write_text(f"#!{sys.executable}\n{_FAKE_TOOL}", encoding="utf-8")
+        command.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setenv("SMOKE_TEST_STATE", str(tmp_path))
+    monkeypatch.setenv("SMOKE_TEST_MODE", mode)
+    monkeypatch.setenv("TUWUNEL_IMAGE", _IMAGES["mindroom-tuwunel"])
+    monkeypatch.setenv("BUILD_PLATFORM_IMAGES", "0" if mode == "pull" else "1")
+    monkeypatch.setenv("BUILD_MINDROOM_IMAGES", "0" if mode == "pull" else "1")
+    monkeypatch.delenv("USE_DOCKER_BUILDX", raising=False)
+    use_buildx = mode in {"buildx", "cancel-build"}
+    if use_buildx:
+        monkeypatch.setenv("USE_DOCKER_BUILDX", "1")
+    if cancel_signal is not None:
+        monkeypatch.setenv("SMOKE_TEST_SIGNAL", str(int(cancel_signal)))
+
+    result = subprocess.run(
+        ["bash", "cluster/k8s/kind/build_load_images.sh"],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    expected_status = 17 if mode == "failure" else 0
+    if cancel_signal is not None:
+        expected_status = 128 + cancel_signal
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    assert not list(scratch.iterdir()), "The temporary logs and archive must be cleaned up"
+    stopped = {path.stem for path in tmp_path.glob("*.stopped")}
+    if mode == "cancel-build":
+        assert stopped == set(_IMAGES)
+    else:
+        for name in _IMAGES:
+            assert f"start {name}\nend {name}\n" in result.stdout
+        if cancel_signal is not None:
+            assert stopped == {mode.removeprefix("cancel-")}
+
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert calls[0] == ["version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"]
+    build = ["buildx", "build", "--load", "--platform", "linux/arm64"] if use_buildx else ["build"]
+    expected_jobs = [
+        [*build, "-t", image, "-f", _DOCKERFILES[name], "."]
+        if mode != "pull" and name in _DOCKERFILES
+        else ["pull", image]
+        for name, image in _IMAGES.items()
+    ]
+    assert sorted(calls[1:6]) == sorted(expected_jobs)
+
+    if mode == "failure":
+        assert "synthetic build failure" in result.stdout
+    if mode in {"failure", "cancel-build"}:
+        assert not calls[6:], "Do not load any images if a build job failed or was cancelled"
+        return
+
+    save, *loads = calls[6:]
+    archive = save[5]
+    assert save == [
+        "image",
+        "save",
+        "--platform",
+        "linux/arm64",
+        "--output",
+        archive,
+        *[image for name, image in _IMAGES.items() if name != "mindroom-minimal"],
+    ]
+    assert loads == ([] if mode == "cancel-save" else [["load", "image-archive", archive, "--name", "mindroom"]])

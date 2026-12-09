@@ -171,6 +171,7 @@ from mindroom.tool_system.context_scope import CurrentCall, current_call, get_to
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
     ConfigField,
+    FunctionDisableRule,
     SetupType,
     ToolCategory,
     ToolExecutionTarget,
@@ -278,6 +279,7 @@ __all__ = [
     "File",
     "FinalResponseDraft",
     "FinalResponseTransformContext",
+    "FunctionDisableRule",
     "GoogleWorkspaceConfig",
     "HelperResult",
     "HookBindings",

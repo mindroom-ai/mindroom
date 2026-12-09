@@ -46,12 +46,23 @@ from mindroom.desktop.protocol import (
     EncryptedDesktopMedia,
 )
 from mindroom.tool_system.tool_function import ToolValue
+from tests.support.playwright_browser import (  # noqa: F401 - pytest fixtures
+    playwright_driver_only,
+    reuse_chromium_profiles,
+    shared_chromium_fixture,
+)
 from tests.test_desktop_client import FakeClient
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.matrix.device_identity import PinnedMatrixDevice
+
+
+pytestmark = [
+    pytest.mark.asyncio(loop_scope="module"),
+    pytest.mark.usefixtures("playwright_driver_only", "reuse_chromium_profiles"),
+]
 
 
 def _chromium_executable() -> Path:
@@ -120,7 +131,6 @@ def _set_tab_timeout(provider: _LocalPlaywrightDesktopBrowser, target_id: str, t
     tab.page.set_default_timeout(timeout_ms)
 
 
-@pytest.mark.asyncio
 async def test_timed_wait_stops_when_the_tab_closes(tmp_path: Path) -> None:
     """Closing a tab interrupts its pending delay, even without a follow-up observation."""
     async with _local_browser(tmp_path) as provider:
@@ -139,7 +149,6 @@ async def test_timed_wait_stops_when_the_tab_closes(tmp_path: Path) -> None:
             await tab.page.close()
 
 
-@pytest.mark.asyncio
 async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery(tmp_path: Path) -> None:  # noqa: PLR0915
     """act(kind='batch', observation='snapshot') finishes multi-step forms in 1 call and recovers on failure."""
     html = """<!doctype html><html><head><title>Batch Form</title></head><body>
@@ -312,7 +321,6 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         assert await provider.registry.tabs[target_id].page.locator("#locked").input_value() == ""
 
 
-@pytest.mark.asyncio
 async def test_resilient_fill_formatted_readonly_disabled_maxlength_and_controlled(tmp_path: Path) -> None:
     """resilient_fill preserves formatted/maxlength inputs, rejects readonly/disabled, and handles controlled inputs."""
     html = """<!doctype html><html><head><title>Fill Regressions</title></head><body>
@@ -497,7 +505,6 @@ async def test_resilient_fill_formatted_readonly_disabled_maxlength_and_controll
         assert "World" in ed_map["inSlow"]
 
 
-@pytest.mark.asyncio
 async def test_hidden_checkbox_safety_overlay_blocking_and_open_select(tmp_path: Path) -> None:
     """Hidden checkboxes toggle safely without clicking label links; full-viewport overlays still block clicks."""
     html = """<!doctype html><html><head><title>Click Safety</title><style>
@@ -612,7 +619,6 @@ async def test_hidden_checkbox_safety_overlay_blocking_and_open_select(tmp_path:
         assert covered_clicks.payload["result"] == 0
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("overlay", ["persistent", "transient", "absent"])
 async def test_foreground_css_click_respects_overlay_on_aria_hidden_button(tmp_path: Path, overlay: str) -> None:
     """A covered raw selector reports the blocker quickly without losing transient-overlay retries."""
@@ -650,7 +656,6 @@ async def test_foreground_css_click_respects_overlay_on_aria_hidden_button(tmp_p
         assert await page.evaluate("document.body.dataset.clicked") == (None if overlay == "persistent" else "yes")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
 async def test_foreground_css_click_on_aria_hidden_icon_hits_button(tmp_path: Path, nested: bool) -> None:
     """A pointer-transparent icon may delegate a foreground click to its containing button."""
@@ -668,7 +673,6 @@ async def test_foreground_css_click_on_aria_hidden_icon_hits_button(tmp_path: Pa
         assert await page.locator("#save").get_attribute("data-clicked") == "true"
 
 
-@pytest.mark.asyncio
 async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_refs(tmp_path: Path) -> None:
     """Unknown snapshot ref and detached DOM element attach a fresh snapshot; ordinary timeouts do not."""
     # Narrow stale-ref detection unit checks.
@@ -744,7 +748,6 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
         assert status.payload["result"] == "clicked-fresh"
 
 
-@pytest.mark.asyncio
 async def test_screenshot_downscales_retina_and_large_viewports_cleanly(tmp_path: Path) -> None:
     """Model-visible screenshots downscale to <= 1568px while saved host artifacts preserve full resolution."""
     html = "<!doctype html><html><body style='background:linear-gradient(90deg,#123,#def);height:1600px;'><h1>HiDPI</h1></body></html>"
@@ -783,7 +786,6 @@ async def test_screenshot_downscales_retina_and_large_viewports_cleanly(tmp_path
             assert img.format == "JPEG"
 
 
-@pytest.mark.asyncio
 async def test_host_screenshot_preserves_full_resolution_artifact_on_disk(tmp_path: Path) -> None:
     """Host screenshot saves the full 2200x1400 PNG to disk while returning a <=1568px image to the model."""
     html = "<!doctype html><html><body style='background:linear-gradient(90deg,#123,#def);height:1600px;'><h1>HiDPI</h1></body></html>"
@@ -826,7 +828,6 @@ async def test_host_screenshot_preserves_full_resolution_artifact_on_disk(tmp_pa
             await browser.close()
 
 
-@pytest.mark.asyncio
 async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_clicks_fast(tmp_path: Path) -> None:
     """Post-action settle waits for ~150ms SPA fetch and chained DOM updates before returning observation='snapshot'."""
 
@@ -902,7 +903,6 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
         assert elapsed_ms < 500
 
 
-@pytest.mark.asyncio
 async def test_browser_settle_tracks_requests_cleans_up_listeners_and_caps_settle_ms() -> None:
     """browser_settle_scope tracks in-flight page requests, removes listeners cleanly, and caps settle_ms."""
     assert normalize_settle_ms(None) == DEFAULT_SETTLE_MAX_WAIT_MS
@@ -958,7 +958,6 @@ async def test_browser_settle_tracks_requests_cleans_up_listeners_and_caps_settl
     assert all(not handlers for handlers in fake.listeners.values())
 
 
-@pytest.mark.asyncio
 async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargetable_validation(tmp_path: Path) -> None:
     """Batch, settle, observation='snapshot', and stale-ref recovery integrate cleanly with CDP Shadow DOM refs."""
     html = """<!doctype html><html><head><title>Shadow Batch</title></head><body>
@@ -1078,7 +1077,6 @@ async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargeta
         assert "Shadow Vanish" not in str(stale_shadow_exc.value)
 
 
-@pytest.mark.asyncio
 async def test_hidden_checkbox_behind_modal_overlay_cannot_be_toggled_but_unobstructed_can(tmp_path: Path) -> None:
     """Hidden checkboxes behind a full-viewport modal overlay fail and stay unchecked; unobstructed ones toggle."""
     html = """<!doctype html><html><head><title>Hidden Overlay Guard</title><style>
@@ -1145,7 +1143,6 @@ async def test_hidden_checkbox_behind_modal_overlay_cannot_be_toggled_but_unobst
             assert checked.payload["result"] is True
 
 
-@pytest.mark.asyncio
 async def test_cancelled_contenteditable_beforeinput_fails_and_preserves_original_text(tmp_path: Path) -> None:
     """A contenteditable element whose beforeinput calls preventDefault() must fail without mutating text."""
     html = """<!doctype html><html><head><title>Cancelled BeforeInput</title></head><body>
@@ -1196,7 +1193,6 @@ async def test_cancelled_contenteditable_beforeinput_fails_and_preserves_origina
         assert allowed_text.payload["result"] == "Updated Text"
 
 
-@pytest.mark.asyncio
 async def test_batch_prevalidation_rejects_malformed_fill_fields_and_invalid_click_button(tmp_path: Path) -> None:
     """Malformed fill entries and unsupported click buttons (including Shadow DOM refs) fail before step 0."""
     html = """<!doctype html><html><head><title>Prevalidation</title></head><body>
@@ -1290,7 +1286,6 @@ async def test_batch_prevalidation_rejects_malformed_fill_fields_and_invalid_cli
         assert state.payload["result"] == {"first": "", "clicks": 0}
 
 
-@pytest.mark.asyncio
 async def test_desktop_return_attachment_preserves_full_resolution_and_downscales_model_copy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1423,7 +1418,6 @@ async def test_desktop_return_attachment_preserves_full_resolution_and_downscale
             assert model_img.height == 998
 
 
-@pytest.mark.asyncio
 async def test_host_element_screenshot_caps_long_edge_even_when_full_page_requested(tmp_path: Path) -> None:
     """Host element screenshot ignores fullPage for downscaling so tall elements cap their long edge at <=1568px."""
     html = (
@@ -1452,7 +1446,6 @@ async def test_host_element_screenshot_caps_long_edge_even_when_full_page_reques
         await host_tool.aclose()
 
 
-@pytest.mark.asyncio
 async def test_settle_never_passes_zero_timeout_and_act_preserves_receipt_on_snapshot_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1581,7 +1574,6 @@ async def _assert_hidden_tab_error_guards(
     assert await page.evaluate("() => document.getElementById('sr-cb').checked") is False
 
 
-@pytest.mark.asyncio
 async def test_hidden_tab_click_hover_drag_obstruction_errors_and_settle(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1700,7 +1692,6 @@ async def test_hidden_tab_click_hover_drag_obstruction_errors_and_settle(
         assert foreground_calls == ["click", "hover", "drag"]
 
 
-@pytest.mark.asyncio
 async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_two_tab_background_no_focus_steal(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1779,7 +1770,6 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
         assert await tab1.page.locator("#drag-cover").count() == 0
 
 
-@pytest.mark.asyncio
 async def test_cdp_click_oopif_attach_failure_is_not_sent() -> None:
     """A frame can still look attached to Playwright after its CDP target has gone."""
     frame = SimpleNamespace(url="https://frame.example.org", is_detached=lambda: False)
@@ -1799,7 +1789,6 @@ async def test_cdp_click_oopif_attach_failure_is_not_sent() -> None:
     attach.assert_awaited_once_with(frame)
 
 
-@pytest.mark.asyncio
 async def test_cdp_click_probe_timeout_invalidates_warm_session() -> None:
     """A timeout before mouse dispatch still detaches the hung session and permits a fresh one."""
     stalled = SimpleNamespace(send=AsyncMock(side_effect=[{}, TimeoutError("probe stalled")]), detach=AsyncMock())
@@ -1817,7 +1806,6 @@ async def test_cdp_click_probe_timeout_invalidates_warm_session() -> None:
     await tab.cdp_session.close()
 
 
-@pytest.mark.asyncio
 async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture_fallback(
     tmp_path: Path,
 ) -> None:
@@ -1957,7 +1945,6 @@ async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture
         assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is False
 
 
-@pytest.mark.asyncio
 async def test_scroll_act_viewport_container_validation_and_batch(tmp_path: Path) -> None:
     """First-class scroll supports viewport, container/ancestor refs, batch steps, and strict schema validation."""
     html = """<!doctype html><html><head><title>Scrollable Page</title><style>
@@ -2085,7 +2072,6 @@ async def test_scroll_act_viewport_container_validation_and_batch(tmp_path: Path
             )
 
 
-@pytest.mark.asyncio
 async def test_default_auto_observation_on_open_navigate_act_opt_out_and_evaluate_default_none(
     tmp_path: Path,
 ) -> None:
@@ -2169,7 +2155,6 @@ async def test_default_auto_observation_on_open_navigate_act_opt_out_and_evaluat
         assert tab.cdp_session._closed is True
 
 
-@pytest.mark.asyncio
 async def test_cdp_click_same_site_cross_origin_iframe_coordinates_and_parent_modal_obstruction(
     tmp_path: Path,
 ) -> None:
@@ -2284,7 +2269,6 @@ async def test_cdp_click_same_site_cross_origin_iframe_coordinates_and_parent_mo
             assert await tab.page.evaluate("() => window.__decoyClicks") == 0
 
 
-@pytest.mark.asyncio
 async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstruction(
     tmp_path: Path,
 ) -> None:
@@ -2407,7 +2391,6 @@ async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstructio
             assert "Fresh page snapshot" in str(caught.value)
 
 
-@pytest.mark.asyncio
 async def test_chromium_live_js_dialogs_alert_confirm_prompt_batch_and_teardown(tmp_path: Path) -> None:  # noqa: PLR0915
     """Real Chromium E2E: alert, confirm, prompt (batch/type/press/action=dialog/pre-arm), stale-ref rejection, diff resume, safe teardown."""
     html = """<!doctype html><html><head><title>Dialog Lab</title></head><body>
@@ -2558,7 +2541,6 @@ async def test_chromium_live_js_dialogs_alert_confirm_prompt_batch_and_teardown(
         assert tab.active_dialog is not None
 
 
-@pytest.mark.asyncio
 async def test_chromium_live_beforeunload_and_external_dialogclosed(tmp_path: Path) -> None:  # noqa: PLR0915
     """Real Chromium E2E: beforeunload interrupts navigate cleanly (cancel + accept) and external dismissal clears state."""
     start_html = """<!doctype html><html><head><title>Start Page</title></head><body>

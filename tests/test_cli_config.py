@@ -31,6 +31,7 @@ import mindroom.constants as constants_module
 import mindroom.workspaces as workspaces_module
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.cli import config as config_cli
+from mindroom.cli import setup_detection
 from mindroom.cli.agent_docs import ensure_config_agent_docs
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.doctor import _check_memory_llm, _validate_vertexai_claude_connection
@@ -72,12 +73,14 @@ from mindroom.providers.credentials import missing_model_api_key_provider
 from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
+from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
 from mindroom.services.config import InstallResult, ServiceManager, ServiceStatus
 from mindroom.startup_errors import MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportStats, failure_for_room, failure_for_target
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.golden_support import httpx2_transport, streamed_reply
+from tests.providers.openai_family_support import unsigned_jwt
 from tests.support.common import normalize_console_output
 from tests.support.config_reload import load_config_yaml
 
@@ -617,8 +620,6 @@ class TestConfigInit:
     @pytest.mark.parametrize(
         ("provider", "matrix_server", "hint"),
         [
-            ("codex", "mindroom.chat", "Run `codex login` before starting MindRoom (Matrix homeserver is prefilled)"),
-            ("codex", "self-hosted", "Set your Matrix homeserver and run `codex login` before starting MindRoom"),
             (
                 "claude_code",
                 "mindroom.chat",
@@ -1237,9 +1238,15 @@ class TestConfigInit:
         assert f"{OWNER_MATRIX_USER_ID_ENV} in the environment is not a valid Matrix user ID" in output
         assert ".env is not a valid" not in output
 
-    def test_init_mindroom_chat_codex_writes_hosted_codex_defaults(self, tmp_path: Path) -> None:
+    def test_init_mindroom_chat_codex_writes_hosted_codex_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Hosted Codex config should use Codex defaults and hosted Matrix settings."""
         target = tmp_path / "config.yaml"
+        monkeypatch.setattr(setup_detection, "_resolve_cli_path", lambda _: None)
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "absent-codex"))
         result = runner.invoke(
             app,
             ["config", "init", "--path", str(target), "--matrix-server", "mindroom.chat", "--provider", "codex"],
@@ -1256,7 +1263,8 @@ class TestConfigInit:
 
         env_content = (tmp_path / ".env").read_text()
         assert "MATRIX_HOMESERVER=https://mindroom.chat" in env_content
-        assert "Run `codex login` before starting MindRoom." in env_content
+        assert "Start MindRoom, then open Admin Dashboard → Credentials → Shared Model Connections" in env_content
+        assert "Optional host fallback: run `codex login`" in env_content
         assert "# CODEX_HOME=~/.codex" in env_content
         assert "\nANTHROPIC_API_KEY=" not in env_content
         assert "\nOPENAI_API_KEY=" not in env_content
@@ -1266,7 +1274,71 @@ class TestConfigInit:
         assert "mindroom run" in output
         assert "mindroom connect --pair-code" not in output
         assert "link to approve" in output
-        assert "codex login" in output
+        assert "Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex" in output
+        assert "codex login" not in output
+
+    @pytest.mark.parametrize("usable", [True, False])
+    def test_init_codex_noninteractive_respects_saved_dashboard_login(self, tmp_path: Path, *, usable: bool) -> None:
+        """Explicit Codex setup probes the saved login even without an interactive wizard."""
+        target = tmp_path / "config.yaml"
+        home = shared_codex_home(tmp_path / "mindroom_data")
+        if usable:
+            write_codex_auth(
+                home,
+                {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+            )
+        else:
+            home.mkdir(parents=True)
+            (home / "auth.json").write_bytes(b"invalid saved login")
+
+        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "codex", "--no-input"])
+        assert result.exit_code == 0, result.output
+        output = normalize_console_output(result.output)
+        recovery = "Reconnect or disconnect shared Codex in the Admin Dashboard"
+        assert (recovery in output) is not usable
+        assert "Connect Codex" not in output
+        assert "codex login" not in output
+
+    @pytest.mark.parametrize("force", [True, False], ids=["replace-env", "keep-env"])
+    def test_init_codex_checks_only_the_host_login_that_will_remain_configured(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        force: bool,
+    ) -> None:
+        """A login configured only in the old .env is not ready if setup replaces that file."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.delenv("CODEX_HOME_FILE", raising=False)
+        host = tmp_path / "host-codex"
+        write_codex_auth(host, {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}})
+        env_path = tmp_path / ".env"
+        env_path.write_text(f"CODEX_HOME={host}\n", encoding="utf-8")
+
+        args = ["config", "init", "--path", str(tmp_path / "config.yaml"), "--provider", "codex", "--no-input"]
+        result = runner.invoke(app, [*args, "--force"] if force else args)
+        assert result.exit_code == 0, result.output
+        assert (f"CODEX_HOME={host}\n" in env_path.read_text(encoding="utf-8")) is not force
+        assert ("Shared Model Connections and choose Connect Codex" in normalize_console_output(result.output)) is force
+
+    def test_init_piped_self_hosted_codex_checks_saved_dashboard_login(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The piped provider picker uses the same readiness probe as --provider codex."""
+        monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: False)
+        monkeypatch.setattr(config_cli, "select", lambda *_: "codex")
+        home = shared_codex_home(tmp_path / "mindroom_data")
+        home.mkdir(parents=True)
+        (home / "auth.json").write_bytes(b"unreadable login")
+        args = ["config", "init", "--path", str(tmp_path / "config.yaml"), "--matrix-server", "self-hosted"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        output = normalize_console_output(result.output)
+        assert "Reconnect or disconnect shared Codex in the Admin Dashboard" in output
+        assert "choose Connect Codex" not in output
 
     def test_init_github_copilot_and_print_alias(self, tmp_path: Path) -> None:
         """Copilot starts with the portable `auto` model and documents its login and token options."""
@@ -2097,7 +2169,7 @@ class TestConfigInit:
         assert loaded_config.agents["mind"].model == "default"
 
         env_content = (tmp_path / ".env").read_text()
-        assert "Run `codex login` before starting MindRoom." in env_content
+        assert "Optional host fallback: run `codex login`" in env_content
         assert "# CODEX_HOME=~/.codex" in env_content
         assert "OPENAI_API_KEY=your-openai-key-here" not in env_content
 
@@ -3572,7 +3644,7 @@ class TestRunFirstRunSetup:
             ("azure", "Azure OpenAI key and endpoint", True),
             ("bedrock_claude", "AWS Bedrock region", True),
             ("vertexai_claude", "Vertex AI project", True),
-            ("codex", "codex login", False),
+            ("codex", "choose Connect Codex", False),
             ("kimi", "/login", False),
             ("ollama", f"ollama pull {OLLAMA_GEMMA}", False),
             ("llama_cpp", "llama.cpp server", False),

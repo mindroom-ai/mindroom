@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "CODEX_CONNECTION_GUIDANCE",
     "PROVIDER_CHOICES",
     "PROVIDER_PRESETS",
     "PresetInfo",
@@ -103,6 +104,7 @@ class StarterModelSelection:
     claude_cli_path: str | None = None
     uses_detected_ollama_models: bool = False
     ready: bool = False
+    setup_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,8 @@ def _login_hints(command: str) -> SetupHints:
     )
 
 
+CODEX_CONNECTION_GUIDANCE = "Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex"
+
 # Every provider preset in menu order, default first.
 PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
     "openai": PresetInfo("OpenAI", "API key"),
@@ -145,8 +149,12 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
     "openrouter": PresetInfo("OpenRouter", "API key"),
     "codex": PresetInfo(
         "Codex",
-        "ChatGPT sign-in through `codex login`",
-        setup=_login_hints("`codex login`"),
+        "ChatGPT sign-in in the Admin Dashboard (optional host fallback: `codex login`)",
+        setup=SetupHints(
+            first_run=f"Open {CODEX_CONNECTION_GUIDANCE}",
+            hosted=f"Start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}",
+            self_hosted=f"Set your Matrix homeserver, start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}",
+        ),
     ),
     "claude_code": PresetInfo(
         "Claude subscription",
@@ -245,6 +253,7 @@ def default_model_selection(
     *,
     claude_cli_path: str | None = None,
     ready: bool = False,
+    setup_hint: str | None = None,
 ) -> StarterModelSelection:
     """Build the standard single-provider starter model selection."""
     return StarterModelSelection(
@@ -255,6 +264,7 @@ def default_model_selection(
         commented_alternatives_preset=preset,
         claude_cli_path=claude_cli_path if preset == "claude_code" else None,
         ready=ready,
+        setup_hint=setup_hint,
     )
 
 
@@ -332,9 +342,9 @@ def _detected_provider_badge(detected: DetectedProvider) -> str:
             return f"✓ running ({detected.status_detail})"
         return f"✓ {detected.status_detail}"
     if detected.cli_path is not None:
-        if inline_cli_login_command(detected.preset) is not None:
-            return "○ CLI installed · sign in now"
-        return "○ CLI installed"
+        if detected.preset == "codex":
+            return "○ optional host CLI available"
+        return "○ CLI installed · sign in now" if inline_cli_login_command(detected.preset) else "○ CLI installed"
     return f"○ {detected.status_detail}"
 
 
@@ -473,7 +483,11 @@ def _maybe_run_inline_cli_login(
     if detected is None or detected.ready or detected.cli_path is None:
         return detected
     cmd = inline_cli_login_command(preset)
-    if cmd is None or not io.confirm(f"Not signed in yet. Run `{cmd}` now?", default=True):
+    optional_host = preset == "codex"
+    if cmd is None or not io.confirm(
+        f"Use the optional host fallback (`{cmd}`) now?" if optional_host else f"Not signed in yet. Run `{cmd}` now?",
+        default=not optional_host,
+    ):
         return detected
     if not run_inline_cli_login(preset, detected.cli_path, runtime_paths=runtime_paths):
         io.console.print(f"[yellow]`{cmd}` did not finish signing in; you can run it later.[/yellow]")
@@ -497,6 +511,12 @@ def _warn_unusable_copilot_token(detected: DetectedProvider | None, *, io: Wizar
         )
 
 
+def _codex_selection(detected: DetectedProvider | None) -> StarterModelSelection:
+    # An unusable dashboard login is detected without an inline CLI because host login cannot replace it.
+    hint = detected.status_detail if detected and not detected.ready and detected.cli_path is None else None
+    return default_model_selection("codex", ready=bool(detected and detected.ready), setup_hint=hint)
+
+
 def resolve_interactive_setup(
     runtime_paths: RuntimePaths,
     *,
@@ -508,10 +528,12 @@ def resolve_interactive_setup(
     """Run provider detection, menu selection, inline login/Ollama pick/key verification, and build starter models."""
     if not interactive:
         preset = explicit_preset or "openai"
-        if preset == "github_copilot":
+        if preset in {"codex", "github_copilot"}:
             from mindroom.cli.setup_detection import detect_single_provider  # noqa: PLC0415
 
             detected = detect_single_provider(preset, runtime_paths)
+            if preset == "codex":
+                return _codex_selection(detected), None
             _warn_unusable_copilot_token(detected, io=io)
             return default_model_selection(preset, ready=bool(detected and detected.ready)), None
         api_key, key_ready = _prompt_provider_key(
@@ -569,8 +591,12 @@ def _finalize_interactive_choice(
             None,
         )
 
-    if choice in {"codex", "claude_code", "github_copilot"}:
-        detected = _maybe_run_inline_cli_login(choice, snapshot.get(choice), runtime_paths, io=io)
+    if choice in {"codex", "claude_code", "github_copilot", "kimi"}:
+        detected = snapshot.get(choice)
+        if choice != "kimi":
+            detected = _maybe_run_inline_cli_login(choice, detected, runtime_paths, io=io)
+        if choice == "codex":
+            return _codex_selection(detected), None
         if choice == "github_copilot":
             _warn_unusable_copilot_token(detected, io=io)
         claude_cli_path = detected.cli_path if choice == "claude_code" and detected else None
@@ -592,10 +618,6 @@ def _finalize_interactive_choice(
             )
             return _ollama_model_selection(chosen_model, detected.ollama_models), None
         return default_model_selection("ollama", ready=False), None
-
-    if choice == "kimi":
-        detected = snapshot.get("kimi")
-        return default_model_selection("kimi", ready=bool(detected and detected.ready)), None
 
     api_key, key_ready = _prompt_provider_key(
         choice,

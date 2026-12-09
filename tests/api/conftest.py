@@ -108,7 +108,7 @@ def trusted_upstream_headers(
     *,
     user_id: str = "alice",
     email: str = "alice@example.com",
-    matrix_user_id: str = "@alice:example.org",
+    matrix_user_id: str | None = "@alice:example.org",
 ) -> dict[str, str]:
     """Return the Origin header and a gateway-signed assertion for an app set up by `use_trusted_upstream_runtime`."""
     token = trusted_upstream_jwt(

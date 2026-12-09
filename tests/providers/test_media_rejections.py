@@ -25,7 +25,9 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.config.models import ModelConfig
+from mindroom.constants import resolve_runtime_paths
+from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable, RateLimited
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
@@ -35,7 +37,10 @@ from mindroom.providers.errors import part_at, path_tokens
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini.wire import rejected_media as gemini_rejected_media
 from mindroom.providers.openai import chat as chat_adapter
+from mindroom.providers.openai import codex_auth
 from mindroom.providers.openai import responses as responses_adapter
+from mindroom.providers.openai.build import build_provider
+from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
 from mindroom.providers.openai.errors import provider_error as openai_provider_error
 from mindroom.providers.openai.errors import rejected_media as openai_rejected_media
 from mindroom.providers.openai.responses_wire import conversation_digest
@@ -43,10 +48,19 @@ from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES, prompt_text, sends, user_parts
-from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider, sse_response
+from tests.providers.golden_support import (
+    Wire,
+    hide_provider_environment,
+    pipeline_provider,
+    sse_response,
+)
+from tests.providers.openai_family_support import provider_runtime, unsigned_jwt
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelProvider
 
 pytestmark = pytest.mark.filterwarnings(CLAUDE_DEPRECATION_FILTER)
 
@@ -151,6 +165,28 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _rejected(error: dict[str, Any]) -> httpx.Response:
     return httpx.Response(400, json={"error": error})
+
+
+@pytest.fixture
+def shared_codex_runtime(tmp_path: Path) -> RuntimePaths:
+    """Select a persisted dashboard login instead of the CLI login."""
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
+    write_codex_auth(
+        shared_codex_home(paths.storage_root),
+        {
+            "auth_mode": "chatgpt",
+            "mindroom_shared_login": True,
+            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "refresh_token": "stored-refresh"},
+        },
+    )
+    return paths
+
+
+def _dashboard_codex(paths: RuntimePaths, wire: Wire) -> ModelProvider:
+    return build_provider(
+        ModelConfig(provider="codex", id="gpt-6.2-sol"),
+        provider_runtime(paths, http_client=wire.client),
+    )
 
 
 def _claude_rejected(message: str) -> httpx.Response:
@@ -700,6 +736,82 @@ def test_openrouter_upstream_error_detail_redacts_before_truncation() -> None:
     assert text.startswith("Provider returned error: ")
     assert credential not in text
     assert len(text) <= len("Provider returned error: ") + 500
+
+
+@pytest.mark.asyncio
+async def test_dashboard_codex_transcodes_rejected_webp_instead_of_dropping_it(
+    shared_codex_runtime: RuntimePaths,
+) -> None:
+    """The dashboard path preserves the error code that triggers a retry with PNG."""
+    rejection = _rejected({"code": "image_parse_error", "message": "Could not parse the image. Use another format."})
+    wire = Wire(rejection, FAMILIES["openai_responses"].reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_webp_photo()])])
+    async with wire.client:
+        turn = await complete(pipeline_provider(_dashboard_codex(shared_codex_runtime, wire)), request)
+    assert turn.content == "ok"
+    assert len(wire.requests) == 2
+    assert user_parts(wire.body(0))[1]["image_url"].startswith("data:image/webp;base64,")
+    retry_url = user_parts(wire.body(1))[1]["image_url"]
+    assert retry_url.startswith("data:image/png;base64,")
+    assert image_format(base64.b64decode(retry_url.split(",", 1)[1])) == "png"
+
+
+@pytest.mark.parametrize(
+    ("status", "upstream_code", "expected_type", "expected_marker"),
+    [
+        (429, "rate_limit_exceeded", RateLimited, None),
+        (429, "usage_limit_reached", ProviderError, QUOTA_EXHAUSTED),
+        (401, "usage_limit_reached", ProviderError, QUOTA_EXHAUSTED),
+        (403, "authentication_error", AuthenticationFailed, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_dashboard_codex_keeps_reset_details_but_sanitizes_auth_failures(
+    shared_codex_runtime: RuntimePaths,
+    status: int,
+    upstream_code: str,
+    expected_type: type[ProviderError],
+    expected_marker: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep native quota detail; strip upstream authentication bodies and codes."""
+    auth_path = shared_codex_home(shared_codex_runtime.storage_root) / "auth.json"
+    original_auth = auth_path.read_bytes()
+
+    def unexpected_refresh(_token: str) -> dict[str, Any]:
+        pytest.fail("A quota error must not trigger a token refresh")
+
+    monkeypatch.setattr(codex_auth, "_refresh_codex_tokens", unexpected_refresh)
+    message = "The ChatGPT plan resets in 90 seconds." if status != 403 else "upstream-private-auth-body"
+    detail = (
+        {"message": message, "code": upstream_code, "resets_in_seconds": 90}
+        if status != 403
+        else {
+            "message": message,
+            "code": "private-upstream-code",
+            "type": upstream_code,
+        }
+    )
+    wire = Wire(httpx.Response(status, json={"error": detail}))
+    async with wire.client:
+        with pytest.raises(expected_type) as raised:
+            await complete(
+                _dashboard_codex(shared_codex_runtime, wire),
+                ModelRequest(messages=[Message(role="user", content=_PROMPT)]),
+            )
+    failure = raised.value
+    assert failure.status_code == status
+    assert failure.code == expected_marker
+    assert failure.__cause__ is None
+    assert len(wire.requests) == 1
+    assert auth_path.read_bytes() == original_auth
+    if status != 403:
+        assert str(failure) == message
+        assert failure.provider_code == upstream_code
+        assert failure.retry_after_seconds == 90
+    else:
+        assert str(failure) == "An administrator must reconnect shared Codex in the MindRoom dashboard."
+        assert failure.provider_code is None
 
 
 @pytest.mark.asyncio

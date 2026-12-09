@@ -33,6 +33,8 @@ from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 from tests.agent_tool_helpers import blocking_entrypoint
 
 _BUILTINS = builtin_tool_registry()
+# These integrations start child processes while loading their optional SDKs.
+SUBPROCESS_TOOL_CONTRACTS = ("composio", "moviepy_video_tools")
 
 SKIP_CONFIG_FIELD_VALIDATION = {
     "homeassistant",
@@ -351,9 +353,18 @@ def test_zep_metadata_lists_only_model_callable_functions() -> None:
 
 @pytest.mark.parametrize(
     "tool_name",
-    sorted(name for name, metadata in _BUILTINS.entries.items() if metadata.factory is not None),
+    sorted(
+        name
+        for name, metadata in _BUILTINS.entries.items()
+        if metadata.factory is not None and name not in SUBPROCESS_TOOL_CONTRACTS
+    ),
 )
 def test_registered_tool_contract(tool_name: str) -> None:
+    """Validate a tool whose factory loads in process."""
+    verify_registered_tool_contract(tool_name)
+
+
+def verify_registered_tool_contract(tool_name: str) -> None:
     """Validate one registered tool's import, managed inputs, string arguments, and authored config fields."""
     metadata = _BUILTINS.entries[tool_name]
     tool_factory = _BUILTINS.factory(tool_name)

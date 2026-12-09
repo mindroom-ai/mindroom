@@ -117,10 +117,11 @@ def build_window(
     return PassiveWindow(window_id, kind, label, used, round(100.0 - used, 1), window_duration_mins, resets_at, detail)
 
 
-def normalize_codex_scope_key(codex_home: str | Path | None) -> str:
-    """Return the canonical in-memory scope key for a Codex home directory (never exposed externally)."""
+def normalize_codex_scope_key(codex_home: str | Path | None, owner: str | None = None) -> str:
+    """Key private limit readings by Codex home and, for managed credentials, login generation."""
     raw = str(codex_home).strip() if codex_home is not None else ""
-    return str(Path(raw or "~/.codex").expanduser().resolve(strict=False))
+    path = Path(raw or "~/.codex").expanduser().resolve(strict=False)
+    return str(path) if owner is None else f"{path}\0{owner}"
 
 
 def codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, WindowKind, str]:

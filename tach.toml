@@ -1253,6 +1253,8 @@ depends_on = [
     "mindroom.constants",
     "mindroom.database_runtime",
     "mindroom.history.types",
+    "mindroom.logging_config",
+    "mindroom.requester_identity",
     "mindroom.runtime_resolution",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.legacy_agno3_conversion",
@@ -1496,6 +1498,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.native_compaction",
+    "mindroom.path_confinement",
     "mindroom.postgres_utils",
     "mindroom.session_storage.activity",
     "mindroom.session_storage.codec",
@@ -2145,6 +2148,10 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.usage.provider_limits",
+    "mindroom.usage.provider_accounts",
+    "mindroom.api.composer",
+    "mindroom.cli.setup_detection",
     "mindroom.api.connections",
     "mindroom.api.credentials_target",
     "mindroom.api.egress_credentials",
@@ -3291,6 +3298,18 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.shared_model_accounts"
+depends_on = [
+    "mindroom.api.auth",
+    "mindroom.api.auth_user",
+    "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
+    "mindroom.api.connections_model_accounts",
+    "mindroom.providers.openai",
+]
+visibility = ["mindroom.api.main"]
+
+[[modules]]
 path = "mindroom.api.connections_native"
 depends_on = [
     "mindroom.api.config_lifecycle",
@@ -3481,6 +3500,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.api.shared_model_accounts",
     "mindroom.api.client_api",
     "mindroom.api.app_state",
     "mindroom.api.auth_user",
@@ -5633,10 +5653,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
 expose = ["open_prepared_conversation_store"]
-visibility = [
-    "mindroom.knowledge_graph.legacy_ingestion",
-    "mindroom.memory.legacy_auto_flush",
-]
+visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
 from = ["mindroom.session_storage.store"]
@@ -7025,7 +7042,6 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.schema",
-    "mindroom.session_storage.store",
 ]
 visibility = ["mindroom.memory.auto_flush"]
 
@@ -9176,6 +9192,7 @@ visibility = [
 [[modules]]
 path = "mindroom.cli.setup_detection"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.constants",
     "mindroom.credentials.environment",
     "mindroom.providers.claude_code",
@@ -10630,6 +10647,7 @@ depends_on = [
     "mindroom.oauth.atlassian",
     "mindroom.oauth.atlassian_sites",
     "mindroom.custom_tools.atlassian",
+    "mindroom.custom_tools.atlassian_spaces",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.registry",
     "mindroom.config.retired_tool_renames",
@@ -11866,6 +11884,11 @@ expose = [
 from = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
+from = ["mindroom.session_storage.agent_storage"]
+expose = ["configured_progress_databases", "open_progress_database"]
+visibility = ["mindroom.knowledge_graph.legacy_ingestion", "mindroom.memory.legacy_auto_flush"]
+
+[[interfaces]]
 expose = [
     "suggest_responder",
     "suggest_responder_for_message",
@@ -11976,6 +11999,11 @@ expose = [
     "shared_knowledge_path",
 ]
 from = ["mindroom.runtime_resolution"]
+
+[[interfaces]]
+from = ["mindroom.runtime_resolution"]
+expose = ["resolve_recorded_private_storage", "resolve_shared_agent_state_root"]
+visibility = ["mindroom.session_storage.agent_storage"]
 
 [[interfaces]]
 expose = [
@@ -12293,6 +12321,7 @@ exclusive = true
 expose = [
     "ApprovalAlias",
     "ConfigField",
+    "FunctionDisableRule",
     "SetupType",
     "SupportsPrimaryCallPlacement",
     "ToolAuthoredOverrideValidator",
@@ -16127,6 +16156,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.usage.provider_probes"
 depends_on = [
+    "mindroom.llm",
     "mindroom.providers.claude_code",
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",
@@ -16137,6 +16167,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_accounts"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.providers.openai",
     "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
@@ -16163,6 +16194,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.ai_policy",
     "mindroom.providers.key_checks",
     "mindroom.providers.openai",
@@ -16958,9 +16990,7 @@ depends_on = [
     "mindroom.history.session_runs",
     "mindroom.knowledge_graph.scope",
     "mindroom.logging_config",
-    "mindroom.requester_identity",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.store",
 ]
 visibility = ["mindroom.knowledge_graph.ingestion"]
 
@@ -17379,6 +17409,7 @@ depends_on = ["mindroom.bounded_bytes"]
 [[modules]]
 path = "mindroom.api.composer"
 depends_on = [
+    "mindroom.credentials.manager",
     "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
     "mindroom.api.app_state",
@@ -19158,8 +19189,8 @@ visibility = ["mindroom.custom_tools.atlassian"]
 
 [[modules]]
 path = "mindroom.custom_tools.atlassian_spaces"
-depends_on = []
-visibility = ["mindroom.custom_tools.atlassian", "mindroom.tools.atlassian"]
+depends_on = ["mindroom.tool_system.declarations"]
+visibility = ["mindroom.custom_tools.atlassian", "mindroom.tool_system.atlassian_connections", "mindroom.tools.atlassian"]
 
 [[modules]]
 path = "mindroom.custom_tools.baidusearch"

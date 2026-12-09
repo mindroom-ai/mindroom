@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, BinaryIO
@@ -118,10 +119,11 @@ async def _streaming_bot(tmp_path: Path) -> AgentBot:
     assert await bot._reply_runtime.store.is_pending("$event")
     unique_room_send_responses(bot.client)
     streaming = bot.config.defaults.streaming
-    # Send every progress edit, so the write-ahead path runs on each chunk.
-    streaming.update_interval = 0.001
-    streaming.min_update_interval = 0.001
-    streaming.max_idle = 0.001
+    # Send a progress edit for every chunk: the throttle has no idle timer, so with any positive interval a chunk
+    # yielded just after an edit can wait for a later chunk that a stalled stream never sends.
+    streaming.update_interval = 0.0
+    streaming.min_update_interval = 0.0
+    streaming.max_idle = 0.0
     return bot
 
 
@@ -544,6 +546,7 @@ async def test_a_progress_edit_written_ahead_after_a_stop_commits_is_never_sent(
         yield "never"
 
     with (
+        patch.object(streaming_module, "time", wraps=time) as clock,
         patch.object(ReplyStore, "write_ahead", new=held_write_ahead),
         patch.object(reply_scope.ReplyRuntime, "write_ahead", new=recorded_permit),
         patch_response_runner_module(
@@ -552,6 +555,8 @@ async def test_a_progress_edit_written_ahead_after_a_stop_commits_is_never_sent(
             typing_indicator=_noop_typing,
         ),
     ):
+        # Exercise consecutive chunks at zero elapsed wall time without freezing asyncio.
+        clock.time.return_value = 1000.0
         response = asyncio.create_task(runner.generate_response(_plain_request(_target())))
         await asyncio.wait_for(hold.holding.wait(), timeout=5)
         reply = await _reply(bot)

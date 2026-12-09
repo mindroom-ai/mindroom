@@ -89,6 +89,7 @@ class PrivateInstanceListing:
     instances: tuple[PrivateInstance, ...]
     directory_errors: tuple[OSError, ...] = ()
     owner_errors: tuple[PrivateInstanceIdentityError | OSError, ...] = ()
+    uncertain_scopes: frozenset[Path | None] = frozenset()  # None means the namespace could not be listed.
 
     @property
     def errors(self) -> tuple[Exception, ...]:
@@ -124,12 +125,14 @@ def scan_private_instances_for_agent(
     instances: list[PrivateInstance] = []
     directory_errors: list[OSError] = []
     owner_errors: list[PrivateInstanceIdentityError | OSError] = []
+    uncertain_scopes: set[Path | None] = set()
     # Workspace-only and state-only instances both count, but only tracking can identify an owner.
     scopes: set[Path] = set()
     for namespace in (Path("private_instances"), Path("agent_state/private_instances")):
-        for path in _instance_scope_paths(trusted_base_path / namespace, names):
+        for scope, path in _instance_scope_paths(trusted_base_path / namespace, names):
             if isinstance(path, OSError):
                 directory_errors.append(path)
+                uncertain_scopes.add(trusted_base_path / "private_instances" / scope if scope is not None else None)
             else:
                 scopes.add(path.relative_to(trusted_base_path / namespace))
     for relative in sorted(scopes):
@@ -144,25 +147,27 @@ def scan_private_instances_for_agent(
         except (PrivateInstanceIdentityError, OSError) as exc:
             if _is_record_io_error(exc):
                 owner_errors.append(exc)
+                uncertain_scopes.add(logical_path.parent)
             requester_id = None
         instances.append(PrivateInstance(logical_path, requester_id))
     return PrivateInstanceListing(
         tuple(instances),
         directory_errors=tuple(directory_errors),
         owner_errors=tuple(owner_errors),
+        uncertain_scopes=frozenset(uncertain_scopes),
     )
 
 
-def _instance_scope_paths(instances_root: Path, names: set[str]) -> Iterator[Path | OSError]:
+def _instance_scope_paths(instances_root: Path, names: set[str]) -> Iterator[tuple[str | None, Path | OSError]]:
     try:
         if _is_real_directory(instances_root):
             for scope_root in instances_root.iterdir():
                 if scope_root.name not in OS_NOISE_ENTRY_NAMES:
-                    yield from _instance_agent_roots(scope_root, names)
+                    yield from ((scope_root.name, entry) for entry in _instance_agent_roots(scope_root, names))
     except (FileNotFoundError, NotADirectoryError):
         return
     except OSError as exc:
-        yield exc
+        yield None, exc
 
 
 def _instance_agent_roots(scope_root: Path, names: set[str]) -> Iterator[Path | OSError]:

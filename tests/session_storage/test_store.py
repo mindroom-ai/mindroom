@@ -32,10 +32,12 @@ from mindroom.session_storage.activity import (
     SessionActivityScope,
     subscribe_session_activity,
 )
+from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.store import (
     ConversationStore,
     ensure_session_row,
+    open_prepared_conversation_store,
     persist_to,
     runs_without,
     store_fold,
@@ -265,6 +267,45 @@ def _fold(
 
 
 # --- seq ----------------------------------------------------------------------------------------------------------
+
+
+def test_prepared_store_distinguishes_an_empty_database_from_an_absent_one(tmp_path: Path) -> None:
+    """An empty database blocks cursor migration without being created or initialized by the probe."""
+    path = tmp_path / "sessions" / "code.db"
+    path.parent.mkdir()
+    assert open_prepared_conversation_store(path) is None
+    assert not path.exists()
+    path.touch()
+    with pytest.raises(ValueError, match="Conversation database is not yet in the current layout:"):
+        open_prepared_conversation_store(path)
+    assert path.read_bytes() == b""
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_prepared_database_path_proof_does_not_read_a_table_named_like_the_pragma(store: ConversationStore) -> None:
+    """A table in the DB cannot replace SQLite's report of the path it actually opened."""
+    with store.transaction(write=True) as connection:
+        connection.execute("CREATE TABLE pragma_database_list (name TEXT, file TEXT)")
+    assert open_prepared_conversation_store(store.path) is not None
+
+
+@pytest.mark.parametrize("sibling", ["windows-metadata", "sqlite", "unreadable-link"])
+def test_a_thumbs_db_sibling_is_ignored_only_when_it_is_os_metadata(tmp_path: Path, sibling: str) -> None:
+    """A real SQLite DB (or a file we cannot safely inspect) can still own a legacy cursor."""
+    storage = create_agent_state_storage("Thumbs_", tmp_path)
+    thumbs = storage.path.with_name("Thumbs.db")
+    if sibling == "windows-metadata":
+        thumbs.write_bytes(bytes.fromhex("d0cf11e0a1b11ae1") + bytes(128))  # Windows OLE2 magic.
+        assert open_prepared_conversation_store(storage.path) is not None
+        return
+    if sibling == "sqlite":
+        create_agent_state_storage("Thumbs", tmp_path)
+        with pytest.raises(ValueError, match=r"contains a sibling \.db entry"):
+            open_prepared_conversation_store(storage.path)
+    else:
+        thumbs.symlink_to(tmp_path / "missing")
+        with pytest.raises(OSError, match=r"Thumbs\.db"):
+            open_prepared_conversation_store(storage.path)
 
 
 def test_a_first_write_takes_the_next_seq_whatever_its_status(team_store: ConversationStore) -> None:

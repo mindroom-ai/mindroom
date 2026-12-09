@@ -1373,6 +1373,7 @@ def test_read_only_slack_function_preview_validates_filters() -> None:
     metadata = builtin_tool_registry().entries["slack"]
     assert offered_functions(metadata, {})[0] == {"slack_read", "slack_send", "slack_manage"}
     assert offered_functions(metadata, {"write": False})[0] == {"slack_read"}
+    assert offered_functions(metadata, {"write": False, "all": True})[0] == {"slack_read"}
     assert offered_functions(
         metadata,
         {"write": False, "exclude_tools": ["slack_send", "slack_manage"]},

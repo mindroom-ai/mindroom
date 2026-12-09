@@ -49,7 +49,12 @@ from mindroom.providers.openai.build import (
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
-from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_scope_key
+from mindroom.providers.openai.codex_auth import (
+    SHARED_CODEX_COOLDOWN_SCOPE,
+    is_user_scoped_codex_model,
+    user_codex_cooldown_scope,
+    uses_dashboard_shared_codex,
+)
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -389,13 +394,15 @@ def _cooldown_key(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> str:
-    """Return the route key, partitioned by credential owner for user-scoped Codex models."""
+    """Return the route key, partitioned by credential owner for Codex models."""
     base_name = split_model_reference(model_name)[0]
     model = config.models[base_name]
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
     if is_user_scoped_codex_model(model):
         owner = _codex_owner(config, runtime_paths, execution_identity)
-        key += f":user:{user_codex_scope_key(owner) if owner is not None else 'anonymous'}"
+        key += user_codex_cooldown_scope(owner)
+    elif uses_dashboard_shared_codex(model):
+        key += SHARED_CODEX_COOLDOWN_SCOPE
     return key
 
 

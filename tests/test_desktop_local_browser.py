@@ -13,7 +13,7 @@ import socket
 import stat
 import sys
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, Mock, call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from contextlib import AbstractContextManager
 
     from playwright.async_api import CDPSession, Frame
 
@@ -29,9 +30,11 @@ if TYPE_CHECKING:
 
 import httpx
 import pytest
+from playwright._impl.connection import Connection
+from playwright._impl.transport import PipeTransport
+from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from playwright.async_api import async_playwright
 
 from mindroom.browser import page_act, page_act_schema, page_forms, page_snapshot
 from mindroom.browser import page_controller as pc
@@ -65,6 +68,13 @@ from mindroom.desktop.local_browser_runtime import (
 )
 from mindroom.desktop.native_config import NativeBrowserConfig
 from mindroom.server_fetch_url import ServerFetchUrlError
+from scripts.testing.pytest_probe import ignore_harness_spawns
+from tests.support.playwright_browser import (
+    SharedChromium,
+    playwright_driver_only,  # noqa: F401 - pytest fixture
+)
+
+pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png-bytes"
 PDF_BYTES = b"%PDF-1.4\nfake-pdf\n%%EOF"
@@ -2147,6 +2157,14 @@ async def _probe_page_fetch(page: Any, url: str) -> str:  # noqa: ANN401
     return result
 
 
+def _ignore_external_chromium_spawn(chromium: str) -> AbstractContextManager[None]:
+    # An explicit executable override may resolve to a checkout-owned wrapper that TIA cannot trace.
+    executable = shutil.which(chromium)
+    if executable is None or Path(executable).resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+        return nullcontext()
+    return ignore_harness_spawns()
+
+
 @pytest.mark.asyncio
 async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in_real_chromium(
     monkeypatch: pytest.MonkeyPatch,
@@ -2188,7 +2206,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     try:
         local_port = tcp_server.sockets[0].getsockname()[1]
-        with cdp_stderr_path.open("wb") as stderr_file:
+        with cdp_stderr_path.open("wb") as stderr_file, _ignore_external_chromium_spawn(chromium):
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",
@@ -2453,7 +2471,7 @@ async def _launch_cdp_chromium(
     give_chromium_a_short_tmpdir(launch_kwargs)
     proc = None
     try:
-        with cdp_stderr_path.open("wb") as stderr_file:
+        with cdp_stderr_path.open("wb") as stderr_file, _ignore_external_chromium_spawn(chromium):
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",
@@ -3240,51 +3258,95 @@ async def test_warm_open_waiting_for_page_proof_does_not_block_disconnect_or_tou
         await provider.close()
 
 
+async def _reap_stalled_driver(transport: PipeTransport) -> None:
+    # If the test failed before the startup path reaped the driver, do it here.
+    if transport._proc.returncode is None:
+        with suppress(ProcessLookupError):
+            transport._proc.kill()
+    await asyncio.wait_for(transport.wait_until_stopped(), 3)
+    transport.on_error_future.cancel()
+    await asyncio.gather(transport.on_error_future, return_exceptions=True)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown", ["cancel", "timeout"])
+@pytest.mark.parametrize("shutdown", ["cancel", "timeout", "shared-cancel"])
 async def test_cold_playwright_handshake_shutdown_reaps_driver(monkeypatch: pytest.MonkeyPatch, shutdown: str) -> None:
     """Cancel or time out a real driver while its reader and initialization are live."""
-    from playwright._impl.connection import Connection  # noqa: PLC0415
-
     manager = async_playwright()
     initializing = asyncio.get_running_loop().create_future()
+    reading = asyncio.get_running_loop().create_future()
+    run_transport = PipeTransport.run
+
+    async def read(transport: PipeTransport) -> None:
+        reading.set_result(transport)
+        await run_transport(transport)
 
     async def initialize(_connection: Connection) -> None:
         initializing.set_result(asyncio.current_task())
         await asyncio.Future()
 
     async def start() -> None:
-        async with asyncio.timeout(1 if shutdown == "timeout" else None):
-            await start_local_playwright(manager)
+        if shutdown == "shared-cancel":
+            async with AsyncExitStack() as lifetime, SharedChromium(lifetime).context("unused"):
+                pytest.fail("The shared browser was published before initialization finished.")
+        else:
+            async with asyncio.timeout(1 if shutdown == "timeout" else None):
+                await start_local_playwright(manager)
 
+    monkeypatch.setattr(PipeTransport, "run", read)
     monkeypatch.setattr(Connection, "initialize_playwright", initialize)
+    monkeypatch.setattr("tests.support.playwright_browser.async_playwright", lambda: manager)
     task = asyncio.create_task(start())
-    process = None
     try:
         init = await asyncio.wait_for(asyncio.shield(initializing), 3)
-        client = manager._client
-        transport = client._transport
+        transport = reading.result()
         process = transport._proc
         assert process.returncode is None
         assert not transport._stopped_future.done()
         assert not init.done()
-        if shutdown == "cancel":
+        if shutdown != "timeout":
             task.cancel()
-        done, _ = await asyncio.wait({task}, timeout=3)
-        assert task in done, "The handshake did not settle within its own deadline."
-        with pytest.raises(asyncio.CancelledError if shutdown == "cancel" else TimeoutError):
-            await task
+        (result,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+        assert isinstance(result, TimeoutError if shutdown == "timeout" else asyncio.CancelledError)
         assert process.returncode is not None
         assert transport._stopped_future.done()
-        assert client._playwright.done()
+        assert manager._client._playwright.done()
         assert init.done()
     finally:
         task.cancel()
-        if process is not None and process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.wait()
+        if reading.done():
+            await _reap_stalled_driver(reading.result())
+        if initializing.done():
+            init = initializing.result()
+            init.cancel()
+            await asyncio.gather(init, return_exceptions=True)
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shared_chromium_closes_startup_cancelled_after_enter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancellation before the caller resumes closes a fully entered browser without waiting for teardown."""
+    closed = asyncio.Event()
+    async with AsyncExitStack() as lifetime:
+
+        async def use_browser() -> None:
+            async with SharedChromium(lifetime).context("unused"):
+                pytest.fail("The cancelled caller entered the browser context.")
+
+        @asynccontextmanager
+        async def launch(*_args: object) -> AsyncIterator[Browser]:
+            # Deliver cancellation after the startup task enters, but before the caller resumes.
+            asyncio.get_running_loop().call_soon(caller.cancel)
+            try:
+                yield Mock(spec=Browser)
+            finally:
+                closed.set()
+
+        monkeypatch.setattr("tests.support.playwright_browser._launch_chromium", launch)
+        caller = asyncio.create_task(use_browser())
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert closed.is_set()
 
 
 @pytest.mark.asyncio

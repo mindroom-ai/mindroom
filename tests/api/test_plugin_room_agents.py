@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime_tools
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths, tracking_dir
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -35,7 +37,7 @@ from mindroom.plugin_http import AgentWorkspace, RoomReader, require_room_reader
 from mindroom.runtime_resolution import ResolvedAgentRuntime, resolve_agent_runtime
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.settings import ToolConfigOverrideError
+from mindroom.tool_system.settings import ToolConfigOverrideError, offered_functions
 from mindroom.tool_system.worker_routing import build_tool_execution_identity, normal_worker_key
 from tests.access_schema_support import joined_members_response
 from tests.identity_helpers import entity_ids
@@ -447,11 +449,18 @@ async def test_the_terminal_toolkit_adds_nothing_to_what_the_shell_gives(tmp_pat
 
 
 PLUGIN_TOOLS = """
-from mindroom.plugin_api import ToolCategory, ToolFileAccess, Toolkit, register_tool_with_metadata, tool
+from mindroom.plugin_api import (
+    ConfigField, FunctionDisableRule, ToolCategory, ToolFileAccess, Toolkit, register_tool_with_metadata, tool,
+)
 
 
 class NotesTools(Toolkit):
     name = "notes"
+
+    def __init__(self, *, allow_edits: bool = {default}) -> None:
+        super().__init__()
+        if not allow_edits:
+            self.functions.pop("save_note")
 
     @tool
     def read_note(self, path: str) -> str:
@@ -476,7 +485,11 @@ class NotesTools(Toolkit):
     name="notes",
     file_access=ToolFileAccess.{file_access},
     executes_code={executes_code},
+    function_names={names!r},
     workspace_writers={writers!r},
+    {field_group}=[ConfigField(name="allow_edits", label="Allow edits", type="boolean", required=False,
+                               default={default})],
+    {exclusion},
     display_name="Notes",
     description="Notes in the workspace",
     category=ToolCategory.PRODUCTIVITY,
@@ -484,6 +497,57 @@ class NotesTools(Toolkit):
 def notes_tools() -> type[NotesTools]:
     return NotesTools
 """
+
+_NOTES_WRITE_RULE = 'disabled_function_rules=(FunctionDisableRule("allow_edits", ("save_note",)),)'
+
+
+def _write_notes_plugin(tmp_path: Path, tools_source: str) -> None:
+    """Write a path plugin without loading or publishing it."""
+    plugin = tmp_path / "plugins" / "notes"
+    plugin.mkdir(parents=True)
+    (plugin / "mindroom.plugin.json").write_text('{"name": "notes", "tools_module": "tools.py"}')
+    (plugin / "tools.py").write_text(tools_source)
+
+
+def _room_with_notes_plugin(tmp_path: Path, tools_source: str, tool: object) -> _Room:
+    """Publish the Notes plugin and make it available to a room agent."""
+    _write_notes_plugin(tmp_path, tools_source)
+    paths = test_runtime_paths(tmp_path)
+    helper = AgentConfig(display_name="Helper", tools=[tool], access={"users": [ALICE]})
+    config = bind_runtime_paths(Config(plugins=["./plugins/notes"], agents={"helper": helper}), paths)
+    publish_test_plugins(config, paths)
+    return _Room(config, paths, ("helper",))
+
+
+def test_cold_config_validation_applies_notes_rules_without_candidate_modules(tmp_path: Path) -> None:
+    """An unrelated approval rule needs the Notes preview after the candidate plugin has been unloaded."""
+    _write_notes_plugin(
+        tmp_path,
+        PLUGIN_TOOLS.format(
+            file_access="AGENT",
+            executes_code=False,
+            names=("read_note", "save_note"),
+            writers=("save_note",),
+            field_group="config_fields",
+            default=False,
+            exclusion=_NOTES_WRITE_RULE,
+        ),
+    )
+    _, candidate, skipped = validate_config_with_runtime_tools(
+        {
+            "plugins": ["./plugins/notes"],
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"helper": {"display_name": "Helper", "tools": ["notes", "filesystem"]}},
+            "tool_approval": {"rules": [{"match": "write_file", "action": "require_approval"}]},
+        },
+        test_runtime_paths(tmp_path),
+    )
+
+    assert skipped == ()
+    notes = candidate.entries["notes"]
+    assert notes.factory is not None
+    assert notes.factory.__module__ not in sys.modules
+    assert offered_functions(notes, {}) == (frozenset({"read_note"}), False)
 
 
 @pytest.mark.parametrize(
@@ -494,6 +558,14 @@ def notes_tools() -> type[NotesTools]:
         ("NONE", True, (), {"notes": {"include_tools": []}}, "none"),
         ("NONE", True, (), {"notes": {"include_tools": ["read_note"]}}, "write"),
         ("AGENT", False, ("save_note",), "notes", "write"),
+        pytest.param(
+            "AGENT",
+            False,
+            ("save_note",),
+            {"notes": {"allow_edits": False}},
+            "read",
+            id="constructor-disables-writer",
+        ),
         ("AGENT", False, ("save_note",), {"notes": {"include_tools": ["save_note"]}}, "write"),
         ("AGENT", False, ("save_note",), {"notes": {"include_tools": ["read_note"]}}, "read"),
         ("NONE", True, ("save_note",), {"notes": {"include_tools": ["read_note"]}}, "read"),
@@ -514,17 +586,46 @@ async def test_a_plugin_toolkit_that_names_no_functions_counts_by_its_declaratio
 
     One that names its writing functions writes through those alone, else through any function when it runs code.
     """
-    plugin = tmp_path / "plugins" / "notes"
-    plugin.mkdir(parents=True)
-    (plugin / "mindroom.plugin.json").write_text('{"name": "notes", "tools_module": "tools.py"}')
-    (plugin / "tools.py").write_text(
-        PLUGIN_TOOLS.format(file_access=file_access, executes_code=executes_code, writers=writers),
+    tools_source = PLUGIN_TOOLS.format(
+        file_access=file_access,
+        executes_code=executes_code,
+        names=(),
+        writers=writers,
+        field_group="config_fields",
+        default=True,
+        exclusion=_NOTES_WRITE_RULE,
     )
-    paths = test_runtime_paths(tmp_path)
-    helper = AgentConfig(display_name="Helper", tools=[tool], access={"users": [ALICE]})
-    config = bind_runtime_paths(Config(plugins=["./plugins/notes"], agents={"helper": helper}), paths)
-    publish_test_plugins(config, paths)
-    room = _Room(config, paths, ("helper",))
+    room = _room_with_notes_plugin(tmp_path, tools_source, tool)
+
+    assert _access(await room.agents(ALICE)) == [("helper", files, "none")]
+
+
+@pytest.mark.parametrize(
+    "exclusion",
+    [
+        pytest.param(_NOTES_WRITE_RULE, id="rule"),
+        pytest.param('function_action_toggles={"save_note": ("allow_edits",)}', id="action-toggles"),
+    ],
+)
+@pytest.mark.parametrize(("tool", "files"), [("notes", "read"), ({"notes": {"allow_edits": True}}, "write")])
+@pytest.mark.asyncio
+async def test_a_plugin_writer_off_by_default_in_agent_overrides_does_not_grant_workspace_write(
+    tmp_path: Path,
+    exclusion: str,
+    tool: object,
+    files: str,
+) -> None:
+    """Room access follows the constructor's agent-only default unless the agent explicitly enables edits."""
+    tools_source = PLUGIN_TOOLS.format(
+        file_access="AGENT",
+        executes_code=False,
+        names=(),
+        writers=("save_note",),
+        field_group="agent_override_fields",
+        default=False,
+        exclusion=exclusion,
+    )
+    room = _room_with_notes_plugin(tmp_path, tools_source, tool)
 
     assert _access(await room.agents(ALICE)) == [("helper", files, "none")]
 

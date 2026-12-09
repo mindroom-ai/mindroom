@@ -46,6 +46,7 @@ __all__ = ["hackernews_tools"]
     docs_url="https://docs.mindroom.chat/tools/research-sources/#hackernews",
     function_names=("hackernews",),
     action_scoped_grants=("hackernews",),
+    function_action_toggles={"hackernews": ("enable_get_top_stories", "enable_get_user_details")},
 )
 def hackernews_tools() -> type[HackerNewsTools]:
     """Return Hacker News tools for getting stories and user details."""

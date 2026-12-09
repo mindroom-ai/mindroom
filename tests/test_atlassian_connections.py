@@ -23,7 +23,11 @@ from mindroom.tool_system.atlassian_connections import (
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.settings import ToolConfigOverrideError, validate_authored_tool_entry_overrides
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    offered_functions,
+    validate_authored_tool_entry_overrides,
+)
 from mindroom.tool_system.toolkits import toolkit_function_names
 from mindroom.tool_system.worker_routing import resolve_worker_target
 from tests.atlassian_test_support import (
@@ -216,6 +220,37 @@ def test_connection_toolkit_exposes_only_its_prefixed_functions(tmp_path: Path) 
     assert tuple(tool.functions) == plugins.tools.entries["partner_atlassian"].function_names
     assert tool.name == "partner_atlassian"
     assert set(toolkit_function_names(filtered)) == {"partner_confluence_read"}
+
+
+@pytest.mark.parametrize(
+    ("name", "settings", "expected"),
+    [
+        ("atlassian", {"write": False, "jira_spaces": [], "confluence_spaces": ["DOCS"]}, {"confluence_read"}),
+        ("atlassian", {"jira_spaces": None, "confluence_spaces": []}, {"jira_read", "jira_write"}),
+        ("partner_atlassian", {"write": False}, {"partner_confluence_read"}),
+        ("partner_atlassian", {"confluence_spaces": []}, set()),
+        ("archive_atlassian", {"jira_spaces": []}, {"archive_confluence_read"}),
+    ],
+)
+def test_catalog_predicts_functions_for_built_in_and_named_atlassian_connections(
+    tmp_path: Path,
+    name: str,
+    settings: dict[str, object],
+    expected: set[str],
+) -> None:
+    """Read-only mode and empty space limits apply to each connection's own functions."""
+    config, paths = _plugin(tmp_path)
+    plugins = publish_test_plugins(config, paths)
+    tool = get_tool_by_name(
+        name,
+        paths,
+        worker_target=worker_target(),
+        runs_in_worker=False,
+        tool_config_overrides=settings,
+        tools=plugins.tools,
+    )
+
+    assert offered_functions(plugins.tools.entries[name], settings)[0] == set(toolkit_function_names(tool)) == expected
 
 
 @pytest.mark.asyncio

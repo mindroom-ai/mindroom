@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import nio
 import pytest
@@ -11,7 +12,7 @@ import pytest
 from mindroom import entity_resolution, requester_identity
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import classify_responder_candidates_from_cached_room
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
@@ -30,6 +31,31 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for,
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+
+def test_private_scan_exception_is_returned_by_discovery_but_raised_by_the_list_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scan that raises is not a completed scan with zero owners."""
+    config = Config(
+        agents={
+            "pal": AgentConfig(display_name="Pal", private=AgentPrivateConfig(per="user")),
+            "shared": AgentConfig(display_name="Shared"),
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    error = OSError("private scan aborted")
+    monkeypatch.setattr(requester_identity, "scan_private_instances_for_agent", Mock(side_effect=error))
+
+    listing = requester_identity.discover_agent_instances(config, paths, config.agents)
+    assert listing.instances == [("shared", None)]
+    assert listing.incomplete_agents == {"pal"}
+    assert listing.uncertain_scopes == {("pal", None)}
+    assert listing.errors == (error,)
+    with pytest.raises(OSError, match="private scan aborted"):
+        requester_identity.agent_instances(config, paths, config.agents)
+    assert list(requester_identity.agent_execution_instances(config, paths, config.agents)) == [("shared", None)]
 
 
 def test_managed_entity_check_reads_matrix_state_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

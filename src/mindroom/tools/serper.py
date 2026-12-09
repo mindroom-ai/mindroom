@@ -84,6 +84,9 @@ __all__ = ["serper_tools"]
     docs_url="https://docs.mindroom.chat/tools/web-search/#serper",
     function_names=("serper",),
     action_scoped_grants=("serper",),
+    function_action_toggles={
+        "serper": ("enable_search", "enable_search_news", "enable_search_scholar", "enable_scrape_webpage"),
+    },
 )
 def serper_tools() -> type[SerperTools]:
     """Return Serper tools for Google search, news, academic papers, and web scraping."""

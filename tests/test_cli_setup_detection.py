@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,21 +32,18 @@ from mindroom.cli.setup_detection import (
     run_inline_cli_login,
     verify_provider_api_key,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.model_defaults import OLLAMA_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT
+from mindroom.providers.openai.codex_auth import resolve_shared_codex_home, shared_codex_home, write_codex_auth
 from tests.support.common import normalize_console_output
 from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+from tests.providers.openai_family_support import unsigned_jwt
+
 runner = CliRunner()
-
-
-def _make_jwt(payload: dict[str, Any]) -> str:
-    """Build an unsigned JWT token with base64url-encoded JSON header and payload."""
-    header = base64.urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).rstrip(b"=").decode()
-    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
-    return f"{header}.{body}.sig"
 
 
 def _runtime(tmp_path: Path, env: dict[str, str] | None = None) -> constants_module.RuntimePaths:
@@ -155,6 +153,63 @@ def _isolate_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(env_key, raising=False)
         monkeypatch.delenv(f"{env_key}_FILE", raising=False)
+
+
+def test_setup_detects_the_shared_dashboard_login(tmp_path: Path) -> None:
+    """Detection recognizes an encrypted dashboard login without requiring the Codex CLI."""
+    paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"x" * 32).decode()})
+    shared = shared_codex_home(paths.storage_root)
+    write_codex_auth(
+        shared,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    detected = detect_single_provider("codex", runtime_paths=paths)
+    assert detected is not None
+    assert detected.ready
+
+
+def test_blank_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blank home is neither selected nor passed through to the CLI subprocess."""
+    paths = _runtime(tmp_path, {"CODEX_HOME": " \t"})
+    monkeypatch.setenv("CODEX_HOME", " \t")
+    assert resolve_shared_codex_home(paths, allow_dashboard=False).codex_home is None
+    with patch.object(subprocess, "run", return_value=Mock(returncode=0)) as run:
+        assert run_inline_cli_login("codex", "/usr/bin/codex", runtime_paths=paths)
+    assert "CODEX_HOME" not in run.call_args.kwargs["env"]
+
+
+@pytest.mark.parametrize("bad_encryption_key", [False, True])
+def test_setup_points_to_dashboard_when_shared_codex_blocks_host_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    bad_encryption_key: bool,
+) -> None:
+    """Even when host Codex works, its CLI cannot fix an unusable dashboard login."""
+    paths = _runtime(tmp_path, {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"} if bad_encryption_key else None)
+    write_codex_auth(
+        tmp_path / "codex-home",
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+    )
+    cli = _write_fake_cli(tmp_path / "bin", "codex", "pass")
+    monkeypatch.setenv("PATH", str(cli.parent))
+    home = shared_codex_home(paths.storage_root)
+    home.mkdir(parents=True)
+    (home / "auth.json").write_text("unreadable login", encoding="utf-8")
+    detected = detect_single_provider("codex", runtime_paths=paths)
+    assert detected == DetectedProvider("codex", False, "Reconnect or disconnect shared Codex in the Admin Dashboard")
+
+    with (
+        patch.object(config_cli, "select", return_value="mindroom.chat"),
+        patch.object(setup_detection, "run_inline_cli_login") as login,
+    ):
+        config_cli.create_first_run_config(paths, provider="codex", interactive=True)
+    login.assert_not_called()
+    output = " ".join(capsys.readouterr().out.split())
+    assert detected.status_detail in output
+    assert "codex login" not in output
 
 
 class TestProviderDetection:
@@ -275,8 +330,8 @@ class TestProviderDetection:
                 {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "access_token": _make_jwt({"exp": int(time.time()) + 3600}),
-                        "id_token": _make_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
+                        "access_token": unsigned_jwt({"exp": int(time.time()) + 3600}),
+                        "id_token": unsigned_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
                     },
                 },
             ),
@@ -290,7 +345,7 @@ class TestProviderDetection:
                 {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "access_token": _make_jwt({"exp": int(time.time()) - 3600}),
+                        "access_token": unsigned_jwt({"exp": int(time.time()) - 3600}),
                         "refresh_token": "rt_valid_token",
                     },
                 },
@@ -504,7 +559,7 @@ class TestProviderDetection:
                 {
                     "auth_mode": "chatgpt",
                     "tokens": {
-                        "access_token": _make_jwt({"exp": int(time.time()) - 60}),
+                        "access_token": unsigned_jwt({"exp": int(time.time()) - 60}),
                         "refresh_token": "rt-ok",
                     },
                 },
@@ -891,7 +946,7 @@ class TestInlineCliLogin:
             json.dumps(
                 {
                     "auth_mode": "chatgpt",
-                    "tokens": {"access_token": _make_jwt({"exp": int(time.time()) + 3600})},
+                    "tokens": {"access_token": unsigned_jwt({"exp": int(time.time()) + 3600})},
                 },
             ),
             encoding="utf-8",
@@ -948,16 +1003,17 @@ class TestInlineCliLogin:
                 "select",
                 side_effect=lambda msg, _c: "mindroom.chat" if "Matrix server" in msg else "codex",
             ),
-            patch.object(config_cli, "confirm", return_value=False),
+            patch.object(config_cli, "confirm", return_value=False) as confirm,
             patch.object(setup_detection, "run_inline_cli_login") as mock_login_no,
         ):
             config_cli.create_first_run_config(rt_no, provider=None, interactive=True)
 
         mock_login_no.assert_not_called()
+        confirm.assert_any_call("Use the optional host fallback (`codex login`) now?", default=False)
         out_no = capsys.readouterr().out
         assert "Setup created" in out_no
         assert "MindRoom keeps starting; your agents can answer once you:" in out_no
-        assert "codex login" in out_no
+        assert "choose Connect Codex" in " ".join(out_no.split())
 
 
 class TestOllamaModelDiscoverySetup:
@@ -1081,8 +1137,11 @@ class TestInteractiveConfigInit:
         assert "Setup ready" in result.output
         assert "Run `claude auth login`" not in result.output
         assert "Set your Matrix homeserver" not in result.output
+        env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+        assert "# Claude Code: `claude auth login`" in env_text
+        assert "Shared Model Connections and choose Connect Codex" in env_text
+        assert "Optional host fallback: run `codex login`" in env_text
         if matrix_server == "self-hosted":
-            env_text = (tmp_path / ".env").read_text(encoding="utf-8")
             assert "MATRIX_HOMESERVER=https://matrix.corp.example\n" in env_text
             assert "MATRIX_SERVER_NAME=corp.example\n" in env_text
 

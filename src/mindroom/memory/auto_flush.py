@@ -44,7 +44,7 @@ from mindroom.logging_config import get_logger
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
 from mindroom.memory.legacy_auto_flush import (
     migrate_auto_flush_progress,
-    released_flush_start,
+    needs_legacy_flush_history,
     released_note_covers,
     released_note_turns,
     remove_legacy_flush_queue,
@@ -53,7 +53,7 @@ from mindroom.memory.prompting import redact_memory_text
 from mindroom.memory.shared import daily_memory_refresh_loop
 from mindroom.private_storage.private_instance_identity_store import is_recorded_private_instance
 from mindroom.providers import registry as provider_registry
-from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
+from mindroom.requester_identity import discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage, session_database_settings
@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import LoggedRun
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["FlushConversationState", "FlushScope", "MemoryAutoFlushService", "migrate_legacy_auto_flush_state"]
+__all__ = ["FlushConversationState", "MemoryAutoFlushService", "migrate_legacy_auto_flush_state"]
 
 logger = get_logger(__name__)
 
@@ -85,7 +85,7 @@ type _Target = tuple[str, str | None]
 
 
 @dataclass(frozen=True)
-class FlushScope:
+class _FlushScope:
     """One file-memory agent, or one requester's private instance of it, and its key in the progress file."""
 
     agent_name: str
@@ -112,7 +112,7 @@ class _FlushState(TypedDict):
 
 def _scope_progress(
     state: _FlushState,
-    scope: FlushScope,
+    scope: _FlushScope,
     namespace: str | None,
 ) -> dict[str, FlushConversationState]:
     key = scope.key if namespace is None else f"{namespace}/{scope.key}"
@@ -125,7 +125,7 @@ class _ScopeMemoryCache:
 
     _load: asyncio.Task[list[MemoryResult]] | None = None
 
-    async def get(self, scope: FlushScope, config: Config, runtime_paths: RuntimePaths) -> list[MemoryResult]:
+    async def get(self, scope: _FlushScope, config: Config, runtime_paths: RuntimePaths) -> list[MemoryResult]:
         """Load the scope's memories on first use and share the list with later conversations."""
         if self._load is None:
             read = list_all_agent_memories(
@@ -146,7 +146,7 @@ def _flush_scope(
     target: _Target,
     *,
     strict: bool = False,
-) -> FlushScope | None:
+) -> _FlushScope | None:
     agent_name, requester_id = target
     identity = (
         None
@@ -163,18 +163,8 @@ def _flush_scope(
         or not is_recorded_private_instance(storage_root, worker_key, requester_id, strict=strict)
     ):
         return None
-    # The logical scope path is unique per agent and per private instance, and stable across restarts.
-    return FlushScope(agent_name, identity, resolved.scope_path.as_posix())
-
-
-def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list[str]) -> list[FlushScope]:
-    """Resolve the current scope keys for legacy cursor migration."""
-    storage_root = runtime_paths.storage_root.expanduser().resolve()
-    return [
-        scope
-        for target in agent_instances(config, runtime_paths, agent_names)
-        if (scope := _flush_scope(config, runtime_paths, storage_root, target)) is not None
-    ]
+    # Keep the logical scope key stable across storage relocation.
+    return _FlushScope(agent_name, identity, resolved.scope_path.as_posix())
 
 
 def _new_conversation() -> FlushConversationState:
@@ -194,7 +184,6 @@ async def migrate_legacy_auto_flush_state(
         tracking_dir(runtime_paths) / _STATE_FILENAME,
         runtime_paths,
         config,
-        _flush_scopes,
         _new_conversation,
     )
 
@@ -207,22 +196,10 @@ def _progress(
 ) -> tuple[FlushConversationState, int]:
     """Return the conversation's progress and the place its unflushed turns follow, fixed when it is first read."""
     entry = conversations.setdefault(session_id, _new_conversation())
-    if (seq := entry.get("seq")) is not None:
-        return entry, seq
-    seq = released_flush_start(entry, turns)
-    if seq is None:
+    if (seq := entry.get("seq")) is None:
         # A conversation first seen now starts with the turns after auto-flush started, so history is never flushed.
-        seq = start_seq(turns, older=lambda run: run.created_at < started_at)
-    # Rebuilt rather than updated, so a released entry's `marker` and `recheck_at` leave the file.
-    current: FlushConversationState = {
-        "updated_at": entry["updated_at"],
-        "seq": seq,
-        "failures": entry["failures"],
-        "failing_since": entry["failing_since"],
-        "retry_at": entry["retry_at"],
-    }
-    conversations[session_id] = current
-    return current, seq
+        entry["seq"] = seq = start_seq(turns, older=lambda run: run.created_at < started_at)
+    return entry, seq
 
 
 def _run_lines(run: AnyRunRecord) -> list[str]:
@@ -666,7 +643,7 @@ class _MemoryAutoFlushWorker:
         state: _FlushState,
         now: float,
         limit: int,
-    ) -> tuple[FlushScope, list[DueConversation], bool, float | None, str | None] | None:
+    ) -> tuple[_FlushScope, list[DueConversation], bool, float | None, str | None] | None:
         """Resolve the scope and list its quiet conversations, progress changes, its deadline, and its log namespace."""
         _, requester = target
         if requester is not None and not is_private_instance_requester_id(requester, config, self.runtime_paths):
@@ -695,7 +672,11 @@ class _MemoryAutoFlushWorker:
             limit=limit,
             track_deadline=True,
             # A delegated task's prompt comes from another agent, so it is not the delegate's conversation.
-            skip=lambda session_id: session_id.startswith(DELEGATION_SESSION_PREFIX) or in_contact_room(session_id),
+            skip=lambda session_id: (
+                session_id.startswith(DELEGATION_SESSION_PREFIX)
+                or in_contact_room(session_id)
+                or needs_legacy_flush_history(conversations.get(session_id) or {})
+            ),
         )
         for session_id, updated_at in scan.empty:
             caught_up(conversations.setdefault(session_id, _new_conversation()), updated_at)
@@ -715,7 +696,7 @@ class _MemoryAutoFlushWorker:
     async def _flush(  # noqa: C901, PLR0911, PLR0912
         self,
         plan: _FlushPlan,
-        scope: FlushScope,
+        scope: _FlushScope,
         state: _FlushState,
         conversation: DueConversation,
         *,
@@ -798,7 +779,7 @@ class _MemoryAutoFlushWorker:
     async def _write_note(
         self,
         plan: _FlushPlan,
-        scope: FlushScope,
+        scope: _FlushScope,
         session_id: str,
         last_turn: LoggedRun,
         lines: list[str],

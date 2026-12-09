@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from yaml import YAMLError
+
 from mindroom.config.resolution import agent_knowledge_base_ids, agent_policy
 from mindroom.constants import (
     RuntimePaths,
@@ -16,12 +18,18 @@ from mindroom.constants import (
     resolve_config_relative_path_preserving_leaf,
     resolve_session_state_root,
 )
-from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstanceIdentityError,
+    ensure_private_instance_identity,
+    is_recorded_private_instance,
+)
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.worker_routing import (
     agent_scope_root_path,
     build_agent_toolkit_worker_target,
+    build_requester_execution_identity,
     private_instance_scope_root_path,
+    resolve_worker_key,
     shared_storage_root,
     written_by_other_workers,
 )
@@ -240,6 +248,18 @@ def resolve_agent_runtime(
     return resolved_storage.with_workspace(workspace)
 
 
+def resolve_shared_agent_state_root(agent_name: str, runtime_paths: RuntimePaths) -> Path:
+    """Inspect a shared progress owner; external targets have no storage-relative cursor key."""
+    root = shared_storage_root(runtime_paths.storage_root)
+    scope = agent_scope_root_path(root, agent_name).relative_to(root)
+    candidate = (root / "agent_state" / scope).resolve()
+    return _primary_agent_state_path(root, scope) if candidate.is_relative_to(root) else candidate
+
+
+def _primary_agent_state_path(root: Path, scope: Path) -> Path:
+    return confined_directory_path(root, Path("agent_state") / scope, field_name="Agent state root")
+
+
 def resolve_agent_storage(
     agent_name: str,
     config: Config,
@@ -263,13 +283,45 @@ def resolve_agent_storage(
         scope_root = agent_scope_root_path(runtime_paths.storage_root, agent_name)
     storage_root = shared_storage_root(runtime_paths.storage_root)
     scope_path = scope_root.relative_to(storage_root)
-    state_root = confined_directory_path(storage_root, Path("agent_state") / scope_path, field_name="Agent state root")
+    state_root = _primary_agent_state_path(storage_root, scope_path)
     return ResolvedAgentStorage(
         execution=resolved_execution,
         scope_path=scope_path,
         state_root=state_root,
         session_state_root=resolve_session_state_root(state_root, runtime_paths),
     )
+
+
+def resolve_recorded_private_storage(
+    agent_name: str,
+    requester_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[ResolvedAgentStorage | None, tuple[str, Path | None] | None]:
+    """Resolve an exact owner; on failure pair the agent with its scope, or None if the scope could not be resolved."""
+    private = config.agents[agent_name].private
+    assert private is not None
+    root = runtime_paths.storage_root
+    scope_dir = None
+    try:
+        identity = build_requester_execution_identity(
+            agent_name=agent_name,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
+        if (worker_key := resolve_worker_key(private.per, identity)) is None:
+            return None, None
+        scope_dir = private_instance_scope_root_path(root, worker_key)
+        if is_recorded_private_instance(root, worker_key, requester_id, strict=True):
+            resolved = resolve_agent_storage(agent_name, config, runtime_paths, identity)
+            if resolved.execution.worker_key == worker_key and resolved.scope_path == (
+                scope_dir / agent_name
+            ).relative_to(root):
+                return resolved, None
+    except (OSError, ValueError, RuntimeError, YAMLError) as exc:
+        if scope_dir is None or not isinstance(exc, PrivateInstanceIdentityError) or isinstance(exc.__cause__, OSError):
+            return None, (agent_name, scope_dir)
+    return None, None
 
 
 def shared_knowledge_path(raw_path: str, runtime_paths: RuntimePaths) -> Path:
@@ -347,5 +399,7 @@ __all__ = [
     "resolve_agent_runtime",
     "resolve_agent_storage",
     "resolve_knowledge_binding",
+    "resolve_recorded_private_storage",
+    "resolve_shared_agent_state_root",
     "shared_knowledge_path",
 ]
