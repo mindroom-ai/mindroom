@@ -171,9 +171,10 @@ def _schema(value: str | None) -> dict[str, Any] | None:
 
 
 def _config_path(explicit: Path | None, launch: runs.Launch) -> Path | None:
-    configured = (os.getenv("MINDROOM_CONFIG_PATH") or "").strip()
-    if explicit is None and configured:
-        explicit = Path(configured)
+    from mindroom.constants import configured_config_path  # noqa: PLC0415
+
+    if explicit is None:
+        explicit = configured_config_path()
     if explicit is not None:
         absolute = Path(os.path.abspath(explicit.expanduser()))  # noqa: PTH100 - keep symlinks for resume.
         if not absolute.is_file():
