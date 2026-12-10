@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
+    "JOB_ID_LENGTH",
     "JOB_TURN_RESTRICTIONS_KEY",
     "PRE_EXECUTION_APPROVAL_KEY",
     "SOURCE_TURN_FIELDS",
@@ -107,6 +108,7 @@ __all__ = [
     "job_summary",
     "job_turn_restrictions",
     "job_visible_to_current_follow_up",
+    "legacy_call_job_id",
     "parent_channel",
     "register_background_runtime",
     "saved_jobs",
@@ -125,8 +127,21 @@ type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "int
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
+JOB_ID_LENGTH = 16
+
+
 def call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
     """Return the deterministic job ID for one tool call of *owner* in *run_id*."""
+    return legacy_call_job_id(owner, run_id, call_id)[:JOB_ID_LENGTH]
+
+
+# LEGACY_COMPAT: Full-digest tool call IDs.
+# Legacy format: tool calls used SHA-256 hex digests as job IDs.
+# Last legacy release: v2026.12.351; this branch uses the first 16 hex characters for new jobs.
+# Handling: keep the full digest for reattachment, in-job review, and stable inline workflow origins.
+# Coverage: tests/test_tool_job_execution.py and tests/test_workflow_tool.py.
+def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
+    """Return the full digest historically used for a tool call's job ID."""
     identity = {"owner": asdict(owner), "run_id": run_id, "tool_call_id": call_id}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -239,6 +254,10 @@ class ManagedJobToolkit:
     A toolkit opts in by this class, which only the framework's own toolkits have: a method that a plugin happens
     to name `managed_job` opts nothing in.
     """
+
+    async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:  # noqa: ARG002 - Most toolkits do not reserve work before admission.
+        """Whether the toolkit has a durable reservation or claim for this call under *job_id*."""
+        return False
 
     async def managed_job(
         self,
@@ -915,6 +934,7 @@ class ToolJobRuntime:
         self._ended_room_counts: dict[tuple[str, str], int] = {}
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
+        self._cold_legacy_ids: set[str] = set()
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
@@ -1314,6 +1334,13 @@ class ToolJobRuntime:
             await self._store.require_ownership()
             self._cold_ended_rooms = await self._store.load_ended_rooms()
             pending = [saved for saved in await self._store.load_startup() if saved.job_id not in self._entries]
+            # LEGACY_COMPAT: Cold full-digest job rows.
+            # Legacy format: retained cold jobs have 64-hex IDs.
+            # Last legacy release: v2026.12.351; this branch uses 16-hex IDs for new tool calls.
+            # Handling: read only legacy IDs during recovery so replays use the saved key without point
+            # lookups on fresh admissions.
+            # Coverage: tests/test_tool_job_execution.py::test_managed_call_reattaches_to_consumed_legacy_job_after_restart.
+            self._cold_legacy_ids = await self._store.load_cold_ids(length=64)
             if not pending:
                 return
             for job in await asyncio.to_thread(_parse_saved_jobs, pending):
@@ -1571,6 +1598,12 @@ class ToolJobRuntime:
         if pre_execution_approval:
             # Also wake the waiter if the task is cancelled before its operation can signal.
             entry.task.add_done_callback(lambda _task: entry.finish_pre_execution_approval())
+
+    def admission_job_id(self, job_id: str, *, legacy_id: str) -> str:
+        """Keep an accepted legacy ID on replay, including one whose consumed snapshot stayed cold."""
+        if job_id not in self._entries and (legacy_id in self._entries or legacy_id in self._cold_legacy_ids):
+            return legacy_id
+        return job_id
 
     def admission(self, job_id: str) -> asyncio.Lock:
         """Return the lock one delivery of a call holds from preparing its job until the runtime answered its start.
@@ -2335,6 +2368,7 @@ class ToolJobRuntime:
 
                     async def delete_job(job_id: str = job.job_id) -> None:
                         await self._store.delete(job_id)
+                        self._cold_legacy_ids.discard(job_id)
                         if job_id in self._entries:
                             self._remove_entry(job_id)
 
