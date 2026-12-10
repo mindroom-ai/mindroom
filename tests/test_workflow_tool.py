@@ -12,6 +12,7 @@ import sqlite3
 import textwrap
 import threading
 from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -37,6 +38,7 @@ from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.tool_jobs import execution as job_execution
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.execution import assembled_job_tools
 from mindroom.tool_jobs.follow_ups import follow_up_turn_restrictions
@@ -1624,6 +1626,50 @@ async def test_resume_runs_an_edited_script_and_the_calls_rerun_names(stack: Wor
 
     assert stack.store.get_run(handle["run_id"]).source == edited
     assert await stack.result("@0", "tool", tool_args("counter", "append", line="a")) == "appended"
+    assert stack.counting_tool.lines == ["a", "a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("superseded", [False, True], ids=["owner", "past-claim"])
+async def test_replay_of_expired_legacy_resume_does_not_rerun_a_node(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    superseded: bool,
+) -> None:
+    """A run remembers which resume calls took it even after their jobs expire."""
+    run_id = (await _failed(stack))["run_id"]
+    options = {"action": "resume", "run_id": run_id, "call_id": "legacy-resume", "rerun": ["n1"]}
+    with monkeypatch.context() as patch:
+        patch.setattr(job_execution, "JOB_ID_LENGTH", 64)
+        legacy = json.loads(await stack.call("workflow_write", **options))
+    legacy_id = legacy_call_job_id(stack.context.execution_identity, "run", "legacy-resume")
+    assert legacy["job_id"] == legacy_id
+    await stack.until(lambda: stack.store.get_run(run_id).attempt == 2)
+    assert await stack.result("@0", "tool", tool_args("counter", "append", line="a")) == "appended"
+    await stack.finish_attempt(result="resumed")
+
+    async def source_finished(job: BackgroundJob) -> bool:
+        return job.job_id == legacy_id
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await wait_for_status(stack.jobs, legacy_id, "completed")
+    expired = await stack.jobs.expire_ended(
+        now=datetime.now(UTC) + timedelta(days=365),
+        source_finished=source_finished,
+    )
+    assert [job.job_id for job in expired] == [legacy_id]
+
+    if superseded:
+        later = json.loads(await stack.call("workflow_write", action="resume", run_id=run_id))
+        await stack.until(lambda: stack.store.get_run(run_id).attempt == 3)
+        await stack.finish_attempt(result="resumed again")
+        assert (await _ended_job(stack, later["job_id"])).status == "completed"
+        assert legacy_id in stack.store.get_run(run_id).claims
+
+    replayed = json.loads(await stack.call("workflow_write", **options))
+    assert replayed["job_id"] == legacy_id
+    assert (await _ended_job(stack, legacy_id)).status == ("failed" if superseded else "completed")
+    assert stack.store.get_run(run_id).attempt == (3 if superseded else 2)
     assert stack.counting_tool.lines == ["a", "a"]
 
 

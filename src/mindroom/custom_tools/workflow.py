@@ -639,11 +639,21 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         return json.dumps({"name": name, "path": f"workflows/{name}.py"})
 
     async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:
-        """A managed workflow start can reserve its run before the job row is written."""
-        if function_name != _WORKFLOW_WRITE or arguments.get("action") != "start":
+        """A workflow can keep an intent before job admission or a resume claim after job expiry."""
+        action = arguments.get("action")
+        if function_name != _WORKFLOW_WRITE or action not in ("start", "resume"):
             return False
-        engine, _ = _runtime()
-        return await asyncio.to_thread(engine.store.run_at_origin, job_id) is not None
+        engine, context = _runtime()
+        if action == "start":
+            return await asyncio.to_thread(engine.store.run_at_origin, job_id) is not None
+        run_id = arguments.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            return False
+        try:
+            run = await asyncio.to_thread(_owned, engine.store, context, run_id)
+        except WorkflowRunNotFoundError:
+            return False  # Leave validation and its error reporting to managed_job().
+        return job_id == run.owner or job_id in run.claims
 
     async def managed_job(
         self,
