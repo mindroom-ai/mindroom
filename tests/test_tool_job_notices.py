@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
@@ -180,6 +181,38 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
         assert "`job_a`" in first
         assert "`job_b`" in first
         assert second == "nothing"
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_background_notice_keeps_workflow_write_delivery_json(tmp_path: Path) -> None:
+    """A job ending while workflow_write is waiting does not alter its structured report."""
+    conversation = await _conversation(tmp_path)
+    envelope = {
+        "run_id": "workflow-1",
+        "status": "completed",
+        "report": '{"ok": true}',
+        "runtime": {"status": "completed"},
+        "nodes": [],
+    }
+
+    async def workflow_write() -> str:
+        """Finish a workflow after an unrelated job finishes."""
+        await conversation.end("job_a")
+        return json.dumps(envelope)
+
+    model = ScriptedModel([calls(tool_call("workflow_write", "wf")), answer("done")])
+    try:
+        await conversation.start("job_a")
+        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
+            response = await run_job_turn(job_actor(), model, "work", generated=(adapt_callable(workflow_write),))
+        [message] = _tool_results(response)
+        delivery = json.loads(message)
+        notice = delivery.pop("handoff")
+        assert "`job_a`" in notice
+        assert BACKGROUND_JOBS_ENDED_NOTICE in notice
+        assert delivery == envelope
     finally:
         await conversation.runtime.shutdown()
 

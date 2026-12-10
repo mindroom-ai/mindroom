@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import TYPE_CHECKING
 
-from mindroom.delegation.parent_updates import append_delegation_handoff, render_parent_handoff, undelivered_updates
+from mindroom.delegation.parent_updates import append_result_handoff, render_parent_handoff, undelivered_updates
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, job_visible_to_current_follow_up, parent_channel
@@ -154,7 +154,7 @@ def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
             return
         if text := "\n\n".join(await _unnoticed_notice(notices)):
             result.content = (
-                (append_delegation_handoff(result.content, text) or f"{result.content}\n\n{text}")
+                (append_result_handoff(result.content, text) or f"{result.content}\n\n{text}")
                 if result.content
                 else text
             )

@@ -23,7 +23,7 @@ __all__ = [
     "PARENT_CHANNEL_KEY",
     "ParentChannelState",
     "ParentUpdate",
-    "append_delegation_handoff",
+    "append_result_handoff",
     "can_wake_for_blocker",
     "grant_parent_attachments",
     "has_unseen_blocker",
@@ -189,8 +189,8 @@ def render_parent_handoff(
     return "\n".join(lines)
 
 
-def append_delegation_handoff(text: str, handoff: str) -> str | None:
-    """Add parent notes inside a delegation envelope, or return None for a legacy or unrelated result."""
+def append_result_handoff(text: str, handoff: str) -> str | None:
+    """Put handoff notes beside a delegation answer, file receipt, or workflow report."""
     if not text.startswith("{"):
         return None
     with suppress(ValueError, RecursionError):
@@ -200,7 +200,12 @@ def append_delegation_handoff(text: str, handoff: str) -> str | None:
         output = envelope.get("mindroom_tool_output")
         if isinstance(output, dict) and {"runtime", "subagent_receipt"} <= output.keys():
             delivery = output
-        elif {"result", "runtime", "receipt"} <= envelope.keys():
+        elif {"result", "runtime", "receipt"} <= envelope.keys() or {
+            "run_id",
+            "status",
+            "report",
+            "runtime",
+        } <= envelope.keys():
             delivery = envelope
         else:
             return None
@@ -219,6 +224,6 @@ def parent_channel_result(
 ) -> str:
     """Return an outcome with unread notes and all its explicitly handed-off artifacts."""
     handoff = render_parent_handoff(undelivered_updates(state), state.attachment_ids, grant=grant)
-    if handoff and delegation_envelope and (envelope := append_delegation_handoff(text, handoff)) is not None:
+    if handoff and delegation_envelope and (envelope := append_result_handoff(text, handoff)) is not None:
         return envelope
     return "\n\n".join(filter(None, (text, handoff)))

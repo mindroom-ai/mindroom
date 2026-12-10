@@ -514,7 +514,7 @@ async def _admit_node_budget(
         return None, None
     cap_parent = scope_key or parent
     if budget.remaining_for_child(cap_parent) <= 0:
-        mark_workflow_budget_stopped(run.run_id, scope_key=cap_parent)
+        mark_workflow_budget_stopped(run.run_id, scope_key=cap_parent, terminal=True)
         raise AgentNodeError(budget.child_refusal(cap_parent))
     if is_correction and budget.workflow_correction_exhausted(
         (run.run_id, node.key, node.generation),
@@ -946,7 +946,21 @@ def _read_child_end(
     )
     if deadline is not None:
         return deadline
-    if could_have_written:
+    kind = "failed" if job.status == "completed" and not stopped else job.status
+    if (
+        kind == "failed"
+        and not stopped
+        and not unread
+        and reason == "output_limit"
+        and "schema" in node.request
+        and record is not None
+        and record.status is RunStatus.completed
+        and record.error is None
+    ):
+        # A retained turn can correct its answer without replaying its settled writes. _settle_turn carries
+        # their mutation evidence into the correction and any terminal failure.
+        kind = "output_limit"
+    if could_have_written and kind != "output_limit":
         # The delegation's restart advice does not apply once the workflow node is settled.
         diagnostic = (
             "The agent's turn was interrupted by a runtime restart or shutdown."
@@ -954,17 +968,6 @@ def _read_child_end(
             else text
         )
         return _ChildOutcome("indeterminate", diagnostic, stop_reason=reason)
-    kind = "failed" if job.status == "completed" and not stopped else job.status
-    if (
-        kind == "failed"
-        and not stopped
-        and reason == "output_limit"
-        and "schema" in node.request
-        and record is not None
-        and record.status is RunStatus.completed
-        and record.error is None
-    ):
-        kind = "output_limit"
     if kind in ("cancelled", "failed", "output_limit"):
         return _ChildOutcome(
             kind,

@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, get_args
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
     current_wall_time_budget,
@@ -30,6 +29,7 @@ from mindroom.goal_mode import (
 )
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.run_telemetry import project_turn_usage
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_system.context_scope import (
@@ -189,16 +189,16 @@ def _goal_receipt_facts(host: NestedToolHost) -> str:
         facts.append(f"{spent}/{format_usd(meter.limit_usd)} ({remaining} left)")
     elif (runtime := get_tool_runtime_context() or get_detached_requester_context()) is not None:
         record = host.live_record
-        cost, partial, _ = price_run_usage(
-            record.metrics,
-            record.provider_calls,
+        usage = project_turn_usage(
+            record,
+            runtime.config,
             model_provider=record.model_provider,
             model_id=record.model,
-            prices=model_prices(runtime.config),
-            zero_when_known_empty=False,
+            include_subagents=True,
         )
-        if cost is not None:
-            facts.append(format_usd(cost, partial=partial))
+        if usage.cost_usd is not None or usage.subagents_usd is not None:
+            total = (usage.cost_usd or 0.0) + (usage.subagents_usd or 0.0)
+            facts.append(format_usd(total, partial=usage.cost_unknown or usage.subagents_cost_unknown))
     return ", ".join(facts)
 
 

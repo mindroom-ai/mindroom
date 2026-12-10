@@ -2055,6 +2055,23 @@ async def test_empty_or_reasoning_only_output_limit_raises_while_partial_text_co
     assert record.content == "Partial answer"
 
 
+async def test_a_provider_refusal_preserves_prose_without_a_terminal_answer() -> None:
+    """Streamed prose stays visible, but must not become a final answer after a refusal."""
+    partial = "The first part of the answer"
+    steps = [
+        TextDelta(partial),
+        TurnCompleted(message=Message(role="assistant", content=partial), stop_reason="refusal"),
+    ]
+    _, record = await collect(
+        run_agent(spec(ScriptedModel([steps])), _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
+    )
+    assert record.status is RunStatus.completed
+    assert record.content == partial
+    assert record.loop_stop_reason == "refusal"
+    assert record.terminal_answer() is None
+    assert record.unfinished_handoff() == f"Run stopped: refusal.\n\nPartial text (not a final answer):\n{partial}"
+
+
 def _empty_output_limit(*, reasoning: bool = True) -> list[ScriptStep]:
     thought = "Thinking..." if reasoning else None
     metrics = usage(7, 11)

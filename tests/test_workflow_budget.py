@@ -353,6 +353,42 @@ async def test_inline_workflow_reports_budget_stop_between_nodes(stack: Workflow
     assert report["budget_stopped"]["limiting_scope"] == "explicit_cap"
 
 
+@pytest.mark.asyncio
+async def test_workflow_admission_refusal_supersedes_an_earlier_node_wrap_up(stack: WorkflowStack) -> None:
+    """Report the exhausted child pool that refused the next call, not the first node's explicit cap."""
+    model = stack.child_script(
+        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092)),
+        _turn(0.003),
+        _turn(0.455),
+    )
+    budget = RunCostBudget(1)
+    async with asyncio.TaskGroup() as tasks:
+        with run_cost_budget_scope(budget):
+            tool_result = tasks.create_task(
+                stack.call("workflow_write", depth=1, action="start", source="def main(args): return 1"),
+            )
+        await stack.until(
+            lambda: tool_result.done() or any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()),
+        )
+        (run,) = stack.store.list_runs()
+        stack.run_id = run.run_id
+        assert await stack.result("@0", "agent", {"prompt": "First", "max_cost_usd": 0.10}) == "done"
+        assert delegation_child(stack.node_job("@0")).budget_stopped
+        # Other work in the caller consumes part of the shared pool, not this workflow's explicit cap.
+        budget.record_spend("another-child", 0.20, is_child=True)
+        assert await stack.result("@1", "agent", {"prompt": "Second"}) == "done"
+        with pytest.raises(NodeFailed) as refused:
+            await stack.result("@2", "agent", {"prompt": "Third"})
+        await stack.finish_attempt(error=str(refused.value))
+
+    assert len(model.requests) == 3
+    facts = json.loads(tool_result.result())["budget_stopped"]
+    assert facts["limiting_scope"] == "child_pool"
+    assert facts["child_spend_usd"] == pytest.approx(0.75)
+    assert facts["can_admit_children"] is False
+    assert "explicit_cap_usd" not in facts
+
+
 @pytest.mark.parametrize(
     ("kind", "args"),
     [pytest.param("ask", {"question": "Continue?"}, id="ask"), pytest.param("sleep", {"seconds": 60}, id="sleep")],

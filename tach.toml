@@ -10453,7 +10453,7 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.constants",
     "mindroom.goal_mode",
-    "mindroom.budgets.pricing",
+    "mindroom.run_telemetry",
     "mindroom.budgets.run_budget",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_system.context_scope",

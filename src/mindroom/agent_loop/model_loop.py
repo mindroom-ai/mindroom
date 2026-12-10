@@ -489,6 +489,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     "output_limit",
                     "incomplete",
                     "content_filter",
+                    "refusal",
                 }:
                     record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
                 break

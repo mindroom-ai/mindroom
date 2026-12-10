@@ -502,6 +502,31 @@ async def test_schema_correction_rejects_output_limited_text(stack: WorkflowStac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [True, False], ids=["corrected", "correction-fails"])
+async def test_output_limited_schema_correction_keeps_settled_write(stack: WorkflowStack, corrected: bool) -> None:
+    """The correction continues after a settled write, and a failed correction does not replay the write."""
+    *steps, completed = answer('{"ok":')
+    assert isinstance(completed, TurnCompleted)
+    model = stack.child_script(
+        calls(tool_call("append", "write", line="once")),
+        [*steps, replace(completed, stop_reason="output_limit")],
+        *([answer('{"ok": true}')] if corrected else [answer("not JSON")] * (SCHEMA_TURNS - 1)),
+    )
+    request = _PROMPT | {"schema": {"type": "object", "required": ["ok"]}}
+
+    if corrected:
+        assert await stack.result("@0", "agent", request) == {"ok": True}
+        assert len(model.requests) == 3
+    else:
+        with pytest.raises(NodeFailed) as failed:
+            await stack.result("@0", "agent", request)
+        assert failed.value.kind == "indeterminate"
+        assert len(model.requests) == SCHEMA_TURNS + 1
+    assert any("output limit cut off the answer" in str(message.content) for message in model.requests[2].messages)
+    assert stack.counting_tool.lines == ["once"]
+
+
+@pytest.mark.asyncio
 async def test_schema_correction_uses_the_model_the_child_switched_to(stack: WorkflowStack) -> None:
     """A correction keeps the preceding turn's requested model even if the original choice is revoked."""
     config = stack.context.config

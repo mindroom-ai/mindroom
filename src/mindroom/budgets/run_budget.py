@@ -648,8 +648,9 @@ def mark_workflow_budget_stopped(
     scope_key: str | None = None,
     limiting_scope: _LimitingScope | None = None,
     default_scope: _LimitingScope = "none",
+    terminal: bool = False,
 ) -> None:
-    """Report a stopped node to the awaiting workflow invocation, including across loopback RPCs."""
+    """Report a cost stop across RPCs, preferring workflow cutoffs to individual node stops."""
     with _WORKFLOW_LOCK:
         entry = _WORKFLOWS.get(run_id)
         report = _REPORT.get() if entry is None else entry.report
@@ -663,7 +664,7 @@ def mark_workflow_budget_stopped(
         status = budget.format_budget_status(stopped=True, scope_key=scope_key)
         limiting_scope = cast("_LimitingScope", status["limiting_scope"])
     with _WORKFLOW_LOCK:
-        if run_id not in report or report[run_id].limiting_scope == "none":
+        if terminal or run_id not in report or report[run_id].limiting_scope == "none":
             report[run_id] = _WorkflowBudgetStop(
                 limiting_scope if limiting_scope not in (None, "none") else default_scope,
                 caller_key=reporting_scope,

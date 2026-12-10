@@ -17,11 +17,13 @@ from mindroom.agent_loop import run as agent_run
 from mindroom.agent_loop import tools as loop_tools
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_follow_up
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.models import ModelPricing
 from mindroom.constants import OWNER_RUN_METADATA_KEY
+from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, START_GOAL_TOOL_OFFER
 from mindroom.history.conversation_text import utterances
 from mindroom.history.mid_turn_compaction import _layout
@@ -31,6 +33,7 @@ from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import TextDelta, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import RunMetrics
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -214,11 +217,14 @@ async def test_goal_receipt_reports_fresh_budgets_and_job_counts(monkeypatch: py
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("carried", [False, True], ids=["current-attempt", "prior-attempt-and-child"])
 async def test_uncapped_goal_receipt_prices_usage_through_the_tool_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    carried: bool,
 ) -> None:
-    """The next request reads elapsed time and spend, including the request that called complete_goal."""
+    """Read elapsed time and spend so far, including carried attempts and known child receipts."""
     seconds = 0.0
 
     def clock() -> float:
@@ -227,6 +233,8 @@ async def test_uncapped_goal_receipt_prices_usage_through_the_tool_request(
     async def advance_clock() -> None:
         nonlocal seconds
         seconds = 12.0
+        if carried:
+            receive_subagent_cost("new-child", 0.20, unknown=True)
 
     monkeypatch.setattr(agent_run, "time", SimpleNamespace(monotonic=clock))
     monkeypatch.setattr(loop_tools, "monotonic", clock)
@@ -245,13 +253,19 @@ async def test_uncapped_goal_receipt_prices_usage_through_the_tool_request(
     )
     model_config = reply.config.models["default"]
     model_config.pricing = ModelPricing(input=10, output=20)
-    reply.model.identity = model_identity(model_config)
+    identity = reply.model.identity = model_identity(model_config)
 
-    await _stream(reply, prompt=_GOAL, owner_run=_OWNER)
+    metadata = None
+    if carried:
+        prior = RunMetrics()
+        prior.add(usage(5_000, 0), model_id=identity.id, provider=identity.provider)
+        metadata = with_prior_usage(SubagentCost(receipts={"saved-child": 0.60}).to_metadata(), {"earlier": prior})
+    await _stream(reply, prompt=_GOAL, owner_run=_OWNER, matrix_run_metadata=metadata)
 
     _, _, final = reply.model.requests
     [receipt] = [message for message in final.messages if message.tool_call_id == "close"]
-    assert receipt.get_content_string() == "Goal closed as partial at 12s, $0.05"
+    priced = "$0.90+" if carried else "$0.05"
+    assert receipt.get_content_string() == f"Goal closed as partial at 12s, {priced}"
 
 
 @pytest.mark.asyncio
