@@ -3488,6 +3488,7 @@ depends_on = [
     "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
     "mindroom.authorization",
+    "mindroom.config.personal_agents",
     "mindroom.entity_resolution",
     "mindroom.logging_config",
     "mindroom.matrix.invited_rooms_store",

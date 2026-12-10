@@ -21,8 +21,16 @@ from mindroom.api.config_lifecycle import require_api_state
 from mindroom.config.agent import AgentConfig
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
+from mindroom.config.personal_agents import (
+    CreatedAgentEntry,
+    GeneratedAgentEdits,
+    PersonalAgentRoster,
+    PersonalAgentRosterEntry,
+)
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
+from mindroom.personal_agents import _write_personal_agent_roster, update_generated_agent
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_config
@@ -197,6 +205,30 @@ def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths) ->
         },
         added_agents_section=False,
     )
+    created_entry = CreatedAgentEntry(
+        agent_name="created",
+        creator="personal",
+        owner=_BOB,
+        co_owners=[_CAROL],
+        edits=GeneratedAgentEdits(),
+    )
+    _write_personal_agent_roster(
+        paths,
+        PersonalAgentRoster(
+            entries=[
+                PersonalAgentRosterEntry(
+                    template="personal_template",
+                    user_id=_BOB,
+                    username="bob",
+                    agent_name="personal",
+                    matrix_username=None,
+                    user_display_name="Bob",
+                    source_room_id=_ROOM,
+                ),
+            ],
+            created=[created_entry, created_entry.model_copy(update={"agent_name": "restricted", "co_owners": []})],
+        ),
+    )
     persist_offline_entity_accounts(config, paths)
     publish_api_config(main.app, config)
 
@@ -210,6 +242,34 @@ def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths) ->
             {"user_id": "@mindroom_personal:localhost", "kind": "agent"},
         ],
     }
+
+
+def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: RuntimePaths) -> None:
+    """A new discovery request sees a roster change without waiting for the config reload."""
+    entry = CreatedAgentEntry(
+        agent_name="created",
+        creator="creator",
+        owner=_BOB,
+        co_owners=[_CAROL],
+        edits=GeneratedAgentEdits(),
+    )
+    _write_personal_agent_roster(paths, PersonalAgentRoster(created=[entry]))
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "agents": {"creator": {"display_name": "Creator", "created_agents_per_owner": 1}},
+        },
+        paths,
+    )
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    expected = {"agents": [{"user_id": "@mindroom_created:localhost", "kind": "agent"}]}
+    assert _get(_CAROL).json() == expected
+
+    update_generated_agent(config, paths, agent_name="created", requester_id=_BOB, changes={"co_owners": []})
+
+    assert _get(_CAROL).json() == {"agents": []}
+    assert _get(_BOB).json() == expected
 
 
 def test_private_workspace_uses_one_shared_identity(paths: RuntimePaths) -> None:

@@ -13,6 +13,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot, rebind_current_request_snapshot
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.config.personal_agents import read_personal_agent_roster_file
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.invited_rooms_store import is_inviter_allowed
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["router"]
+__all__ = ["ClientAgent", "ClientAgentsResponse", "list_client_agents", "router"]
 
 router = APIRouter(prefix="/api/client", tags=["client-agents"])
 logger = get_logger(__name__)
@@ -45,6 +46,19 @@ class ClientAgentsResponse(BaseModel):
     agents: list[ClientAgent]
 
 
+def _read_live_generated_agent_owners(runtime_paths: RuntimePaths) -> dict[str, list[str]]:
+    """Index live owners, granting no access when the roster cannot be loaded."""
+    try:
+        roster = read_personal_agent_roster_file(runtime_paths)
+    except (OSError, ValueError):
+        return {}
+    owners: dict[str, list[str]] = {}
+    for entry in (*roster.entries, *roster.created):
+        # Match Desktop pairing's first-entry lookup, including pending entries.
+        owners.setdefault(entry.agent_name, [] if entry.pending else entry.owners)
+    return owners
+
+
 def _visible_agents(
     user_id: str,
     config: Config,
@@ -54,6 +68,7 @@ def _visible_agents(
 ) -> tuple[list[ClientAgent], bool]:
     requester = resolve_human_requester_alias(user_id, config, runtime_paths)
     agents: list[ClientAgent] = []
+    live_owners: dict[str, list[str]] | None = None
     pending = False
     for entity_id, name in sorted(prepared_entity_names_by_user_id(config, runtime_paths).items()):
         team = config.teams.get(name)
@@ -62,8 +77,14 @@ def _visible_agents(
         if embedded is not None and embedded.agent_is_disabled(name):
             continue
         generated = config.generated_agent(name)
-        if generated is not None and requester not in (config.generated_agent_owners(name) or ()):
-            continue
+        if generated is not None:
+            if requester not in (config.generated_agent_owners(name) or ()):
+                continue
+            # The roster can revoke an owner before the next config publication.
+            if live_owners is None:
+                live_owners = _read_live_generated_agent_owners(runtime_paths)
+            if requester not in live_owners.get(name, ()):
+                continue
         membership_pending = False
         try:
             allowed = is_sender_allowed_for_responder(
