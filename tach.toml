@@ -12804,7 +12804,7 @@ visibility = ["mindroom.loop_hooks"]
 [[interfaces]]
 expose = ["mask_given_secret_text"]
 from = ["mindroom.tool_system.tool_hooks"]
-visibility = ["mindroom.custom_tools.code_mode"]
+visibility = ["mindroom.custom_tools.code_mode", "mindroom.tool_jobs.execution"]
 
 [[interfaces]]
 expose = ["implicit_tool_read_allowed"]

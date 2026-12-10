@@ -762,9 +762,54 @@ async def test_managed_start_validates_argument_types_before_reserving_a_run(
     async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
         assert (await session.send("Try the invalid input")).text == "Done"
     result = _result(lead.requests[-1], "start")
-    assert "validation error for WorkflowTools.workflow_write" in result
-    assert "args" in result
-    assert "Input should be a valid dictionary" in result
+    assert "Invalid workflow_write arguments" in result
+    assert "args: Input should be a valid dictionary" in result
+    assert not (tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "diagnostic"),
+    [
+        ("max_cost_usd", "max_cost_usd must be a positive amount in USD."),
+        ("max_concurrent", "max_concurrent must be a whole number of at least 1."),
+    ],
+)
+async def test_managed_start_refuses_boolean_workflow_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    diagnostic: str,
+) -> None:
+    """Do not implicitly turn a boolean into a spend limit or concurrency allowance of one."""
+    lead = _Lead(calls(_start("start", "def main(args): return 42", **{field: True})), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Try the invalid limit")).text == "Done"
+    assert _result(lead.requests[-1], "start") == diagnostic
+    assert not (tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3").exists()
+
+
+@pytest.mark.parametrize("invalid", ["value", "field"])
+async def test_managed_start_refusal_does_not_echo_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid: str,
+) -> None:
+    """Neither Pydantic input values nor rejected parameter names leak from admission."""
+    marker = "mrcli_" + "A" * 40
+    arguments = {"args": marker} if invalid == "value" else {marker: True}
+    lead = _Lead(calls(_start("start", "def main(args): return 42", **arguments)), answer("Done"))
+    install_model_providers(monkeypatch, {"default": lead})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Try the invalid input")).text == "Done"
+        assert not _job_runtime(session).retained_jobs()
+    result = _result(lead.requests[-1], "start")
+    assert marker not in result
+    if invalid == "value":
+        assert "input_value" not in result
+        assert "args: Input should be a valid dictionary" in result
+    else:
+        assert f"Parameter(s) '{REDACTED}' cannot be used" in result
     assert not (tmp_path / "control_state/workflow_runs/workflow_runs.sqlite3").exists()
 
 

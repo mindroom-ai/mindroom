@@ -12,6 +12,8 @@ from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.run_budget import (
@@ -665,15 +667,13 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
                 action,
                 {k: v for k, v in arguments.items() if k != "action"},
             )
-            detached = _headless_context()
-            if detached is None:
-                # Room admission already has stricter numeric limits and its own diagnostics for these fields.
-                workflow_cost_limit(arguments.get("max_cost_usd"))
-                if (concurrency := arguments.get("max_concurrent")) is not None:
-                    validate_max_concurrent(concurrency)
+            # Check numeric limits before Pydantic can coerce booleans or strings to numbers.
+            workflow_cost_limit(arguments.get("max_cost_usd"))
+            if (concurrency := arguments.get("max_concurrent")) is not None:
+                validate_max_concurrent(concurrency)
             validated = self._write_arguments(**arguments)
             arguments = {key: validated[key] for key in arguments}
-            if detached is not None:
+            if (detached := _headless_context()) is not None:
                 turn = current_detached_job_turn(detached.runtime_paths, detached.execution_identity, depth=0)
                 if turn is None or turn.session.runtime is not runtime:
                     return "This call does not own detached workflow admission."
@@ -692,6 +692,12 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
                 if deleted:
                     engine.unbind_run_budget(run.run_id)
                 return deleted
+        except ValidationError as exc:
+            details = "\n".join(
+                f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                for error in exc.errors(include_input=False, include_url=False)
+            )
+            return f"Invalid workflow_write arguments:\n{details}"
         except ValueError as exc:
             return str(exc)
         return _run_job(engine, run, job_id, context, self.limits, after=after, refused=refused, runtime=runtime)

@@ -74,7 +74,7 @@ from mindroom.tool_system.tool_function import (
     read_service,
     turn_restrictions_refusal,
 )
-from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
+from mindroom.tool_system.tool_hooks import mask_given_secret_text, owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
@@ -600,6 +600,9 @@ async def _call_job(
             runtime=runtime,
         )
         if isinstance(job, str):
+            # Detached preparation can refuse before the operation's masking and hook scopes exist.
+            if context is None and (authority := get_detached_requester_context()) is not None:
+                job = await mask_given_secret_text(job, owner, authority.runtime_paths)
             raise _JobCallError(job)
         if job is not None:
             return job
