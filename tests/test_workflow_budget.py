@@ -1806,7 +1806,7 @@ async def test_nested_run_does_not_launch_at_parents_cost_limit(stack: WorkflowS
     """An already-exhausted parent stops the child before it starts a script."""
     parent = await stack.start(max_cost_usd=1)
     stack.store.add_usage(parent.run_id, "@0", 1, 1, parent.attempt, {"cost_usd": 1.0}, epoch=parent.epoch)
-    child = await stack.start(parent_run_id=parent.run_id, parent_node_key="@0")
+    child = await stack.start(parent_run_id=parent.run_id, parent_node_key="@0", owner="nested:child")
     assert child.script_run_id is None
     assert (child.state, child.error) == (WorkflowRunState.INTERRUPTED, "Stopped at the cost limit ($1.00 of $1.00).")
 

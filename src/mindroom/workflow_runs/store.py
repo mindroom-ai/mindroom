@@ -55,6 +55,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SCHEMA_VERSION",
+    "BudgetCallers",
+    "BudgetCharge",
     "InvocationCost",
     "SupersededAttemptError",
     "UsageSummary",
@@ -128,8 +130,8 @@ _RUN_TREE = (
 type WorkflowConnection = sqlite3.Connection | PostgresConnection
 type WorkflowRow = sqlite3.Row | dict[str, Any]
 type UsageTotals = dict[str, float | bool]
-# A resume edge has an enclosing workflow and, only for agent calls, a delegation.
-type _BudgetCallers = tuple[tuple[str, str | None], ...]
+# Edges from the immediate caller outwards; only agent callers carry a delegation.
+type BudgetCallers = tuple[tuple[str, str | None], ...]
 _BUDGET_CALLERS = "_budget_callers"
 _OWNER_DELEGATION_SEPARATOR = ":delegate:"
 
@@ -152,7 +154,26 @@ class UsageSummary:
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
     turn_keys: dict[tuple[str, int], set[str]]
-    by_budget_callers: dict[_BudgetCallers, UsageTotals]
+    by_budget_callers: dict[BudgetCallers | None, tuple[UsageTotals, float]]
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetCharge:
+    """One source's settled usage under a single chain of invocations."""
+
+    run_id: str
+    callers: BudgetCallers
+    totals: UsageTotals
+    attempt_cost_usd: float
+
+    def within(self, run_id: str) -> BudgetCallers | None:
+        """Return the path to *run_id*, or None if that workflow did not incur this spend."""
+        if run_id == self.run_id:
+            return ()
+        for index, (caller, _) in enumerate(self.callers, 1):
+            if caller == run_id:
+                return self.callers[:index]
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,6 +563,64 @@ class WorkflowRunStore:
                 if (owner := row["owner"]) is not None and nested_owner_parent(owner, row["parent_run_id"]) == run_id
             ]
 
+    def budget_caller(self, run: WorkflowRun) -> tuple[str, str | None] | None:
+        """Return a live ownership edge with the delegation that invoked it, if any."""
+        parent = nested_owner_parent(run.owner, run.parent_run_id)
+        if parent is None:
+            return None
+        with self.read_connection() as connection:
+            return parent, _caller_delegation(connection, run.run_id, run.owner, parent, run.parent_node_key)
+
+    def budget_history(
+        self,
+        run_id: str,
+        *,
+        root_summary: UsageSummary | None = None,
+    ) -> dict[str, tuple[WorkflowRun, UsageSummary]]:
+        """Find usage sources that could have been owned by this run, even after they moved on."""
+        # Claims retain past resume owners. Search their keys as text: PostgreSQL JSON rejects escaped NULs
+        # in the delivery payload. This only finds candidates; the usage row itself decides attribution.
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                "WITH RECURSIVE runs(id) AS (SELECT run_id FROM workflow_runs WHERE run_id = ? UNION "
+                "SELECT r.run_id FROM workflow_runs r JOIN runs ON r.parent_run_id = id "
+                "OR r.owner LIKE (? || id || ?) OR r.claims_json LIKE (? || id || ?)) "
+                "SELECT id FROM runs ORDER BY id",
+                (run_id, NESTED_CALLER_OWNER_PREFIX, ":%", f'%"{NESTED_CALLER_OWNER_PREFIX}', ":%"),
+            ).fetchall()
+        history = {}
+        for row in rows:
+            run = self.get_run(row["id"])
+            summary = root_summary if run.run_id == run_id and root_summary is not None else None
+            history[run.run_id] = (run, summary or self.usage_summary(run.run_id, attempt=run.attempt))
+        return history
+
+    def budget_charges(self, history: Mapping[str, tuple[WorkflowRun, UsageSummary]]) -> Iterator[BudgetCharge]:
+        """Read invocation attribution; only legacy rows can inherit the original caller."""
+        for run, summary in history.values():
+            for saved_callers, (used, attempt) in summary.by_budget_callers.items():
+                # LEGACY_COMPAT: Untagged workflow usage follows original nesting.
+                # Legacy format: usage_json lacks _budget_callers (including all pre-PR usage).
+                # Last legacy release: v2026.12.350; explicit paths are written by this PR.
+                # Handling: retain historical totals and the original invoking delegation where known.
+                # Coverage: tests/test_workflow_run_store.py::test_budget_charge_attribution.
+                callers = self._original_budget_callers(run, history) if saved_callers is None else saved_callers
+                yield BudgetCharge(run.run_id, callers, used, attempt)
+
+    def _original_budget_callers(
+        self,
+        run: WorkflowRun,
+        history: Mapping[str, tuple[WorkflowRun, UsageSummary]],
+    ) -> BudgetCallers:
+        callers = []
+        seen = {run.run_id}
+        with self.read_connection() as connection:
+            while (parent := run.parent_run_id) is not None and parent not in seen and parent in history:
+                callers.append((parent, _original_delegation(connection, run.run_id, parent, run.parent_node_key)))
+                seen.add(parent)
+                run = history[parent][0]
+        return tuple(callers)
+
     def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
 
@@ -851,7 +930,7 @@ class WorkflowRunStore:
                 _fenced(connection, run_id, epoch)
             invocation, callers = _usage_owner(connection, run_id)
             # Capture budget ancestry at settlement. The owner's next resume must not retag these rows.
-            entry = {**usage, _BUDGET_CALLERS: callers} if callers else usage
+            entry = {**usage, _BUDGET_CALLERS: callers}
             inserted = connection.execute(
                 "INSERT INTO workflow_usage (run_id, key, generation, turn, attempt, usage_json) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -946,17 +1025,19 @@ class WorkflowRunStore:
         attempt_entries: list[dict[str, Any]] = []
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
-        by_callers: dict[_BudgetCallers, list[dict[str, Any]]] = {}
+        by_callers: dict[BudgetCallers | None, list[dict[str, Any]]] = defaultdict(list)
+        by_caller_attempt: dict[BudgetCallers | None, list[float]] = defaultdict(list)
         turn_costs: list[float] = []
         turn_keys: dict[tuple[str, int], set[str]] = {}
         for row in rows:
             used = json.loads(row["usage_json"])
-            if ancestry := used.get(_BUDGET_CALLERS):
-                callers = tuple((parent, child) for parent, child in ancestry)
-                by_callers.setdefault(callers, []).append(used)
+            ancestry = used.get(_BUDGET_CALLERS)
+            callers = None if ancestry is None else tuple((parent, child) for parent, child in ancestry)
+            by_callers[callers].append(used)
             all_entries.append(used)
             if attempt is None or row["attempt"] == attempt:
                 attempt_entries.append(used)
+                by_caller_attempt[callers].append(used.get("cost_usd") or 0)
             if current_generations is None or current_generations.get(row["key"]) == row["generation"]:
                 by_key.setdefault(row["key"], []).append(used)
             generation = (row["key"], row["generation"])
@@ -965,8 +1046,6 @@ class WorkflowRunStore:
             if "sub:" not in str(row["turn"]) and (cost := used.get("cost_usd")) is not None:
                 turn_costs.append(cost)
         totals = sum_usage(all_entries)
-        if by_callers:
-            by_callers[()] = [entry for entry in all_entries if _BUDGET_CALLERS not in entry]
         attempt_cost = float(totals["cost_usd"]) if attempt is None else float(sum_usage(attempt_entries)["cost_usd"])
         return UsageSummary(
             totals=totals,
@@ -975,7 +1054,10 @@ class WorkflowRunStore:
             by_generation={key: sum_usage(entries) for key, entries in by_generation.items()},
             turn_costs=turn_costs,
             turn_keys=turn_keys,
-            by_budget_callers={callers: sum_usage(entries) for callers, entries in by_callers.items()} or {(): totals},
+            by_budget_callers={
+                callers: (sum_usage(entries), math.fsum(by_caller_attempt[callers]))
+                for callers, entries in by_callers.items()
+            },
         )
 
     def node_previews(self, run_id: str, *, max_chars: int = _PREVIEW_CHARS) -> dict[str, str]:
@@ -1374,23 +1456,62 @@ def open_workflow_run_store(
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
 
 
-def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str, str] | None, _BudgetCallers]:
-    """Follow nested ownership and capture resume edges on the way to the reporting owner."""
+def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str, str] | None, BudgetCallers]:
+    """Capture each live ownership edge on the way to the reporting owner."""
     seen: set[str] = set()
     callers = []
     while run_id not in seen:
         seen.add(run_id)
-        sql = "SELECT owner, parent_run_id FROM workflow_runs WHERE run_id = ?"
+        sql = "SELECT owner, parent_run_id, parent_node_key FROM workflow_runs WHERE run_id = ?"
         row = connection.execute(sql, (run_id,)).fetchone()
-        if row is None or (owner := row["owner"]) is None:
+        if row is None:
             break
+        owner = row["owner"]
         if (parent := nested_owner_parent(owner, row["parent_run_id"])) is None:
-            return (run_id, owner), tuple(callers)
-        if owner.startswith(NESTED_CALLER_OWNER_PREFIX):
-            _, marker, delegate = owner.rpartition(_OWNER_DELEGATION_SEPARATOR)
-            callers.append((parent, delegate if marker else None))
+            return ((run_id, owner) if owner is not None else None), tuple(callers)
+        callers.append((parent, _caller_delegation(connection, run_id, owner, parent, row["parent_node_key"])))
         run_id = parent
     return None, tuple(callers)
+
+
+def _caller_delegation(
+    connection: WorkflowConnection,
+    run_id: str,
+    owner: str | None,
+    parent: str,
+    node_key: str | None,
+) -> str | None:
+    if owner is not None and owner.startswith(NESTED_CALLER_OWNER_PREFIX):
+        _, marker, delegate = owner.rpartition(_OWNER_DELEGATION_SEPARATOR)
+        return delegate if marker else None
+    return _original_delegation(connection, run_id, parent, node_key)
+
+
+def _original_delegation(
+    connection: WorkflowConnection,
+    run_id: str,
+    parent: str,
+    node_key: str | None,
+) -> str | None:
+    if node_key is None:
+        return None
+    group_key = f"{node_key}/{run_id}"
+    rows = connection.execute(
+        "SELECT key, generation, links_json FROM workflow_nodes WHERE run_id = ? AND key IN (?, ?)",
+        (parent, group_key, node_key),
+    )
+    by_key = {row["key"]: row for row in rows}
+    if (group := by_key.get(group_key)) is None:
+        return None
+    links = json.loads(group["links_json"])
+    if (delegate := links.get("parent_delegation_id")) is not None:
+        return delegate
+    # Without a stamped delegation, only the original turn of the same generation is unambiguous.
+    if (node := by_key.get(node_key)) is not None and str(node["generation"]) == links.get("parent_generation", "1"):
+        parent_links = json.loads(node["links_json"])
+        if parent_links.get("turn", "1") == "1":
+            return parent_links.get("delegation_id")
+    return None
 
 
 def _legacy_attached_runs(connection: WorkflowConnection, run_id: str) -> set[str]:

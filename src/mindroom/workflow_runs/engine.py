@@ -22,25 +22,9 @@ from mindroom.background_tasks import (
     run_coroutine_until_complete,
     wait_for_future_until_complete,
 )
-from mindroom.budgets.limits import limit_reached, remaining_cost_usd
-from mindroom.budgets.run_budget import (
-    BudgetLimit,
-    RunCostBudget,
-    binding_budget_facts,
-    current_run_cost_budget,
-    lookup_workflow_budget_binding,
-    register_workflow_budget,
-    unregister_workflow_budget,
-)
+from mindroom.budgets.limits import limit_reached
 from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
-from mindroom.constants import WORKFLOW_RECEIPT_PREFIX
-from mindroom.delegation.lifecycle import (
-    DelegationPendingError,
-    NodeAdmissionRefusal,
-    running_child_id,
-    running_child_run,
-    saved_child_budget_limit,
-)
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -54,6 +38,7 @@ from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, node_work_left, works
+from mindroom.workflow_runs.budget_recovery import BudgetRecovery
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     budget_exceeded,
@@ -82,11 +67,12 @@ from mindroom.workflow_runs.replay import CALLING_NODE, OUT_OF_TIME, OWNER_NOT_R
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 
     import nio
 
-    from mindroom.budgets.run_budget import BudgetStatus
+    from mindroom.budgets.run_budget import BudgetLimit, BudgetStatus, RunCostBudget
+    from mindroom.delegation.lifecycle import NodeAdmissionRefusal
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
     from mindroom.script_runs.broker import ScriptToolBroker
@@ -94,7 +80,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import ScriptResourceProfileName
-    from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = ["ResumeAccess", "WorkflowEngine"]
 
@@ -241,8 +227,7 @@ class WorkflowEngine:
         self._node_events: WeakValueDictionary[tuple[str, str], asyncio.Event] = WeakValueDictionary()
         self._attending: Counter[str | None] = Counter()
         self._inline_runs: dict[str, str] = {}
-        self._budget_bindings: dict[str, object] = {}
-        self._budget_lock = asyncio.Lock()
+        self._budgets = BudgetRecovery(self)
 
     def bind_run_budget(
         self,
@@ -251,121 +236,9 @@ class WorkflowEngine:
         *,
         prior_spend_usd: float,
         standalone: bool = False,
-        outer_run_id: str | None = None,
-        outer_child_id: str | None = None,
     ) -> None:
         """Make the owning call's ledger and the workflow's live cap available across RPC."""
-        if run.state in TERMINAL_RUN_STATES:
-            return
-        scope_key = run.budget_scope_key
-        if (previous := lookup_workflow_budget_binding(run.run_id)) is not None:
-            if previous.scope_key is None or previous.scope_key == scope_key:
-                return
-            # Epochs also change when replay starts, without starting a new invocation or ledger.
-            previous.budget.move_workflow_scope(previous.scope_key, scope_key)
-            self._budget_bindings[run.run_id] = register_workflow_budget(
-                run.run_id,
-                previous.budget,
-                parent_child_id=previous.parent_child_id,
-                scope_key=scope_key,
-                has_outer_cap=previous.has_outer_cap,
-            )
-            return
-        parent_child_id = scope_parent = running_child_id() if budget is not None else None
-        has_outer_cap = budget is not None
-        if (
-            parent_child_id is None
-            and (outer_id := outer_run_id or run.parent_run_id) is not None
-            and (outer := lookup_workflow_budget_binding(outer_id)) is not None
-        ):
-            budget = outer.budget
-            has_outer_cap = outer.has_outer_cap
-            parent_child_id = outer_child_id or outer.parent_child_id
-            scope_parent = outer_child_id or outer.scope_key or parent_child_id
-        cap = run.max_cost_usd
-        if budget is not None and cap is not None:
-            cap = remaining_cost_usd(prior_spend_usd, cap) or None
-        standalone = standalone and parent_child_id is None and run.parent_run_id is None
-        if standalone or budget is None:
-            # There is no enclosing caller to divide the reserve among: the workflow owns one branch.
-            parent_child_id = scope_key
-        if budget is None:
-            if cap is None:
-                return
-            budget = RunCostBudget(cap, child_budget_fraction=1)
-        budget.register_workflow_scope(
-            scope_key,
-            parent=scope_parent,
-            explicit_cap_usd=cap,
-            standalone=standalone and has_outer_cap,
-        )
-        if run.job_id is not None and has_outer_cap:
-            # Collecting in this same ledger must not charge the inclusive receipt on top of live node spend.
-            budget.register_workflow_scope(f"{WORKFLOW_RECEIPT_PREFIX}{run.job_id}", parent=None, explicit_cap_usd=None)
-        self._budget_bindings[run.run_id] = register_workflow_budget(
-            run.run_id,
-            budget,
-            parent_child_id=parent_child_id,
-            scope_key=scope_key,
-            has_outer_cap=has_outer_cap,
-        )
-
-    async def note_node_budget_stop(
-        self,
-        run: WorkflowRun,
-        stop: BudgetLimit | BudgetStatus,
-        *,
-        terminal: bool = False,
-    ) -> None:
-        """Retain an admission or settled turn's budget stop for this invocation."""
-        facts = stop.facts() if isinstance(stop, BudgetLimit) else binding_budget_facts(stop)
-        await run_blocking_until_complete(
-            partial(self.store.note_budget_stop, run.run_id, run.epoch, run.owner, facts, terminal=terminal),
-        )
-
-    def _budget_lineage(self, run_id: str) -> list[WorkflowRun]:
-        lineage = [self.store.get_run(run_id)]
-        while (parent := lineage[-1].parent_run_id) is not None:
-            lineage.append(self.store.get_run(parent))
-        return lineage[::-1]
-
-    def _budget_tree(self, run: WorkflowRun, outer_run_id: str | None) -> list[tuple[WorkflowRun, str | None]]:
-        """Visit scopes outer first, carrying the closest live ancestor through terminal runs."""
-        tree = [(run, outer_run_id)]
-        for ancestor, scope in tree:
-            outer = scope if ancestor.state in TERMINAL_RUN_STATES else ancestor.run_id
-            tree.extend((child, outer) for child in self.store.child_runs(ancestor.run_id))
-        return tree
-
-    def _nested_invoked_by(self, target: WorkflowRun, node: WorkflowNode, delegation_id: str) -> bool:
-        """Match a nested group's saved invoking turn, not a rerun or schema correction of its node."""
-        group = self.store.get_node(node.run_id, f"{node.key}/{target.run_id}")
-        if group is None or group.links.get("parent_generation", "1") != str(node.generation):
-            return False
-        if (invoker := group.links.get("parent_delegation_id")) is not None:
-            return invoker == delegation_id
-        # Older groups did not save the delegation. Only the original turn of the generation is unambiguous.
-        return node.links.get("turn", "1") == "1" and node.links.get("delegation_id") == delegation_id
-
-    def _nested_budget_parents(
-        self,
-        tree: Sequence[tuple[WorkflowRun, str | None]],
-        invokers: Mapping[tuple[str, str], tuple[WorkflowNode, str]],
-    ) -> dict[str, str]:
-        """Put nested charges below the held agent that invoked them, still inside the outer workflow cap."""
-        parents: dict[str, str] = {}
-        for target, outer_id in tree:
-            if target.parent_run_id is None or target.parent_node_key is None:
-                continue
-            if target.parent_run_id != outer_id:
-                # A terminal parent has no live scope; its descendants carry the same attribution.
-                if (parent := parents.get(target.parent_run_id)) is not None:
-                    parents[target.run_id] = parent
-            elif (invocation := invokers.get((target.parent_run_id, target.parent_node_key))) is not None:
-                node, delegation_id = invocation
-                if self._nested_invoked_by(target, node, delegation_id):
-                    parents[target.run_id] = delegation_id
-        return parents
+        self._budgets.bind(run, budget, prior_spend_usd=prior_spend_usd, standalone=standalone)
 
     async def ensure_run_budget(
         self,
@@ -373,133 +246,11 @@ class WorkflowEngine:
         *,
         budget: RunCostBudget | None = None,
         standalone: bool = False,
-    ) -> None:
-        """Rebuild and seed a missing budget tree before any of its nodes can be admitted."""
-        async with self._budget_lock:
-            lineage = await asyncio.to_thread(self._budget_lineage, run.run_id)
-            if self.closed or lineage[-1].state in TERMINAL_RUN_STATES:
-                return
-            caller = budget if budget is not None else current_run_cost_budget()
-            outer_run_id = None
-            for ancestor in lineage:
-                if ancestor.state in TERMINAL_RUN_STATES:
-                    continue
-                if lookup_workflow_budget_binding(ancestor.run_id) is not None:
-                    self.bind_run_budget(ancestor, caller, prior_spend_usd=0)
-                    outer_run_id = ancestor.run_id
-                elif (
-                    outer_run_id is not None
-                    or ancestor.max_cost_usd is not None
-                    or (caller is not None and ancestor.run_id == run.run_id)
-                ):
-                    await self._rebuild_budget_tree(
-                        ancestor,
-                        caller if ancestor.run_id == run.run_id else None,
-                        outer_run_id,
-                        standalone=standalone and ancestor.run_id == run.run_id,
-                    )
-                    return
+    ) -> dict[str, object]:
+        """Restore the workflow's ledger and return any new bindings for launch rollback."""
+        return await self._budgets.ensure(run, budget=budget, standalone=standalone)
 
-    async def _rebuild_budget_tree(  # noqa: C901, PLR0912 - scan the whole tree before publishing any charges
-        self,
-        root: WorkflowRun,
-        caller: RunCostBudget | None,
-        outer_run_id: str | None,
-        *,
-        standalone: bool,
-    ) -> None:
-        tree = await asyncio.to_thread(self._budget_tree, root, outer_run_id)
-        new_scopes = {
-            target.run_id
-            for target, _ in tree
-            if target.state not in TERMINAL_RUN_STATES and lookup_workflow_budget_binding(target.run_id) is None
-        }
-        settled, checkpoints, prior = {}, [], {}
-        invokers: dict[tuple[str, str], tuple[WorkflowNode, str]] = {}
-        cold = caller is None and outer_run_id is None
-        runtime = self.agents()
-        for target, outer_id in tree:
-            live = target.state not in TERMINAL_RUN_STATES
-            scope = target.run_id if live else outer_id
-            if scope not in new_scopes:
-                continue
-            if live:
-                if not cold and target.max_cost_usd is not None:
-                    prior[target.run_id] = (await asyncio.to_thread(run_usage, self.store, target.run_id))["cost_usd"]
-                for node in await asyncio.to_thread(self.store.nodes, target.run_id, light=True):
-                    if node.state not in LIVE_NODE_STATES or node.handle is None or node.handle.kind != "job":
-                        continue
-                    if runtime is None:
-                        msg = "The recovered agent jobs are not ready to rebuild workflow spend."
-                        raise DelegationPendingError(msg)
-                    for charge in await runtime.budget_checkpoints(node):
-                        checkpoints.append((node, charge))
-                        if charge.key == charge.child.delegation_id and charge.child.workflow_branch == (
-                            node.run_id,
-                            node.key,
-                            node.generation,
-                        ):
-                            invokers[(node.run_id, node.key)] = (node, charge.key)
-            # Direct totals and posting keys must come from the same read, even if a job just settled its usage.
-            settled[target.run_id] = (scope, await asyncio.to_thread(self.store.usage_summary, target.run_id))
-        nested_parents = (
-            await asyncio.to_thread(self._nested_budget_parents, tree, invokers) if cold and invokers else {}
-        )
-        if self.closed:
-            return
-        # Publish and seed without yielding. A retry must not find a binding from an incomplete scan.
-        for target, outer_id in tree:
-            self.bind_run_budget(
-                target,
-                # Only the root is invoked by this caller. Descendants inherit the enclosing workflow scope.
-                caller if target.run_id == root.run_id else None,
-                prior_spend_usd=prior.get(target.run_id, 0),
-                standalone=standalone and target.run_id == root.run_id,
-                outer_run_id=outer_id,
-                outer_child_id=nested_parents.get(target.run_id),
-            )
-        for node, charge in checkpoints:
-            if (binding := lookup_workflow_budget_binding(node.run_id)) is not None:
-                posted = settled[node.run_id][1].turn_keys.get((node.key, node.generation), set())
-                charge.restore(binding.budget, binding.parent_child_id, binding.scope_key, posted)
-        # On a live ledger, prior spend either belongs to existing scopes or predates the caller.
-        # It reduces the new scope's cap but must not be posted as another charge.
-        if cold:
-            self._seed_settled_budget(settled, nested_parents, {delegate for _, delegate in invokers.values()})
-
-    @staticmethod
-    def _settled_budget_charges(
-        run_id: str,
-        scope: str,
-        summary: UsageSummary,
-        original_caller: str | None,
-    ) -> Iterator[tuple[str, str | None, UsageTotals]]:
-        """Partition a run's settled charges without billing a resume's spend to the original caller."""
-        for callers, used in summary.by_budget_callers.items():
-            key = ":".join(("settled", run_id, *(delegate or f"scope:{parent}" for parent, delegate in callers)))
-            # An explicit None means the script resumed the run; only an absent edge falls back to the starter.
-            yield key, dict(callers).get(scope, original_caller), used
-
-    def _seed_settled_budget(
-        self,
-        settled: Mapping[str, tuple[str, UsageSummary]],
-        nested_parents: Mapping[str, str],
-        invokers: set[str],
-    ) -> None:
-        for run_id, (scope, summary) in settled.items():
-            if (binding := lookup_workflow_budget_binding(scope)) is None:
-                continue
-            original = nested_parents.get(run_id) if run_id != scope else None
-            for key, delegate, used in self._settled_budget_charges(run_id, scope, summary, original):
-                binding.budget.record_spend(
-                    key,
-                    used["cost_usd"],
-                    is_child=True,
-                    unknown=bool(used["cost_unknown"]),
-                    parent=delegate if delegate in invokers else binding.scope_key,
-                )
-
-    async def admit_node_turn(  # noqa: C901, PLR0912 - one admission fence around recovery and the budget decision
+    async def admit_node_turn(
         self,
         run_id: str,
         key: str,
@@ -512,202 +263,30 @@ class WorkflowEngine:
         is_correction: bool = False,
     ) -> tuple[RunCostBudget | None, str | None] | NodeAdmissionRefusal:
         """Fence and meter both fresh turns and the exact jobs that survive a restart."""
-        if job_id is not None and (
-            self.closed
-            or current_task_is_process_shutdown()
-            or (runtime := self.agents()) is None
-            or runtime.jobs.retained_job(job_id) is None
-        ):
-            msg = "The workflow or its agent runtime is not ready to continue its job."
-            raise DelegationPendingError(msg)
-        try:
-            run, node = await asyncio.to_thread(
-                self._node_admission_target,
-                run_id,
-                key,
-                generation,
-                expected,
-                job_id,
-                new_node=new_node,
-            )
-        except WorkflowRunNotFoundError:
-            return NodeAdmissionRefusal(RUN_ENDED)
-        if node is None:
-            return NodeAdmissionRefusal(RUN_ENDED)
-        await self.ensure_run_budget(run)
-        runtime = self.agents()
-        # A scope added to a live ledger may have omitted its cap because durable spend already exhausted it.
-        cutoff = None
-        if (
-            is_correction
-            or run.parent_run_id is not None
-            or (binding := lookup_workflow_budget_binding(run_id)) is None
-            or binding.has_outer_cap
-        ):
-            cutoff = await asyncio.to_thread(budget_exceeded, self.store, run)
-        checkpoints = await runtime.budget_checkpoints(node, paused=paused) if paused and runtime else ()
-        nested_spend = {}
-        if (
-            paused is not None
-            and paused[0].max_cost_usd is not None
-            and lookup_workflow_budget_binding(run_id) is None
-            and current_run_cost_budget() is None
-        ):
-            nested_spend = await asyncio.to_thread(self._private_nested_spend, node, paused[0].delegation_id)
-        latest, current = await asyncio.to_thread(
-            self._node_admission_target,
+        return await self._budgets.admit_node_turn(
             run_id,
             key,
             generation,
-            run,
-            job_id,
+            expected=expected,
+            job_id=job_id,
             new_node=new_node,
+            paused=paused,
+            is_correction=is_correction,
         )
-        if job_id is not None and (
-            self.closed
-            or runtime is None
-            or current_task_is_process_shutdown()
-            or (latest.owner == run.owner and latest.epoch != run.epoch and latest.state not in TERMINAL_RUN_STATES)
-        ):
-            msg = "The workflow moved or its agent runtime is not ready to continue its job."
-            raise DelegationPendingError(msg)
-        if current is None:
-            return NodeAdmissionRefusal(RUN_ENDED)
-        if cutoff is not None:
-            await self.note_node_budget_stop(run, cutoff.limit, terminal=True)
-            return NodeAdmissionRefusal(cutoff.reason, cutoff.limit, durable_cutoff=True)
-        binding = lookup_workflow_budget_binding(run_id)
-        budget = binding.budget if binding else current_run_cost_budget()
-        parent = binding.parent_child_id if binding else running_child_id()
-        scope = binding.scope_key if binding else None
-        cap_parent = scope or parent
-        private_cap = paused[0].max_cost_usd if paused and budget is None else None
-        if private_cap is not None:
-            budget = RunCostBudget(private_cap, child_budget_fraction=1)
-        if budget is not None:
-            for checkpoint in checkpoints:
-                # Earlier attempts already reduced a standalone node's saved remaining cap.
-                if private_cap is None or (paused is not None and checkpoint.key == paused[0].delegation_id):
-                    checkpoint.restore(budget, parent, scope, set())
-            if private_cap is not None and paused is not None:
-                for spend_key, used in nested_spend.items():
-                    budget.record_spend(
-                        spend_key,
-                        used["cost_usd"],
-                        is_child=True,
-                        parent=paused[0].delegation_id,
-                        unknown=bool(used["cost_unknown"]),
-                    )
-        stop = await self._node_budget_stop(
-            run,
-            (run_id, key, generation),
-            budget,
-            parent,
-            scope,
-            paused,
-            is_correction,
-            private=private_cap is not None,
-        )
-        return stop or (budget, cap_parent)
 
-    def _private_nested_spend(self, node: WorkflowNode, delegation_id: str) -> dict[str, UsageTotals]:
-        """Rebuild nested charges on a paused node's private ledger when the workflow has none."""
-        root = self.store.get_run(node.run_id)
-        # All descendant spend is read directly, so a later resume by a different node isn't billed here.
-        tree = [(child, root.run_id) for child, _ in self._budget_tree(root, None)[1:]]
-        parents = self._nested_budget_parents(tree, {(node.run_id, node.key): (node, delegation_id)})
-        return {
-            key: used
-            for child, scope in tree
-            for key, delegate, used in self._settled_budget_charges(
-                child.run_id,
-                scope,
-                self.store.usage_summary(child.run_id),
-                parents.get(child.run_id),
-            )
-            if delegate == delegation_id
-        }
-
-    def _node_admission_target(
-        self,
-        run_id: str,
-        key: str,
-        generation: int,
-        expected: WorkflowRun | None,
-        job_id: str | None,
-        *,
-        new_node: WorkflowNode | None,
-    ) -> tuple[WorkflowRun, WorkflowNode | None]:
-        run = self.store.get_run(run_id)
-        node = self.store.get_node(run_id, key)
-        runtime = self.agents() if job_id is not None else None
-        chain = self.store.owner_chain(run)
-        owners = [run, *(chain or ())]
-        if (
-            self.closed
-            or chain is None
-            or any(r.state in TERMINAL_RUN_STATES or self.is_stopping(r.run_id) for r in owners)
-            or (runtime is not None and any(runtime.owner_stopped(r) for r in owners))
-            or (expected is not None and (run.epoch, run.owner) != (expected.epoch, expected.owner))
-        ):
-            return run, None
-        if new_node is not None and generation == (0 if node is None else node.generation) + 1:
-            # An immediate first dispatch has reserved a place but does not write its node until it has a handle.
-            return run, new_node
-        if node is None or node.stale or node.generation != generation or node.state not in LIVE_NODE_STATES:
-            return run, None
-        if job_id is not None and (node.handle is None or (node.handle.kind, node.handle.ref) != ("job", job_id)):
-            return run, None
-        return run, node
-
-    async def _node_budget_stop(
+    async def note_node_budget_stop(
         self,
         run: WorkflowRun,
-        branch: tuple[str, str, int],
-        budget: RunCostBudget | None,
-        parent: str | None,
-        scope: str | None,
-        paused: tuple[DelegationChild, RunRecord] | None,
-        is_correction: bool,
+        stop: BudgetLimit | BudgetStatus,
         *,
-        private: bool,
-    ) -> NodeAdmissionRefusal | None:
-        cap_parent = scope or parent
-        if (
-            budget is not None
-            and not private
-            and (limit := budget.child_admission_limit(cap_parent)).remaining_usd <= 0
-        ):
-            await self.note_node_budget_stop(run, limit, terminal=True)
-            return NodeAdmissionRefusal(budget.child_refusal(cap_parent, stop=limit), limit)
-        if paused is not None:
-            child, record = paused
-            if record.child_budget_stop is not None:
-                limit = saved_child_budget_limit(record)
-                if limit is not None:
-                    await self.note_node_budget_stop(run, limit)
-                return NodeAdmissionRefusal(record.unfinished_handoff("Child stopped at its cost limit."), limit)
-            if budget is not None and (limit := budget.child_admission_limit(child.delegation_id)).remaining_usd <= 0:
-                await self.note_node_budget_stop(run, limit)
-                return NodeAdmissionRefusal(budget.child_refusal(child.delegation_id, stop=limit), limit)
-        if (
-            budget is not None
-            and is_correction
-            and (limit := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope)) is not None
-        ):
-            await self.note_node_budget_stop(run, limit)
-            return NodeAdmissionRefusal(budget.child_refusal(cap_parent, stop=limit), limit)
-        return None
+        terminal: bool = False,
+    ) -> None:
+        """Retain an admission or settled turn's budget stop for this invocation."""
+        await self._budgets.note_node_budget_stop(run, stop, terminal=terminal)
 
     def unbind_run_budget(self, run_id: str, *, settled_scope_key: str | None = None) -> None:
         """Release this engine's binding, leaving any successor's binding alone."""
-        if (token := self._budget_bindings.pop(run_id, None)) is not None:
-            if settled_scope_key is not None:
-                entry = lookup_workflow_budget_binding(run_id)
-                if entry is not None and entry is token:
-                    # Ending the run advances its epoch. Its receipt uses that durable epoch, not the live scope's.
-                    entry.budget.register_workflow_scope(settled_scope_key, parent=None, explicit_cap_usd=None)
-            unregister_workflow_budget(run_id, token)
+        self._budgets.unbind(run_id, settled_scope_key=settled_scope_key)
 
     def condition(self, run_id: str) -> asyncio.Condition:
         """Return the per-run condition variable, creating one if absent."""
@@ -1052,7 +631,9 @@ class WorkflowEngine:
 
     def _has_live_budget(self, run: WorkflowRun) -> bool:
         return run.state in SERVED_RUN_STATES and (
-            run.max_cost_usd is not None or run.parent_run_id is not None or run.run_id in self._budget_bindings
+            run.max_cost_usd is not None
+            or nested_owner_parent(run.owner, run.parent_run_id) is not None
+            or run.run_id in self._budgets.bindings
         )
 
     @staticmethod
@@ -1375,10 +956,10 @@ class WorkflowEngine:
             # An attempt that follows one an interruption ended counts toward the idle limit; a first attempt, or
             # one a person's resume asked for, follows none.
             state, refusal, replay = WorkflowRunState.INTERRUPTED, admitted, run.script_run_id is not None
-            needs_binding = run_id not in self._budget_bindings
+            new_bindings = {}
             budget_cutoff = None
             if isinstance(admitted, tuple):
-                await self.ensure_run_budget(run)
+                new_bindings = await self.ensure_run_budget(run)
                 # Recovery can replay cached nodes and return a clean report even at the cap.
                 budget_cutoff = None if replay else await asyncio.to_thread(budget_exceeded, self.store, run)
             if isinstance(admitted, tuple) and budget_cutoff is None:
@@ -1400,6 +981,7 @@ class WorkflowEngine:
                         logger.warning("workflow_launch_refused", run_id=run_id, error=str(exc))
                     run_state.refused = True
                     # Reload fences launches before revoking the parent, so a nested run need not be handed off yet.
+                    self._budgets.rollback(new_bindings)
                     if replay or (
                         isinstance(exc, ScriptRuntimeNotReadyError)
                         and (
@@ -1409,8 +991,6 @@ class WorkflowEngine:
                             or retry_not_ready()
                         )
                     ):
-                        if needs_binding:
-                            self.unbind_run_budget(run_id)
                         return run
                     state, refusal = WorkflowRunState.FAILED, str(exc)
                 else:
@@ -1628,7 +1208,7 @@ class WorkflowEngine:
                 left = self._time_left(current)
                 attempt = current.script_run_id or ""
 
-                binding = self._budget_bindings.get(run.run_id)
+                binding = self._budgets.bindings.get(run.run_id)
 
                 def forget(written: asyncio.Future[WorkflowRun]) -> None:
                     if not written.cancelled() and written.exception() is None:
@@ -1637,7 +1217,7 @@ class WorkflowEngine:
                         self._wake_run_nodes(run.run_id)
                         if (
                             written.result().state in TERMINAL_RUN_STATES
-                            and self._budget_bindings.get(run.run_id) is binding
+                            and self._budgets.bindings.get(run.run_id) is binding
                         ):
                             self.unbind_run_budget(run.run_id, settled_scope_key=written.result().budget_scope_key)
 
@@ -1956,7 +1536,7 @@ class WorkflowEngine:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for run_id in tuple(self._budget_bindings):
+        for run_id in tuple(self._budgets.bindings):
             self.unbind_run_budget(run_id)
         for holder in holders:
             with suppress(Exception):

@@ -1940,6 +1940,53 @@ def test_shared_state_rejects_invalid_versions(open_store: OpenStore, tmp_path: 
         assert conn.execute("SELECT COUNT(*) FROM workflow_peer_calls").fetchone()[0] == 0
 
 
+def test_budget_charge_attribution(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """Tag starts and resumes at settlement, preserving an explicit empty path for independent spend."""
+    store = open_backend_store(tmp_path / "workflow.sqlite3")
+    parent, _ = store.reserve_run(_run(owner="parent"))
+    child, _ = store.reserve_run(_run(_RUN_B, parent_run_id=parent.run_id, parent_node_key="@0", owner="nested:start"))
+    group = replace(_node(), key=f"@0/{child.run_id}", kind="group", links={"parent_delegation_id": "original"})
+    store.put_node(group, parent.epoch)
+    for turn in ("legacy", "start"):
+        assert store.add_usage(child.run_id, "@0", 1, turn, 1, {"cost_usd": 0.15})
+    store.write(
+        lambda conn: conn.execute(
+            "UPDATE workflow_usage SET usage_json = ? WHERE run_id = ? AND turn = ?",
+            ('{"cost_usd":0.15}', child.run_id, "legacy"),
+        ),
+        run_id=child.run_id,
+        changed=child.run_id,
+    )
+    for owner, turn in [
+        (store.nested_resume_owner(child, "script", parent.run_id, None), "script"),
+        (store.nested_resume_owner(child, "agent", parent.run_id, "delegate-b"), "agent"),
+        ("independent", "independent"),
+    ]:
+        child = store.update_run(child.run_id, child.epoch, owner=owner)
+        assert store.add_usage(child.run_id, "@0", 1, turn, 1, {"cost_usd": 0.20})
+    assert set(store.usage_summary(child.run_id).by_budget_callers) == {
+        None,
+        (),
+        ((parent.run_id, "original"),),
+        ((parent.run_id, None),),
+        ((parent.run_id, "delegate-b"),),
+    }
+    history = store.budget_history(parent.run_id)
+    assert [charge.within(parent.run_id) for charge in store.budget_charges(history)].count(
+        ((parent.run_id, "original"),),
+    ) == 2  # The explicit original start and the legacy fallback agree.
+    assert store.invocation_cost(parent.run_id, "parent") == InvocationCost(0.7, False)
+
+    # A formerly top-level source can move again after charging the parent. Its saved claim still
+    # makes the settled charge discoverable, without making that source a live descendant.
+    related, _ = store.reserve_run(_run(_RUN_C, owner=f"nested-caller:{parent.run_id}:resume"))
+    assert store.add_usage(related.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    store.update_run(related.run_id, related.epoch, owner="independent")
+    assert related.run_id in store.budget_history(parent.run_id)
+    assert store.live_owned_runs(parent.run_id) == []
+    assert store.invocation_cost(parent.run_id, "parent") == InvocationCost(0.95, False)
+
+
 def test_worker_sources_questions_and_nested_usage(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """Snapshots, lookup projections and large counters round-trip through the real store."""
     store = open_backend_store(tmp_path / "workflow.sqlite3")

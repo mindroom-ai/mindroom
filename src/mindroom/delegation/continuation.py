@@ -100,21 +100,26 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     child = await _stopped_turn(job, config, runtime_paths)
     if isinstance(child, str):
         return child
-    sent = await _sent_or_resumed(job, child, config, runtime_paths)
+    sent, run = await _sent_or_resumed(job, child, config, runtime_paths)
     resumed_budget = None
+    refusal = None
     if child.workflow_run_id is not None:
-        paused_run = sent[2] if not isinstance(sent, str) and sent[1] is not None else None
+        paused_run = run if isinstance(sent, tuple) and sent[1] is not None else None
         admission = await workflow_node_admission(child, job.job_id, paused=paused_run)
-        if isinstance(admission, NodeAdmissionRefusal) or (isinstance(sent, str) and child.status == "paused"):
-            refusal = admission if isinstance(admission, NodeAdmissionRefusal) else NodeAdmissionRefusal(str(sent))
-            return await _refuse_continuation(job, child, refusal, config, runtime_paths)
-        resumed_budget = admission[0] if paused_run is not None else None
-    if isinstance(sent, str):
-        return sent
-    prompt, paused, run = sent
-    # Settle effects of the already recovered turn before authorizing further work.
+        if isinstance(admission, NodeAdmissionRefusal):
+            refusal = admission
+        elif isinstance(sent, str) and child.status == "paused":
+            refusal = NodeAdmissionRefusal(sent)
+        elif paused_run is not None:
+            resumed_budget = admission[0]
+    # Admission still goes first, but a refusal of new work cannot discard a saved peer acknowledgement.
     if run is not None and reconcile_run is not None:
         await reconcile_run(child, run)
+    if refusal is not None:
+        return await _refuse_continuation(job, child, refusal, config, runtime_paths)
+    if isinstance(sent, str):
+        return sent
+    prompt, paused = sent
     authorized = _authorize_continuation(
         child,
         prompt,
@@ -335,23 +340,26 @@ async def _sent_or_resumed(
     child: DelegationChild,
     config: Config,
     runtime_paths: RuntimePaths,
-) -> tuple[str, tuple[RunRecord, Sequence[Sequence[str]]] | None, RunRecord | None] | str:
+) -> tuple[tuple[str, tuple[RunRecord, Sequence[Sequence[str]]] | None] | str, RunRecord | None]:
     """Return what the job's next turn is sent, or the paused turn it resumes and its task, or why it does neither.
 
     A paused turn comes with the owners of its calls, which the job saved when it asked about them.
     """
     if child.status == "paused":
         owners, run = job.adapter.get(APPROVAL_TOOLKITS_KEY), await paused_for_approval(child, config, runtime_paths)
-        return (
-            "its paused turn cannot be resumed" if owners is None or run is None else (child.task, (run, owners), run)
-        )
+        if owners is None or run is None:
+            return "its paused turn cannot be resumed", run
+        return (child.task, (run, owners)), run
     run = await read_child_run(child, config, runtime_paths)
     if run is not None and run.child_budget_stop is not None:
-        return run.unfinished_handoff("Restart interrupted the cost-limited child.")
+        return run.unfinished_handoff("Restart interrupted the cost-limited child."), run
     prompt = await _continuation_prompt(job, child, run, config)
     if prompt is None:
-        return "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does"
-    return prompt, None, run
+        return (
+            "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does",
+            run,
+        )
+    return (prompt, None), run
 
 
 async def _stopped_turn(job: BackgroundJob, config: Config, runtime_paths: RuntimePaths) -> DelegationChild | str:

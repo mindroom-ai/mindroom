@@ -24,6 +24,7 @@ import structlog
 from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import accessed_entities
+from mindroom.budgets.run_budget import lookup_workflow_budget_binding
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.database import ResolvedStoreDatabase, StoreDatabaseConfig
 from mindroom.config.main import Config
@@ -428,6 +429,40 @@ async def test_first_attempt_of_a_continued_job_waits_for_a_script_runtime_that_
     assert (run.state, run.idle_resumes, stack.scripts.refused) == (WorkflowRunState.RUNNING, 0, refused)
     await stack.finish_attempt(result="the report")
     assert await stack.collect(await _ended_job(stack, handle["job_id"])) == "the report"
+
+
+@pytest.mark.asyncio
+async def test_refused_launch_releases_new_budget_bindings_for_the_live_tree(stack: WorkflowStack) -> None:
+    """A retry must not strand a child on the ledger installed for the failed launch."""
+    parent = stack.reserve(SCRIPT, max_cost_usd=1.0)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="nested:child")
+    stack.scripts.refuse_launch = ScriptRuntimeNotReadyError("Still starting")
+    refused = await stack.engine.launch(parent.run_id, stack.context, recovering=True)
+    assert refused.state is WorkflowRunState.STARTING
+    assert lookup_workflow_budget_binding(parent.run_id) is None
+    assert lookup_workflow_budget_binding(child.run_id) is None
+
+    stack.scripts.refuse_launch = None
+    assert (await stack.engine.launch(parent.run_id, stack.context)).state is WorkflowRunState.RUNNING
+    assert (outer := lookup_workflow_budget_binding(parent.run_id)) is not None
+    assert (inner := lookup_workflow_budget_binding(child.run_id)) is not None
+    assert inner.budget is outer.budget
+
+
+@pytest.mark.asyncio
+async def test_budget_recovery_excludes_a_former_child_running_independently(stack: WorkflowStack) -> None:
+    """Only the current owner counts, including which of its agents invoked the resume."""
+    parent = stack.reserve(SCRIPT, max_cost_usd=1.0)
+    child = stack.reserve(SCRIPT, parent_run_id=parent.run_id, owner="independent", max_cost_usd=0.75)
+    resumed = stack.reserve(SCRIPT, owner=f"nested-caller:{parent.run_id}:origin:delegate:resuming-agent")
+    await stack.engine.ensure_run_budget(parent)
+    assert lookup_workflow_budget_binding(child.run_id) is None
+    assert (attached := lookup_workflow_budget_binding(resumed.run_id)) is not None
+    assert attached.parent_child_id == "resuming-agent"
+    await stack.engine.ensure_run_budget(child)
+    assert (outer := lookup_workflow_budget_binding(parent.run_id)) is not None
+    assert (inner := lookup_workflow_budget_binding(child.run_id)) is not None
+    assert inner.budget is not outer.budget
 
 
 @pytest.mark.asyncio

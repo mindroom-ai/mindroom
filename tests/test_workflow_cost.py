@@ -375,7 +375,7 @@ async def test_breakdown_phase_includes_nested_usage_and_timing(stack: WorkflowS
     start, end = "2000-01-01T00:00:00Z", "2000-01-01T00:00:01Z"
     _record_used_call(stack, 1, phase="Research", started_at=start, ended_at=end)
     parent = stack.run_id
-    child = stack.reserve(parent_run_id=parent, parent_node_key="@1")
+    child = stack.reserve(parent_run_id=parent, parent_node_key="@1", owner="nested:phase")
     await stack.engine.nest(child)
     await stack.engine.launch(child.run_id, stack.context)
     stack.child_script(answer("inside", _usd(0.30)))
@@ -703,7 +703,7 @@ async def test_breakdown_cost_sum_is_order_independent(
     _record_used_call(stack, 3, phase="Review", links={"model": "default"})
     for i in tail:
         if nested:
-            child = stack.reserve(parent_run_id=parent, parent_node_key="@3")
+            child = stack.reserve(parent_run_id=parent, parent_node_key="@3", owner=f"nested:usage-{i}")
             await stack.engine.nest(child)
         _record_used_call(stack, i, phase="Review", links={"model": "default"})
         stack.run_id = parent

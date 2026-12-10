@@ -364,7 +364,7 @@ async def test_failed_node_reruns_on_resume_as_a_new_job(
     if before_run:
         assert not model.requests
         assert DELEGATION_VETOED_KEY not in first.adapter
-        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+        assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "_budget_callers": []}]
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("ok"))
@@ -731,7 +731,7 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
-    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
+    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True, "_budget_callers": []}]
     assert stack.tree_usage_entries() == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
@@ -776,7 +776,7 @@ async def test_continued_agent_with_missing_spent_run_is_not_safe_to_replay(
     (job,) = _node_jobs(stack)
     assert (job.job_id, job.adapter[SPENT_RUNS_KEY]) == (before.job_id, [spent])
     assert await stack.recover() == [stack.run_id]
-    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True}
+    unknown_spent = {"cost_usd": None, "cost_unknown": True, "mutation_unknown": True, "_budget_callers": []}
     if valid:
         assert await stack.result("@0", "agent", request) is True
         assert _node(stack).state is WorkflowNodeState.COMPLETED
@@ -835,7 +835,7 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
     assert "job record is no longer retained" in str(receipt.error["message"])
     assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
-    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True}]
+    assert stack.tree_usage_entries() == [{"cost_usd": None, "cost_unknown": True, "_budget_callers": []}]
 
 
 @pytest.mark.asyncio
@@ -1234,7 +1234,7 @@ async def test_agent_whose_job_wrote_before_its_handle_was_stamped_is_not_run_ag
     await stack.engine.cancel(stack.run_id, reason="Stopped while jobs were off.")
 
     assert _node(stack).state is WorkflowNodeState.INDETERMINATE
-    unknown_spend = [{"cost_usd": None, "cost_unknown": True}]
+    unknown_spend = [{"cost_usd": None, "cost_unknown": True, "_budget_callers": []}]
     assert stack.tree_usage_entries() == unknown_spend
     monkeypatch.undo()
     await stack.resume(stack.run_id)

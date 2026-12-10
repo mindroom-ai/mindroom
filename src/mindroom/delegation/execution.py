@@ -351,7 +351,7 @@ def _require_child_context(
     return context
 
 
-async def _execute_child(  # noqa: C901 - fresh and retained child turns share one execution boundary
+async def _execute_child(  # noqa: C901, PLR0912 - fresh and retained child turns share one execution boundary
     child: DelegationChild,
     *,
     observation: ChildRunObservation,
@@ -418,11 +418,12 @@ async def _execute_child(  # noqa: C901 - fresh and retained child turns share o
         if job_stopped_by_shutdown():
             raise asyncio.CancelledError
         limit, workflow_scope = stop
+        reason = "Child stopped at its cost limit before executing approved tools."
         refused = await interrupt_child(
             child,
             config=config,
             runtime_paths=runtime_paths,
-            reason="Child stopped at its cost limit before executing approved tools.",
+            reason=reason,
             budget_stop=limit,
             workflow_budget_stop=workflow_scope,
             undispatched_call_ids=frozenset(
@@ -433,7 +434,11 @@ async def _execute_child(  # noqa: C901 - fresh and retained child turns share o
                 and any(call.tool_call_id == tool.tool_call_id for call in approved_calls)
             ),
         )
-        assert refused is not None
+        if refused is None:
+            # A concurrent settlement may have finalized the child without returning its run.
+            refused = await read_child_run(child, config, runtime_paths)
+            if refused is None or refused.status == RunStatus.paused:
+                refused = replace(persisted, status=RunStatus.cancelled, error=reason)
         return _ChildOutcome(refused, {})
     await settle_child_response(
         child,

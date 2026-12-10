@@ -26,7 +26,7 @@ from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES,
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.main import Config
@@ -144,7 +144,7 @@ def run_usage(
     """
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
-    return _run_usage(store, run, summary, _child_usage(store, run_id))
+    return _run_usage(store, run, summary, _child_usage(store, run_id, summary))
 
 
 async def receive_workflow_attempt_cost(
@@ -168,8 +168,22 @@ async def receive_workflow_attempt_cost(
             receive_subagent_cost(key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
 
 
-def _child_usage(store: WorkflowRunStore, run_id: str) -> Iterator[_ChildUsage]:
-    return ((child, run_usage(store, child.run_id)) for child in store.child_runs(run_id))
+def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) -> list[_ChildUsage]:
+    # Keep the report's group layout, but price each group from the usage recorded under this owner.
+    history = store.budget_history(run_id, root_summary=summary)
+    totals: defaultdict[str, list[UsageTotals]] = defaultdict(list)
+    attempts: defaultdict[str, list[float]] = defaultdict(list)
+    for charge in store.budget_charges(history):
+        if path := charge.within(run_id):
+            child_id = path[-2][0] if len(path) > 1 else charge.run_id
+            totals[child_id].append(charge.totals)
+            if child_id == charge.run_id:
+                attempts[child_id].append(charge.attempt_cost_usd)
+    return [
+        (child, {**sum_usage(totals[child_id]), "attempt_cost_usd": math.fsum(attempts[child_id])})
+        for child_id, (child, _) in history.items()
+        if child.parent_run_id == run_id or child_id in totals
+    ]
 
 
 def _run_usage(
@@ -199,7 +213,7 @@ def run_usage_with_breakdown(
 ) -> tuple[_UsageRow, dict[str, list[_UsageRow]]]:
     """Read nested usage once for the totals and the breakdown of non-stale calls and past spend."""
     run = store.get_run(run_id)
-    children = list(_child_usage(store, run_id))
+    children = _child_usage(store, run_id, summary)
     return _run_usage(store, run, summary, children), _breakdown(summary.by_generation, listed, children)
 
 
@@ -500,8 +514,7 @@ class WorkflowBudgetCutoff:
 
 def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudgetCutoff | None:
     """Return the reached cap of the run, an ancestor, or a bound ledger."""
-    current: WorkflowRun | None = run
-    while current is not None:
+    for current in (run, *(store.owner_chain(run) or ())):
         if current.max_cost_usd is not None:
             spent = run_usage(store, current.run_id)["cost_usd"]
             if limit_reached(spent, current.max_cost_usd):
@@ -513,7 +526,6 @@ def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudget
             and (stop := binding.budget.exhausted_run_limit()) is not None
         ):
             return WorkflowBudgetCutoff(stop)
-        current = store.get_run(current.parent_run_id) if current.parent_run_id is not None else None
     return None
 
 
