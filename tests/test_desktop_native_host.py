@@ -2548,26 +2548,29 @@ def _native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO]]:
 
 
 @pytest.fixture
-def full_native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO]]:
+def full_native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO, int]]:
     if os.name == "nt":
         pytest.skip("Native pipe backpressure handling requires a POSIX event loop")
     with _native_pipe() as (reader, writer):
         fd = writer.fileno()
         os.set_blocking(fd, False)
+        prefill_bytes = 0
         for filler in (bytes(4096), b"\0"):
             with suppress(BlockingIOError):
                 while True:
-                    os.write(fd, filler)
+                    prefill_bytes += os.write(fd, filler)
         os.set_blocking(fd, True)
-        yield reader, writer
+        yield reader, writer, prefill_bytes
 
 
 @asynccontextmanager
-async def _read_native_pipe(reader: BinaryIO) -> AsyncIterator[asyncio.StreamReader]:
+async def _read_native_pipe(reader: BinaryIO, *, prefill_bytes: int) -> AsyncIterator[asyncio.StreamReader]:
     stream = asyncio.StreamReader(limit=1024 * 1024)
     loop = asyncio.get_running_loop()
     transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), reader)
     try:
+        # The filler is not a protocol line and can be larger than the reader's line limit.
+        await stream.readexactly(prefill_bytes)
         yield stream
     finally:
         transport.close()
@@ -2577,9 +2580,9 @@ async def _read_native_pipe(reader: BinaryIO) -> AsyncIterator[asyncio.StreamRea
 async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    full_native_pipe: tuple[BinaryIO, BinaryIO],
+    full_native_pipe: tuple[BinaryIO, BinaryIO, int],
 ) -> None:
-    reader, output = full_native_pipe
+    reader, output, prefill_bytes = full_native_pipe
     host = _host(tmp_path)
     revision = 0
     handled = asyncio.Event()
@@ -2624,9 +2627,9 @@ async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
             status.assert_not_called()
             assert not os.get_blocking(fd)
 
-            async with _read_native_pipe(reader) as stream:
+            async with _read_native_pipe(reader, prefill_bytes=prefill_bytes) as stream:
                 await short_write.wait()
-                assert json.loads((await stream.readline()).lstrip(b"\0")) == host.hello()
+                assert json.loads(await stream.readline()) == host.hello()
                 responses = [json.loads(await stream.readline()) for _ in request_ids]
                 assert [(item["type"], item["request_id"], item["ok"]) for item in responses] == [
                     ("response", request_id, True) for request_id in request_ids
@@ -2650,10 +2653,10 @@ async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
 async def test_full_stdout_pipe_cleans_up_on_eof(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    full_native_pipe: tuple[BinaryIO, BinaryIO],
+    full_native_pipe: tuple[BinaryIO, BinaryIO, int],
     mode: str,
 ) -> None:
-    reader, output = full_native_pipe
+    reader, output, prefill_bytes = full_native_pipe
     host = _host(tmp_path)
     stopped = asyncio.Event()
     shutdown = host.shutdown
@@ -2676,12 +2679,12 @@ async def test_full_stdout_pipe_cleans_up_on_eof(
         assert not serving.done()
 
         if mode == "writable":
-            async with _read_native_pipe(reader) as stream:
+            async with _read_native_pipe(reader, prefill_bytes=prefill_bytes) as stream:
                 await serving  # The helper cannot return while its response bytes are still queued.
                 assert os.get_blocking(fd)
                 assert not asyncio.get_running_loop().remove_writer(fd)
                 output.close()
-                frames = [json.loads(line) for line in (await stream.read()).lstrip(b"\0").splitlines()]
+                frames = [json.loads(line) for line in (await stream.read()).splitlines()]
             assert frames[0]["type"] == "hello"
             assert [(frame["type"], frame["request_id"], frame["ok"]) for frame in frames[1:]] == [
                 ("response", request_id, True) for request_id in request_ids
@@ -2698,9 +2701,9 @@ async def test_full_stdout_pipe_cleans_up_on_eof(
 async def test_full_stdout_pipe_skips_drain_when_cancelled_after_eof(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    full_native_pipe: tuple[BinaryIO, BinaryIO],
+    full_native_pipe: tuple[BinaryIO, BinaryIO, int],
 ) -> None:
-    _, output = full_native_pipe
+    _, output, _ = full_native_pipe
     fd = output.fileno()
     host = _host(tmp_path)
     shutdown = host.shutdown
