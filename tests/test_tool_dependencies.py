@@ -531,8 +531,18 @@ def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.Monke
     assert env["VIRTUAL_ENV"] == sys.prefix
 
 
-def test_install_via_uv_tool_extends_running_environment_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Uv tool installs must reuse the running interpreter so a failed build cannot delete the environment."""
+def test_uv_tool_install_preserves_the_running_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Adding an extra must preserve the interpreter, pin, extras, and additional packages."""
+    (tmp_path / "uv-receipt.toml").write_text(
+        "[tool]\nrequirements = [\n"
+        '  { name = "mindroom", specifier = "==2026.12.1", extras = ["website", "Duck_Duck_Go"] },\n'
+        '  { name = "sample-plugin", specifier = ">=1,<2", extras = ["feature"] },\n'
+        "]\n",
+        encoding="utf-8",
+    )
     captured: dict[str, object] = {}
 
     def fake_run(cmd: list[str], *, check: bool, **_kwargs: object) -> SimpleNamespace:
@@ -542,16 +552,19 @@ def test_install_via_uv_tool_extends_running_environment_in_place(monkeypatch: p
 
     monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
     monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
     monkeypatch.setattr(sys, "_base_executable", "/managed/cpython-3.13-macos-aarch64-none/bin/python3.13")
 
-    assert _install_via_uv_tool(["browser", "duckduckgo"])
+    assert _install_optional_extras(["browser", "duck-duck-go"])
     # `--force` or a bare `--python 3.13` (which may pick another patch or arch) makes uv delete and
     # recreate the environment before building, so a build failure leaves the running install gone.
     assert captured["cmd"] == [
         "/custom/bin/uv",
         "tool",
         "install",
-        "mindroom[browser,duckduckgo]",
+        "mindroom[browser,duck-duck-go,website]==2026.12.1",
+        "--with",
+        "sample-plugin[feature]<2,>=1",
         "--python",
         "/managed/cpython-3.13-macos-aarch64-none/bin/python3.13",
         "-q",
@@ -571,39 +584,21 @@ def test_install_via_uv_returns_false_when_uv_is_unavailable(
     assert install(["browser"]) is False
 
 
-def test_install_optional_extras_keeps_receipt_extras_for_uv_tool(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Uv syncs the tool environment exactly to the request, so installed extras must be requested again."""
-    (tmp_path / "uv-receipt.toml").write_text(
-        '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "Duck_Duck_Go"] }]\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    requested: list[list[str]] = []
-
-    def fake_install_via_uv_tool(extras: list[str]) -> bool:
-        requested.append(extras)
-        return True
-
-    monkeypatch.setattr("mindroom.tool_system.dependencies._install_via_uv_tool", fake_install_via_uv_tool)
-
-    assert _install_optional_extras(["browser", "duck-duck-go"])
-    assert requested == [["browser", "duck-duck-go", "website"]]
-
-
 @pytest.mark.parametrize(
     ("receipt", "command"),
     [
-        (None, "pip install 'mindroom[CLAUDE-AGENT]'"),
+        (None, "Install with: pip install 'mindroom[CLAUDE-AGENT]'"),
         (
             '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "claude-agent"] }]\n',
-            "uv tool install 'mindroom[claude_agent,website]'",
+            "Install with: uv tool install 'mindroom[claude_agent,website]'",
         ),
-        ("[malformed", "uv tool install 'mindroom[CLAUDE-AGENT]'"),
+        (
+            '[tool]\nrequirements = [{ name = "mindroom", specifier = "==2026.12.1" }, { name = "sample-plugin" }]\n',
+            "Install with: uv tool install 'mindroom[claude_agent]==2026.12.1' --with sample-plugin",
+        ),
+        ("[malformed", "Re-run the original uv tool install command with the CLAUDE-AGENT extra"),
     ],
-    ids=["pip", "uv-tool", "malformed-receipt"],
+    ids=["pip", "uv-tool", "uv-tool-pinned-with-addon", "malformed-receipt"],
 )
 def test_missing_optional_dependency_install_hint_matches_installation(
     monkeypatch: pytest.MonkeyPatch,
@@ -617,7 +612,7 @@ def test_missing_optional_dependency_install_hint_matches_installation(
     if receipt is not None:
         (tmp_path / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
 
-    with pytest.raises(ImportError, match=re.escape(f"Install with: {command}")):
+    with pytest.raises(ImportError, match=re.escape(command)):
         ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths, auto_install=False)
 
 
@@ -628,15 +623,18 @@ def test_missing_optional_dependency_install_hint_matches_installation(
         "[malformed",
         '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", 42] }]\n',
         '[tool]\nrequirements = [{ name = "mindroom", extras = "website" }]\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }, { name = "sample-plugin", path = "/tmp/plugin.whl" }]\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\n[tool.options]\nresolution = "lowest"\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\nentrypoints = [{ name = "plugin", from = "sample-plugin" }]\n',
     ],
-    ids=["unreadable", "bad-toml", "non-string-extra", "non-list-extras"],
+    ids=["unreadable", "bad-toml", "non-string-extra", "non-list-extras", "path-addon", "options", "addon-entrypoint"],
 )
 def test_missing_optional_dependency_does_not_install_with_a_bad_uv_tool_receipt(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     contents: str | None,
 ) -> None:
-    """Auto-install must not risk losing existing extras when the receipt cannot be read completely."""
+    """Auto-install must not replace a tool installation whose receipt it cannot replay."""
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
     receipt = tmp_path / "uv-receipt.toml"
@@ -644,9 +642,9 @@ def test_missing_optional_dependency_does_not_install_with_a_bad_uv_tool_receipt
         receipt.mkdir()
     else:
         receipt.write_text(contents, encoding="utf-8")
-    monkeypatch.setattr(dependencies, "_install_via_uv_tool", lambda _: pytest.fail("Cannot preserve existing extras"))
+    monkeypatch.setattr(dependencies, "_install_via_uv_tool", lambda _: pytest.fail("Cannot preserve existing install"))
 
-    message = "Missing dependencies: invented-missing-sdk. Install with: uv tool install 'mindroom[claude_agent]'"
+    message = "Missing dependencies: invented-missing-sdk. Re-run the original uv tool install command"
     with pytest.raises(ImportError, match=re.escape(message)):
         ensure_optional_deps(["invented-missing-sdk"], "claude_agent", runtime_paths)
 
@@ -880,6 +878,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 root = Path(sys.argv[1])
 mode = sys.argv[2]
 sys.prefix = str(root)
@@ -891,13 +891,14 @@ receipt = root / 'uv-receipt.toml'
 info = root / 'transient_embedding-1.dist-info'
 
 
-def install(extras):
+def install(args):
     if mode == 'writer':
         info.mkdir()
         (info / 'top_level.txt').write_text('transient_embedding\\n')
         print('installing', flush=True)
         assert sys.stdin.readline().strip() == 'publish'
         (info / 'METADATA').write_text('Metadata-Version: 2.1\\nName: transient-embedding\\nVersion: 1\\n')
+    extras = sorted(Requirement(args[0]).extras)
     receipt.write_text('[tool]\\nrequirements = [{ name = "mindroom", extras = ' + json.dumps(extras) + ' }]\\n')
     return True
 

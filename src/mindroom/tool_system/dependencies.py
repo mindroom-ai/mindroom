@@ -7,6 +7,7 @@ import importlib
 import importlib.metadata as importlib_metadata
 import importlib.util
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -23,7 +24,7 @@ from mindroom.file_locks import advisory_file_lock
 from mindroom.vendor_telemetry import vendor_telemetry_env_values
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     from packaging.requirements import Requirement
 
@@ -268,39 +269,79 @@ def _in_virtualenv() -> bool:
     return sys.prefix != sys.base_prefix
 
 
-def _get_current_uv_tool_extras() -> list[str]:
-    """Read the MindRoom extras from a uv tool receipt, rejecting malformed requirements."""
-    receipt = Path(sys.prefix) / _RECEIPT_NAME
-    data = tomllib.loads(receipt.read_text(encoding="utf-8"))
-    tool = data.get("tool")
-    if isinstance(tool, dict) and isinstance(requirements := tool.get("requirements"), list):
-        for requirement in requirements:
-            if not isinstance(requirement, dict) or not isinstance(name := requirement.get("name"), str):
-                break
-            if name == _PACKAGE_NAME:
-                extras = requirement.get("extras", [])
-                if isinstance(extras, list) and all(isinstance(extra, str) for extra in extras):
-                    return extras
-                break
-    msg = "Invalid MindRoom requirements in uv-receipt.toml."
-    raise ValueError(msg)
-
-
-def _merged_uv_tool_extras(extras: list[str]) -> list[str]:
-    merged_by_name = {_normalize_extra_name(extra): extra for extra in _get_current_uv_tool_extras()}
+def _merged_uv_tool_extras(extras: list[str], current_extras: Iterable[str]) -> list[str]:
+    merged_by_name = {_normalize_extra_name(extra): extra for extra in current_extras}
     merged_by_name.update({_normalize_extra_name(extra): extra for extra in extras})
     return sorted(merged_by_name.values())
+
+
+def _uv_registry_requirement(fields: object) -> Requirement:
+    """Reconstruct a registry requirement without guessing at other uv source types."""
+    from packaging.requirements import Requirement  # noqa: PLC0415 - keep packaging out of the import surface
+
+    msg = "Unsupported requirement in uv-receipt.toml."
+    if not isinstance(fields, dict) or fields.keys() - {"name", "extras", "specifier", "marker"}:
+        raise ValueError(msg)
+    name = fields.get("name")
+    extras = fields.get("extras", [])
+    specifier = fields.get("specifier", "")
+    marker = fields.get("marker", "")
+    if (
+        not isinstance(name, str)
+        or not isinstance(extras, list)
+        or not all(isinstance(extra, str) for extra in extras)
+        or not isinstance(specifier, str)
+        or not isinstance(marker, str)
+    ):
+        raise ValueError(msg)
+    extra_suffix = f"[{','.join(extras)}]" if extras else ""
+    marker_suffix = f"; {marker}" if marker else ""
+    requirement = Requirement(f"{name}{extra_suffix}{specifier}{marker_suffix}")
+    if requirement.name != name or requirement.extras != set(extras) or requirement.url is not None:
+        raise ValueError(msg)
+    return requirement
+
+
+def _uv_tool_install_args(extras: list[str]) -> list[str]:
+    """Replay the receipt's registry requirements, changing only MindRoom's extras."""
+    receipt = Path(sys.prefix) / _RECEIPT_NAME
+    tool = tomllib.loads(receipt.read_text(encoding="utf-8")).get("tool")
+    msg = "Cannot preserve this uv tool installation from its receipt."
+    # Don't replay installations with resolver options, constraints, or other settings we can't preserve.
+    if (
+        not isinstance(tool, dict)
+        or tool.keys() - {"requirements", "entrypoints", "python"}
+        or not isinstance(requirements := tool.get("requirements"), list)
+        or not requirements
+    ):
+        raise ValueError(msg)
+    entrypoints = tool.get("entrypoints", [])
+    if not isinstance(entrypoints, list) or any(
+        not isinstance(entry, dict) or entry.get("from", _PACKAGE_NAME) != _PACKAGE_NAME for entry in entrypoints
+    ):
+        raise ValueError(msg)
+
+    primary, *add_ons = map(_uv_registry_requirement, requirements)
+    if primary.name != _PACKAGE_NAME:
+        raise ValueError(msg)
+    primary.extras = set(_merged_uv_tool_extras(extras, primary.extras))
+    args = [str(primary)]
+    for add_on in add_ons:
+        args.extend(("--with", str(add_on)))
+    return args
 
 
 def _format_install_hint(extra_name: str) -> str:
     if not _is_uv_tool_install():
         return f"Install with: pip install '{_PACKAGE_NAME}[{extra_name}]'"
     try:
-        merged_extras = _merged_uv_tool_extras([_resolve_optional_extra_name(extra_name) or extra_name])
+        args = _uv_tool_install_args([_resolve_optional_extra_name(extra_name) or extra_name])
     except (OSError, ValueError):
-        # An unreadable or malformed receipt must not hide the dependency error.
-        merged_extras = [extra_name]
-    return f"Install with: uv tool install '{_PACKAGE_NAME}[{','.join(merged_extras)}]'"
+        return (
+            f"Re-run the original uv tool install command with the {extra_name} extra, "
+            "keeping its existing requirements and options."
+        )
+    return f"Install with: uv tool install {shlex.join(args)}"
 
 
 def _find_uv_binary() -> str | None:
@@ -323,18 +364,15 @@ def _find_uv_binary() -> str | None:
     return None
 
 
-def _install_via_uv_tool(extras: list[str]) -> bool:
+def _install_via_uv_tool(requirement_args: list[str]) -> bool:
     if (uv := _find_uv_binary()) is None:
         return False
-    extras_str = ",".join(extras)
-    package_spec = f"{_PACKAGE_NAME}[{extras_str}]"
     # Pin the exact interpreter this environment was created from (what stdlib `venv` uses) and skip
     # `--force`: a bare `X.Y` request resolving to another patch or arch, or `--force`, makes uv delete
     # the live environment before building, so a failed build would leave nothing behind. Without them
-    # uv updates the environment in place, syncing it exactly to `extras`; callers pass the receipt's
-    # extras merged with the new ones so installed extras are kept.
+    # uv updates the environment in place, syncing it exactly to the requirements we pass.
     base_python = sys._base_executable  # ty: ignore[missing-attribute]  # typeshed omits it
-    cmd = [uv, "tool", "install", package_spec, "--python", base_python, "-q"]
+    cmd = [uv, "tool", "install", *requirement_args, "--python", base_python, "-q"]
     with suppress(FileNotFoundError):
         return subprocess.run(cmd, check=False, env={**os.environ, **vendor_telemetry_env_values()}).returncode == 0
     return False
@@ -398,11 +436,11 @@ def _install_optional_extras(extras: list[str]) -> bool:
     with optional_dependency_environment(exclusive=True):
         if _is_uv_tool_install():
             try:
-                merged_extras = _merged_uv_tool_extras(extras)
+                requirement_args = _uv_tool_install_args(extras)
             except (OSError, ValueError):
-                # Installing without the receipt's extras could remove existing dependencies.
+                # Installing with a partial receipt could remove existing dependencies.
                 return False
-            return _install_via_uv_tool(merged_extras)
+            return _install_via_uv_tool(requirement_args)
         if _has_lockfile() and _in_virtualenv() and _find_uv_binary():
             return _install_via_uv_sync(extras)
         return _install_in_environment(extras)
