@@ -459,6 +459,33 @@ def test_find_uv_binary_checks_user_bin_when_path_lacks_uv(
     assert dependencies._find_uv_binary() == (str(candidate) if mode == 0o755 else None)
 
 
+@pytest.mark.parametrize("home_known", [True, False], ids=["inaccessible-home", "unknown-home"])
+def test_find_uv_binary_checks_system_locations_without_access_to_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    home_known: bool,
+) -> None:
+    """A failed home lookup or probe must not hide a system uv."""
+    system_uv = Path("/usr/local/bin/uv")
+
+    def home() -> Path:
+        if not home_known:
+            raise RuntimeError
+        return tmp_path
+
+    def is_file(path: Path) -> bool:
+        if path.is_relative_to(tmp_path):
+            raise PermissionError
+        return path == system_uv
+
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+    monkeypatch.setattr(Path, "home", home)
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(os, "access", lambda path, mode: path == system_uv and mode == os.X_OK)
+
+    assert dependencies._find_uv_binary() == str(system_uv)
+
+
 def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Uv sync should target the active virtualenv when one is in use."""
     captured: dict[str, object] = {}
@@ -592,6 +619,36 @@ def test_missing_optional_dependency_install_hint_matches_installation(
 
     with pytest.raises(ImportError, match=re.escape(f"Install with: {command}")):
         ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths, auto_install=False)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        None,
+        "[malformed",
+        '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", 42] }]\n',
+        '[tool]\nrequirements = [{ name = "mindroom", extras = "website" }]\n',
+    ],
+    ids=["unreadable", "bad-toml", "non-string-extra", "non-list-extras"],
+)
+def test_missing_optional_dependency_does_not_install_with_a_bad_uv_tool_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    contents: str | None,
+) -> None:
+    """Auto-install must not risk losing existing extras when the receipt cannot be read completely."""
+    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    receipt = tmp_path / "uv-receipt.toml"
+    if contents is None:
+        receipt.mkdir()
+    else:
+        receipt.write_text(contents, encoding="utf-8")
+    monkeypatch.setattr(dependencies, "_install_via_uv_tool", lambda _: pytest.fail("Cannot preserve existing extras"))
+
+    message = "Missing dependencies: invented-missing-sdk. Install with: uv tool install 'mindroom[claude_agent]'"
+    with pytest.raises(ImportError, match=re.escape(message)):
+        ensure_optional_deps(["invented-missing-sdk"], "claude_agent", runtime_paths)
 
 
 def test_install_command_for_current_python_uses_uv_system_outside_virtualenv(

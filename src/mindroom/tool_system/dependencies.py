@@ -269,15 +269,21 @@ def _in_virtualenv() -> bool:
 
 
 def _get_current_uv_tool_extras() -> list[str]:
+    """Read the MindRoom extras from a uv tool receipt, rejecting malformed requirements."""
     receipt = Path(sys.prefix) / _RECEIPT_NAME
-    if not receipt.exists():
-        return []
     data = tomllib.loads(receipt.read_text(encoding="utf-8"))
-    requirements = data.get("tool", {}).get("requirements", [])
-    for requirement in requirements:
-        if requirement.get("name") == _PACKAGE_NAME:
-            return requirement.get("extras", [])
-    return []
+    tool = data.get("tool")
+    if isinstance(tool, dict) and isinstance(requirements := tool.get("requirements"), list):
+        for requirement in requirements:
+            if not isinstance(requirement, dict) or not isinstance(name := requirement.get("name"), str):
+                break
+            if name == _PACKAGE_NAME:
+                extras = requirement.get("extras", [])
+                if isinstance(extras, list) and all(isinstance(extra, str) for extra in extras):
+                    return extras
+                break
+    msg = "Invalid MindRoom requirements in uv-receipt.toml."
+    raise ValueError(msg)
 
 
 def _merged_uv_tool_extras(extras: list[str]) -> list[str]:
@@ -291,7 +297,7 @@ def _format_install_hint(extra_name: str) -> str:
         return f"Install with: pip install '{_PACKAGE_NAME}[{extra_name}]'"
     try:
         merged_extras = _merged_uv_tool_extras([_resolve_optional_extra_name(extra_name) or extra_name])
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError):
         # An unreadable or malformed receipt must not hide the dependency error.
         merged_extras = [extra_name]
     return f"Install with: uv tool install '{_PACKAGE_NAME}[{','.join(merged_extras)}]'"
@@ -301,16 +307,19 @@ def _find_uv_binary() -> str | None:
     """Find uv even when a service's PATH omits its install directory."""
     if uv := shutil.which("uv"):
         return str(Path(uv).absolute())
-    home = Path.home()
+    user_candidates: tuple[Path, ...] = ()
+    with suppress(OSError, RuntimeError):
+        home = Path.home()
+        user_candidates = (home / ".local/bin/uv", home / ".cargo/bin/uv")
     for candidate in (
-        home / ".local/bin/uv",
-        home / ".cargo/bin/uv",
+        *user_candidates,
         Path("/opt/homebrew/bin/uv"),
         Path("/usr/local/bin/uv"),
         Path("/usr/bin/uv"),
     ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        with suppress(OSError):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return None
 
 
@@ -388,7 +397,12 @@ def _install_optional_extras(extras: list[str]) -> bool:
     """
     with optional_dependency_environment(exclusive=True):
         if _is_uv_tool_install():
-            return _install_via_uv_tool(_merged_uv_tool_extras(extras))
+            try:
+                merged_extras = _merged_uv_tool_extras(extras)
+            except (OSError, ValueError):
+                # Installing without the receipt's extras could remove existing dependencies.
+                return False
+            return _install_via_uv_tool(merged_extras)
         if _has_lockfile() and _in_virtualenv() and _find_uv_binary():
             return _install_via_uv_sync(extras)
         return _install_in_environment(extras)
