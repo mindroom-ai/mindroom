@@ -209,7 +209,7 @@ class BudgetCheckpoint:
     """Provisional own and descendant spend read from an unfinished delegation turn."""
 
     child: DelegationChild
-    job_id: str
+    job_id: str | None
     cost: float | None
     unknown: bool
     receipts: SubagentCost
@@ -295,6 +295,7 @@ class AgentRuntime:
         if not vetoed:
             turns[-1] = retained[0] if retained is not None else await retained_child_attempt(turns[-1], self.paths)
         checkpoints = []
+        saved = job.adapter.get(SPENT_WORKFLOW_TURNS_KEY, {})
         for turn in turns:
             final = turn is turns[-1]
             if final and vetoed:
@@ -310,7 +311,11 @@ class AgentRuntime:
                 receipts = SubagentCost.from_metadata(record.metadata)
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
-            checkpoints.append(BudgetCheckpoint(turn, job.job_id, cost, unknown, receipts, str(own), sub))
+            # LEGACY_COMPAT: Adapters through v2026.12.360 saved a remainder and only predecessor run IDs.
+            # Those predecessors still count toward the workflow, not toward a cap that already deducted them.
+            # Coverage: tests/test_workflow_cost.py::test_legacy_continuation_keeps_its_saved_remainder.
+            job_scope = job.job_id if final or turn.run_id in saved else None
+            checkpoints.append(BudgetCheckpoint(turn, job_scope, cost, unknown, receipts, str(own), sub))
         return checkpoints
 
 

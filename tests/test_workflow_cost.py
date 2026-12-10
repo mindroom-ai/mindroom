@@ -17,7 +17,10 @@ import pytest_asyncio
 
 from mindroom.budgets.run_budget import current_run_cost_budget, lookup_workflow_budget_binding
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.delegation.lifecycle import NodeAdmissionRefusal
+from mindroom.delegation import continuation
+from mindroom.delegation.execution import delegation_call_job
+from mindroom.delegation.lifecycle import NodeAdmissionRefusal, running_child_id
+from mindroom.delegation.state import SPENT_RUNS_KEY, SPENT_WORKFLOW_TURNS_KEY
 from mindroom.llm.provider import TextDelta
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.models import ScriptRunState
@@ -43,6 +46,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.budgets.run_budget import RunCostBudget
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.tool_jobs.runtime import JobSpec
     from mindroom.workflow_runs.models import WorkflowRun
 
 
@@ -1186,3 +1191,54 @@ async def test_live_nested_spend_reduces_the_restart_continuations_allowance(
     stack.run_id = parent.run_id
     await stack.until(lambda: stack.node_job("@0").status in {"completed", "failed"})
     assert len(continuation.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_cap", [2.0, None], ids=["shared", "private"])
+async def test_legacy_continuation_keeps_its_saved_remainder(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_cap: float | None,
+) -> None:
+    """An upgrade does not charge spend before a saved remainder against that remainder again."""
+    run = stack.store.get_run(stack.run_id)
+    stack.store.update_run(run.run_id, run.epoch, max_cost_usd=workflow_cap)
+    stack.continues = lambda job: job.kind == "delegation"
+    args = _PROMPT | {"max_cost_usd": 1.0}
+    interrupted = [Await(asyncio.Event().wait), *answer("never")]
+    first = stack.child_script(calls(tool_call("read_peer_messages", "first"), metrics=usd_usage(0.60)), interrupted)
+    await stack.submit("@0", "agent", args)
+    await stack.until(lambda: len(first.requests) == 2)
+    await stack.restart()
+    assert await stack.recover() == [run.run_id]
+
+    def legacy_job(child: DelegationChild, **kwargs: Any) -> JobSpec | str:  # noqa: ANN401 - forwards job options
+        child.max_cost_usd = 0.40  # The old writer saved the original cap less the first turn's $0.60.
+        return delegation_call_job(child, **kwargs)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(continuation, "delegation_call_job", legacy_job)
+        second = stack.child_script(
+            calls(tool_call("read_peer_messages", "second"), metrics=usd_usage(0.05)),
+            interrupted,
+        )
+        await stack.continue_agents()
+        await stack.until(lambda: len(second.requests) == 2)
+    job = stack.node_job("@0")
+    assert len(job.adapter[SPENT_RUNS_KEY]) == 1
+    del job.adapter[SPENT_WORKFLOW_TURNS_KEY]
+    await stack.jobs.save_adapter(job.job_id)
+
+    await stack.restart()
+    assert await stack.recover() == [run.run_id]
+
+    async def check_headroom() -> None:
+        budget = current_run_cost_budget()
+        assert budget is not None
+        assert budget.remaining_for_child(running_child_id()) == pytest.approx(0.35)
+        assert budget.total_spend_usd == pytest.approx(0.65 if workflow_cap is not None else 0.05)
+
+    stack.child_script([Await(check_headroom), *answer("continued after upgrade", usd_usage(0.30))])
+    await stack.continue_agents()
+    assert await stack.result("@0", "agent", args) == "continued after upgrade"
+    assert run_usage(stack.store, run.run_id)["cost_usd"] == pytest.approx(0.95)

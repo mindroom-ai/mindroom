@@ -226,7 +226,7 @@ class BudgetRecovery:
             runtime = self.engine.agents()
             turns = await runtime.budget_checkpoints(node, retained=(child, record)) if runtime else []
         invoker = next((turn for turn in turns if turn.key == delegate), None)
-        if invoker is None:
+        if invoker is None or invoker.job_id is None:
             return None, {}
         turns = [turn for turn in turns if turn.job_id == invoker.job_id]
         cap = next((turn.cap for turn in turns if turn.cap is not None), None)
