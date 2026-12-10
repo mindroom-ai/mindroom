@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.budgets.limits import remaining_cost_usd
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
+from mindroom.constants import LEGACY_COST_ID, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.background import carried_job_cost, delegation_child
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
@@ -16,6 +16,7 @@ from mindroom.delegation.lifecycle import (
     authorize_delegation,
     child_own_usage,
     delegation_grant,
+    ensure_workflow_budget,
     original_prompt,
     prepare_child_turn,
     workflow_call_prompt,
@@ -34,7 +35,7 @@ from mindroom.delegation.state import (
 from mindroom.delegation.workers import validate_sandbox_child
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
-from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
+from mindroom.tool_jobs.runtime import BackgroundOutcome, waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
@@ -65,12 +66,12 @@ _RESTART_CONTINUATION_LIMIT = 2
 _MAX_TASK_CHARACTERS = 8_000
 
 
-async def continued_subagent_job(  # noqa: C901 - one restart decision from recovery through job creation
+async def continued_subagent_job(
     job: BackgroundJob,
     runtime: ToolJobRuntime,
     *,
     reconcile_run: Callable[[DelegationChild, RunRecord], Awaitable[None]] | None = None,
-) -> JobSpec | str:
+) -> JobSpec | BackgroundOutcome | str:
     """Return what subagent job ``job`` runs on as after a restart cut its child's turn short, or why it ends instead.
 
     Called in the tool context of the job's conversation, as a reply's ``continue_subagent`` call is. The child's
@@ -115,34 +116,17 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
     if isinstance(authorized, str):
         return authorized
     carried_cost = await _continued_cost(job, child, run, config, runtime)
-    if paused is not None:
-        follow_up = child
-    else:
-        cap = _remaining_restart_cap(job, child, carried_cost)
-        if cap == 0:
-            return "its child already reached max_cost_usd before the restart"
-        follow_up = prepare_child_turn(
-            owner.agent_name,
-            child.child_agent_name,
-            child.task,
-            owner=owner,
-            config=authorized,
-            runtime_paths=runtime_paths,
-            depth=job.depth,
-            budget_monitor=context.budget_monitor,
-            model=None,
-            agent_mode=child.agent_mode,
-            previous=child,
-            persona=child.persona,
-            parent_tool_call_id=child.parent_tool_call_id,
-            max_cost_usd=cap,
-        )
-        # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
-        follow_up.workflow_run_id = child.workflow_run_id
-        follow_up.workflow_node_key = child.workflow_node_key
-        follow_up.workflow_generation = child.workflow_generation
-    if child.workflow_run_id is not None:
-        follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
+    follow_up = await _prepare_continued_turn(
+        job,
+        runtime,
+        child,
+        run,
+        authorized=authorized,
+        paused=paused is not None,
+        carried_cost=carried_cost,
+    )
+    if isinstance(follow_up, str | BackgroundOutcome):
+        return follow_up
     if carried_cost is not None:
         follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
         follow_up.subagents_cost_unknown = carried_cost.unknown
@@ -177,6 +161,63 @@ async def continued_subagent_job(  # noqa: C901 - one restart decision from reco
             carried_cost=carried_cost,
         )
     return spec
+
+
+async def _prepare_continued_turn(
+    job: BackgroundJob,
+    runtime: ToolJobRuntime,
+    child: DelegationChild,
+    run: RunRecord | None,
+    *,
+    authorized: Config,
+    paused: bool,
+    carried_cost: SubagentCost | None,
+) -> DelegationChild | BackgroundOutcome | str:
+    """Restore workflow admission before preparing a new turn or resuming a paused one."""
+    context = require_tool_runtime_context()
+    runtime_paths = context.runtime_paths
+    if child.workflow_run_id is not None:
+        prior_spend, unknown = await _workflow_restart_spend(
+            job,
+            child,
+            run,
+            context.current_config,
+            runtime_paths,
+            paused=paused,
+        )
+        if (refusal := await ensure_workflow_budget(child, prior_spend=prior_spend, unknown=unknown)) is not None:
+            # Keep the budget stop on the job's existing turn so its workflow can still read its usage.
+            await runtime.save_adapter(job.job_id, child={**job.adapter["child"], "budget_stopped": True})
+            return BackgroundOutcome("cancelled", refusal)
+    if paused:
+        follow_up = child
+    else:
+        cap = _remaining_restart_cap(job, child, carried_cost)
+        if cap == 0:
+            return "its child already reached max_cost_usd before the restart"
+        follow_up = prepare_child_turn(
+            job.owner.agent_name,
+            child.child_agent_name,
+            child.task,
+            owner=job.owner,
+            config=authorized,
+            runtime_paths=runtime_paths,
+            depth=job.depth,
+            budget_monitor=context.budget_monitor,
+            model=None,
+            agent_mode=child.agent_mode,
+            previous=child,
+            persona=child.persona,
+            parent_tool_call_id=child.parent_tool_call_id,
+            max_cost_usd=cap,
+        )
+        # A continuation stays with the same node generation, as no other follow-up of its agent does.
+        follow_up.workflow_run_id = child.workflow_run_id
+        follow_up.workflow_node_key = child.workflow_node_key
+        follow_up.workflow_generation = child.workflow_generation
+    if child.workflow_run_id is not None:
+        follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
+    return follow_up
 
 
 def _remaining_restart_cap(
@@ -255,6 +296,43 @@ async def _record_continuation_adapter(
         spec.adapter[_RECEIPTS_KEY] = carried_cost.receipts.copy()
         if carried_cost.received:
             spec.adapter[RECEIVED_DELEGATIONS_KEY] = sorted(carried_cost.received)
+
+
+async def _workflow_restart_spend(
+    job: BackgroundJob,
+    child: DelegationChild,
+    run: RunRecord | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    paused: bool,
+) -> tuple[dict[str, float], bool]:
+    """Recover the known spend of the node's unsettled legs, without charging a resumed turn twice."""
+    spend: dict[str, float] = {}
+    received = SubagentCost()
+    unknown = child.cost_unknown
+    for run_id in dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id]):
+        current = run_id == child.run_id
+        record = run if current else await read_child_run(replace(child, run_id=run_id), config, runtime_paths)
+        key = f"workflow-leg:{run_id}"
+        if record is None:
+            usd = child.cost_usd if current else None
+            unknown = True
+        else:
+            _, usd, usage_unknown = child_own_usage(record, config)
+            unknown |= usage_unknown
+            if current and paused:
+                # The resumed turn updates this same ledger entry; it restores its receipts under its own cap.
+                key = child.delegation_id
+            else:
+                receipts = SubagentCost.from_metadata(record.metadata)
+                if (legacy := receipts.receipts.pop(LEGACY_COST_ID, None)) is not None:
+                    spend[f"{key}:receipts"] = legacy
+                received.add(receipts.receipts)
+                unknown |= receipts.unknown
+        if usd is not None:
+            spend[key] = usd
+    return spend | received.receipts, unknown
 
 
 async def _continued_cost(

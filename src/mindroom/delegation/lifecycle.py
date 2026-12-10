@@ -98,7 +98,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
     from typing import TypeGuard
 
@@ -146,6 +146,7 @@ __all__ = [
     "delegation_cost_limit",
     "delegation_grant",
     "detached_child_run_scope",
+    "ensure_workflow_budget",
     "finish_child_turn",
     "live_delegation_config",
     "note_child_run_id",
@@ -1472,6 +1473,23 @@ async def workflow_work_left(child: DelegationChild, job_id: str) -> float | Non
     if branch is None or context is None or context.orchestrator is None:
         return None
     return await context.orchestrator.workflow_engine.node_work_left(*branch, job_id)
+
+
+async def ensure_workflow_budget(
+    child: DelegationChild,
+    *,
+    prior_spend: Mapping[str, float] | None = None,
+    unknown: bool = False,
+) -> str | None:
+    """Restore the workflow's budget for this child's continuation or return why it cannot continue."""
+    context = get_tool_runtime_context()
+    if child.workflow_run_id is None or context is None or context.orchestrator is None:
+        return None
+    return await context.orchestrator.workflow_engine.ensure_node_continuation_budget(
+        child.workflow_run_id,
+        prior_spend=prior_spend,
+        unknown=unknown,
+    )
 
 
 async def original_prompt(child: DelegationChild) -> str:

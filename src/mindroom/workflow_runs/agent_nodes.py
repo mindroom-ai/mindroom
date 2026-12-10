@@ -197,6 +197,10 @@ class _ChildOutcome:
 class AgentNodeError(Exception):
     """An agent turn that did not start: the refusal the script reads."""
 
+    def __init__(self, message: str, *, stop_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.stop_reason = stop_reason
+
 
 @dataclass(frozen=True, slots=True)
 class AgentRuntime:
@@ -519,14 +523,14 @@ async def _admit_node_budget(
     limit = budget.child_admission_limit(cap_parent)
     if limit.remaining_usd <= 0:
         await engine.note_node_budget_stop(run, limit, terminal=True)
-        raise AgentNodeError(budget.child_refusal(cap_parent, stop=limit))
+        raise AgentNodeError(budget.child_refusal(cap_parent, stop=limit), stop_reason="cost_limit")
     branch = (run.run_id, node.key, node.generation)
     if (
         is_correction
         and (stop := budget.workflow_correction_stop(branch, parent=parent, scope_key=scope_key)) is not None
     ):
         await engine.note_node_budget_stop(run, stop)
-        raise AgentNodeError(budget.child_refusal(cap_parent, stop=stop))
+        raise AgentNodeError(budget.child_refusal(cap_parent, stop=stop), stop_reason="cost_limit")
     return budget, cap_parent
 
 
@@ -1197,7 +1201,8 @@ async def dispatch_agent(
         )
     except AgentNodeError as exc:
         # Nothing ran. The node is saved already when the job runtime refused the job it names.
-        return await engine.refuse_dispatch(node, run.epoch, {"kind": "refused", "message": str(exc)})
+        links = {"stop_reason": exc.stop_reason} if exc.stop_reason else None
+        return await engine.refuse_dispatch(node, run.epoch, {"kind": "refused", "message": str(exc)}, links=links)
     except BaseException:
         # The start failed in some other way, or the request was cancelled. A node that names its job already
         # is settled from that job, which ran nothing if it never started; the request itself fails, and the
@@ -1310,11 +1315,12 @@ async def _settle_turn(
                 made=made,
                 stopping=engine.is_stopping(node.run_id),
             )
+            stop_override = None
             if isinstance(outcome, str):
                 # Only schema mismatches reach correction. Cutoffs already carry a labeled draft.
                 draft = child_outcome.text
                 diagnostic = draft if child_outcome.kind == "output_limit" else labeled_partial("", draft).lstrip()
-                outcome = await _correct(
+                corrected = await _correct(
                     engine,
                     run,
                     node,
@@ -1325,14 +1331,17 @@ async def _settle_turn(
                     block=block,
                     partial_diagnostic=diagnostic or None,
                 )
+                outcome, stop_override = (corrected, None) if isinstance(corrected, WorkflowNode) else corrected
             if isinstance(outcome, WorkflowNode):
                 further = outcome
             else:
                 state, result, error = outcome
                 if (budget_stop := child_outcome.budget_status) is not None:
                     await engine.note_node_budget_stop(run, budget_stop)
-                stop = child_outcome.cause or (
-                    "cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason
+                stop = (
+                    stop_override
+                    or child_outcome.cause
+                    or ("cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason)
                 )
                 links = {"stop_reason": stop} if stop is not None else None
                 settled = await engine.settle_node(node, epoch, state=state, result=result, error=error, links=links)
@@ -1374,7 +1383,7 @@ async def _correct(
     made: bool,
     block: bool,
     partial_diagnostic: str | None,
-) -> WorkflowNode | Outcome:
+) -> WorkflowNode | tuple[Outcome, str | None]:
     """Start the further *turn* of an agent node whose answer did not match its schema; return the node with it.
 
     The turn is authorized as every call of the run is, and gets what the call has left of its working time.
@@ -1393,7 +1402,7 @@ async def _correct(
         cap = limit.remaining_usd
         if cap <= 0:
             await engine.note_node_budget_stop(run, limit)
-            return _schema_failure(node, made, _BUDGET_SCHEMA_FAILURE, partial_diagnostic)
+            return _schema_failure(node, made, _BUDGET_SCHEMA_FAILURE, partial_diagnostic), "cost_limit"
     while True:
         left = _work_left(handle)
         try:
@@ -1403,7 +1412,7 @@ async def _correct(
                 await engine.note_node_budget_stop(run, cutoff.limit)
                 said = _with_partial(cutoff.reason, partial_diagnostic)
                 stopped: Outcome = WorkflowNodeState.CANCELLED, None, {"kind": "cancelled", "message": said}
-                return unless_proven(node, made, stopped, said if partial_diagnostic else None)
+                return unless_proven(node, made, stopped, said if partial_diagnostic else None), "cost_limit"
             return await launch_child(
                 engine,
                 run,
@@ -1423,7 +1432,7 @@ async def _correct(
         except AgentNodeError as exc:
             said = _with_partial(str(exc), partial_diagnostic)
             refused: Outcome = WorkflowNodeState.FAILED, None, {"kind": "refused", "message": said}
-            return unless_proven(node, made, refused, said if partial_diagnostic else None)
+            return unless_proven(node, made, refused, said if partial_diagnostic else None), exc.stop_reason
 
 
 async def node_waits(
