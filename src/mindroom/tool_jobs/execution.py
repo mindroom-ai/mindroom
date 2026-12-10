@@ -550,14 +550,15 @@ async def _managed_admission(
     """Hold the selected ID's admission lock from job preparation through the runtime's answer."""
     job_id = runtime.admission_job_id(job_id, legacy_id=legacy_id)
     toolkit = call.tool.toolkit
-    if isinstance(toolkit, ManagedJobToolkit) and job_id != legacy_id and runtime.retained_job(job_id) is None:
-        # LEGACY_COMPAT: A v2026.12.347 workflow start could save a full-digest reservation before saving its job.
-        # Look for it under the same lock recovery uses to delete unadmitted intents (tests/test_workflow_owner.py).
-        async with runtime.admission(legacy_id):
-            if await toolkit.has_job_reservation(call.tool.function.name, call.arguments, job_id=legacy_id):
-                yield legacy_id
-                return
     async with runtime.admission(job_id):
+        if isinstance(toolkit, ManagedJobToolkit) and job_id != legacy_id and runtime.retained_job(job_id) is None:
+            # LEGACY_COMPAT: v2026.12.347 could save a full-digest workflow reservation before saving its job.
+            # Hold the current lock first, then the legacy lock, so recovery cannot delete either intent during
+            # the lookup (tests/test_workflow_owner.py).
+            async with runtime.admission(legacy_id):
+                if await toolkit.has_job_reservation(call.tool.function.name, call.arguments, job_id=legacy_id):
+                    yield legacy_id
+                    return
         yield job_id
 
 
