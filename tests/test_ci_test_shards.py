@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import ast
 import gzip
 import json
 import os
@@ -1054,17 +1056,24 @@ def test_fixture_plugin_directory_is_a_global_invalidator(tmp_path: Path, path: 
     assert set(_selected(outputs)) == tests
 
 
-@pytest.mark.parametrize("change", ["edit", "hook", "plugins", "unknown", "delete", "rename", "remove-hook"])
-def test_scoped_subdir_conftest(tmp_path: Path, change: str) -> None:
-    """Audit fixture edits, but not unknown paths, missing files, or hooks at either endpoint."""
+@pytest.mark.parametrize(
+    "change",
+    ["edit", "hook", "plugins", "mutate-env", "existing-env-mutation", "unknown", "delete", "rename", "remove-hook"],
+)
+def test_scoped_subdir_conftest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """Only known fixture-local initialization may scope; fixture body edits still select every consumer."""
     repo = _init_repo(tmp_path)
     path = "tests/api/conftest.py"
     subtree = {"tests/api/test_example.py", "tests/api/nested/test_example.py"}
     importer = "tests/test_credentials_api.py"
     runtime, spawner, skipped, unrelated = (f"tests/test_{name}.py" for name in ("dynamic", "spawn", "skip", "other"))
     runnable = "def test_ok(): pass\n"
-    fixture = "import pytest\n@pytest.fixture\ndef setting(): return 1\n"
+    fixture = "import os\nimport pytest\n@pytest.fixture\ndef setting(): return 1\n"
+    audit = pytest_plan._conftest_init_digest(ast.parse(fixture))
+    monkeypatch.setitem(pytest_plan._SCOPED_SUBDIR_CONFTESTS, path, audit)
     hook = "\ndef pytest_configure(config): pass\n"
+    env_mutation = 'os.environ["TIA_TEST_SETTING"] = "1"\n'
+    base_extra = {"remove-hook": hook, "existing-env-mutation": env_mutation}.get(change, "")
     files = dict.fromkeys(subtree | {unrelated, importer}, _row()) | {
         runtime: _row(path),
         spawner: _row(spawns_subprocess=True),
@@ -1075,11 +1084,10 @@ def test_scoped_subdir_conftest(tmp_path: Path, change: str) -> None:
         dict.fromkeys(files, runnable)
         | {
             importer: "from tests.api.conftest import setting\n" + runnable,
-            path: fixture + (hook if change == "remove-hook" else ""),
+            path: fixture + base_extra,
         },
     )
-    tia_map = tmp_path / "tia-map.json.gz"
-    _map(tia_map, base, files, static_analysis=pytest_plan.build_static_analysis(repo))
+    data = {"sha": base, "files": files, "static_analysis": pytest_plan.build_static_analysis(repo)}
     _git(repo, "switch", "-qc", "branch")
     unknown = "tests/api/nested/conftest.py"
     match change:
@@ -1090,19 +1098,25 @@ def test_scoped_subdir_conftest(tmp_path: Path, change: str) -> None:
         case "unknown":
             _write(repo, unknown, fixture)
         case _:
-            extra = {"hook": hook, "plugins": 'pytest_plugins = ("pkg.plugin",)\n'}.get(change, "")
+            extra = {
+                "hook": hook,
+                "plugins": 'pytest_plugins = ("pkg.plugin",)\n',
+                "mutate-env": env_mutation,
+                "existing-env-mutation": env_mutation,
+            }.get(change, "")
             _write(repo, path, fixture.replace("return 1", "return 2") + extra)
     _commit(repo, {})
     _merge_into_main(repo, "branch")
 
-    outputs = _plan(repo, tmp_path / "outputs", "pull_request", "--tia-map", str(tia_map))
+    args = argparse.Namespace(event="pull_request", before="", head="HEAD", force_full=False)
+    mode, reason, selected = pytest_plan._selection(repo, args, set(files), data)
     if change == "edit":
-        assert outputs["mode"] == "tia"
-        assert set(_selected(outputs)) == set(files) - {unrelated}
+        assert mode == "tia"
+        assert selected == set(files) - {unrelated}
     else:
-        assert outputs["mode"] == "full"
-        assert outputs["reason"].startswith("Global invalidator ")
-        assert set(_selected(outputs)) == files.keys()
+        assert mode == "full"
+        assert reason.startswith("Global invalidator ")
+        assert selected == files.keys()
 
 
 @pytest.mark.parametrize(

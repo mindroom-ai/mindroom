@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -27,15 +28,16 @@ _SCHEMA_VERSION = 3
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFTEST = "tests/conftest.py"
 _FIXTURE_PLUGINS = "tests/pytest_fixtures/*"
-# Audited for fixture-local behavior, not hooks, plugin registration or global initialization.
+# Digests of fixture-local module initialization (see _conftest_init_digest).
+# Re-audit before updating: even a new import, decorator or default can run global code.
 _SCOPED_SUBDIR_CONFTESTS = {
-    "tests/api/conftest.py",
-    "tests/egress_broker/conftest.py",
-    "tests/matrix/conftest.py",
-    "tests/providers/claude_code/conftest.py",
-    "tests/providers/github_copilot/conftest.py",
-    "tests/slack/conftest.py",
-    "tests/terminal/conftest.py",
+    "tests/api/conftest.py": "0fe7d4cccc0adb45e89e6e9c015722825132d265c53fd79bfbe11b993cd9a7e3",
+    "tests/egress_broker/conftest.py": "98c1de0ccb035d5c89372986679fefecd47086ea4cb52f7ec70d736a5554cb0d",
+    "tests/matrix/conftest.py": "779110b14134bec10aaf7edc17b3ff338ad65e6701816830204310f3ec5992ad",
+    "tests/providers/claude_code/conftest.py": "d9f00d94284e30c6594726bf3cc575b772b301680dcc3dd14543eccf861dcd24",
+    "tests/providers/github_copilot/conftest.py": "a4f2509d99087b93fc23827c3bce9724c7203d76e4f9e3940f19129c444c0cd5",
+    "tests/slack/conftest.py": "d9091ca6a0f8f7d318895f588d54c1044ad53f76573fc63ea8e40a7837b39304",
+    "tests/terminal/conftest.py": "399996b1b02316745c4afc91e1d69c37ced1f0066b4c6b90375656ae892a12c5",
 }
 _GLOBAL = {
     "pyproject.toml",
@@ -541,15 +543,23 @@ def _may_define_pytest_global(node: ast.AST) -> bool:
     return name.startswith("pytest_")  # Includes pytest_plugins and literal indirect assignments.
 
 
+def _conftest_init_digest(tree: ast.Module) -> str:
+    """Fingerprint the AST, stripping only function bodies the audited init never calls."""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stmt.body = [ast.Pass()]
+    return hashlib.sha256(ast.dump(tree, show_empty=True).encode()).hexdigest()
+
+
 def _is_scoped_subdir_conftest(root: Path, path: str, revisions: set[str]) -> bool:
-    if path not in _SCOPED_SUBDIR_CONFTESTS:
+    if (audited := _SCOPED_SUBDIR_CONFTESTS.get(path)) is None:
         return False
-    # Removing a hook can change the whole suite too. Check both diff intervals, not just HEAD.
+    # Removing an initializer or hook can affect the whole suite too; check both diff intervals.
     for revision in sorted(revisions):
         if not _git(root, "ls-tree", revision, "--", path).startswith((b"100644 ", b"100755 ")):
             return False  # New, deleted, renamed, or not a regular tracked file.
         tree, _ = _parse_python(_git(root, "show", f"{revision}:{path}"), path)
-        if any(_may_define_pytest_global(node) for node in ast.walk(tree)):
+        if any(_may_define_pytest_global(node) for node in ast.walk(tree)) or _conftest_init_digest(tree) != audited:
             return False
     return True
 
