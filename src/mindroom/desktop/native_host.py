@@ -83,6 +83,8 @@ _DEVICE_ACTIONS = frozenset(
 )
 _MAX_REGULAR_NATIVE_REQUESTS = 4
 _MAX_STOP_NATIVE_REQUESTS = 1
+_OUTPUT_DRAIN_TIMEOUT_SECONDS = 1.0
+_OUTPUT_WRITE_CHUNK_BYTES = 65536
 # Allow the bounded launchctl (5s) and lsof (10s) checks to finish, including on stdin EOF.
 _DASHBOARD_LOOKUP_TIMEOUT_SECONDS = 20
 _SSO_CALLBACK_TIMEOUT_SECONDS = 120
@@ -1402,6 +1404,124 @@ async def _pair(
         await owner.close()
 
 
+class _NativeOutputWriter:
+    """Write protocol records in order without blocking the loop on a pipe or socket."""
+
+    def __init__(
+        self,
+        output_stream: BinaryIO,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        on_drained: Callable[[], None],
+    ) -> None:
+        self._stream = output_stream
+        self._loop = loop
+        self._on_drained = on_drained
+        self._fd: int | None = None
+        self._was_blocking = True
+        self._buffer = bytearray()
+        self._writer_registered = False
+        self._broken = False
+        self._closing = False
+        self._drained = asyncio.Event()
+        self._drained.set()
+
+        if os.name == "nt":
+            return
+        try:
+            fd = output_stream.fileno()
+            mode = os.fstat(fd).st_mode
+        except (AttributeError, OSError, ValueError):  # Includes io.UnsupportedOperation from BytesIO.
+            return
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            return
+        try:
+            output_stream.flush()  # Keep any earlier buffered bytes ahead of raw writes.
+            self._was_blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+        except OSError:
+            self._mark_broken()
+            return
+        self._fd = fd
+
+    @property
+    def broken(self) -> bool:
+        """Whether an output error has stopped all further writes."""
+        return self._broken
+
+    @property
+    def stalled(self) -> bool:
+        """Whether the pipe has unwritten bytes queued."""
+        return bool(self._buffer)
+
+    def write(self, data: bytes) -> None:
+        """Write or enqueue a frame, preserving its order relative to earlier frames."""
+        if self._broken or not data:
+            return
+        if self._fd is None:
+            try:
+                self._stream.write(data)
+                self._stream.flush()
+            except OSError:
+                self._mark_broken()
+            return
+        self._buffer.extend(data)
+        self._drained.clear()
+        if not self._writer_registered:
+            self._flush()
+
+    def _flush(self) -> None:
+        fd = self._fd
+        assert fd is not None
+        while self._buffer and not self._broken:
+            try:
+                written = os.write(fd, memoryview(self._buffer)[:_OUTPUT_WRITE_CHUNK_BYTES])
+            except BlockingIOError:
+                if not self._writer_registered:
+                    self._loop.add_writer(fd, self._flush)
+                    self._writer_registered = True
+                return
+            except OSError:
+                self._mark_broken()
+                return
+            if written <= 0:
+                self._mark_broken()
+                return
+            del self._buffer[:written]
+        was_pending = self._writer_registered
+        self._remove_writer()
+        self._drained.set()
+        if was_pending and not self._closing:
+            self._on_drained()
+
+    def _remove_writer(self) -> None:
+        if self._fd is not None and self._writer_registered:
+            self._loop.remove_writer(self._fd)
+            self._writer_registered = False
+
+    def _mark_broken(self) -> None:
+        self._remove_writer()
+        self._buffer.clear()
+        self._broken = True
+        self._drained.set()
+        logger.debug("Native desktop output is no longer writable")
+
+    async def aclose(self, *, drain: bool) -> None:
+        """Optionally drain queued frames within a deadline, then restore the fd."""
+        self._closing = True
+        try:
+            if drain and self._fd is not None and not self._broken and self._buffer:
+                self._flush()
+                if self._buffer and not self._broken:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._drained.wait(), timeout=_OUTPUT_DRAIN_TIMEOUT_SECONDS)
+        finally:
+            self._remove_writer()
+            if self._fd is not None:
+                with suppress(OSError):
+                    os.set_blocking(self._fd, self._was_blocking)
+
+
 async def _serve_native_stream(
     host: _NativeDesktopHost,
     *,
@@ -1410,45 +1530,35 @@ async def _serve_native_stream(
 ) -> None:
     """Serve bounded NDJSON until the parent closes stdin."""
     sequence = 0
-    emit_lock = asyncio.Lock()
     last_status = ""
+    status_changed = asyncio.Event()
+    output = _NativeOutputWriter(output_stream, loop=asyncio.get_running_loop(), on_drained=status_changed.set)
 
-    async def emit(payload: dict[str, object]) -> None:
-        async with emit_lock:
-            output_stream.write(encode_native_message(payload))
-            output_stream.flush()
+    def emit(payload: dict[str, object]) -> None:
+        output.write(encode_native_message(payload))
 
-    async def emit_status_if_changed() -> None:
+    def emit_status_if_changed() -> None:
         nonlocal last_status, sequence
+        if output.stalled or output.broken:
+            # The drain callback will ask for fresh status instead of queuing snapshots.
+            return
         status = host.status()
         rendered = repr(status)
         if rendered == last_status:
             return
         last_status = rendered
         sequence += 1
-        await emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
-
-    status_changed = asyncio.Event()
-    unsubscribe_status = host._add_status_change_listener(status_changed.set)
+        emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
 
     async def watch_status() -> None:
         while True:
             with suppress(TimeoutError):
                 await asyncio.wait_for(status_changed.wait(), timeout=1.0)
             status_changed.clear()
-            await emit_status_if_changed()
+            emit_status_if_changed()
 
-    await host._start_extension_hub()
-    await emit(host.hello())
-    await emit_status_if_changed()
-    watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
-    regular_tasks: set[asyncio.Task[None]] = set()
-    dashboard_tasks: set[asyncio.Task[None]] = set()
-    stop_tasks: set[asyncio.Task[None]] = set()
-    stop_all_tasks: set[asyncio.Task[None]] = set()
-
-    async def respond_error(request_id: str | None, error: NativeProtocolError, *, version: int) -> None:
-        await emit(
+    def respond_error(request_id: str | None, error: NativeProtocolError, *, version: int) -> None:
+        emit(
             {
                 "v": version,
                 "type": "response",
@@ -1461,7 +1571,7 @@ async def _serve_native_stream(
     async def answer(request: NativeRequest) -> None:
         try:
             result = await host.handle(request)
-            await emit(
+            emit(
                 {
                     "v": request.version,
                     "type": "response",
@@ -1471,59 +1581,81 @@ async def _serve_native_stream(
                 },
             )
             if request.action != "status":
-                await emit_status_if_changed()
+                emit_status_if_changed()
         except NativeProtocolError as exc:
-            await respond_error(request.request_id, exc, version=request.version)
+            respond_error(request.request_id, exc, version=request.version)
 
     reached_eof = False
     try:
-        while line := await _read_native_line(input_stream):
-            try:
-                request = parse_native_request(line.rstrip(b"\r\n"))
-            except NativeProtocolError as exc:
-                await respond_error(exc.request_id, exc, version=exc.response_version)
-                continue
-            if request.action in _IMMEDIATE_NATIVE_ACTIONS:
-                await answer(request)
-                continue
-            if request.action == "stop":
-                tasks = stop_all_tasks if request.parameters.get("all") is True else stop_tasks
-                limit = _MAX_STOP_NATIVE_REQUESTS
-            elif request.action == "dashboard_configuration":
-                # An independent read-only lookup must neither wait for setup nor delay stop/revoke admission.
-                tasks, limit = dashboard_tasks, 1
-            else:
-                tasks, limit = regular_tasks, _MAX_REGULAR_NATIVE_REQUESTS
-            if len(tasks) >= limit:
-                await respond_error(
-                    request.request_id,
-                    NativeProtocolError(
-                        "busy",
-                        "The native desktop helper is handling its maximum number of local requests.",
-                        recovery="Wait for the current operation to finish, then retry.",
-                        retryable=True,
-                    ),
-                    version=request.version,
-                )
-                continue
-            task = asyncio.create_task(answer(request), name=f"native_desktop_request_{request.action}")
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
-            await asyncio.sleep(0)
-        reached_eof = True
-    finally:
-        # One-shot dashboard callers close stdin before reading the reply. Keep that bounded read
-        # alive on normal EOF, while shutdown starts fencing and cancelling other work immediately.
-        for task in regular_tasks if reached_eof else regular_tasks | dashboard_tasks:
-            task.cancel()
-        shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
+        await host._start_extension_hub()
+        emit(host.hello())
+        emit_status_if_changed()
+        unsubscribe_status = host._add_status_change_listener(status_changed.set)
+        watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
+        regular_tasks: set[asyncio.Task[None]] = set()
+        dashboard_tasks: set[asyncio.Task[None]] = set()
+        stop_tasks: set[asyncio.Task[None]] = set()
+        stop_all_tasks: set[asyncio.Task[None]] = set()
+
         try:
-            await asyncio.gather(*regular_tasks, *dashboard_tasks, *stop_tasks, *stop_all_tasks, return_exceptions=True)
+            while line := await _read_native_line(input_stream):
+                try:
+                    request = parse_native_request(line.rstrip(b"\r\n"))
+                except NativeProtocolError as exc:
+                    respond_error(exc.request_id, exc, version=exc.response_version)
+                    continue
+                if request.action in _IMMEDIATE_NATIVE_ACTIONS:
+                    await answer(request)
+                    continue
+                if request.action == "stop":
+                    tasks = stop_all_tasks if request.parameters.get("all") is True else stop_tasks
+                    limit = _MAX_STOP_NATIVE_REQUESTS
+                elif request.action == "dashboard_configuration":
+                    # An independent read-only lookup must neither wait for setup nor delay stop/revoke admission.
+                    tasks, limit = dashboard_tasks, 1
+                else:
+                    tasks, limit = regular_tasks, _MAX_REGULAR_NATIVE_REQUESTS
+                if len(tasks) >= limit:
+                    respond_error(
+                        request.request_id,
+                        NativeProtocolError(
+                            "busy",
+                            "The native desktop helper is handling its maximum number of local requests.",
+                            recovery="Wait for the current operation to finish, then retry.",
+                            retryable=True,
+                        ),
+                        version=request.version,
+                    )
+                    continue
+                task = asyncio.create_task(answer(request), name=f"native_desktop_request_{request.action}")
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+                await asyncio.sleep(0)
+            reached_eof = True
         finally:
-            unsubscribe_status()
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
-            await shutdown
+            # One-shot dashboard callers close stdin before reading the reply. Keep that bounded read
+            # alive on normal EOF, while shutdown starts fencing and cancelling other work immediately.
+            for task in regular_tasks if reached_eof else regular_tasks | dashboard_tasks:
+                task.cancel()
+            shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
+            try:
+                await asyncio.gather(
+                    *regular_tasks,
+                    *dashboard_tasks,
+                    *stop_tasks,
+                    *stop_all_tasks,
+                    return_exceptions=True,
+                )
+            finally:
+                unsubscribe_status()
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                await shutdown
+    except asyncio.CancelledError:
+        reached_eof = False  # Cancellation during shutdown must not start an output drain.
+        raise
+    finally:
+        await output.aclose(drain=reached_eof)
 
 
 async def _read_native_line(input_stream: BinaryIO) -> bytes:
