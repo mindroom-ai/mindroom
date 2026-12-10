@@ -17,11 +17,16 @@ import pytest
 
 from mindroom import _headless_workflow, agents, headless
 from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.delegation.cost import received_delegation_ids, stored_receipts
 from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.headless import HeadlessSession
+from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.session_context import create_scope_session_storage
+from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.llm.runs import RunStatus
 from mindroom.redaction import REDACTED
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.shell.supervisor import background_script_supervision_supported
@@ -47,6 +52,7 @@ from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.listener_helpers import record_listener_sockets
 from tests.scripted_agent_helpers import APPLICATION_WAIT_TOOL, ApplicationWaitTools, registered_toolkit
+from tests.support.postgres import postgres_schema_target
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless_mcp_minimal import _config
 from tests.test_headless_workflow import _READY_SOURCE, _assert_stopped, _assert_workflow_teardown, _wait_for_file
@@ -1695,6 +1701,79 @@ def main(args):
     agent("First", model="worker")
     return agent("Second", model="worker")
 """
+
+
+@pytest.mark.parametrize("mode", ["answer", "capped-postgres", "cancel"])
+async def test_send_persists_workflow_cost_received_during_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    mode: str,
+) -> None:
+    """A workflow's first node incurs cost, but its second is live when the lead ends the send."""
+    second_started, lead_waiting = asyncio.Event(), asyncio.Event()
+    config = _workers("worker")
+    if mode != "cancel":
+        config["models"]["worker"] = priced_model("worker")
+    if mode == "capped-postgres":
+        target = postgres_schema_target(request.getfixturevalue("postgres_journal_url"), prefix="headless_drain")
+        monkeypatch.setenv("MINDROOM_DATABASE_URL", target.database_url)
+        config["session_storage"] = {"backend": "postgres", "postgres_schema": target.schema}
+
+    async def second_node() -> None:
+        second_started.set()
+        await _never()
+
+    async def end_lead(_request: ModelRequest) -> Sequence[ScriptStep]:
+        await second_started.wait()
+        lead_waiting.set()
+        return [Await(_never)] if mode == "cancel" else answer("Done")
+
+    lead = _Lead(calls(_start("start", _BUDGETED_WORKFLOW)), end_lead)
+    worker = ScriptedModel(
+        [answer("First node done", usage(100_000, 0)), [Await(second_node)]],
+        identity=ModelIdentity(id="worker", provider="OpenAI"),
+    )
+    install_model_providers(monkeypatch, {"default": lead, "worker": worker})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+        if mode == "cancel":
+            async with asyncio.TaskGroup() as tasks:
+                sending = tasks.create_task(session.send("Start the workflow"))
+                await asyncio.wait_for(lead_waiting.wait(), timeout=15)
+                sending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sending
+        else:
+            result = await session.send("Start the workflow", max_cost_usd=1 if mode == "capped-postgres" else None)
+            assert result.text == "Done"
+            assert result.run_metadata[AI_RUN_METADATA_KEY]["cost"]["workflows_usd"] == "0.1"
+            if mode == "capped-postgres":
+                assert result.run_metadata["run_cost_budget"]["child_spend_usd"] == pytest.approx(0.1)
+        opened = session._open
+        assert opened is not None
+        with closing(
+            create_scope_session_storage(
+                scope=HistoryScope(kind="agent", scope_id="coder"),
+                config=opened.authority.config,
+                runtime_paths=opened.authority.runtime_paths,
+                execution_identity=opened.identity,
+            ),
+        ) as store:
+            [saved] = store.list_runs(session.session_id)
+
+    workflow_id = json.loads(_result(lead.requests[-1], "start"))["run_id"]
+    if mode == "cancel":
+        assert is_interrupted_replay_run(saved)
+        receipts = received_delegation_ids(saved.metadata)
+    else:
+        assert saved.status is RunStatus.completed
+        assert saved.run_id == result.run_metadata[AI_RUN_METADATA_KEY]["run_id"]
+        receipts = stored_receipts(saved.metadata)
+        assert list(receipts.values()) == [pytest.approx(0.1)]
+    assert len(receipts) == 1
+    assert next(iter(receipts)).startswith(f"workflow:{workflow_id}:")
+
+
 _LIVE_HEADROOM_FIELDS = {
     "run_cap_usd",
     "run_remaining_usd",

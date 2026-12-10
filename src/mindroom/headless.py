@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -74,11 +74,13 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, tracking_dir
+from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import runtime_enrichment_message
@@ -106,6 +108,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.storage_format import StorageFormatError
 from mindroom.tool_jobs.detached import DetachedJobTurn, DetachedSessionJobs
 from mindroom.tool_jobs.instances import background_runtime_scope
@@ -142,6 +145,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.events import StreamInputChunk
@@ -609,6 +613,8 @@ class _TurnControl:
     budget_stopped: bool = False
     final_text_at_cost_limit: str | None = None
     record: AnyRunRecord | None = None
+    turn_recorder: TurnRecorder = field(default_factory=TurnRecorder)
+    subagent_cost: SubagentCost = field(default_factory=SubagentCost)
     send_finished: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
@@ -709,7 +715,7 @@ class _TurnControl:
             self.staged_notice = None
 
     @asynccontextmanager
-    async def job_lifetime(self) -> AsyncIterator[None]:
+    async def job_lifetime(self, paths: RuntimePaths, session_id: str) -> AsyncIterator[None]:
         """Drain before making a result or leaving this send's budget and execution scopes."""
         unwinding = False
         try:
@@ -718,15 +724,39 @@ class _TurnControl:
             unwinding = True
             raise
         finally:
-            if self.jobs is not None:
+            if (jobs := self.jobs) is not None:
                 self.settle()
-                self.jobs.freeze()
+                jobs.freeze()
                 try:
-                    await run_coroutine_until_complete(self.jobs.close_turn())
+                    await run_coroutine_until_complete(self._drain_jobs(jobs, paths, session_id))
                 except Exception:
                     if not unwinding and not self.task.cancelling():
                         raise
                     logger.exception("Headless background job teardown failed while unwinding")
+
+    async def _drain_jobs(self, jobs: DetachedJobTurn, paths: RuntimePaths, session_id: str) -> None:
+        await jobs.close_turn()
+        # The turn driver names the final replay row even on failure; a budget's last sampled record need not be it.
+        run_id = self.turn_recorder.run_id
+        if jobs.session.runtime is None or run_id is None or not (changes := self.subagent_cost.to_metadata()):
+            return
+        identity = jobs.session.lead
+
+        def patch(store: ConversationStore) -> None:
+            with closing(store):
+                store.patch_run_metadata(session_id, run_id, changes)
+
+        await run_session_storage_operation(
+            partial(
+                create_scope_session_storage,
+                scope=HistoryScope(kind="agent", scope_id=identity.agent_name),
+                config=self.config,
+                runtime_paths=paths,
+                execution_identity=identity,
+            ),
+            patch,
+            session_id=session_id,
+        )
 
     async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if self.record_spend(state.record):
@@ -1314,7 +1344,7 @@ class HeadlessSession:
 
             with run_cost_budget_scope(cost_budget), wall_time_budget_scope(self._wall_budget):
                 async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
-                    async with control.job_lifetime():
+                    async with control.job_lifetime(paths, self.session_id):
                         result = await ai_response(
                             replace(
                                 turn,
@@ -1328,6 +1358,8 @@ class HeadlessSession:
                             paths,
                             config,
                             sinks=TurnSinks(
+                                turn_recorder=control.turn_recorder,
+                                subagent_cost=control.subagent_cost,
                                 model_call_budget=budget,
                                 loop_control=control,
                                 inline_tool_approval=opened.approval_plan(
