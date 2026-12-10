@@ -1,15 +1,16 @@
-"""PostgreSQL v1 schema and transaction primitives for the shared workflow store."""
+"""PostgreSQL schema and transaction primitives for the shared workflow store."""
 
 from __future__ import annotations
 
 import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 from uuid import uuid4
 
 from mindroom.postgres_utils import (
+    PostgresSchemaUpgradeRequiredError,
     acquire_postgres_pool,
     advisory_lock_key,
     ensure_postgres_schema,
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
-_PG_SCHEMA_VERSION = 1
+_PG_SCHEMA_VERSION = 2
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -193,33 +194,41 @@ def _dict_connection(
 
 
 def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None) -> PostgresBackend:
-    with _dict_connection(pool, write=expected is None) as raw:
-        target = ensure_postgres_schema(
-            raw,
-            schema=schema,
-            schema_table="workflow_schema",
-            current_version=_PG_SCHEMA_VERSION,
-            ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
-            expected=expected,
-            initialize=True,
-            label="workflow store",
-            error_type=PostgresSchemaError,
-        )
-        assert target is not None
-        # Early v1 builds had usage but no attribution. Keep the generation and ledger intact.
-        schema = target[0]
-        relation = raw.execute(
-            "SELECT to_regclass(%s) AS relation",
-            (qualify_identifier(schema, "workflow_usage_owners"),),
-        ).fetchone()
-        assert relation is not None
-        if relation["relation"] is None:
-            if expected is not None:
-                msg = "PostgreSQL workflow store is missing usage attribution; initialize the schema before pinning it."
-                raise PostgresSchemaError(msg)
-            for statement in _USAGE_OWNER_SCHEMA:
-                raw.execute(_render(schema, statement))
+    from psycopg.errors import InsufficientPrivilege, ReadOnlySqlTransaction  # noqa: PLC0415 - optional postgres extra
+
+    check = partial(
+        ensure_postgres_schema,
+        schema_table="workflow_schema",
+        current_version=_PG_SCHEMA_VERSION,
+        ddl=lambda name: (_render(name, statement) for statement in _SCHEMA),
+        expected=expected,
+        initialize=True,
+        label="workflow store",
+        error_type=PostgresSchemaError,
+        upgrade=_upgrade,
+    )
+    try:
+        with _dict_connection(pool, write=expected is None) as raw:
+            target = check(raw, schema=schema)
+    except PostgresSchemaUpgradeRequiredError as upgrade:
+        try:
+            with _dict_connection(pool, write=True) as raw:
+                # Recheck the version and pin under the bootstrap lock before writing anything.
+                target = check(raw, schema=upgrade.schema, upgrade_pinned=True)
+        except (ReadOnlySqlTransaction, InsufficientPrivilege) as exc:
+            raise PostgresSchemaError(str(upgrade)) from exc
+    assert target is not None
     return PostgresBackend(pool, target[0])
+
+
+def _upgrade(schema: str, version: int) -> Iterable[str] | None:
+    if version != 1:
+        return None
+    # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
+    return (_render(schema, statement) for statement in (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA))
+
+
+_ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
 
 
 _USAGE_OWNER_SCHEMA = (
@@ -259,7 +268,7 @@ _SCHEMA = (
         attempt BIGINT NOT NULL, idle_resumes BIGINT NOT NULL,
         script_run_id TEXT COLLATE "C", job_id TEXT COLLATE "C", card_event_id TEXT COLLATE "C", card_epoch BIGINT,
         result_json TEXT NOT NULL, error BYTEA, created_at TEXT COLLATE "C" NOT NULL, finished_at TEXT COLLATE "C",
-        turn_restrictions_json TEXT
+        turn_restrictions_json TEXT, budget_stop_json TEXT NOT NULL DEFAULT 'null'
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",

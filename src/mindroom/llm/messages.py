@@ -177,6 +177,8 @@ class Message:
     is_turn_context: bool = False
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
+    # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
+    saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""
@@ -196,6 +198,16 @@ class Message:
                 return first["text"]
             return json.dumps(self.content, ensure_ascii=False)
         return ""
+
+    def authored_text(self) -> str:
+        """Return all text blocks in order, without serializing non-text blocks as prose."""
+        if isinstance(self.content, list):
+            return "\n\n".join(
+                block["text"]
+                for block in self.content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        return self.content or ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: None and empty values dropped, media as dicts, ``created_at`` always.

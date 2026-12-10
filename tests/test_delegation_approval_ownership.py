@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -483,7 +484,7 @@ async def test_an_approved_childs_call_and_its_delegation_keep_their_own_results
         ("tool_call_completed", "run_subagent"),
         ("tool_call_completed", "calculate"),
     ]
-    assert (trace[0].result_preview or "").startswith("Child finished.")
+    assert json.loads(trace[0].result_preview or "")["result"] == "Child finished."
     assert trace[1].result_preview == '{"operation": "addition", "result": 5.0}'
 
 

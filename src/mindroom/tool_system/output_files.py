@@ -46,6 +46,7 @@ __all__ = [
     "current_tool_output_file_request",
     "current_tool_workdir",
     "finalize_tool_output_file",
+    "finalize_tool_output_file_async",
     "output_error_receipt",
     "prepare_tool_output_file",
     "publish_output_stream",
@@ -679,7 +680,7 @@ def finalize_tool_output_file(
     return _wrap_finalized_outcome(result, finalized)
 
 
-async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, result: object) -> object:
+async def finalize_tool_output_file_async(request: ToolOutputFileRequest, result: object) -> object:
     """Apply explicit redirect or large-result auto-save off the event-loop thread."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
@@ -759,7 +760,7 @@ def _handling_output_files(
                 result = await async_entrypoint(*args, **kwargs)
             finally:
                 _active_output_request.reset(token)
-            return await _finalize_tool_output_file_async(request, result)
+            return await finalize_tool_output_file_async(request, result)
 
         return async_wrapper
 

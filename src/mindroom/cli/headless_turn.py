@@ -90,20 +90,32 @@ def provider_model(reference: str) -> dict[str, str] | None:
     return None
 
 
-def _turn_config(launch: Launch, raw: Run) -> Run:
+def _add_synthetic_model(models: Run, model: Run) -> str:
+    alias = "headless_cli"
+    while alias in models:
+        alias += "_"
+    models[alias] = model
+    return alias
+
+
+def _turn_config(launch: Launch, raw: Run) -> tuple[Run, str | None]:
     from mindroom._headless_config import build_ad_hoc_agent_config  # noqa: PLC0415
     from mindroom.config.models import split_model_reference  # noqa: PLC0415
     from mindroom.config.tool_aliases import canonical_tool_names  # noqa: PLC0415
 
     tools = canonical_tool_names(list(launch.tools))
+    quiet_model: str | None = None
     if launch.kind == "ad_hoc" or launch.model is not None:
         models = _section(raw, "models")
-        alias = "default" if launch.model is None else launch.model
-        name, level = split_model_reference(alias)
-        if alias in models or (level is not None and name in models):
-            name = alias if alias in models else name
+        reference = "default" if launch.model is None else launch.model
+        name, level = split_model_reference(reference)
+        alias: str | None
+        if reference in models or (level is not None and name in models):
+            alias = reference
+            name = reference if reference in models else name
             model = _section(models, name)
-        elif (model := provider_model(alias)) is not None:
+        elif (synthetic_model := provider_model(reference)) is not None:
+            model = synthetic_model
             alias = None
         else:
             msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
@@ -115,18 +127,18 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
             if alias is not None:
                 raw["models"] = models
                 raw["router"] = {"model": name}
-        elif alias is None:
-            alias = "headless_cli"
-            while alias in models:
-                alias += "_"
-            models[alias] = model
+            if model.get("context_window") is None:
+                # History planning keeps any reasoning suffix on the resolved alias.
+                quiet_model = "default" if alias is None else alias
+        elif launch.kind == "agent" and alias is None:
+            quiet_model = alias = _add_synthetic_model(models, model)
         if alias is not None and launch.name in (agents := _section(raw, "agents")):
             _section(agents, launch.name)["model"] = alias
     raw.pop("session_storage", None)
     raw.pop("workflow_runs", None)
     if launch.local_tools or "shell" in tools:
         _enable_local_tools(raw)
-    return raw
+    return raw, quiet_model
 
 
 def _enable_local_tools(raw: Run) -> None:
@@ -167,6 +179,8 @@ def _result_fields(result: HeadlessResult) -> Run:
     model = metadata.get("model", {})
     cost = metadata.get("cost", {})
     billed = [Decimal(str(cost[key])) for key in ("usd", "subagents_usd", "workflows_usd") if key in cost]
+    # The budget can flag an unpriced primary before a priced fallback records all spend.
+    cost_unknown = bool(metadata.get("cost_unknown")) or (result.model_calls > 0 and not billed)
     return {
         "ok": result.completed and not result.failed and result.stop_reason == "completed",
         "stop_reason": result.stop_reason,
@@ -175,7 +189,7 @@ def _result_fields(result: HeadlessResult) -> Run:
         "model": model.get("display_name") or model.get("id") or model.get("config"),
         "usage": metadata.get("usage"),
         "cost_usd": float(sum(billed)) if billed else None,
-        "cost_unknown": metadata.get("cost_unknown", False),
+        "cost_unknown": cost_unknown,
         "model_calls": result.model_calls,
         "tool_calls": result.tool_calls,
         "error": asdict(result.error) if result.error else None,
@@ -281,6 +295,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
             try:
                 from mindroom import headless as sdk  # noqa: PLC0415
                 from mindroom._headless_gateway import bind_turn_readiness, bind_turn_result  # noqa: PLC0415
+                from mindroom.history.runtime import suppress_missing_window_compaction_warning  # noqa: PLC0415
 
                 # Let the loop read the signal wakeup pipe and run its callback before starting the turn.
                 await asyncio.sleep(0.001)
@@ -306,7 +321,7 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                 raw, digest = load_config(config_path) if config_path else ({}, None)
                 if digest != launch.config_digest:
                     run["warnings"].append("Config has changed; using the current config for this turn.")
-                config = _turn_config(launch, raw)
+                config, quiet_model = _turn_config(launch, raw)
                 store = directory / "store"
                 options = _SessionOptions(
                     storage=store,
@@ -320,7 +335,12 @@ async def execute_turn(  # noqa: C901, PLR0915 - keep startup, notification and 
                     goal=request.goal,
                     max_model_calls=request.max_model_calls,
                 )
-                with bind_turn_readiness(running), bind_turn_result(remember_result):
+                quiet = (
+                    suppress_missing_window_compaction_warning(quiet_model)
+                    if quiet_model is not None
+                    else nullcontext()
+                )
+                with bind_turn_readiness(running), bind_turn_result(remember_result), quiet:
                     async with _session_storage(store):
                         if launch.kind == "team":
                             result = await sdk.run_team(config, team=name, prompt=request.prompt, **options, **turn)

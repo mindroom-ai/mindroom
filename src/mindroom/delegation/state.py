@@ -284,7 +284,21 @@ class DelegationChild:
     workflow_generation: int | None = None
     # Defaults also read snapshots written before per-turn cost limits existed.
     max_cost_usd: float | None = None
+    node_timeout_seconds: float | None = None
     budget_stopped: bool = False
+    budget_status: dict[str, float | bool | str | None] | None = None
+    runtime_facts: dict[str, int | float | str] = field(default_factory=dict)
+
+    @property
+    def runtime_summary(self) -> dict[str, object]:
+        """Facts for the tool result, independent of what the child wrote."""
+        return {
+            "status": self.status,
+            **self.runtime_facts,
+            **({"cost_usd": self.cost_usd} if self.cost_usd is not None else {}),
+            **({"cost_unknown": True} if self.cost_unknown else {}),
+            **({"budget_stopped": True} if self.budget_stopped else {}),
+        }
 
     @property
     def workflow_branch(self) -> tuple[str, str, int] | None:
@@ -306,6 +320,8 @@ class DelegationChild:
         self.model_name = retained.model_name
         self.requested_model_name = retained.requested_model_name
         self.budget_stopped |= retained.budget_stopped
+        if retained.budget_status is not None:
+            self.budget_status = retained.budget_status
 
     @property
     def cost_unknown(self) -> bool:

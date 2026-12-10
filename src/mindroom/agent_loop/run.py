@@ -24,9 +24,10 @@ from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, Model
 from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import is_context_gauge_message, is_own_model_message
-from mindroom.llm.runs import RunRecord, RunStatus, run_tool_executions
+from mindroom.llm.runs import RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -265,7 +266,7 @@ def resumed_record[R: AnyRunRecord](paused: R) -> R:
     """Return the record the resume continues: a running copy of ``paused`` without its messages.
 
     The copy records its content as what the run carried from its pause (``carried_content``), and the loop joins what
-    the model writes after the resume to it: a team leader or delegating parent reads both, while the reply the resume
+    the model writes after the resume to it: a team leader reads both, while the reply the resume
     continues, which already shows the text written before the pause, adds only the rest (``new_handover_content``).
     The copy is deep, so no field it carries is shared with ``paused`` and a refused resume changes nothing; a team
     record keeps its own copy of the member runs that ended before the pause and of its paused member runs.
@@ -362,7 +363,7 @@ async def drive_run[R: AnyRunRecord](
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     hooks = _with_model_call_budget(spec, record, hooks)
     try:
-        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes)
+        tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()
         loop = run_model_loop(
@@ -383,6 +384,9 @@ async def drive_run[R: AnyRunRecord](
                 async for event in loop:
                     if isinstance(event, LoopEnded):
                         paused = event.paused
+                        if isinstance(record, RunRecord) and event.stop_reason is not None and not paused:
+                            reason = record.loop_stop_reason or event.stop_reason
+                            record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: reason}
                     else:
                         yield event
         finally:
@@ -418,6 +422,8 @@ async def _prepare_run_tools(
     hooks: LoopHooks,
     closes: list[ToolkitClose],
     run_closes: AsyncExitStack,
+    *,
+    started: float,
 ) -> tuple[PreparedTools, NestedToolHost | None]:
     if turn_disallows_tools():
         return PreparedTools(functions={}), None
@@ -425,7 +431,7 @@ async def _prepare_run_tools(
     functions = spec.model_functions
     if not (binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}):
         return PreparedTools(functions=functions), None
-    host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, spec.max_tool_calls_per_turn)
+    host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, spec.max_tool_calls_per_turn, started)
     run_closes.callback(host.clear)
     return PreparedTools(functions=_bind_run_tools(functions, binders, host, run_closes)), host
 
@@ -500,6 +506,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
         )
     ]
     record.status = status
+    persist_goal_outcome(record)
     assert record.metrics is not None
     record.metrics.duration = time.monotonic() - started
 

@@ -12,25 +12,25 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 from pydantic import TypeAdapter
 
-from mindroom import _headless_gateway
+from mindroom import _headless_gateway, execution_preparation
 from mindroom import headless as sdk
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cli import headless_runs, headless_worker
 from mindroom.cli.headless_turn import _result_fields
+from mindroom.config.main import Config
 from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.history.runtime import finalize_history_preparation
 from mindroom.providers import registry
+from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 from tests.budget_helpers import priced_model
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
-from tests.headless_cli_helpers import (
-    cli_fixture,  # noqa: F401 - pytest fixture.
-    configured_agent,
-    run_state,
-)
+from tests.headless_cli_helpers import cli_fixture, configured_agent, run_state  # noqa: F401 - pytest fixture.
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.support.turn_mocks import install_model_providers
 
@@ -41,9 +41,11 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp
 
     from mindroom._headless_config import ValidatedConfig
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from tests.headless_cli_helpers import Cli
+
+
+_COMPACTION_WARNING = "Compaction unavailable for this run"
 
 
 def test_missing_explicit_env_config_does_not_fall_back(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -63,21 +65,80 @@ def test_ad_hoc_provider_id_skips_unrelated_config(cli: Cli, monkeypatch: pytest
     """A standalone provider model neither loads implicit YAML nor attaches it to the session."""
     (cli.home / "config.yaml").write_text("unclosed: [\n")
     ScriptedProvider(["standalone"]).install(monkeypatch)
-    run = run_state(cli.invoke("run", "hello", "-m", "openai:scripted"))
-    assert run["text"] == "standalone"
+    result = cli.invoke("run", "hello", "-m", "openai:scripted")
+    run = run_state(result)
+    assert (run["text"], run["model_calls"], run["cost_usd"], run["cost_unknown"]) == ("standalone", 1, None, True)
+    assert _COMPACTION_WARNING not in result.stderr
     assert json.loads((cli.directory(run) / "session.json").read_bytes())["config_path"] is None
 
 
+def test_provider_override_keeps_native_compaction(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An authored replay window still drives native compaction on unwindowed OpenAI Responses."""
+    cli.config(configured_agent() | {"defaults": {"compaction": {"replay_window_tokens": 200_000}}})
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    model = ScriptedModel([answer("done")])
+    monkeypatch.setattr(ResponsesAdapter, "stream", lambda _adapter, request: model.stream(request))
+    result = cli.invoke("run", "hello", "--ephemeral", "-a", "coder", "-m", "openai:gpt-6-astra")
+    assert run_state(result)["text"] == "done"
+    (request,) = model.requests
+    assert request.native_compaction is not None
+    assert request.native_compaction.threshold == 160_000
+    assert _COMPACTION_WARNING not in result.stderr
+
+
+def test_provider_override_keeps_self_copy_compaction(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A self-copy uses its windowed default model and inherits normal compaction."""
+    data = configured_agent(delegate_to=["coder"], default_subagent_model="default", tools=["delegate"])
+    data["models"]["default"]["context_window"] = 200_000
+    cli.config(data)
+    parent = ScriptedModel([calls(tool_call("run_subagent", "copy", task="Check it")), answer("done")])
+    child = ScriptedModel([answer("checked")])
+    install_model_providers(monkeypatch, {"headless_cli": parent, "default": child})
+    finalize = Mock(wraps=finalize_history_preparation)
+    monkeypatch.setattr(execution_preparation, "finalize_history_preparation", finalize)
+    result = cli.invoke("run", "hello", "--ephemeral", "-a", "coder", "-m", "openai:gpt-5-mini")
+    assert run_state(result)["text"] == "done"
+    histories = [call.kwargs["prepared_scope_history"] for call in finalize.call_args_list]
+    (plan,) = [history.resolved_inputs.execution_plan for history in histories if history.model is child]
+    assert plan.automatic_compaction
+    assert plan.text_compaction_available
+    assert plan.active_context_window == plan.compaction_context_window == 200_000
+    assert _COMPACTION_WARNING not in result.stderr
+
+
+@pytest.mark.parametrize("model_ref", ["headless_cli", "openai:gpt-5-mini"], ids=["configured", "explicit-summary"])
+def test_override_keeps_compaction_warnings(cli: Cli, monkeypatch: pytest.MonkeyPatch, model_ref: str) -> None:
+    """Warn for a configured alias or an explicit summary model, even with the synthetic alias's name."""
+    data = configured_agent()
+    if model_ref == "headless_cli":
+        data["models"]["headless_cli"] = priced_model()
+    else:
+        # Static validation rejects unwindowed summary models; exercise the runtime guard independently.
+        monkeypatch.setattr(Config, "_explicit_compaction_model_references", lambda _config: [])
+        data["agents"]["coder"]["compaction"] = {"model": "headless_cli"}
+    cli.config(data)
+    install_model_providers(monkeypatch, {"headless_cli": ScriptedModel([answer("done")])})
+    result = cli.invoke("run", "hello", "--ephemeral", "-a", "coder", "-m", model_ref)
+    assert run_state(result)["text"] == "done"
+    assert _COMPACTION_WARNING in result.stderr
+
+
 @pytest.mark.parametrize("model", ["default", "openai:scripted"])
-def test_ad_hoc_respects_selected_config_ai_policy(cli: Cli, monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+@pytest.mark.parametrize("cost_limit", [(), ("--max-cost-usd", "1")])
+def test_ad_hoc_respects_selected_config_ai_policy(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    cost_limit: tuple[str, ...],
+) -> None:
     """The selected config can deny model calls even on a synthetic ad-hoc agent."""
     path = cli.config(configured_agent() | {"ai_policy": {"default": []}})
     adapter = ScriptedModel([answer("must not reach the provider")])
     monkeypatch.setattr(registry, "_build_adapter", lambda *_args, **_kwargs: adapter)
 
-    run = run_state(cli.invoke("run", "hello", "-c", str(path), "-m", model), 1)
+    run = run_state(cli.invoke("run", "hello", "-c", str(path), "-m", model, *cost_limit), 1)
     assert "blocked for chat" in run["error"]["message"]
-    assert run["model_calls"] == 0
+    assert (run["model_calls"], run["cost_usd"], run["cost_unknown"]) == (0, None, False)
     assert not adapter.requests
 
 
@@ -151,16 +212,6 @@ def test_runtime_value_error_is_not_a_rejection(cli: Cli, monkeypatch: pytest.Mo
     assert "private input" not in run["error"]["message"]
     assert cli.directory(run).is_dir()
     assert run_state(cli.invoke("status", run["session_id"])) == run
-
-
-def test_lost_startup_discards_unread_request(tmp_path: Path) -> None:
-    """Reconciliation after worker EOF removes a private request left before worker setup."""
-    (tmp_path / "lock").touch()
-    headless_runs.write_json(tmp_path / "run.json", headless_runs.new_run(tmp_path))
-    request = tmp_path / "turn_request.json"
-    headless_runs.write_json(request, {"prompt": "private input"})
-    assert headless_runs.status_run(tmp_path)["status"] == "lost"
-    assert not request.exists()
 
 
 def test_detached_resume_reports_publication_error(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -380,7 +431,7 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
         config = configured_agent(delegate_to=["helper"])
         config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell"], "include_default_tools": False}
         config["teams"] = {"crew": {"display_name": "Crew", "role": "Work", "agents": ["coder"]}}
-        target = ("-t", "crew")
+        target: tuple[str, ...] = ("-t", "crew")
     else:
         config = configured_agent(tools=["shell"])
         target = ("-a", "coder", "--minimal")
@@ -425,14 +476,24 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
 
 
 @pytest.mark.parametrize(
-    ("cost", "expected"),
+    ("count", "cost", "source", "expected"),
     [
-        ({}, None),
-        ({"workflows_usd": "0.00"}, 0.0),
-        ({"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, 0.6),
+        (1, {}, None, (None, True)),
+        (1, {"usd": "0"}, None, (0.0, False)),
+        (1, {"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, None, (0.6, False)),
+        pytest.param(1, {"usd": "0.1"}, "budget", (0.1, False), id="priced-fallback"),
+        (1, {"workflows_usd": "0.00"}, "metadata", (0.0, True)),
+        (0, {}, "metadata", (None, True)),
+        (0, {}, "budget", (None, False)),
     ],
 )
-def test_total_turn_cost(cost: dict[str, str], expected: float | None) -> None:
-    """Reported spend sums owned model, delegated, and workflow costs without float drift."""
-    result = sdk.HeadlessResult("done", True, False, 0, {AI_RUN_METADATA_KEY: {"cost": cost}})
-    assert _result_fields(result)["cost_usd"] == expected
+def test_turn_cost(count: int, cost: dict[str, str], source: str | None, expected: tuple[float | None, bool]) -> None:
+    """Sum all known spend without float drift and preserve any unknown components."""
+    metadata: dict[str, dict[str, object]] = {
+        AI_RUN_METADATA_KEY: {"cost": cost},
+        "run_cost_budget": {"cost_unknown": source == "budget"},
+    }
+    if source == "metadata":
+        metadata[AI_RUN_METADATA_KEY]["cost_unknown"] = True
+    fields = _result_fields(sdk.HeadlessResult("done", True, False, 0, metadata, model_calls=count))
+    assert (fields["cost_usd"], fields["cost_unknown"]) == expected

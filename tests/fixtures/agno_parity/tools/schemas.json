@@ -3821,7 +3821,7 @@
             },
             "model": {
               "type": "string",
-              "description": "Model name or name@level override. Available models: default (golden-model)."
+              "description": "Model name or name@level override. Available models: default (golden-model): unknown ctx, unknown rates."
             },
             "title": {
               "type": "string",
@@ -14792,7 +14792,7 @@
             },
             "source": {
               "type": "string",
-              "description": "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\nAvailable models: default (golden-model)."
+              "description": "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\nAvailable models: default (golden-model) [self-copy default]: unknown ctx, unknown rates."
             },
             "path": {
               "type": "string"

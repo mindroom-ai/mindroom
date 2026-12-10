@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -456,7 +457,10 @@ async def test_direct_reply_includes_its_script_resume_but_not_an_independent_on
             {"cost_usd": 0.5, "cost_unknown": True, "tokens": {"input_tokens": 19}},
         )
         await _report(stack, inner.run_id, "Resumed independently.")
-    assert independent.result() == "Resumed independently."
+    delivery = json.loads(independent.result())
+    assert delivery["report"] == "Resumed independently."
+    assert delivery["run_id"] == inner.run_id
+    assert "budget_stopped" not in delivery
 
     report = await _finish_and_read_run(stack, task, ended)
     assert report.subagents_cost_usd == Decimal("0.375")

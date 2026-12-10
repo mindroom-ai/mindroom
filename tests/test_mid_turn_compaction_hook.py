@@ -669,7 +669,7 @@ async def test_meter_spend_follows_the_run_scope(
         await hook(state)
         text = state.messages[-1].get_content_string()
         if not leader:
-            assert " | 0s/2.0h | $0.09 | budget $0.02/$0.05\n" in text
+            assert " | time 0s/120m 0% (120m left) | cost $0.02/$0.05 40% ($0.03 left; self $0.02," in text
             return
         terminal = project_run_telemetry(
             team,
@@ -678,7 +678,8 @@ async def test_meter_spend_follows_the_run_scope(
             budget_fallback_from=None,
             include_subagents=True,
         )
-    assert " | 0s/2.0h | $0.10 (+$0.05+ sub) | budget $3.40/$3.50\n" in text
+    assert " | cost $3.40/$3.50 97% ($0.10 left; self $0.02," in text
+    assert "unattributed $3.38)" in text
     assert terminal.cost_usd is not None
     assert f"{terminal.cost_usd:.2f}" == "0.10"
     assert terminal.cost_unknown

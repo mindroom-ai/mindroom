@@ -297,7 +297,7 @@ def _member_build(
         return replace(hooks, tool_middleware=(as_member, *hooks.tool_middleware))
 
     return MemberBuild(
-        spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment)),
+        spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_enabled=True)),
         new_hooks=new_hooks,
         request_template=build.request_template,
         toolkit_owners=tool_owners_by_agent(build),

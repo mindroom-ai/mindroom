@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
+from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.orchestration import tool_job_runtime as coordinator_module
@@ -86,18 +87,24 @@ async def test_resume_call_delivered_again_after_its_run_ended_returns_that_repo
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    assert json.loads(await call)["report"] == "the second report"
     ended = stack.status(stack.run_id)
 
-    assert await stack.call("workflow_write", action="resume", **resume) == "the second report"
+    assert json.loads(await stack.call("workflow_write", action="resume", **resume))["report"] == "the second report"
 
     assert stack.status(stack.run_id) == ended
     assert (stack.counting_tool.lines, len(stack.scripts.launched)) == (["a", "a"], 2)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "report",
+    ["the second report", "報告" * 6_000, "x" * (64 * 1024)],
+    ids=["short", "unicode", "boundary"],
+)
 async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_its_own_report_and_takes_nothing(
     stack: WorkflowStack,
+    report: str,
 ) -> None:
     """A call that took a run once never takes it again: the run remembers each call that did, with how it ended.
 
@@ -112,18 +119,42 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     call = asyncio.create_task(stack.call("workflow_write", action="resume", **resume))
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
-    await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    previous = _run(stack)
+    stop = {"limiting_scope": "explicit_cap", "binding_cap_usd": 0.1}
+    stack.store.note_budget_stop(previous.run_id, previous.epoch, previous.owner, stop, terminal=False)
+    await stack.finish_attempt(result=report)
+    original = json.loads(await call)
+    assert original["report"] == report
+    assert original["budget_stopped"]["binding_cap_usd"] == 0.1
     later = asyncio.create_task(
         stack.call("workflow_write", action="resume", depth=1, call_id="a-later-resume", run_id=stack.run_id),
     )
     await stack.until(lambda: _run(stack).attempt == 3)
     assert (await stack.submit("@0", "tool", _A)).cached
+    newer = _run(stack)
+    newer_stop = stop | {"binding_cap_usd": 0.2}
+    stack.store.note_budget_stop(newer.run_id, newer.epoch, newer.owner, newer_stop, terminal=False)
     await stack.finish_attempt(result="the third report")
-    assert await later == "the third report"
+    assert json.loads(await later)["report"] == "the third report"
     ended = stack.status(stack.run_id)
 
-    assert await stack.call("workflow_write", action="resume", **resume) == "the second report"
+    assert json.loads(await stack.call("workflow_write", action="resume", **resume)) == original
+    with run_cost_budget_scope(RunCostBudget(1, child_budget_fraction=0.5)):
+        received = json.loads(await stack.call("workflow_write", action="resume", **resume))
+    assert received == original | {
+        "budget_stopped": stop
+        | {
+            "run_spend_usd": 0,
+            "run_cap_usd": 1,
+            "run_remaining_usd": 1,
+            "child_spend_usd": 0,
+            "child_pool_cap_usd": 0.5,
+            "lead_remaining_usd": 0.5,
+            "cost_unknown": False,
+            "can_admit_children": True,
+            "child_remaining_usd": 0.5,
+        },
+    }
 
     assert stack.status(stack.run_id) == ended
     assert (stack.counting_tool.lines, len(stack.scripts.launched)) == (["a", "a"], 3)
@@ -132,14 +163,19 @@ async def test_resume_call_delivered_again_after_a_later_resume_ended_returns_it
     )
     await stack.until(lambda: _run(stack).attempt == 4)
     # Only the call the run was last taken from keeps its report: a run does not grow with each resume of it.
-    assert [report for report in _run(stack).claims.values() if report] == ["the third report"]
+    [kept] = [claim for claim in _run(stack).claims.values() if claim]
+    assert isinstance(kept, dict)
+    assert kept["report"] == "the third report"
+    assert kept["budget_stopped"] == stop | {"binding_cap_usd": 0.2}
     await stack.finish_attempt(result="the fourth report")
-    assert await last == "the fourth report"
+    assert json.loads(await last)["report"] == "the fourth report"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_claim", [False, True], ids=["envelope", "legacy-claim"])
 async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the_run_is_taken_from_it(
     stack: WorkflowStack,
+    legacy_claim: bool,
 ) -> None:
     """A run from before runs remembered their takers names only its last owner: the takeover records that one too.
 
@@ -155,7 +191,10 @@ async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the
     await stack.until(lambda: _run(stack).attempt == 2)
     assert await stack.result("@0", "tool", _A) == "appended"
     await stack.finish_attempt(result="the second report")
-    assert await call == "the second report"
+    original = json.loads(await call)
+    assert original["report"] == "the second report"
+    previous_owner = "inline:" + legacy_call_job_id(stack.context.execution_identity, "run", "one-resume")
+    assert _run(stack).owner == previous_owner
     # What the upgrade of a store without `claims` leaves: the run's owner, and no record of who took it.
     set_run(stack.store, stack.run_id, claims={})
     later = asyncio.create_task(
@@ -164,9 +203,13 @@ async def test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the
     await stack.until(lambda: _run(stack).attempt == 3)
     assert (await stack.submit("@0", "tool", _A)).cached
     await stack.finish_attempt(result="the third report")
-    assert await later == "the third report"
+    assert json.loads(await later)["report"] == "the third report"
 
-    assert await asyncio.wait_for(stack.call("workflow_write", action="resume", **resume), 5) == "the second report"
+    if legacy_claim:
+        # An old writer retained just the text in claims_json.
+        set_run(stack.store, stack.run_id, claims=_run(stack).claims | {previous_owner: "the second report"})
+    redelivery = await asyncio.wait_for(stack.call("workflow_write", action="resume", **resume), 5)
+    assert redelivery == "the second report" if legacy_claim else json.loads(redelivery) == original
 
     assert (stack.counting_tool.lines, len(stack.scripts.launched), _run(stack).attempt) == (["a", "a"], 3, 3)
 
@@ -209,7 +252,7 @@ async def test_start_call_delivered_again_after_a_job_took_its_run_neither_stops
     await stack.until(lambda: [run.state for run in stack.store.list_runs()] == [WorkflowRunState.RUNNING])
     stack.run_id = stack.store.list_runs()[0].run_id
     await stack.finish_attempt(result="the first report")
-    assert await call == "the first report"
+    assert json.loads(await call)["report"] == "the first report"
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id))
     await stack.until(lambda: _run(stack).attempt == 2)
 
@@ -432,7 +475,7 @@ async def test_resume_call_delivered_again_while_its_run_still_runs_waits_for_th
     await asyncio.sleep(0.1)
     await stack.finish_attempt(result="the second report")
 
-    assert await asyncio.gather(*calls) == ["the second report", "the second report"]
+    assert [json.loads(value)["report"] for value in await asyncio.gather(*calls)] == ["the second report"] * 2
     assert len(stack.scripts.launched) == 2
 
 

@@ -117,8 +117,10 @@ matrix_space:
 | `name` | string | `"MindRoom"` | Space display name; cannot be empty |
 
 Rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
-Every user in any managed room's `invite_users` is invited to the Space, without Space admin power.
+Every user in any managed room's effective `invite_users` is invited to the Space; an invitation alone does not grant Space admin power.
+MindRoom grants every user in `room_defaults.admins` Matrix admin power (level 100) in the Space on startup and config reload.
+Neither `rooms.<key>.admins` nor `administrators` grants Space admin power.
 Room `admins`, `administrators`, and other access settings do not cause Space invitations.
-MindRoom never removes existing Space admins, and adding, removing, or reordering Space children in a Matrix client requires sufficient power in the Space; manage those permissions in a Matrix client.
+MindRoom never removes existing Space admins, and adding, removing, or reordering Space children in a Matrix client requires sufficient power in the Space.
 Setting `enabled: false` stops maintaining the Space but does not delete it or remove its child links.
 The Space avatar is described in [Managed Avatars](https://docs.mindroom.chat/matrix/#managed-avatars).

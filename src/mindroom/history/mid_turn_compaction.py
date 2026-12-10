@@ -11,6 +11,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.context_gauge import ChildMeterLimits
     from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
@@ -133,6 +135,8 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
     show_tool_limit: bool = True
+    child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None
+    last_meter_at: float | None = None
     # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
     stopped_config: Config | None = None
     _live: tuple[Config, HistoryPreparationInputs, _Policy | None] = field(init=False)
@@ -207,7 +211,8 @@ class _MidTurnCompaction:
         )
         wall = current_wall_time_budget()
         budget = current_run_cost_budget()
-        meter = budget.meter_snapshot() if budget is not None else None
+        child_limits = self.child_limits(record) if self.child_limits is not None else None
+        scope_key = child_limits.scope_key if child_limits is not None else None
         return ContextMeterTelemetry(
             step=(record.model_calls or 0) + 1,
             max_steps=state.model_call_budget.limit if state.model_call_budget is not None else None,
@@ -220,10 +225,14 @@ class _MidTurnCompaction:
             subagents_partial=usage.subagents_cost_unknown,
             wall_elapsed_seconds=wall.elapsed_seconds() if wall is not None else None,
             wall_limit_seconds=wall.seconds if wall is not None else None,
-            budget_spent_usd=meter.spent_usd if meter is not None else None,
-            budget_limit_usd=meter.limit_usd if meter is not None else None,
-            budget_partial=meter.partial if meter is not None else False,
+            budget=budget.meter_snapshot(scope_key=scope_key) if budget is not None else None,
+            child_limits=child_limits,
         )
+
+    def meter_elapsed(self, state: LoopState) -> float:
+        """Time since a meter, even when it was removed by a fold, or since the turn began."""
+        anchor = self.last_meter_at if self.last_meter_at is not None else state.started_monotonic
+        return 0.0 if anchor is None else monotonic() - anchor
 
     def maybe_emit_gauge(
         self,
@@ -245,9 +254,11 @@ class _MidTurnCompaction:
             session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
             telemetry=lambda: self._meter_telemetry(state),
             staged_input=bool(state.staged_message_ids),
+            since_last_meter=self.meter_elapsed(state),
         )
         if notice is not None:
             state.messages.append(notice)
+            self.last_meter_at = monotonic()
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:
@@ -308,6 +319,7 @@ def mid_turn_compaction_hook(
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
     show_tool_limit: bool = True,
+    child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -336,6 +348,7 @@ def mid_turn_compaction_hook(
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
         show_tool_limit=show_tool_limit,
+        child_limits=child_limits,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -454,6 +467,7 @@ async def _maybe_emit_meter_without_full_size(
         request,
         compaction.model,
         staged_input=bool(state.staged_message_ids),
+        since_last_meter=compaction.meter_elapsed(state),
     ):
         return
     size = await asyncio.to_thread(compaction._sizer.size_from_anchor, request)

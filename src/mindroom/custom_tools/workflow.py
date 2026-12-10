@@ -14,11 +14,7 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.budgets.limits import limit_reached
-from mindroom.budgets.run_budget import (
-    current_run_cost_budget,
-    workflow_budget_reporting,
-    workflow_budget_stopped,
-)
+from mindroom.budgets.run_budget import binding_budget_facts
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import (
     WORKFLOW_SCOPE_RECEIPT_PREFIX,
@@ -64,10 +60,14 @@ from mindroom.workflow_runs.limits import (
     WorkflowLimits,
     ceiling,
     duration_seconds,
+    node_runtime_facts,
     receive_workflow_attempt_cost,
+    received_workflow_budget_stop,
     run_usage,
     run_usage_with_breakdown,
     workflow_cost_limit,
+    workflow_delivery,
+    workflow_runtime_facts,
 )
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
@@ -254,7 +254,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """List model choices in the source parameter, outside Claude Code's tool description limit."""
-        config, agent_name, _, _ = self._authoring_context
+        config, agent_name, room_id, paths = self._authoring_context
         if function.name != _WORKFLOW_WRITE:
             return function
         if not self._resource_profiles:
@@ -269,10 +269,15 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         properties = function.parameters["properties"]
         source = properties["source"]
         caller = config.agents.get(agent_name) if agent_name is not None else None
-        allowed = caller.allowed_subagent_models if caller is not None else None
+        catalog = format_model_catalog(
+            config,
+            agent_name,
+            paths,
+            execution_identity=current_execution_identity(),
+            room_id=room_id,
+        )
         description = (
-            "For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n"
-            f"{format_model_catalog(config.models, allowed=allowed)}"
+            f"For agent(..., model=...), use a configured name or name@level, not the ID in parentheses.\n{catalog}"
         )
         if caller is not None and (default := caller.default_subagent_model) is not None:
             description += f"\nOmit model on self-copies to use {default} unless the profile sets it."
@@ -338,8 +343,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         validated = _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
         if validated in ("start", "resume"):
-            with workflow_budget_reporting():
-                return await self._run_write(validated, arguments)
+            return await self._run_write(validated, arguments)
         if validated == "cancel":
             assert run_id is not None
             return await self._cancel(run_id)
@@ -350,20 +354,11 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             return await self._save(owner, run, name, description)
 
     async def _run_write(self, action: str, arguments: dict[str, Any]) -> str:
-        budget = current_run_cost_budget()
-        if budget is not None and budget.children_exhausted:
-            raise WorkflowRunStoreError(budget.child_refusal())
         if (context := _headless_context()) is not None:
             host = context.authority.workflow_host
             assert host is not None
             resume = partial(self._reopen_headless, arguments) if action == "resume" else None
-            report = await host.execute(context, arguments, self.limits, resume)
-            if budget is not None:
-                payload = json.loads(report)
-                if workflow_budget_stopped(payload["run_id"]):
-                    payload["budget_stopped"] = budget.format_budget_status(stopped=True)
-                    return json.dumps(payload, ensure_ascii=False)
-            return report
+            return await host.execute(context, arguments, self.limits, resume)
         return await (self._start(arguments) if action == "start" else self._resume(arguments))
 
     async def _start(self, arguments: dict[str, Any]) -> str:
@@ -399,9 +394,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         agents = config.agents if config is not None else {}
         caller = agents.get(agent_name) if agent_name is not None else None
         models = format_model_catalog(
-            config.models if config is not None else {},
+            config,
+            agent_name,
+            paths,
             prefix="Models",
-            allowed=caller.allowed_subagent_models if caller is not None else None,
+            execution_identity=context.execution_identity if context is not None else None,
+            room_id=room_id,
         )
         others = list(caller.delegate_to) if caller is not None else []
         if paths is not None:
@@ -482,6 +480,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 | ({"links": node.links} if node.links else {})
                 | ({"preview": previews[node.key]} if node.key in previews else {})
                 | ({"usage": used[node.key]} if node.key in used else {})
+                | {"runtime": node_runtime_facts(node, used.get(node.key, {}))}
                 for node in listed
                 if (node.kind != "group" or "child_run_id" in node.links) and node.state in shown
             ],
@@ -494,6 +493,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
         if run.state in TERMINAL_RUN_STATES:
             # The report, or why there is none, also for a run whose caller is gone.
             status["result"] = run.outcome_text()
+            status["runtime"] = workflow_runtime_facts(run, usage)
+            if run.budget_stop is not None:
+                status["budget_stopped"] = binding_budget_facts(run.budget_stop)
         return json.dumps(status, indent=2)
 
     async def _node(self, store: WorkflowRunStore, run: WorkflowRun, node_id: str) -> str:
@@ -510,7 +512,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 output_request.policy.max_bytes,
             )
 
-        detail = _node_detail(node)
+        detail = await run_blocking_until_complete(_node_detail, store, node)
         truncated_fields: list[str] = []
         detail["request"], clipped = _node_preview(node.request)
         if clipped:
@@ -572,7 +574,23 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
                 owner=origin,
                 receipt_id=f"{WORKFLOW_SCOPE_RECEIPT_PREFIX}{run.run_id}:{origin}",
             )
-            return report
+            # LEGACY_COMPAT: Plain-string workflow claims.
+            # Legacy format: claims_json stored just report text for an inline owner.
+            # Last legacy release: v2026.12.349; v2026.12.350 records structured delivery envelopes.
+            # Handling: return the original text; there are no delivery facts to project.
+            # Coverage: tests/test_workflow_owner.py::test_owner_that_a_store_upgrade_left_unrecorded_is_remembered_when_the_run_is_taken_from_it.
+            if isinstance(report, str):
+                return report
+            if isinstance(facts := report.get("budget_stopped"), dict):
+                stop = received_workflow_budget_stop(
+                    context.config,
+                    facts,
+                    parent_workflow_id=outer[0] if outer else None,
+                )
+                report = report | {"budget_stopped": stop}
+            elif nested and running_child_run() is None:
+                return "\n\n".join(str(report[key]) for key in ("notice", "report") if key in report)
+            return json.dumps(report, ensure_ascii=False)
         reopen = partial(engine.reopen, run.run_id, context, limits=self.limits, owner=origin, **request)
         return await _attend_inline(engine, context, self.limits, origin, reopen, nested=nested, run_id=run.run_id)
 
@@ -763,7 +781,7 @@ async def _attend_inline(
 ) -> str:
     try:
         run = await engine.attend(origin, reserve, context, limits)
-        return await _inline_delivery(engine, run, nested=nested)
+        return await _inline_delivery(engine, run, context.config, nested=nested)
     except asyncio.CancelledError:
         if not nested:
             with suppress(WorkflowRunStoreError):
@@ -777,21 +795,15 @@ async def _attend_inline(
         raise
 
 
-async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, *, nested: bool) -> str:
+async def _inline_delivery(engine: WorkflowEngine, run: WorkflowRun, config: Config, *, nested: bool) -> str:
     report = await engine.delivery(run)
     await receive_workflow_attempt_cost(engine.store, run, nested=nested)
-    budget = current_run_cost_budget()
-    if budget is None or not workflow_budget_stopped(run.run_id):
+    outer = _outer_call()
+    stop = received_workflow_budget_stop(config, run.budget_stop, parent_workflow_id=outer[0] if outer else None)
+    # A script invoking another workflow as a tool still passes the report value back to that script.
+    if nested and running_child_run() is None and stop is None:
         return report
-    return json.dumps(
-        {
-            "run_id": run.run_id,
-            "status": run.state.value,
-            "report": report,
-            "budget_stopped": budget.format_budget_status(stopped=True),
-        },
-        ensure_ascii=False,
-    )
+    return await run_blocking_until_complete(partial(workflow_delivery, engine.store, run, report=report, stop=stop))
 
 
 async def _resume_cost_limit(
@@ -802,15 +814,18 @@ async def _resume_cost_limit(
     *,
     nested: bool = False,
 ) -> float | None:
-    budget, remaining = budget_for_child_admission(config, parent_workflow_id=run.parent_run_id if nested else None)
+    budget, remaining, scope_key = budget_for_child_admission(
+        config,
+        parent_workflow_id=run.parent_run_id if nested else None,
+    )
     if budget is None:
         return requested
     if remaining <= 0:
-        raise WorkflowRunStoreError(budget.child_refusal())
+        raise WorkflowRunStoreError(budget.child_refusal(scope_key))
     if nested:
         return requested
     already = (await run_blocking_until_complete(run_usage, engine.store, run.run_id))["cost_usd"]
-    remaining = min(remaining, budget.remaining_child_usd)
+    remaining = min(remaining, budget.remaining_for_child(None))
     if remaining <= 0:
         raise WorkflowRunStoreError(budget.child_refusal())
     effective = run.max_cost_usd if requested is None else requested
@@ -947,8 +962,11 @@ async def _handle_workflow_control(
         ):
             return False
         limits = await asyncio.to_thread(workflow_limits, context, run.agent_name)
-        # LEGACY_COMPAT: v2026.12.347 used full digests for control events. Check both IDs against
-        # durable claims and retained jobs so redelivery can't admit a second resume (tests/test_workflow_control.py).
+        # LEGACY_COMPAT: Full-digest workflow control jobs.
+        # Legacy format: workflow control events had 64-hex job IDs.
+        # Last legacy release: v2026.12.350; this branch uses 16-hex IDs for new control events.
+        # Handling: check both keys against durable claims and retained jobs to prevent a second resume.
+        # Coverage: tests/test_workflow_control.py::test_resume_control_delivered_again_after_its_job_is_gone_starts_nothing.
         legacy_job_id = hashlib.sha256(f"workflow_control:{event.event_id}".encode()).hexdigest()
         job_id = legacy_job_id[:JOB_ID_LENGTH]
         if {job_id, legacy_job_id}.intersection((run.owner, *run.claims)):
@@ -1076,8 +1094,11 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
     if run.state not in TERMINAL_RUN_STATES:
         raise ValueError(run.state)
     status = cast('Literal["completed", "failed", "cancelled", "interrupted"]', run.state.value)
-    text = await engine.delivery(run)
-    return BackgroundOutcome(status, text, encode_result_payload(ToolResultPayload(value=text)))
+    report = await engine.delivery(run)
+    text = await run_blocking_until_complete(
+        partial(workflow_delivery, engine.store, run, report=report, stop=run.budget_stop),
+    )
+    return BackgroundOutcome(status, report, encode_result_payload(ToolResultPayload(value=text)))
 
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
@@ -1095,12 +1116,18 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     }
 
 
-def _node_detail(node: WorkflowNode) -> dict[str, object]:
-    return _node_metadata(node) | {"state": node.state.value, "request": node.request, "links": node.links}
+def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, object]:
+    usage = store.node_usage(node.run_id, node.key, node.generation)
+    return _node_metadata(node) | {
+        "state": node.state.value,
+        "request": node.request,
+        "links": node.links,
+        "runtime": node_runtime_facts(node, usage),
+    }
 
 
 def _serialize_full_node_detail(store: WorkflowRunStore, node: WorkflowNode, max_bytes: int) -> str:
-    detail = _node_detail(node)
+    detail = _node_detail(store, node)
     if node.error is not None:
         detail["error"] = node.error
     elif node.result_file is not None:
