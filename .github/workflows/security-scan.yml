@@ -18,10 +18,12 @@ jobs:
         && 'blacksmith-4vcpu-ubuntu-2404'
         || 'ubuntu-latest'
       }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -29,7 +31,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
-          # Exporting the lockfile installs nothing, so there is nothing to cache.
+          # uv run --script installs a small pinned environment; cache registry metadata instead.
           enable-cache: false
       - name: Install pip-audit
         run: pip install pip-audit==2.10.1
@@ -50,3 +52,29 @@ jobs:
             --workdir /repo \
             mirror.gcr.io/zricethezav/gitleaks:v8.18.4@sha256:75bdb2b2f4db213cde0b8295f13a88d6b333091bbfbf3012a4e083d00d31caba \
             detect --no-banner --redact --exit-code 0 --source .
+      - name: Check for changes to dependency policy inputs
+        id: license_changes
+        shell: bash
+        run: |
+          run_check=true
+          # Only skip if a PR merge commit's diff against its base parent is known to be clean.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+             git rev-parse --verify --quiet HEAD^2 >/dev/null &&
+             git diff --no-ext-diff --quiet HEAD^1 HEAD -- \
+               ':(glob)**/uv.lock' ':(glob)**/bun.lock' \
+               .github/scripts/check_dependency_licenses.py .github/scripts/dependency-license-allowlist.toml \
+               .github/workflows/security-scan.yml; then
+            run_check=false
+          fi
+          printf 'run=%s\n' "$run_check" >> "$GITHUB_OUTPUT"
+      - name: Cache registry license metadata
+        if: steps.license_changes.outputs.run == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/dependency-licenses-cache.json
+          # Cache only identity-checked responses; policy and extraction still run on every hit.
+          key: dependency-licenses-v3-${{ hashFiles('uv.lock', 'saas-platform/platform-backend/uv.lock', 'frontend/bun.lock', 'saas-platform/platform-frontend/bun.lock') }}
+          restore-keys: dependency-licenses-v3-
+      - name: Check locked dependency licenses
+        if: steps.license_changes.outputs.run == 'true'
+        run: uv run --script .github/scripts/check_dependency_licenses.py --cache-file "$RUNNER_TEMP/dependency-licenses-cache.json"
