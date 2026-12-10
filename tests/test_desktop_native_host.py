@@ -16,7 +16,7 @@ import ssl
 import stat
 import sys
 import time
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
@@ -34,6 +34,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom.constants import RuntimePaths
+from mindroom.desktop import native_host
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -103,7 +104,8 @@ from tests.test_desktop_bridge import _wait_until_gone
 from tests.test_desktop_local_browser import _FakeBrowser, _FakeContext, _FakePage, _FakePlaywrightManager
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Callable
+    from collections.abc import AsyncIterator, Buffer, Callable, Iterator
+    from typing import BinaryIO
 
     from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 
@@ -2536,6 +2538,158 @@ def test_stream_drains_one_oversized_record_before_next_request(tmp_path: Path) 
     output = output_stream.getvalue().decode()
     assert output.count('"code":"request_too_large"') == 1
     assert f'"request_id":"{request_id}"' in output
+
+
+@contextmanager
+def _native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO]]:
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        yield reader, writer
+
+
+@pytest.fixture
+def full_native_pipe() -> Iterator[tuple[BinaryIO, BinaryIO]]:
+    if os.name == "nt":
+        pytest.skip("Native pipe backpressure handling requires a POSIX event loop")
+    with _native_pipe() as (reader, writer):
+        fd = writer.fileno()
+        os.set_blocking(fd, False)
+        for filler in (bytes(4096), b"\0"):
+            with suppress(BlockingIOError):
+                while True:
+                    os.write(fd, filler)
+        os.set_blocking(fd, True)
+        yield reader, writer
+
+
+@asynccontextmanager
+async def _read_native_pipe(reader: BinaryIO) -> AsyncIterator[asyncio.StreamReader]:
+    stream = asyncio.StreamReader(limit=1024 * 1024)
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), reader)
+    try:
+        yield stream
+    finally:
+        transport.close()
+
+
+@pytest.mark.asyncio
+async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_native_pipe: tuple[BinaryIO, BinaryIO],
+) -> None:
+    reader, output = full_native_pipe
+    host = _host(tmp_path)
+    revision = 0
+    handled = asyncio.Event()
+    large_result: dict[str, object] = {"text": "line\n" * 40_000}
+    request_ids = [str(uuid4()) for _ in range(3)]
+
+    async def handle(request: NativeRequest) -> dict[str, object]:
+        nonlocal revision
+        revision += 1
+        host._extension_hub._notify_status()
+        handled.set()
+        return large_result if request.request_id == request_ids[1] else {"revision": revision}
+
+    status = Mock(side_effect=lambda: {"revision": revision})
+    monkeypatch.setattr(host, "handle", handle)
+    monkeypatch.setattr(host, "status", status)
+
+    raw_write, fd = os.write, output.fileno()
+    short_write = asyncio.Event()
+
+    def record_write(out_fd: int, data: Buffer) -> int:
+        written = raw_write(out_fd, data)
+        if out_fd == fd and written < memoryview(data).nbytes:
+            short_write.set()
+        return written
+
+    monkeypatch.setattr(os, "write", record_write)
+    with _native_pipe() as (stdin, commands):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            serving = tasks.create_task(_serve_native_stream(host, input_stream=stdin, output_stream=output))
+            for request_id in request_ids:
+                commands.write(_wire_record("revoke_shell", request_id=request_id))
+                await handled.wait()
+                handled.clear()
+            heartbeat = asyncio.Event()
+            asyncio.get_running_loop().call_soon(heartbeat.set)
+            await heartbeat.wait()
+            status.assert_not_called()
+            assert not os.get_blocking(fd)
+
+            # Make just enough room for readiness, so the large frame forces a real short write.
+            os.read(reader.fileno(), os.fpathconf(fd, "PC_PIPE_BUF"))
+            await short_write.wait()
+            async with _read_native_pipe(reader) as stream:
+                assert json.loads((await stream.readline()).lstrip(b"\0")) == host.hello()
+                responses = [json.loads(await stream.readline()) for _ in request_ids]
+                assert [(item["type"], item["request_id"], item["ok"]) for item in responses] == [
+                    ("response", request_id, True) for request_id in request_ids
+                ]
+                assert [item["result"] for item in responses] == [{"revision": 1}, large_result, {"revision": 3}]
+                first = json.loads(await stream.readline())
+                assert first == {"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": 1, "status": host.status()}
+                revision += 1
+                host._extension_hub._notify_status()
+                latest = json.loads(await stream.readline())
+                assert latest == {**first, "sequence": 2, "status": host.status()}
+
+                commands.close()
+                await serving
+                output.close()
+                assert await stream.read() == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["writable", "stalled", "broken"])
+async def test_full_stdout_pipe_cleans_up_on_eof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_native_pipe: tuple[BinaryIO, BinaryIO],
+    mode: str,
+) -> None:
+    reader, output = full_native_pipe
+    host = _host(tmp_path)
+    stopped = asyncio.Event()
+    shutdown = host.shutdown
+
+    async def notify_shutdown() -> None:
+        await shutdown()
+        stopped.set()
+
+    monkeypatch.setattr(host, "shutdown", notify_shutdown)
+    if mode == "stalled":
+        monkeypatch.setattr(native_host, "_OUTPUT_DRAIN_TIMEOUT_SECONDS", 0.05)
+
+    fd = output.fileno()
+    request_ids = [str(uuid4()) for _ in range(2)]
+    records = b"".join(_wire_record("status", request_id=request_id) for request_id in request_ids)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        serving = tasks.create_task(_serve_native_stream(host, input_stream=io.BytesIO(records), output_stream=output))
+        await stopped.wait()
+        assert not os.get_blocking(fd)
+        assert not serving.done()
+
+        if mode == "writable":
+            async with _read_native_pipe(reader) as stream:
+                await serving  # The helper cannot return while its response bytes are still queued.
+                assert os.get_blocking(fd)
+                assert not asyncio.get_running_loop().remove_writer(fd)
+                output.close()
+                frames = [json.loads(line) for line in (await stream.read()).lstrip(b"\0").splitlines()]
+            assert frames[0]["type"] == "hello"
+            assert [(frame["type"], frame["request_id"], frame["ok"]) for frame in frames[1:]] == [
+                ("response", request_id, True) for request_id in request_ids
+            ]
+        else:
+            if mode == "broken":
+                reader.close()
+            await asyncio.wait_for(serving, timeout=0.5)
+            assert os.get_blocking(fd)
+            assert not asyncio.get_running_loop().remove_writer(fd)
 
 
 @pytest.mark.parametrize("immediate_action", ["grant_control", "revoke_control", "decide_shell", "revoke_shell"])
