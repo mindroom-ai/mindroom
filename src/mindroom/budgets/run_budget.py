@@ -270,6 +270,39 @@ class RunCostBudget:
                 if explicit_cap_usd is not None:
                     budget._explicit_caps[scope_key] = explicit_cap_usd
 
+    def attach_workflow_caller(
+        self,
+        scope: str,
+        caller: RunCostBudget,
+        *,
+        parent: str | None,
+        standalone: bool,
+    ) -> None:
+        """Join a recovered workflow to a live caller without billing work already in the recovery ledger."""
+        ledgers = list(caller._ledgers())
+        with self._lock:
+            if self._session is not None or any(ledger is self for ledger, _ in ledgers):
+                return
+            for ledger, _ in ledgers:
+                with ledger._lock:
+                    ledger._parents.update(self._parents)
+                    if parent is not None:
+                        ledger._parents[scope] = parent
+                    ledger._explicit_caps.update(self._explicit_caps)
+                    ledger._workflow_scopes.update(self._workflow_scopes)
+                    ledger._workflow_scopes[scope] = standalone
+                    ledger._branch.update(
+                        (key, ledger._branch_owner(branch, parent)) for key, branch in self._branch.items()
+                    )
+                    if parent is None:
+                        ledger._active.update(self._active)
+                    ledger._unknown_sources.update(self._unknown_sources)
+                    for key, spent in self._child_spend.items():
+                        if key not in ledger._child_spend:
+                            ledger._child_spend[key] = spent
+                            ledger._carried_child_spend[key] = (spent, scope)
+            self._session = caller
+
     def move_workflow_scope(self, old: str, new: str) -> None:
         """Advance a workflow's epoch without losing its cap, charges, or receipt deduplication."""
         for budget, _ in self._ledgers():

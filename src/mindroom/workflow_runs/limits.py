@@ -27,7 +27,7 @@ from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES,
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.config.main import Config
@@ -146,7 +146,7 @@ def run_usage(
     """
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
-    return _run_usage(store, run, summary, _child_usage(store, run_id, summary))
+    return _run_usage(summary, _child_usage(store, run_id, summary))
 
 
 async def receive_workflow_attempt_cost(
@@ -193,6 +193,31 @@ def node_generation_spend_usd(store: WorkflowRunStore, node: WorkflowNode) -> fl
     return math.fsum(costs)
 
 
+def _attempt_cost(
+    charge: BudgetCharge,
+    path: BudgetCallers,
+    history: Mapping[str, tuple[WorkflowRun, UsageSummary]],
+    group: Callable[[str, str], WorkflowNode | None],
+) -> float:
+    # Walk inwards, considering only the ancestry under which this usage was actually charged.
+    # A new group includes its entire subtree; a reopened group includes only its current attempt.
+    for index in range(len(path) - 1, -1, -1):
+        parent = path[index][0]
+        if parent not in history:
+            return 0.0
+        if charge.caller_attempts and (attempt := charge.caller_attempts[index]) is not None:
+            return float(charge.totals["cost_usd"]) if attempt == history[parent][0].attempt else 0.0
+        child = path[index - 1][0] if index else charge.run_id
+        node = group(parent, child)
+        if node is None or node.attempt != history[parent][0].attempt:
+            return 0.0
+        if node.generation == 1:
+            return float(charge.totals["cost_usd"])
+        if history[child][0].state is WorkflowRunState.STARTING:
+            return 0.0
+    return charge.attempt_cost_usd
+
+
 def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) -> list[_ChildUsage]:
     # Keep the report's group layout, but price each group from the usage recorded under this owner.
     history = store.budget_history(run_id, root_summary=summary)
@@ -205,26 +230,11 @@ def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) ->
             return None
         return store.get_node(parent, f"{entry[0].parent_node_key}/{child}")
 
-    def attempt_cost(charge: BudgetCharge, path: BudgetCallers) -> float:
-        # Walk inwards, considering only the ancestry under which this usage was actually charged.
-        # A new group includes its entire subtree; a reopened group includes only its current attempt.
-        for index in range(len(path) - 2, -1, -1):
-            parent = path[index][0]
-            child = path[index - 1][0] if index else charge.run_id
-            node = group(parent, child)
-            if node is None or node.attempt != history[parent][0].attempt:
-                return 0.0
-            if node.generation == 1:
-                return float(charge.totals["cost_usd"])
-            if history[child][0].state is WorkflowRunState.STARTING:
-                return 0.0
-        return charge.attempt_cost_usd
-
     for charge in store.budget_charges(history):
         if path := charge.within(run_id):
             child_id = path[-2][0] if len(path) > 1 else charge.run_id
             totals[child_id].append(charge.totals)
-            attempts[child_id].append(attempt_cost(charge, path))
+            attempts[child_id].append(_attempt_cost(charge, path, history, group))
     return [
         (child, {**sum_usage(totals[child_id]), "attempt_cost_usd": math.fsum(attempts[child_id])})
         for child_id, (child, _) in history.items()
@@ -232,22 +242,12 @@ def _child_usage(store: WorkflowRunStore, run_id: str, summary: UsageSummary) ->
     ]
 
 
-def _run_usage(
-    store: WorkflowRunStore,
-    run: WorkflowRun,
-    summary: UsageSummary,
-    children: Iterable[_ChildUsage],
-) -> _UsageRow:
+def _run_usage(summary: UsageSummary, children: Iterable[_ChildUsage]) -> _UsageRow:
     entries = [summary.totals]
     attempt_costs = [summary.attempt_cost_usd]
-    for child, inner in children:
+    for _, inner in children:
         entries.append(inner)
-        group = store.get_node(run.run_id, f"{child.parent_node_key}/{child.run_id}")
-        if group is not None and group.attempt == run.attempt:
-            if group.generation == 1:
-                attempt_costs.append(inner["cost_usd"])
-            elif child.state is not WorkflowRunState.STARTING:
-                attempt_costs.append(inner["attempt_cost_usd"])
+        attempt_costs.append(inner["attempt_cost_usd"])
     return {**sum_usage(entries), "attempt_cost_usd": math.fsum(attempt_costs)}
 
 
@@ -258,9 +258,8 @@ def run_usage_with_breakdown(
     listed: Sequence[WorkflowNode],
 ) -> tuple[_UsageRow, dict[str, list[_UsageRow]]]:
     """Read nested usage once for the totals and the breakdown of non-stale calls and past spend."""
-    run = store.get_run(run_id)
     children = _child_usage(store, run_id, summary)
-    return _run_usage(store, run, summary, children), _breakdown(summary.by_generation, listed, children)
+    return _run_usage(summary, children), _breakdown(summary.by_generation, listed, children)
 
 
 @dataclass(slots=True)

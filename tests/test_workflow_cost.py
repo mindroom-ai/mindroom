@@ -1004,3 +1004,39 @@ async def test_cold_nested_workflow_recovers_uncapped_parents_private_invoker_le
     stop = stack.store.get_run(inner.run_id).budget_stop
     assert stop is not None
     assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_cap", [2.0, None], ids=["shared", "private"])
+async def test_interrupted_invoker_cannot_continue_over_its_node_cap(
+    stack: WorkflowStack,
+    workflow_cap: float | None,
+) -> None:
+    """Continuation must charge nested spend before giving the next delegation a fresh cap."""
+    parent = stack.store.get_run(stack.run_id)
+    stack.store.update_run(parent.run_id, parent.epoch, max_cost_usd=workflow_cap)
+    stack.continues = lambda job: job.kind == "delegation"
+    nested = tool_call("workflow_write", "nested", action="start", source="def main(args): return 'nested'")
+    stack.counting_tool.after_effect = asyncio.Event().wait
+    stack.child_script(
+        calls(nested, metrics=_usd(0.05)),
+        answer("inside", _usd(0.35)),
+        calls(tool_call("append", "write", line="before restart"), metrics=_usd(0.65)),
+    )
+    await stack.submit("@0", "agent", _PROMPT | {"max_cost_usd": 1.0})
+    await stack.until(lambda: any(r.state is WorkflowRunState.RUNNING for r in stack.store.child_runs(parent.run_id)))
+    [inner] = stack.store.child_runs(parent.run_id)
+    stack.run_id = inner.run_id
+    assert await stack.result("@0", "agent", _PROMPT) == "inside"
+    await stack.finish_attempt(result="nested report")
+    stack.run_id = parent.run_id
+    await stack.until(lambda: stack.counting_tool.lines == ["before restart"])
+    await stack.kill()
+
+    forbidden = stack.child_script(answer("should not continue"))
+    await stack.continue_agents()
+    assert not forbidden.requests
+    assert stack.node_job("@0").status in {"interrupted", "failed", "cancelled"}
+    stop = stack.store.get_run(parent.run_id).budget_stop
+    assert stop is not None
+    assert (stop["binding_spend_usd"], stop["binding_cap_usd"]) == pytest.approx((1.05, 1.0))

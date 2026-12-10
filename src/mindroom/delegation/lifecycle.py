@@ -130,6 +130,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ChildRunObservation",
     "DelegationPendingError",
+    "NodeAdmission",
     "NodeAdmissionRefusal",
     "active_delegation_edges",
     "authorize_delegation",
@@ -1505,6 +1506,15 @@ async def workflow_call_prompt(child: DelegationChild) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
+class NodeAdmission:
+    """The engine's ledger and any remaining private cap for a new continuation turn."""
+
+    budget: RunCostBudget | None
+    parent: str | None
+    continuation_cap: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NodeAdmissionRefusal:
     """Why a workflow turn must not be launched, with binding figures for a budget refusal."""
 
@@ -1517,8 +1527,8 @@ async def workflow_node_admission(
     child: DelegationChild,
     job_id: str,
     *,
-    paused: RunRecord | None,
-) -> tuple[RunCostBudget | None, str | None] | NodeAdmissionRefusal:
+    record: RunRecord | None,
+) -> NodeAdmission | NodeAdmissionRefusal:
     """Use the workflow's admission authority even before its script is ready to replay."""
     context = get_tool_runtime_context()
     branch = child.workflow_branch
@@ -1530,7 +1540,7 @@ async def workflow_node_admission(
     return await context.orchestrator.workflow_engine.admit_node_turn(
         *branch,
         job_id=job_id,
-        paused=(child, paused) if paused is not None else None,
+        retained=(child, record),
     )
 
 

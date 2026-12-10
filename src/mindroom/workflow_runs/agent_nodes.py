@@ -268,7 +268,7 @@ class AgentRuntime:
         self,
         node: WorkflowNode,
         *,
-        paused: tuple[DelegationChild, RunRecord] | None = None,
+        retained: tuple[DelegationChild, RunRecord | None] | None = None,
     ) -> list[_BudgetCheckpoint]:
         """Read provisional spend, excluding each own/descendant posting already in the durable ledger."""
         handle = node.handle
@@ -277,11 +277,13 @@ class AgentRuntime:
         if job.kind != "delegation" or job.adapter.get(DELEGATION_VETOED_KEY) is True:
             return []
         turns = _job_turns(job)
-        turns[-1] = paused[0] if paused is not None else await retained_child_attempt(turns[-1], self.paths)
+        turns[-1] = retained[0] if retained is not None else await retained_child_attempt(turns[-1], self.paths)
         checkpoints = []
         for turn in turns:
             final = turn is turns[-1]
-            record = paused[1] if final and paused is not None else await read_child_run(turn, self.config, self.paths)
+            record = (
+                retained[1] if final and retained is not None else await read_child_run(turn, self.config, self.paths)
+            )
             if record is None:
                 continue
             own, sub = _usage_turn_keys(node, turn, final=final)
@@ -618,7 +620,7 @@ async def _admit_node_budget(
             stop_reason="cost_limit" if admitted.limit is not None else None,
             durable_cutoff=admitted.durable_cutoff,
         )
-    return admitted
+    return admitted.budget, admitted.parent
 
 
 async def launch_child(

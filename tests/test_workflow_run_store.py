@@ -29,6 +29,7 @@ from mindroom.turn_restrictions import (
 from mindroom.workflow_runs import peers
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
+from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import (
     TERMINAL_RUN_STATES,
     DispatchHandle,
@@ -1135,6 +1136,24 @@ def test_pruning_billed_workflow_keeps_usage_attribution_on_a_retained_child(
         assert connection.execute("SELECT 1 FROM workflow_usage_owners").fetchone() is None
 
 
+def test_prune_keeps_spend_of_a_retained_intermediate_workflow(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """The billed reporting owner can expire without erasing the retained intermediate's spend."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run(owner="outer"))
+    store.reserve_run(_run(_RUN_B, owner="nested:start", parent_run_id=_RUN_A))
+    store.reserve_run(_run(_RUN_C, owner=f"nested-caller:{_RUN_B}:resume"))
+    assert store.add_usage(_RUN_C, "@0", 1, 1, 1, {"cost_usd": 0.25})
+    assert store.invocation_cost(_RUN_A, "outer") == InvocationCost(0.25, False)
+    assert run_usage(store, _RUN_B)["cost_usd"] == 0.25
+
+    set_run(store, _RUN_B, owner="independent", state=WorkflowRunState.RUNNING)
+    cutoff = "2026-11-05T00:00:00Z"
+    for run_id in (_RUN_A, _RUN_C):
+        set_run(store, run_id, state=WorkflowRunState.COMPLETED, finished_at="2026-11-01T00:00:00Z")
+    assert store.prune(cutoff) == 1
+    assert run_usage(store, _RUN_B)["cost_usd"] == 0.25
+
+
 def test_prune_keeps_usage_billed_to_a_kept_headless_run(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """PostgreSQL primary maintenance retains headless runs and spend billed to them across trees."""
     store = open_backend_store(tmp_path / "w.sqlite3")
@@ -1967,9 +1986,9 @@ def test_budget_charge_attribution(open_backend_store: OpenStore, tmp_path: Path
     assert set(store.usage_summary(child.run_id).by_budget_callers) == {
         None,
         (),
-        ((parent.run_id, "original"),),
-        ((parent.run_id, None),),
-        ((parent.run_id, "delegate-b"),),
+        ((parent.run_id, "original", None),),
+        ((parent.run_id, None, parent.attempt),),
+        ((parent.run_id, "delegate-b", parent.attempt),),
     }
     history = store.budget_history(parent.run_id)
     assert [charge.within(parent.run_id) for charge in store.budget_charges(history)].count(

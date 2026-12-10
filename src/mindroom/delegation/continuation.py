@@ -103,16 +103,17 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         return child
     sent, run = await _sent_or_resumed(job, child, config, runtime_paths)
     resumed_budget = None
+    workflow_cap = None
     refusal = None
     if child.workflow_run_id is not None:
-        paused_run = run if isinstance(sent, tuple) and sent[1] is not None else None
-        admission = await workflow_node_admission(child, job.job_id, paused=paused_run)
+        admission = await workflow_node_admission(child, job.job_id, record=run)
         if isinstance(admission, NodeAdmissionRefusal):
             refusal = admission
         elif isinstance(sent, str) and child.status == "paused":
             refusal = NodeAdmissionRefusal(sent)
-        elif paused_run is not None:
-            resumed_budget = admission[0]
+        else:
+            resumed_budget = admission.budget if isinstance(sent, tuple) and sent[1] is not None else None
+            workflow_cap = admission.continuation_cap
     # Admission still goes first, but a refusal of new work cannot discard a saved peer acknowledgement.
     if run is not None and reconcile_run is not None:
         await reconcile_run(child, run)
@@ -135,7 +136,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     if paused is not None:
         follow_up = child
     else:
-        cap = _remaining_restart_cap(job, child, carried_cost)
+        cap = workflow_cap if child.workflow_run_id is not None else _remaining_restart_cap(job, child, carried_cost)
         if cap == 0:
             return "its child already reached max_cost_usd before the restart"
         follow_up = prepare_child_turn(

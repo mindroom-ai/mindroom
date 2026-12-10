@@ -132,6 +132,7 @@ type WorkflowRow = sqlite3.Row | dict[str, Any]
 type UsageTotals = dict[str, float | bool]
 # Edges from the immediate caller outwards; only agent callers carry a delegation.
 type BudgetCallers = tuple[tuple[str, str | None], ...]
+type _BudgetUsagePath = tuple[tuple[str, str | None, int | None], ...]
 _BUDGET_CALLERS = "_budget_callers"
 _OWNER_DELEGATION_SEPARATOR = ":delegate:"
 
@@ -154,7 +155,7 @@ class UsageSummary:
     by_generation: dict[tuple[str, int], UsageTotals]
     turn_costs: list[float]
     turn_keys: dict[tuple[str, int], set[str]]
-    by_budget_callers: dict[BudgetCallers | None, tuple[UsageTotals, float]]
+    by_budget_callers: dict[_BudgetUsagePath | None, tuple[UsageTotals, float]]
     delegations: dict[tuple[str, int], set[str]]
 
 
@@ -167,6 +168,7 @@ class BudgetCharge:
     totals: UsageTotals
     attempt_cost_usd: float
     legacy: bool
+    caller_attempts: tuple[int | None, ...] = ()
 
     def within(self, run_id: str) -> BudgetCallers | None:
         """Return the path to *run_id*, or None if that workflow did not incur this spend."""
@@ -606,8 +608,24 @@ class WorkflowRunStore:
                 # Last legacy release: v2026.12.350; explicit paths are written by this PR.
                 # Handling: retain historical totals and the original invoking delegation where known.
                 # Coverage: tests/test_workflow_run_store.py::test_budget_charge_attribution.
-                callers = self._original_budget_callers(run, history) if saved_callers is None else saved_callers
-                yield BudgetCharge(run.run_id, callers, used, attempt, legacy=saved_callers is None)
+                if saved_callers is None:
+                    yield BudgetCharge(
+                        run.run_id,
+                        self._original_budget_callers(run, history),
+                        used,
+                        attempt,
+                        legacy=True,
+                    )
+                else:
+                    callers = tuple((run_id, child) for run_id, child, _ in saved_callers)
+                    yield BudgetCharge(
+                        run.run_id,
+                        callers,
+                        used,
+                        attempt,
+                        legacy=False,
+                        caller_attempts=tuple(caller_attempt for _, _, caller_attempt in saved_callers),
+                    )
 
     def _original_budget_callers(
         self,
@@ -1027,15 +1045,20 @@ class WorkflowRunStore:
         attempt_entries: list[dict[str, Any]] = []
         by_key: dict[str, list[dict[str, Any]]] = {}
         by_generation: dict[tuple[str, int], list[dict[str, Any]]] = {}
-        by_callers: dict[BudgetCallers | None, list[dict[str, Any]]] = defaultdict(list)
-        by_caller_attempt: dict[BudgetCallers | None, list[float]] = defaultdict(list)
+        by_callers: dict[_BudgetUsagePath | None, list[dict[str, Any]]] = defaultdict(list)
+        by_caller_attempt: dict[_BudgetUsagePath | None, list[float]] = defaultdict(list)
         turn_costs: list[float] = []
         turn_keys: dict[tuple[str, int], set[str]] = {}
         delegations: dict[tuple[str, int], set[str]] = defaultdict(set)
         for row in rows:
             used = json.loads(row["usage_json"])
             ancestry = used.get(_BUDGET_CALLERS)
-            callers = None if ancestry is None else tuple((parent, child) for parent, child in ancestry)
+            # Earlier tagged rows had an owner and delegation, but no calling attempt.
+            callers = (
+                None
+                if ancestry is None
+                else tuple((edge[0], edge[1], edge[2] if len(edge) > 2 else None) for edge in ancestry)
+            )
             by_callers[callers].append(used)
             all_entries.append(used)
             if attempt is None or row["attempt"] == attempt:
@@ -1242,6 +1265,7 @@ class WorkflowRunStore:
             ):
                 if link["run_id"] in deps:
                     deps[link["run_id"]].add(link["owner_run_id"])
+            _keep_budget_callers(connection, deps)
             kept = {row["run_id"] for row in connection.execute("SELECT run_id FROM workflow_runs")} - deps.keys()
             # Retain usage and results as long as the parent or billed owner stays.
             while staying := {run_id for run_id, owners in deps.items() if owners & kept}:
@@ -1462,20 +1486,42 @@ def open_workflow_run_store(
     return WorkflowRunStore.from_database(settings, sqlite_path=sqlite_path)
 
 
-def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str, str] | None, BudgetCallers]:
+def _keep_budget_callers(connection: WorkflowConnection, deps: dict[str, set[str]]) -> None:
+    # Retain each intermediate link too, so a kept caller can still discover the source after pruning.
+    if not deps:
+        return
+    for row in connection.execute(
+        "SELECT run_id, usage_json FROM workflow_usage WHERE usage_json LIKE ?",
+        (f'%"{_BUDGET_CALLERS}":[[%',),
+    ):
+        source = row["run_id"]
+        for edge in json.loads(row["usage_json"]).get(_BUDGET_CALLERS, ()):
+            parent = edge[0]
+            if source in deps:
+                deps[source].add(parent)
+            source = parent
+
+
+def _usage_owner(connection: WorkflowConnection, run_id: str) -> tuple[tuple[str, str] | None, _BudgetUsagePath]:
     """Capture each live ownership edge on the way to the reporting owner."""
     seen: set[str] = set()
     callers = []
+    resume_edge = False
     while run_id not in seen:
         seen.add(run_id)
-        sql = "SELECT owner, parent_run_id, parent_node_key FROM workflow_runs WHERE run_id = ?"
+        sql = "SELECT owner, parent_run_id, parent_node_key, attempt FROM workflow_runs WHERE run_id = ?"
         row = connection.execute(sql, (run_id,)).fetchone()
         if row is None:
             break
+        if resume_edge:
+            caller, delegate, _ = callers[-1]
+            callers[-1] = (caller, delegate, row["attempt"])
         owner = row["owner"]
         if (parent := nested_owner_parent(owner, row["parent_run_id"])) is None:
             return ((run_id, owner) if owner is not None else None), tuple(callers)
-        callers.append((parent, _caller_delegation(connection, run_id, owner, parent, row["parent_node_key"])))
+        callers.append((parent, _caller_delegation(connection, run_id, owner, parent, row["parent_node_key"]), None))
+        # Explicit resumes need the caller's attempt: unlike a nested start, they need not have a group node.
+        resume_edge = owner is not None and owner.startswith(NESTED_CALLER_OWNER_PREFIX)
         run_id = parent
     return None, tuple(callers)
 

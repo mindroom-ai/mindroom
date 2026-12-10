@@ -274,6 +274,8 @@ async def test_script_resume_charges_new_spend_to_the_calling_workflow(
     cutoff = datetime.fromisoformat(resumed.finished_at) + timedelta(microseconds=1)
     assert stack.store.prune(cutoff.isoformat(), held=set()) == 0
     await stack.finish_attempt("Caller report")
+    usage = json.loads(await stack.call("workflow_read", action="get", run_id=caller["run_id"]))["usage"]
+    assert (usage["cost_usd"], usage["attempt_cost_usd"]) == pytest.approx((0.25, 0.25))
 
     for handle, usd in ((original, "0.1"), (caller, "0.25")):
         job_id, run_id = handle["job_id"], handle["run_id"]

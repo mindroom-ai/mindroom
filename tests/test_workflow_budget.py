@@ -675,6 +675,43 @@ async def test_redelivered_start_accounts_for_unposted_siblings_without_rebillin
     assert caller.total_spend_usd == pytest.approx(0.4)
 
 
+@pytest.mark.asyncio
+async def test_redelivered_start_attaches_after_agent_continuation(stack: WorkflowStack) -> None:
+    """Even an in-flight continuation moves to the caller's limits, billing only work after attachment."""
+    stack.continues = lambda job: job.kind == "delegation"
+    args = {"max_cost_usd": 2.0, "source": "def main(args): return 'done'"}
+    origin = "inline:agent-first"
+    run = await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
+    stack.run_id = (await stack.engine.launch(run.run_id)).run_id
+    original = stack.child_script(
+        calls(tool_call("text", "inspect", size=1), metrics=_usd(0.30)),
+        [Await(asyncio.Event().wait), *answer("interrupted")],
+    )
+    await stack.submit("@0", "agent", {"prompt": "Look"})
+    await stack.until(lambda: len(original.requests) == 2)
+    await stack.kill()
+    release = asyncio.Event()
+    resumed = stack.child_script([Await(release.wait), *answer("new work", _usd(0.20))])
+    await stack.continue_agents()
+    await stack.until(lambda: bool(resumed.requests))
+    job = stack.node_job("@0")
+    assert (binding := lookup_workflow_budget_binding(run.run_id)) is not None
+    assert binding.budget.total_spend_usd == pytest.approx(0.30)
+
+    caller = RunCostBudget(0.50, child_budget_fraction=1)
+    caller.record_spend("caller", 0.30, is_child=False)
+    with run_cost_budget_scope(caller):
+        assert (
+            await reserve_workflow(WorkflowLimits(), stack.engine, stack.context, origin, args)
+        ).run_id == run.run_id
+    assert caller.total_spend_usd == pytest.approx(0.30)
+    assert binding.budget.remaining_for_child(binding.scope_key) == pytest.approx(0.20)
+    release.set()
+    await stack.until(lambda: (kept := stack.jobs.retained_job(job.job_id)) is not None and kept.status == "completed")
+    assert caller.total_spend_usd == pytest.approx(0.50)
+    assert not binding.budget.remaining_for_child(binding.scope_key)
+
+
 @pytest.mark.parametrize("order", [["@0", "@1"], ["@1", "@0"], ["@0"]], ids=["forward", "reverse", "posted-terminal"])
 @pytest.mark.asyncio
 async def test_rebuild_charges_unsettled_siblings_even_across_a_second_restart(

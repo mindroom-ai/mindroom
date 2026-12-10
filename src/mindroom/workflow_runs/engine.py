@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.budgets.run_budget import BudgetLimit, BudgetStatus, RunCostBudget
-    from mindroom.delegation.lifecycle import NodeAdmissionRefusal
+    from mindroom.delegation.lifecycle import NodeAdmission, NodeAdmissionRefusal
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
     from mindroom.script_runs.broker import ScriptToolBroker
@@ -259,9 +259,9 @@ class WorkflowEngine:
         expected: WorkflowRun | None = None,
         job_id: str | None = None,
         new_node: WorkflowNode | None = None,
-        paused: tuple[DelegationChild, RunRecord] | None = None,
+        retained: tuple[DelegationChild, RunRecord | None] | None = None,
         is_correction: bool = False,
-    ) -> tuple[RunCostBudget | None, str | None] | NodeAdmissionRefusal:
+    ) -> NodeAdmission | NodeAdmissionRefusal:
         """Fence and meter both fresh turns and the exact jobs that survive a restart."""
         return await self._budgets.admit_node_turn(
             run_id,
@@ -270,7 +270,7 @@ class WorkflowEngine:
             expected=expected,
             job_id=job_id,
             new_node=new_node,
-            paused=paused,
+            retained=retained,
             is_correction=is_correction,
         )
 

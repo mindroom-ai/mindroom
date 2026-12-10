@@ -457,14 +457,14 @@ async def test_restarted_approval_prices_own_and_received_spend(  # noqa: PLR091
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("workflow_cap", "restart"),
-    [(2.0, True), (None, True), (None, False)],
-    ids=["shared-restart", "private-restart", "private-live"],
+    ("workflow_cap", "mode"),
+    [(2.0, "restart"), (2.0, "attach"), (None, "restart"), (None, "live")],
+    ids=["shared-restart", "live-attachment", "private-restart", "private-live"],
 )
 async def test_approval_counts_nested_workflow_against_its_invoking_node(
     gated: WorkflowStack,
     workflow_cap: float | None,
-    restart: bool,
+    mode: str,
 ) -> None:
     """Nested inline delivery has no receipt; the nested ledger still consumes the invoking node's cap."""
     parent = gated.store.get_run(gated.run_id)
@@ -486,8 +486,12 @@ async def test_approval_counts_nested_workflow_against_its_invoking_node(
 
     gated.run_id = parent.run_id
     await gated.until(lambda: cards.asked == ["held"])
-    if restart:
+    if mode != "live":
         await gated.kill()
+        if mode == "attach":
+            caller = RunCostBudget(5)
+            await gated.engine.ensure_run_budget(parent, budget=caller)
+            assert caller.total_spend_usd == 0
         await gated.continue_agents()
         assert await cards.decision("held") == "denied"
     else:
@@ -501,7 +505,7 @@ async def test_approval_counts_nested_workflow_against_its_invoking_node(
     assert (facts["binding_spend_usd"], facts["binding_cap_usd"]) == pytest.approx((1.05, 1.0))
     if workflow_cap is not None:
         assert (binding := lookup_workflow_budget_binding(parent.run_id)) is not None
-        assert binding.budget.total_spend_usd == pytest.approx(1.05)
+        assert binding.budget.total_spend_usd == pytest.approx(0 if mode == "attach" else 1.05)
 
 
 @pytest.mark.asyncio
