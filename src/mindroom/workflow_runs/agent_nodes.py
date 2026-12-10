@@ -118,6 +118,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentNodeError",
     "AgentRuntime",
+    "BudgetCheckpoint",
     "await_child",
     "delegated_request",
     "dispatch_agent",
@@ -204,7 +205,9 @@ class AgentNodeError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _BudgetCheckpoint:
+class BudgetCheckpoint:
+    """Provisional own and descendant spend read from an unfinished delegation turn."""
+
     child: DelegationChild
     cost: float | None
     unknown: bool
@@ -231,6 +234,7 @@ class _BudgetCheckpoint:
         *,
         recovered_under: str | None = None,
     ) -> None:
+        """Restore this turn's scope ancestry and any unposted own or descendant spend into *budget*."""
         # Nested workflows can still need this turn's ancestry even if both postings already settled.
         budget.register_child(
             self.key,
@@ -277,7 +281,7 @@ class AgentRuntime:
         node: WorkflowNode,
         *,
         retained: tuple[DelegationChild, RunRecord | None] | None = None,
-    ) -> list[_BudgetCheckpoint]:
+    ) -> list[BudgetCheckpoint]:
         """Read provisional spend, excluding each own/descendant posting already in the durable ledger."""
         handle = node.handle
         if handle is None or handle.kind != "job" or (job := self.jobs.retained_job(handle.ref)) is None:
@@ -303,7 +307,7 @@ class AgentRuntime:
             receipts = SubagentCost.from_metadata(record.metadata)
             if LEGACY_COST_ID in receipts.receipts:
                 receipts.receipts[f"{turn.delegation_id}:{LEGACY_COST_ID}"] = receipts.receipts.pop(LEGACY_COST_ID)
-            checkpoints.append(_BudgetCheckpoint(turn, cost, unknown, receipts, str(own), sub))
+            checkpoints.append(BudgetCheckpoint(turn, cost, unknown, receipts, str(own), sub))
         return checkpoints
 
 

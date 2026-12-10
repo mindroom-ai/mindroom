@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.run_budget import BudgetStatus
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
-    from mindroom.workflow_runs.agent_nodes import _BudgetCheckpoint
+    from mindroom.workflow_runs.agent_nodes import BudgetCheckpoint
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
     from mindroom.workflow_runs.store import BudgetCallers, BudgetCharge, UsageSummary, WorkflowRunStore
@@ -246,7 +246,7 @@ class BudgetRecovery:
         edge: tuple[str, str | None] | None,
         standalone: bool,
         *,
-        private: tuple[str, _BudgetCheckpoint | None] | None = None,
+        private: tuple[str, BudgetCheckpoint | None] | None = None,
     ) -> dict[str, object]:
         """Reconstruct saved scopes from settled usage and unfinished job checkpoints."""
         checkpoints = await self._checkpoints(tree)
@@ -321,7 +321,7 @@ class BudgetRecovery:
         current, _ = history[run.run_id]
         return current.state not in TERMINAL_RUN_STATES and (current.epoch, current.owner) == (run.epoch, run.owner)
 
-    async def _checkpoints(self, run_ids: Iterable[str]) -> list[tuple[WorkflowNode, _BudgetCheckpoint]]:
+    async def _checkpoints(self, run_ids: Iterable[str]) -> list[tuple[WorkflowNode, BudgetCheckpoint]]:
         checkpoints = []
         runtime = self.engine.agents()
         for run_id in run_ids:

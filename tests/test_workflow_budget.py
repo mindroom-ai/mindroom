@@ -758,7 +758,7 @@ async def test_cold_rebuild_does_not_bind_a_run_ended_while_reading_checkpoints(
     stack.engine.unbind_run_budget(run.run_id)
     reading, release = asyncio.Event(), asyncio.Event()
 
-    async def read_checkpoints(_run_ids: Iterable[str]) -> list[tuple[WorkflowNode, agent_nodes._BudgetCheckpoint]]:
+    async def read_checkpoints(_run_ids: Iterable[str]) -> list[tuple[WorkflowNode, agent_nodes.BudgetCheckpoint]]:
         reading.set()
         await release.wait()
         return []
