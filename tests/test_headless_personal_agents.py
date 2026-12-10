@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -208,14 +209,15 @@ def test_only_personal_summary_room_check_is_deferred(tmp_path: Path) -> None:
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
 
-def test_summary_room_alias_is_validated_with_personal_agents(tmp_path: Path) -> None:
-    """Summary model keys may name a personal agent, a managed alias, or a room ID, but not an outside alias."""
-    summaries = {"mind_alice": "default", "#lobby:localhost": "default", "!outside:example.org": "default"}
+@pytest.mark.parametrize("unknown_room", ["#ideas:example.org", "loby"], ids=["outside-alias", "typo"])
+def test_summary_room_keys_are_validated_with_personal_agents(tmp_path: Path, unknown_room: str) -> None:
+    """Unknown room keys and aliases are rejected without rejecting rooms or possible personal agents."""
+    summaries = dict.fromkeys(("mind_alice", "lobby", "#lobby:localhost", "!outside:example.org"), "default")
     data = _config() | {
         "rooms": {"lobby": {}},
-        "room_thread_summary_models": summaries | {"#ideas:example.org": "default"},
+        "room_thread_summary_models": summaries | {unknown_room: "default"},
     }
-    with pytest.raises(ValidationError, match=r"room_thread_summary_models -> #ideas:example\.org"):
+    with pytest.raises(ValidationError, match=re.escape(f"room_thread_summary_models -> {unknown_room}")):
         validate_config(data, agent="research", storage=tmp_path / "storage")
 
     data["room_thread_summary_models"] = summaries

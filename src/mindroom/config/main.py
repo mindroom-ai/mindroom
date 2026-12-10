@@ -1183,7 +1183,7 @@ class Config(BaseModel):
             for key in self.room_thread_summary_models
             if key not in self.agents
             and key not in self.teams
-            and not (allow_unexpanded and AGENT_NAME_PATTERN.fullmatch(key))
+            and not (allow_unexpanded and self._could_be_unexpanded_personal_agent(key))
         ]
         unknown_rooms = sorted(
             f"{location} -> {room}"
