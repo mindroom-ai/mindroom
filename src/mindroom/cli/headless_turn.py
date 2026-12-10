@@ -90,6 +90,27 @@ def provider_model(reference: str) -> dict[str, str] | None:
     return None
 
 
+def _add_synthetic_model(models: Run, model: Run) -> str:
+    alias = "headless_cli"
+    while alias in models:
+        alias += "_"
+    models[alias] = model
+    return alias
+
+
+def _disable_implicit_compaction(raw: Run, agent: Run) -> None:
+    defaults = raw.get("defaults", {})
+    default = defaults.get("compaction", {}) if isinstance(defaults, dict) else None
+    override = agent.get("compaction", {})
+    if (
+        isinstance(default, dict)
+        and isinstance(override, dict)
+        and default.get("model") is None
+        and override.get("model") is None
+    ):
+        agent["compaction"] = {**override, "enabled": False}
+
+
 def _turn_config(launch: Launch, raw: Run) -> Run:
     from mindroom._headless_config import build_ad_hoc_agent_config  # noqa: PLC0415
     from mindroom.config.models import split_model_reference  # noqa: PLC0415
@@ -108,6 +129,7 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
         else:
             msg = "Specify --model as an exact config alias or provider:id (for example ollama:llama3:8b)."
             raise RunError(msg, "model_error")
+        unwindowed_override = launch.kind == "agent" and alias is None
         if launch.kind == "ad_hoc":
             policy = {key: raw[key] for key in ("ai_policy",) if key in raw}
             raw = build_ad_hoc_agent_config(model, "", launch.instructions, tools, requester_id=None)
@@ -116,12 +138,12 @@ def _turn_config(launch: Launch, raw: Run) -> Run:
                 raw["models"] = models
                 raw["router"] = {"model": name}
         elif alias is None:
-            alias = "headless_cli"
-            while alias in models:
-                alias += "_"
-            models[alias] = model
+            alias = _add_synthetic_model(models, model)
         if alias is not None and launch.name in (agents := _section(raw, "agents")):
-            _section(agents, launch.name)["model"] = alias
+            agent = _section(agents, launch.name)
+            agent["model"] = alias
+            if unwindowed_override:
+                _disable_implicit_compaction(raw, agent)
     raw.pop("session_storage", None)
     raw.pop("workflow_runs", None)
     if launch.local_tools or "shell" in tools:
@@ -175,7 +197,9 @@ def _result_fields(result: HeadlessResult) -> Run:
         "model": model.get("display_name") or model.get("id") or model.get("config"),
         "usage": metadata.get("usage"),
         "cost_usd": float(sum(billed)) if billed else None,
-        "cost_unknown": metadata.get("cost_unknown", False),
+        "cost_unknown": bool(metadata.get("cost_unknown", False))
+        or bool(result.run_metadata.get("run_cost_budget", {}).get("cost_unknown", False))
+        or (not billed and result.model_calls > 0),
         "model_calls": result.model_calls,
         "tool_calls": result.tool_calls,
         "error": asdict(result.error) if result.error else None,

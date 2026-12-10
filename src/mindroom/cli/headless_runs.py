@@ -10,13 +10,17 @@ import signal
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from stat import S_ISREG
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.file_locks import try_exclusive_file_lock, wait_for_exclusive_lock
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 __all__ = [
     "ACTIVE",
@@ -25,6 +29,7 @@ __all__ = [
     "RunError",
     "cancel_run",
     "discard_session",
+    "list_sessions",
     "new_run",
     "publish_start",
     "read_json",
@@ -40,6 +45,8 @@ __all__ = [
 type Run = dict[str, Any]
 ACTIVE = {"starting", "running"}
 _GRACE = 5.0
+_SESSION_NAME = re.compile(r"[0-9a-f]{32}")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class RunError(ValueError):
@@ -77,26 +84,93 @@ def storage_root(path: Path | None) -> Path:
     return root
 
 
-def session_dir(root: Path, session_id: str | None = None) -> Path:
-    """Create a private session directory, or find an existing one by its strict ID."""
+def _sessions_dir(root: Path) -> Path:
     sessions = root / "sessions"
     if sessions.is_symlink():
         msg = "Headless sessions directory must not be a symbolic link."
         raise RunError(msg)
+    return sessions
+
+
+def _session_dirs(sessions: Path, prefix: str = "") -> Iterator[Path]:
+    with suppress(FileNotFoundError):
+        for directory in sessions.iterdir():
+            if (
+                directory.name.startswith(prefix)
+                and _SESSION_NAME.fullmatch(directory.name)
+                and not directory.is_symlink()
+                and directory.is_dir()
+                and (directory / "session.json").is_file()
+            ):
+                yield directory
+
+
+def _started_at_ns(value: object, fallback: int) -> int:
+    if not isinstance(value, str):
+        return fallback
+    try:
+        started = datetime.fromisoformat(value)
+    except ValueError:
+        return fallback
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    # Subtract the UTC epoch using integers, preserving precision against fallback mtimes.
+    return (started - _EPOCH) // timedelta(microseconds=1) * 1_000
+
+
+def _newest_sessions(sessions: Path) -> list[Path]:
+    ranked = []
+    for directory in _session_dirs(sessions):
+        path = directory / "run.json"
+        with suppress(FileNotFoundError):
+            info = path.stat()
+            if S_ISREG(info.st_mode):
+                mtime = info.st_mtime_ns
+                ranked.append((_started_at_ns(read_json(path).get("started_at"), mtime), mtime, directory))
+    ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2].name), reverse=True)
+    return [directory for _, _, directory in ranked]
+
+
+def list_sessions(root: Path, *, limit: int | None = None) -> list[Run]:
+    """Return the newest session snapshots, reconciling abandoned turns among those selected."""
+    selected = _newest_sessions(_sessions_dir(root))[:limit]
+    runs = []
+    for directory in selected:
+        with suppress(FileNotFoundError):
+            runs.append(status_run(directory))
+    return runs
+
+
+def session_dir(root: Path, session_id: str | None = None) -> Path:
+    """Create a private session directory, or find one by ID, unique prefix, or 'latest'."""
+    sessions = _sessions_dir(root)
     if session_id is None:
         sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = sessions / uuid4().hex
         directory.mkdir(mode=0o700)
         return directory
-    token = session_id.removeprefix("headless:")
-    if re.fullmatch(r"[0-9a-f]{32}", token) is None:
-        msg = "Expected a headless:<32 lowercase hex> session ID (or just the 32 hex digits)."
-        raise RunError(msg, "invalid_session_id")
-    directory = sessions / token
-    if directory.is_symlink() or not (directory / "session.json").is_file():
-        msg = f"Headless session {session_id!r} was not found."
+    if session_id == "latest":
+        if matches := _newest_sessions(sessions):
+            return matches[0]
+        msg = "No headless sessions found."
         raise RunError(msg, "session_not_found")
-    return directory
+    token = session_id.removeprefix("headless:")
+    if _SESSION_NAME.fullmatch(token):
+        directory = sessions / token
+        if not directory.is_symlink() and (directory / "session.json").is_file():
+            return directory
+    elif re.fullmatch(r"[0-9a-f]{8,31}", token):
+        matches = list(_session_dirs(sessions, token))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            msg = f"Headless session prefix {session_id!r} matches multiple sessions ({len(matches)} matches); provide a longer prefix."
+            raise RunError(msg, "ambiguous_session_id")
+    else:
+        msg = "Expected a session ID or unique prefix (8-32 lowercase hex digits, optional headless:), or 'latest'."
+        raise RunError(msg, "invalid_session_id")
+    msg = f"Headless session {session_id!r} was not found."
+    raise RunError(msg, "session_not_found")
 
 
 def read_json(path: Path) -> Run:

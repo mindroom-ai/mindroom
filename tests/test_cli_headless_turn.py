@@ -11,7 +11,7 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import TypeAdapter
@@ -21,6 +21,7 @@ from mindroom import headless as sdk
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cli import headless_runs, headless_worker
 from mindroom.cli.headless_turn import _result_fields
+from mindroom.config.resolution import resolve_scope
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.providers import registry
 from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
@@ -63,9 +64,48 @@ def test_ad_hoc_provider_id_skips_unrelated_config(cli: Cli, monkeypatch: pytest
     """A standalone provider model neither loads implicit YAML nor attaches it to the session."""
     (cli.home / "config.yaml").write_text("unclosed: [\n")
     ScriptedProvider(["standalone"]).install(monkeypatch)
-    run = run_state(cli.invoke("run", "hello", "-m", "openai:scripted"))
+    result = cli.invoke("run", "hello", "-m", "openai:scripted")
+    run = run_state(result)
     assert run["text"] == "standalone"
+    assert (run["model_calls"], run["cost_usd"], run["cost_unknown"]) == (1, None, True)
+    assert "Compaction unavailable for this run" not in result.stderr
     assert json.loads((cli.directory(run) / "session.json").read_bytes())["config_path"] is None
+
+
+@pytest.mark.parametrize(
+    ("target", "model_ref", "settings", "enabled"),
+    [
+        ("agent", "default", {}, True),
+        ("coder", "openai:scripted", {}, False),
+        ("coder", "openai:scripted", {"defaults": {"compaction": None}}, False),
+        ("coder", "openai:scripted", {"defaults": {"compaction": {"model": "default"}}}, True),
+        ("coder", "openai:scripted", {"agent": {"compaction": {"model": "default"}}}, True),
+    ],
+)
+def test_compaction_for_model_override(
+    cli: Cli,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    model_ref: str,
+    settings: dict[str, Any],
+    *,
+    enabled: bool,
+) -> None:
+    """Only implicit compaction without a window is suppressed for a model override."""
+    data = configured_agent(**settings.get("agent", {})) | {"defaults": settings.get("defaults", {})}
+    data["models"]["default"]["context_window"] = 64_000
+    cli.config(data)
+
+    def model(config: Config, _paths: RuntimePaths, _name: str, **_kwargs: object) -> ScriptedModel:
+        history = resolve_scope(config, target).history_settings
+        assert (history.has_authored_compaction_config and history.compaction_config.enabled) is enabled
+        return ScriptedModel([answer("done")])
+
+    monkeypatch.setattr(registry, "build_model_provider", model)
+    options = () if target == "agent" else ("-a", target)
+    result = cli.invoke("run", "hello", "--ephemeral", "-m", model_ref, *options)
+    assert run_state(result)["text"] == "done"
+    assert "Compaction unavailable for this run" not in result.stderr
 
 
 @pytest.mark.parametrize("model", ["default", "openai:scripted"])
@@ -77,7 +117,7 @@ def test_ad_hoc_respects_selected_config_ai_policy(cli: Cli, monkeypatch: pytest
 
     run = run_state(cli.invoke("run", "hello", "-c", str(path), "-m", model), 1)
     assert "blocked for chat" in run["error"]["message"]
-    assert run["model_calls"] == 0
+    assert (run["model_calls"], run["cost_usd"], run["cost_unknown"]) == (0, None, False)
     assert not adapter.requests
 
 
@@ -161,6 +201,25 @@ def test_lost_startup_discards_unread_request(tmp_path: Path) -> None:
     headless_runs.write_json(request, {"prompt": "private input"})
     assert headless_runs.status_run(tmp_path)["status"] == "lost"
     assert not request.exists()
+
+
+def test_list_tolerates_concurrent_discard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session can disappear after selection but before its status is reconciled."""
+    directory = headless_runs.session_dir(tmp_path)
+    launch = headless_runs.Launch(kind="agent", name="coder", workdir=str(tmp_path))
+    run = headless_runs.new_run(directory, launch)
+    headless_runs.publish_start(directory, run, launch)
+    assert headless_runs.session_dir(tmp_path, "latest") == directory
+    assert headless_runs.read_json(directory / "run.json")["status"] == "starting"
+    status_run = headless_runs.status_run
+
+    def discard_then_inspect(path: Path) -> headless_runs.Run:
+        headless_runs.discard_session(path, run)
+        return status_run(path)
+
+    monkeypatch.setattr(headless_runs, "status_run", discard_then_inspect)
+    assert headless_runs.list_sessions(tmp_path) == []
+    assert not directory.exists()
 
 
 def test_detached_resume_reports_publication_error(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,14 +484,25 @@ def test_signal_during_turn_close_keeps_completed_result(cli: Cli, monkeypatch: 
 
 
 @pytest.mark.parametrize(
-    ("cost", "expected"),
+    ("cost", "budget_unknown", "metadata_unknown", "expected"),
     [
-        ({}, None),
-        ({"workflows_usd": "0.00"}, 0.0),
-        ({"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, 0.6),
+        ({}, False, False, (None, True)),
+        ({"usd": "0"}, False, False, (0.0, False)),
+        ({"usd": "0.1", "subagents_usd": "0.2", "workflows_usd": "0.3"}, False, False, (0.6, False)),
+        ({"usd": "0.1"}, True, False, (0.1, True)),
+        ({"workflows_usd": "0.00"}, False, True, (0.0, True)),
     ],
 )
-def test_total_turn_cost(cost: dict[str, str], expected: float | None) -> None:
-    """Reported spend sums owned model, delegated, and workflow costs without float drift."""
-    result = sdk.HeadlessResult("done", True, False, 0, {AI_RUN_METADATA_KEY: {"cost": cost}})
-    assert _result_fields(result)["cost_usd"] == expected
+def test_total_turn_cost(
+    cost: dict[str, str],
+    budget_unknown: bool,
+    metadata_unknown: bool,
+    expected: tuple[float | None, bool],
+) -> None:
+    """Sum all known spend without float drift and preserve any unknown components."""
+    metadata = {
+        AI_RUN_METADATA_KEY: {"cost": cost, "cost_unknown": metadata_unknown},
+        "run_cost_budget": {"cost_unknown": budget_unknown},
+    }
+    fields = _result_fields(sdk.HeadlessResult("done", True, False, 0, metadata, model_calls=1))
+    assert (fields["cost_usd"], fields["cost_unknown"]) == expected
