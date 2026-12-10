@@ -588,15 +588,14 @@ async def test_continued_node_binds_budget_before_managed_workflow_replay(
     gauges = [
         message.get_content_string() for message in model.requests[3].messages if is_context_gauge_message(message)
     ]
-    meter = "$0.02/$0.20" if node_cap else "$0.82/$1.00"
-    assert any("[meter]" in gauge and meter in gauge for gauge in gauges)
+    # The tighter node cap, like the workflow cap, now meters spend across both turns.
+    assert any("[meter]" in gauge and "$0.82/$1.00" in gauge for gauge in gauges)
     assert not model.requests[-1].tools
     await stack.finish_attempt(result="Recovered report")
     report = json.loads(await stack.call("job", action="wait", job_id=job_id))
     assert report["report"] == "Recovered report"
     assert report["nodes"][0]["steps"] == 7
-    assert report["budget_stopped"]["binding_spend_usd"] == pytest.approx(0.182 if node_cap else 0.982)
-    assert report["budget_stopped"]["binding_cap_usd"] == pytest.approx(0.20 if node_cap else 1.00)
+    assert_budget_facts(report["budget_stopped"], 0.982, 1.0)
 
 
 @pytest.mark.parametrize("outer", [False, True], ids=["standalone", "live-caller"])
